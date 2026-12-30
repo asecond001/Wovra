@@ -557,6 +557,11 @@ impl DaemonState {
         self.m3.set_merge_stage_hook_for_test(hook);
     }
 
+    /// Test-only helper to inject a pause hook inside `v2.home.revoke_device` right before the initial CAS transaction.
+    pub fn set_onboarding_revoke_stage_hook_for_test(&self, hook: Option<wovra_m1::StageHook>) {
+        self.v2.onboarding().set_revoke_stage_hook_for_test(hook);
+    }
+
     fn next_conn_id(&self) -> u64 {
         self.conn_seq.fetch_add(1, Ordering::Relaxed)
     }

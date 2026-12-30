@@ -13,6 +13,10 @@ import {
 } from "./localIpc";
 import * as contract from "./contract";
 import { EventStream } from "./eventStream";
+import {
+  resolveOnboardingInstallKind,
+  type OnboardingInstallKind,
+} from "./oauthAuthorize";
 import { PresenceMonitor } from "./presence";
 import { broadcastToTrustedWindows } from "./windows";
 
@@ -173,6 +177,7 @@ export function resolveConfig(
 }
 
 let session: DaemonSession | null = null;
+let sessionInstallKind: OnboardingInstallKind | null = null;
 let opening: Promise<DaemonSession> | null = null;
 let lastFailure: { at: number; err: unknown } | null = null;
 let reconnectPaused = false;
@@ -228,6 +233,8 @@ function openSession(): Promise<DaemonSession> {
     return Promise.reject(lastFailure.err);
   }
   const cfg = resolveConfig();
+  // Record fresh-vs-existing install marker BEFORE wovrad launches and seeds `proj-default`.
+  sessionInstallKind = resolveOnboardingInstallKind(cfg);
   // Only our own default folder is created; a mistyped explicit one must fail loudly.
   if (!process.env.WOVRA_WORKSPACE_DIR) {
     fs.mkdirSync(cfg.workspaceDir, { recursive: true, mode: 0o700 });
@@ -286,6 +293,15 @@ export function disconnect(): void {
   presence.disconnected();
   session?.close();
   session = null;
+  sessionInstallKind = null;
+}
+
+/** Returns the persisted install classification for the active daemon config. */
+export function getSessionInstallKind(): OnboardingInstallKind {
+  if (sessionInstallKind) return sessionInstallKind;
+  const cfg = resolveConfig();
+  sessionInstallKind = resolveOnboardingInstallKind(cfg);
+  return sessionInstallKind;
 }
 
 /**

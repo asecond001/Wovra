@@ -150,7 +150,6 @@ impl V2Manager {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn onboarding(&self) -> &Arc<OnboardingManager> {
         &self.onboarding
     }

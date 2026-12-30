@@ -6442,6 +6442,682 @@ async function shot(page: Page, name: string): Promise<void> {
   fs.writeFileSync(path.join(dir, `${name}.png`), Buffer.from(data, "base64"));
 }
 
+async function phase4Shot(page: Page, filename: string): Promise<void> {
+  const dir = process.env.WOVRA_PHASE4_SHOTS_DIR;
+  if (!dir) return;
+  fs.mkdirSync(dir, { recursive: true });
+  await page.js(`(async () => {
+    const anims = document.getAnimations ? document.getAnimations() : [];
+    await Promise.race([
+      Promise.allSettled(anims.map((a) => a.finished)),
+      new Promise((r) => setTimeout(r, 420)),
+    ]);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  })()`);
+  const { data } = (await page.cdp("Page.captureScreenshot", { format: "png" })) as { data: string };
+  fs.writeFileSync(path.join(dir, filename), Buffer.from(data, "base64"));
+}
+
+/** Phase 4: 3-step Landing flow, Home & Zero-Trust Blind Relay management, devices & revocation. */
+async function checkPhase4OnboardingAndHome(): Promise<void> {
+  const page = await Page.open();
+  await page.until(`document.querySelector('[data-action="open-settings-devices"]')`, "sidebar home capsule ready");
+  page.win.setContentSize(1440, 900);
+  await page.until(`window.innerWidth >= 1400`, "resized to 1440x900 for Phase 4 verification");
+
+  // Capture theme presets so we can test dark + light cleanly and restore dark afterward.
+  const presets = await page.js<{ id: string; mode: string }[]>(
+    `window.wovra.m1Overview().then((o) => o.theme_presets.map((p) => ({ id: p.id, mode: p.mode })))`
+  );
+  const darkPreset = presets.find((p) => p.mode === "dark") ?? presets[0];
+  const lightPreset = presets.find((p) => p.mode === "light");
+  if (darkPreset) {
+    await page.js(`window.wovra.m1Overview().then((o) => {
+      const p = o.theme_presets.find((x) => x.id === ${JSON.stringify(darkPreset.id)});
+      if (p) return window.wovra.m1SetTheme(JSON.stringify(p));
+    })`);
+  }
+
+  // 1. Open Settings -> Devices & Home Relay management panel
+  await page.click('[data-action="open-settings-devices"]');
+  await page.until(`document.querySelector('[data-panel="home-relay"]')`, "home-relay panel mounted");
+
+  // 2a. Verify P1 #2: main-process OAuth authorize opener refuses arbitrary URLs and unbound attemptIds
+  const oauthUrlRefused = await page.js<string>(
+    `window.wovra.v2OnboardingOpenAuthorizeUrl("https://evil.example.com/v1/auth/authorize").then(() => "OK", (e) => String(e && e.message || e))`
+  );
+  check("phase4: OAuth opener refuses arbitrary URL string from renderer", oauthUrlRefused !== "OK", oauthUrlRefused);
+  const oauthUnboundRefused = await page.js<string>(
+    `window.wovra.v2OnboardingOpenAuthorizeUrl("signin-deadbeef").then(() => "OK", (e) => String(e && e.message || e))`
+  );
+  check(
+    "phase4: OAuth opener refuses unbound attempt_id with ERR_AUTH_ATTEMPT_INVALID",
+    oauthUnboundRefused.includes("ERR_AUTH_ATTEMPT_INVALID"),
+    oauthUnboundRefused
+  );
+
+  // 2b. Verify P1 #3: revoke_device enforces server expected_login_epoch inside revoking.lock()
+  const staleEpochErr = await page.js<string>(
+    `window.wovra.v2HomeRevokeDevice("ghost-device", { expected_login_epoch: "000000000000000000000000" }).then(() => "OK", (e) => String(e && e.message || e))`
+  );
+  check(
+    "phase4: v2.home.revoke_device rejects mismatched expected_login_epoch with ERR_ACCOUNT_CHANGED",
+    staleEpochErr.includes("ERR_ACCOUNT_CHANGED"),
+    staleEpochErr
+  );
+
+  // 2. Blind relay error path: non-loopback plain ws:// MUST be refused with ERR_ENDPOINT_NOT_ALLOWED
+  await page.click('[data-input="home-relay-url"]');
+  await page.type("ws://evil.example.com:8080");
+  await page.click('[data-action="home-save-relay"]');
+  await page.until(
+    `document.querySelector('[data-home-relay-error="true"]')?.innerText.includes("ERR_ENDPOINT_NOT_ALLOWED")`,
+    "invalid relay URL refused with ERR_ENDPOINT_NOT_ALLOWED"
+  );
+  check("phase4: blind relay refuses plain non-loopback ws:// with ERR_ENDPOINT_NOT_ALLOWED", true);
+
+  // 3. Blind relay valid path (explicit loopback debug): configure, verify zero-knowledge flag, then remove
+  await page.js(`(() => {
+    const inp = document.querySelector('[data-input="home-relay-url"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(inp, "ws://127.0.0.1:18443");
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await page.click('[data-input="home-relay-loopback"]');
+  await page.click('[data-action="home-save-relay"]');
+  await page.until(
+    `document.querySelector('[data-panel="home-relay"]')?.innerText.includes("ws://127.0.0.1:18443")`,
+    "loopback relay saved in Home status"
+  );
+  const relayStatus = await page.js<{
+    relay: { url: string; enabled: boolean; can_read_content: boolean } | null;
+  }>(`window.wovra.v2HomeStatus()`);
+  equal("phase4: configured relay preserves url, enabled, and zero-knowledge can_read_content=false", [
+    relayStatus.relay?.url,
+    relayStatus.relay?.enabled,
+    relayStatus.relay?.can_read_content,
+  ], ["ws://127.0.0.1:18443", true, false]);
+
+  await page.click('[data-action="home-remove-relay"]');
+  await page.until(
+    `!document.querySelector('[data-action="home-remove-relay"]')`,
+    "relay removed cleanly"
+  );
+  equal("phase4: removing relay clears relay config", (await page.js<{ relay: unknown }>(`window.wovra.v2HomeStatus()`)).relay, null);
+
+  // 4. Generate cross-network pairing payload (QR + security_code + payload JSON)
+  await page.click('[data-action="home-generate-pairing-payload"]');
+  await page.until(
+    `document.querySelector('[data-home-pairing-payload="true"] svg') &&
+     document.querySelector('[data-pairing-security-code]')?.dataset.pairingSecurityCode?.length === 24`,
+    "pairing payload QR & 20-hex security_code rendered"
+  );
+  const generatedOffer = await page.js<{ securityCode: string; payload: string }>(`({
+    securityCode: document.querySelector('[data-pairing-security-code]')?.dataset.pairingSecurityCode ?? "",
+    payload: document.querySelector('.home-payload-text')?.value ?? ""
+  })`);
+  check("phase4: v2.home.pairing_payload renders QR SVG, security_code and payload JSON", generatedOffer.payload.includes("wovra.pairing_offer"), generatedOffer.securityCode);
+
+  // 5. Paginated device directory & self-revoke refusal
+  const devPage = await page.js<{ devices: { device_id: string }[]; total: number; this_device_id: string; next_offset: number | null }>(
+    `window.wovra.v2HomeDevices({ offset: 0 })`
+  );
+  check("phase4: v2.home.devices returns paginated directory including this_device_id",
+    devPage.total >= 1 && devPage.devices.some((d) => d.device_id === devPage.this_device_id),
+    devPage
+  );
+  const selfRevokeErr = await page.js<string>(
+    `window.wovra.v2HomeRevokeDevice(${JSON.stringify(devPage.this_device_id)}).then(() => "OK", (e) => String(e && e.message || e))`
+  );
+  check("phase4: v2.home.revoke_device refuses revoking self with ERR_CANNOT_REVOKE_SELF",
+    selfRevokeErr.includes("ERR_CANNOT_REVOKE_SELF"),
+    selfRevokeErr
+  );
+
+  // Capture screenshot 04: Settings Home & Blind Relay panel with QR + devices
+  await page.js(`const s = document.querySelector(".settings-devices-stack"); if (s) s.scrollTop = 0;`);
+  await phase4Shot(page, "04-settings-home-relay.png");
+
+  // 6. Reset onboarding -> opens 3-step Landing at Step 1 (with background inert & HostBar outside inert)
+  await page.click('[data-action="home-reset-onboarding"]');
+  await page.click('[data-action="confirm-reset-onboarding"]');
+  await page.until(
+    `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`,
+    "Landing opened at Step 1 after onboarding reset"
+  );
+  const landingInert = await page.js<{ bgInert: boolean; hostInert: boolean; hostAbove: boolean }>(`(() => {
+    const bg = document.querySelector(".workbench-stage-bg");
+    const host = document.querySelector(".host-stack");
+    const land = document.querySelector('[data-modal="landing"]');
+    return {
+      bgInert: Boolean(bg && bg.inert),
+      hostInert: Boolean(host && host.closest("[inert]")),
+      hostAbove: Boolean(host && land && host.compareDocumentPosition(land) & Node.DOCUMENT_POSITION_FOLLOWING),
+    };
+  })()`);
+  equal("phase4: Landing isolates background via inert while keeping .host-stack un-inert and above", landingInert, {
+    bgInert: true,
+    hostInert: false,
+    hostAbove: true,
+  });
+
+  // Verify Landing overlay is opaque and body does not collapse in flexbox
+  const landingLayout = await page.js<{ bodyHeight: number; overlayBg: string }>(`(() => {
+    const ov = document.querySelector(".landing-overlay");
+    const body = document.querySelector(".landing-body");
+    return {
+      bodyHeight: body ? Math.round(body.getBoundingClientRect().height) : 0,
+      overlayBg: ov ? getComputedStyle(ov).backgroundColor : "",
+    };
+  })()`);
+  check(
+    "phase4: Landing overlay has opaque canvas background and expanded body height",
+    landingLayout.bodyHeight >= 220 &&
+      landingLayout.overlayBg !== "" &&
+      landingLayout.overlayBg !== "rgba(0, 0, 0, 0)" &&
+      landingLayout.overlayBg !== "transparent",
+    landingLayout
+  );
+
+  // Verify P2 #12: bottom status strip updates cleanly on Step 1 (not stuck on "正在打开引导页")
+  await page.until(
+    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 1/3")`,
+    "status strip updated to Step 1"
+  );
+  check("phase4: status strip updates cleanly on Step 1 without stale reset message", true);
+
+  // Verify P1 #7: collapsing custom account service immediately clears URL & loopback consent
+  await page.click('[data-action="landing-toggle-custom-service"]');
+  await page.until(`document.querySelector('[data-input="landing-custom-service-url"]')`, "custom service input shown");
+  await page.js(`(() => {
+    const inp = document.querySelector('[data-input="landing-custom-service-url"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(inp, "http://127.0.0.1:8787");
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await page.click('[data-input="landing-custom-service-loopback"]');
+  await page.click('[data-action="landing-toggle-custom-service"]');
+  await page.click('[data-action="landing-toggle-custom-service"]');
+  const customCleared = await page.js<{ url: string; lb: boolean }>(`({
+    url: document.querySelector('[data-input="landing-custom-service-url"]')?.value ?? "",
+    lb: Boolean(document.querySelector('[data-input="landing-custom-service-loopback"]')?.checked)
+  })`);
+  equal("phase4: collapsing custom account service wipes endpoint URL and loopback consent", customCleared, {
+    url: "",
+    lb: false,
+  });
+  await page.click('[data-action="landing-toggle-custom-service"]');
+
+  // Capture screenshot 01: Landing Step 1 (1440x900 dark)
+  await phase4Shot(page, "01-landing-step1-dark.png");
+
+  // 7. Step 1 -> Step 2 via skip account (`v2.onboarding.skip_local({ continue_setup: true })`)
+  await page.click('[data-action="landing-skip-local"]');
+  await page.until(
+    `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`,
+    "Landing advanced to Step 2 after local offline skip"
+  );
+  equal(
+    "phase4: skip_local sets auth_mode to offline_local",
+    await page.js(`window.wovra.v2OnboardingStatus({ include_probes: false }).then((s) => s.auth_mode)`),
+    "offline_local"
+  );
+  await page.until(
+    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 2/3")`,
+    "status strip updated to Step 2"
+  );
+
+  // Verify cloud_managed_home is honestly disabled & refused by backend
+  const cloudCardDisabled = await page.js<boolean>(
+    `Boolean(document.querySelector('[data-home-mode-card="cloud_managed_home"]')?.disabled)`
+  );
+  equal("phase4: unconfigured cloud_managed_home card is disabled", cloudCardDisabled, true);
+  const cloudErr = await page.js<string>(
+    `window.wovra.v2OnboardingSetHomeMode({ home_mode: "cloud_managed_home", accept_trust_boundary: true }).then(() => "OK", (e) => String(e && e.message || e))`
+  );
+  check("phase4: cloud_managed_home is refused with ERR_CLOUD_HOME_NOT_CONFIGURED", cloudErr.includes("ERR_CLOUD_HOME_NOT_CONFIGURED"), cloudErr);
+
+  // Capture screenshot 02: Landing Step 2 Home & Zero-Trust Blind Relay (1440x900 dark)
+  await phase4Shot(page, "02-landing-step2-home-relay.png");
+
+  // Verify P1 #4: pasting Offer A then bare QrPayloadV2 B replaces ALL fields cleanly (zero leakage from A)
+  await page.click('[data-home-mode-card="remote_self_hosted_home"]');
+  await page.until(`document.querySelector('[data-input="landing-remote-offer"]')`, "remote home offer input visible");
+  await page.js(`(() => {
+    const inp = document.querySelector('[data-input="landing-remote-offer"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(inp, ${JSON.stringify(generatedOffer.payload)});
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await page.click('[data-action="landing-parse-offer"]');
+  await page.until(
+    `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === ${JSON.stringify(generatedOffer.securityCode)}`,
+    "remote pairing offer parsed with matching security_code"
+  );
+  const bareQrB = JSON.stringify({
+    v: 2,
+    workspace_id: "ws-bare-b",
+    endpoints: { pairing_addr: "10.0.0.9:7000", sync_addr: "10.0.0.9:7001" },
+    home_cert_fp: "b".repeat(64),
+    invite_token: "inv-bare-b",
+    expires_at_ms: Date.now() + 120_000,
+    pairing_route_ticket: null,
+  });
+  await page.js(`(() => {
+    const inp = document.querySelector('[data-input="landing-remote-offer"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(inp, ${JSON.stringify(bareQrB)});
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await page.click('[data-action="landing-parse-offer"]');
+  await page.until(
+    `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === "BBBB-BBBB-BBBB-BBBB-BBBB"`,
+    "bare QrPayloadV2 B parsed cleanly"
+  );
+  const afterB = await page.js<{ devId: string; lan: string; relay: string; saveDisabled: boolean }>(`({
+    devId: document.querySelector('[data-input="landing-remote-device-id"]')?.value ?? "",
+    lan: document.querySelector('[data-input="landing-remote-lan"]')?.value ?? "",
+    relay: document.querySelector('[data-input="landing-remote-relay"]')?.value ?? "",
+    saveDisabled: Boolean(document.querySelector('[data-action="landing-save-home-mode"]')?.disabled),
+  })`);
+  equal(
+    "phase4: pasting bare QrPayloadV2 B after Offer A replaces all fields with zero leakage and requires device_id",
+    afterB,
+    { devId: "", lan: "10.0.0.9:7001", relay: "", saveDisabled: true }
+  );
+
+  // Switch back to recommended local_embedded_home and save -> Step 3
+  await page.click('[data-home-mode-card="local_embedded_home"]');
+  await page.until(
+    `document.querySelector('[data-home-mode-card="local_embedded_home"]')?.getAttribute("aria-checked") === "true"`,
+    "local_embedded_home mode selected"
+  );
+  await page.click('[data-action="landing-save-home-mode"]');
+  await page.until(
+    `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`,
+    "Landing advanced to Step 3 after saving local_embedded_home"
+  );
+  await page.until(
+    `document.querySelectorAll('[data-landing-providers="true"] .landing-probe-row').length >= 1`,
+    "Step 3 local CLI probes rendered"
+  );
+  await page.until(
+    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 3/3")`,
+    "status strip updated to Step 3"
+  );
+  check("phase4: Step 3 probes local CLI providers and import sources", true);
+
+  // Capture screenshot 03: Landing Step 3 Ready & Probes (1440x900 dark)
+  await phase4Shot(page, "03-landing-step3-ready.png");
+
+  // Complete Step 3 -> Workbench transition (verified before switching to light theme for shot 05)
+  await page.until(`document.querySelector('[data-action="landing-complete"]')`, "Step 3 complete button ready");
+  await page.click('[data-action="landing-complete"]');
+  await page.until(`!document.querySelector('[data-modal="landing"]')`, "Landing transitioned out to Workbench");
+  const finalStatus = await page.js<{ completed: boolean; auth_mode: string; home_mode: string | null }>(
+    `window.wovra.v2OnboardingStatus({ include_probes: false })`
+  );
+  equal("phase4: onboarding completes cleanly into Workbench", [finalStatus.completed, finalStatus.auth_mode, finalStatus.home_mode], [
+    true,
+    "offline_local",
+    "local_embedded_home",
+  ]);
+  const pillText = await page.text('[data-action="open-settings-devices"]');
+  check("phase4: Sidebar status capsule reflects live local Home/offline state",
+    pillText.includes("离线") || pillText.includes("本机 Home"),
+    pillText
+  );
+
+  // Verify P1 #3: removing a previously configured relay in Step 2 NEVER dials the old relay (0 hits)
+  let oldRelayHits = 0;
+  const oldRelayProbe = net.createServer((sock) => {
+    oldRelayHits += 1;
+    sock.destroy();
+  });
+  await new Promise<void>((r) => oldRelayProbe.listen(0, "127.0.0.1", () => r()));
+  const oldRelayPort = (oldRelayProbe.address() as net.AddressInfo).port;
+  try {
+    await page.js(`window.wovra.v2HomeConfigureRelay({
+      relay_url: "ws://127.0.0.1:${oldRelayPort}",
+      allow_insecure_loopback: true,
+      enabled: true,
+      start_home: true,
+    })`);
+    await page.js(`window.wovra.m2HomeStop().catch(() => undefined)`);
+    await page.js(`window.wovra.v2OnboardingReset()`);
+    await sleep(150);
+    oldRelayHits = 0;
+
+    await openSettings(page, "devices");
+    await page.click('[data-action="open-landing-from-settings"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')`, "Landing reopened for old-relay removal test");
+    await page.click('[data-action="landing-skip-local"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`, "Step 2 ready");
+    await page.until(`document.querySelector('[data-action="landing-relay-intent-remove"]')`, "existing relay remove button visible");
+    await page.click('[data-action="landing-relay-intent-remove"]');
+    await page.click('[data-action="landing-save-home-mode"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`, "saved local Home with relay removed");
+    await sleep(150);
+    const afterRemove = await page.js<{ relay: unknown }>(`window.wovra.v2HomeStatus()`);
+    equal("phase4: removing old relay in Step 2 causes 0 connections to old relay and clears relay", [oldRelayHits, afterRemove.relay], [0, null]);
+    await page.click('[data-action="landing-complete"]');
+    await page.until(`!document.querySelector('[data-modal="landing"]')`, "completed after old-relay removal");
+  } finally {
+    oldRelayProbe.close();
+  }
+
+  // Verify P1 #1 (Astra Round 2): real email sign-in & OAuth sign-in in LandingFlow NEVER strand busy=true!
+  const openedOauthUrls: string[] = [];
+  const prevOpenLoginPage = testHooks.openLoginPage;
+  testHooks.openLoginPage = (u: string) => openedOauthUrls.push(u);
+  const mockAuthServer = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += String(chunk)));
+    req.on("end", () => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/v1/auth/email/start") {
+        res.end(JSON.stringify({ challenge_id: "ch-e2e-1", expires_in_secs: 300 }));
+        return;
+      }
+      if (req.url === "/v1/auth/token") {
+        res.end(
+          JSON.stringify({
+            access_token: "tok-e2e-access-0123456789abcdef",
+            refresh_token: "tok-e2e-refresh-0123456789abcdef",
+            expires_in_secs: 3600,
+            account: {
+              account_id: "acc-e2e-signin",
+              email: "e2e@example.com",
+              display_name: "E2E Tester",
+            },
+          })
+        );
+        return;
+      }
+      if (req.url === "/v1/devices/register") {
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url?.startsWith("/v1/devices")) {
+        res.end(JSON.stringify({ v: 1, devices: [] }));
+        return;
+      }
+      if (req.url === "/v1/auth/signout") {
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not_found" }));
+    });
+  });
+  await new Promise<void>((r) => mockAuthServer.listen(0, "127.0.0.1", () => r()));
+  const mockAuthPort = (mockAuthServer.address() as net.AddressInfo).port;
+  const mockAuthUrl = `http://127.0.0.1:${mockAuthPort}`;
+  try {
+    await page.js(`window.wovra.v2OnboardingReset()`);
+    await openSettings(page, "devices");
+    await page.click('[data-action="open-landing-from-settings"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`, "Landing Step 1 for real sign-in test");
+
+    // 1. Expand custom service pointing to mock loopback server & test OAuth authorize URL opening + method switch
+    await page.click('[data-action="landing-toggle-custom-service"]');
+    await page.js(`(() => {
+      const inp = document.querySelector('[data-input="landing-custom-service-url"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(inp, ${JSON.stringify(mockAuthUrl)});
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await page.click('[data-input="landing-custom-service-loopback"]');
+    await page.click('[role="tab"]:last-child');
+    await page.click('[data-action="landing-signin-start"]');
+    await page.until(`document.querySelector('[data-input="landing-callback-url"]')`, "OAuth attempt started and callback input shown");
+    check(
+      "phase4: OAuth sign-in opens validated loopback authorize_url via main process",
+      openedOauthUrls.length === 1 && openedOauthUrls[0].startsWith(`${mockAuthUrl}/v1/auth/authorize?`),
+      openedOauthUrls
+    );
+    // Switch back to email tab cleanly (must unlock busy and clear OAuth attempt)
+    await page.click('[role="tab"]:first-child');
+    await page.until(`document.querySelector('[data-input="landing-email"]')`, "switched to email tab");
+    await page.js(`(() => {
+      const inp = document.querySelector('[data-input="landing-email"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(inp, "e2e@example.com");
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await page.click('[data-action="landing-signin-start"]');
+    await page.until(`document.querySelector('[data-input="landing-email-code"]')`, "email code input visible");
+    await page.js(`(() => {
+      const inp = document.querySelector('[data-input="landing-email-code"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(inp, "123456");
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await page.click('[data-action="landing-signin-complete"]');
+    await page.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`,
+      "email sign-in succeeded and advanced to Step 2"
+    );
+    // CRITICAL P1 #1 assertion: Step 2 Save button MUST NOT be disabled / stuck on "正在应用…" after login!
+    const step2SaveAfterLogin = await page.js<{ disabled: boolean; label: string }>(`(() => {
+      const btn = document.querySelector('[data-action="landing-save-home-mode"]');
+      return { disabled: Boolean(btn?.disabled), label: btn?.innerText.trim() ?? "" };
+    })()`);
+    equal(
+      "phase4: after successful email sign-in, Step 2 Save button is enabled (busy cleanly released)",
+      step2SaveAfterLogin,
+      { disabled: false, label: "保存并继续 →" }
+    );
+    await page.click('[data-action="landing-save-home-mode"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`, "signed-in user saved Home -> Step 3");
+    await page.click('[data-action="landing-complete"]');
+    await page.until(`!document.querySelector('[data-modal="landing"]')`, "signed-in user completed Landing into Workbench");
+    const signedInStatus = await page.js<{ completed: boolean; auth_mode: string; login_epoch?: string | null }>(
+      `window.wovra.v2OnboardingStatus({ include_probes: false })`
+    );
+    check(
+      "phase4: signed-in onboarding completes cleanly with server login_epoch",
+      signedInStatus.completed && signedInStatus.auth_mode === "signed_in" && typeof signedInStatus.login_epoch === "string" && signedInStatus.login_epoch.length === 24,
+      signedInStatus
+    );
+    // Reset back to offline_local for clean subsequent checks
+    await page.js(`window.wovra.v2OnboardingReset()`);
+    await page.js(`window.wovra.v2OnboardingSkipLocal({ continue_setup: false })`);
+  } finally {
+    testHooks.openLoginPage = prevOpenLoginPage;
+    mockAuthServer.close();
+  }
+
+  // 8. Narrow 900x560 Light theme Landing verification + screenshot 05 (using real Settings UI theme switch & reopen)
+  if (lightPreset) {
+    await openSettings(page, "appearance");
+    await page.click(`[data-theme-preset="${lightPreset.id}"]`);
+    await page.until(`(() => {
+      const bg = getComputedStyle(document.querySelector(".workbench")).backgroundColor;
+      const m = bg.match(/\\d+/g);
+      return Boolean(m && Number(m[0]) > 200 && Number(m[1]) > 200 && Number(m[2]) > 200);
+    })()`, "light theme preset applied in UI");
+    await page.click('[data-settings-tab="devices"]');
+    await page.until(`document.querySelector('[data-action="open-landing-from-settings"]')`, "devices tab ready");
+    await page.click('[data-action="open-landing-from-settings"]');
+  } else {
+    await openSettings(page, "devices");
+    await page.click('[data-action="open-landing-from-settings"]');
+  }
+  await page.until(`document.querySelector('[data-modal="landing"]')`, "Landing reopened from Settings");
+  await page.click('[data-landing-step-tab="2"]');
+  await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`, "switched to Step 2 for narrow light check");
+  page.win.setContentSize(900, 560);
+  await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for narrow light Landing check");
+  const narrowFit = await page.js<{ noOverflowX: boolean; footVisible: boolean; isLightSurface: boolean }>(`(async () => {
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const card = document.querySelector(".landing-card");
+    const foot = document.querySelector(".landing-foot");
+    const ov = document.querySelector(".landing-overlay");
+    const cr = card ? card.getBoundingClientRect() : null;
+    const fr = foot ? foot.getBoundingClientRect() : null;
+    const bg = ov ? getComputedStyle(ov).backgroundColor : "";
+    const m = bg.match(/\\d+/g);
+    return {
+      noOverflowX: Boolean(card && card.scrollWidth <= card.clientWidth + 2),
+      footVisible: Boolean(cr && fr && fr.bottom <= window.innerHeight + 2 && fr.height > 20),
+      isLightSurface: Boolean(m && Number(m[0]) > 200 && Number(m[1]) > 200 && Number(m[2]) > 200),
+    };
+  })()`);
+  equal("phase4 (900x560 light): Landing fits narrow viewport with no horizontal overflow, visible footer and light surface", narrowFit, {
+    noOverflowX: true,
+    footVisible: true,
+    isLightSurface: Boolean(lightPreset),
+  });
+  await phase4Shot(page, "05-landing-narrow-light.png");
+
+  // Dismiss reopened Landing & restore dark theme + standard viewport
+  await page.click('[data-action="close-landing"]');
+  await page.until(`!document.querySelector('[data-modal="landing"]')`, "reopened Landing dismissed");
+  page.win.setContentSize(1360, 860);
+  await page.until(`window.innerWidth >= 1300`, "restored window size");
+  if (darkPreset) {
+    await openSettings(page, "appearance");
+    await page.click(`[data-theme-preset="${darkPreset.id}"]`);
+    await closeSettings(page);
+  }
+  equal("phase4: zero CSP violations across Landing, Home/Relay, QR SVG & Settings", await page.getCspViolations(), []);
+
+  await page.js(`window.wovra.m2HomeStop().catch(() => undefined)`);
+  await page.close();
+
+  // 9. P1 #1 Real empty-HOME fresh first launch, restart before/after completion, and pre-Phase-4 upgrade!
+  const savedEnv = {
+    WOVRA_SOCKET_PATH: process.env.WOVRA_SOCKET_PATH,
+    WOVRA_DB: process.env.WOVRA_DB,
+    WOVRA_STATE_DIR: process.env.WOVRA_STATE_DIR,
+    WOVRA_WORKSPACE_DIR: process.env.WOVRA_WORKSPACE_DIR,
+  };
+  const restoreLifecycleEnv = () => {
+    for (const [k, val] of Object.entries(savedEnv)) {
+      if (val === undefined) delete process.env[k];
+      else process.env[k] = val;
+    }
+  };
+  const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wovra-p4-firstlaunch-"));
+  const stopIsolatedDaemon = async () => {
+    try {
+      const s = await withDaemon(async (d) => d);
+      const pid = s.launchedPid();
+      disconnect();
+      if (pid !== null) {
+        try {
+          process.kill(pid);
+        } catch {
+          // already exited
+        }
+        await s.waitForLaunchedExit();
+      }
+    } catch {
+      disconnect();
+    }
+  };
+  try {
+    // (a) Genuine empty HOME: no dbPath, no onboarding-ui.json, empty workspace folder -> wovrad seeds proj-default
+    disconnect();
+    const freshDir = path.join(isolatedRoot, "fresh");
+    const freshWs = path.join(freshDir, "workspace");
+    fs.mkdirSync(freshWs, { recursive: true });
+    process.env.WOVRA_SOCKET_PATH = path.join(freshDir, "wovrad.sock");
+    process.env.WOVRA_DB = path.join(freshDir, "m1.sqlite");
+    process.env.WOVRA_STATE_DIR = path.join(freshDir, "state");
+    process.env.WOVRA_WORKSPACE_DIR = freshWs;
+
+    const fresh1 = await Page.open();
+    await fresh1.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`,
+      "fresh empty HOME auto-opens Landing even with seeded proj-default"
+    );
+    const fresh1Meta = await fresh1.js<{ installKind: string; projIds: string[] }>(`(async () => ({
+      installKind: (await window.wovra.ping()).installKind ?? "",
+      projIds: (await window.wovra.v2ListProjects()).projects.map((p) => p.project_id),
+    }))()`);
+    equal(
+      "phase4 (empty HOME): Landing auto-opens on genuine fresh install even with seeded proj-default",
+      fresh1Meta,
+      { installKind: "fresh", projIds: ["proj-default"] }
+    );
+    await fresh1.close();
+
+    // (b) Restart before completing onboarding -> Landing STILL auto-opens
+    const fresh2 = await Page.open();
+    await fresh2.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`,
+      "restart before completion still opens Landing"
+    );
+    check("phase4 (empty HOME): restart before completion still auto-opens Landing", true);
+    // Complete via pure offline button (`continue_setup: false`)
+    await fresh2.click('[data-action="landing-go-offline"]');
+    await fresh2.until(`!document.querySelector('[data-modal="landing"]')`, "pure offline completes Landing");
+    await fresh2.close();
+
+    // (c) Restart after completing -> goes straight to Workbench with NO Landing
+    const fresh3 = await Page.open();
+    await sleep(300);
+    equal(
+      "phase4 (empty HOME): restart after completion opens Workbench directly without Landing",
+      await fresh3.count('[data-modal="landing"]'),
+      0
+    );
+    await fresh3.close();
+    await stopIsolatedDaemon();
+
+    // (d) Pre-Phase-4 upgrade: dbPath ALREADY exists before onboarding-ui.json (completed === false)
+    const upgDir = path.join(isolatedRoot, "upgrade");
+    const upgWs = path.join(upgDir, "workspace");
+    fs.mkdirSync(upgWs, { recursive: true });
+    const upgDb = path.join(upgDir, "m1.sqlite");
+    const upgState = path.join(upgDir, "state");
+    const upgSock = path.join(upgDir, "wovrad.sock");
+    // Spawn daemon directly first so dbPath exists on disk WITHOUT desktop onboarding-ui.json!
+    const preDaemon = await connectOrLaunchDaemon({
+      ...resolveConfig(),
+      socketPath: upgSock,
+      dbPath: upgDb,
+      stateDir: upgState,
+      workspaceDir: upgWs,
+    });
+    const prePid = preDaemon.launchedPid();
+    preDaemon.close();
+    if (prePid !== null) {
+      process.kill(prePid);
+      await preDaemon.waitForLaunchedExit();
+    }
+    check("phase4 (upgrade): pre-Phase-4 db exists without onboarding-ui.json",
+      fs.existsSync(upgDb) && !fs.existsSync(path.join(upgState, "onboarding-ui.json"))
+    );
+
+    process.env.WOVRA_SOCKET_PATH = upgSock;
+    process.env.WOVRA_DB = upgDb;
+    process.env.WOVRA_STATE_DIR = upgState;
+    process.env.WOVRA_WORKSPACE_DIR = upgWs;
+
+    const upgPage = await Page.open();
+    await sleep(300);
+    const upgInfo = await upgPage.js<{ installKind: string; completed: boolean; landingCount: number }>(`(async () => ({
+      installKind: (await window.wovra.ping()).installKind ?? "",
+      completed: (await window.wovra.v2OnboardingStatus({ include_probes: false })).completed,
+      landingCount: document.querySelectorAll('[data-modal="landing"]').length,
+    }))()`);
+    equal(
+      "phase4 (upgrade): pre-Phase-4 existing DB is classified migrated_existing and skips auto-Landing",
+      upgInfo,
+      { installKind: "migrated_existing", completed: false, landingCount: 0 }
+    );
+    await upgPage.close();
+    await stopIsolatedDaemon();
+  } finally {
+    disconnect();
+    restoreLifecycleEnv();
+    fs.rmSync(isolatedRoot, { recursive: true, force: true });
+  }
+}
+
 async function scenario(): Promise<number> {
   const first = await Page.open();
   const { pid } = await withDaemon((s) => s.data.ping());
@@ -6526,6 +7202,7 @@ async function scenario(): Promise<number> {
   await checkAutoUpdater();
   await checkWorkbenchSessions();
   await checkHistoryImport();
+  await checkPhase4OnboardingAndHome();
   return pid;
 }
 

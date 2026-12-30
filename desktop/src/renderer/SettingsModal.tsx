@@ -5,6 +5,9 @@ import type {
   M3FleetStatus,
   ThemeConfig,
   UpdaterState,
+  V2HomeRevokeDeviceResult,
+  V2HomeStatus,
+  V2OnboardingStatus,
   V2PresenceStatus,
   V2Project,
   V2ProviderStatus,
@@ -13,6 +16,7 @@ import type {
 import { AccountsProvidersPanel } from "./AccountsProvidersPanel";
 import { DevicesPairingPanel } from "./DevicesPairingPanel";
 import { FleetPanel } from "./FleetPanel";
+import { HomeRelayPanel } from "./HomeRelayPanel";
 import { MemoryPanel, type MemoryForm } from "./MemoryPanel";
 import type { Timeline } from "./SessionPanel";
 
@@ -41,6 +45,15 @@ export function SettingsModal({
   presence,
   fleet,
   fleetError,
+  homeStatus = null,
+  onboarding = null,
+  lastDeviceEvent,
+  modalSessionId,
+  onHomeStatusChange,
+  onOnboardingChange,
+  onRefreshHome,
+  onRefreshOnboardingAndHome,
+  onOpenLanding,
   updaterState,
   theme,
   layout,
@@ -76,6 +89,15 @@ export function SettingsModal({
   presence: V2PresenceStatus | null;
   fleet: M3FleetStatus | null;
   fleetError: string | null;
+  homeStatus?: V2HomeStatus | null;
+  onboarding?: V2OnboardingStatus | null;
+  lastDeviceEvent?: { seq: number; report: V2HomeRevokeDeviceResult | null };
+  modalSessionId?: number;
+  onHomeStatusChange?: (next: V2HomeStatus) => void;
+  onOnboardingChange?: (next: V2OnboardingStatus) => void;
+  onRefreshHome?: () => Promise<V2HomeStatus | null>;
+  onRefreshOnboardingAndHome?: () => Promise<void>;
+  onOpenLanding?: (expectedSessionId?: number) => void;
   updaterState: UpdaterState | null;
   theme: ThemeConfig | undefined;
   layout: LayoutConfig;
@@ -196,7 +218,23 @@ export function SettingsModal({
           </>
         );
       case "devices":
-        return <DevicesPairingPanel onStatus={onStatus} onBadgeCount={setM2PendingCount} />;
+        return (
+          <div className="scroll-pane settings-devices-stack" data-panel="devices-home">
+            <HomeRelayPanel
+              modalSessionId={modalSessionId}
+              homeStatus={homeStatus}
+              onboarding={onboarding}
+              lastDeviceEvent={lastDeviceEvent}
+              onHomeStatusChange={onHomeStatusChange}
+              onOnboardingChange={onOnboardingChange}
+              onRefreshHome={onRefreshHome}
+              onRefreshOnboardingAndHome={onRefreshOnboardingAndHome}
+              onOpenLanding={onOpenLanding}
+              onStatus={onStatus}
+            />
+            <DevicesPairingPanel onStatus={onStatus} onBadgeCount={setM2PendingCount} />
+          </div>
+        );
       case "fleet":
         return (
           <FleetPanel
@@ -300,13 +338,23 @@ export function SettingsModal({
               </>
             )}
 
-            <div className="pane-title">即将到来（Phase 4 扩展插槽）</div>
+            <div className="pane-title">引导与扩展入口</div>
             <div className="settings-slots-grid">
               <div className="sub-card info-card" data-slot="phase4-landing-relay">
                 <strong>账号与 Home 盲中继引导</strong>
                 <div className="v2-muted-note">
-                  预留本地 Home / 盲中继 / 跨设备自动发现向导入口（Phase 4）。
+                  随时重新查看 3 步引导、账号登录、本地/远程 Home 模式与盲中继信任边界。
                 </div>
+                {onOpenLanding && (
+                  <button
+                    type="button"
+                    className="ghost v2-xs-btn"
+                    data-action="appearance-open-landing"
+                    onClick={() => onOpenLanding(modalSessionId)}
+                  >
+                    打开引导向导
+                  </button>
+                )}
               </div>
             </div>
 

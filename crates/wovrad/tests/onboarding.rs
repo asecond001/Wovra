@@ -335,6 +335,11 @@ struct Account {
     /// The list of devices that is asked for as the `n`th is not answered while this is `n`.
     hold_list: usize,
     held: usize,
+    /// When set, simulates a legacy HTTP server that omits `key_matched` in `/v1/devices/revoke_conditional`.
+    omit_key_matched: bool,
+    /// When set, simulates a real legacy HTTP server that ONLY implements ID-only `/v1/devices/revoke`
+    /// (and returns 404 on `/v1/devices/revoke_conditional`).
+    legacy_id_only_revoke: bool,
 }
 
 const MAIL_CODE: &str = "493817";
@@ -460,7 +465,31 @@ impl Account {
                 self.devices.push(body.clone());
                 (200, json!({}))
             }
+            "/v1/devices/revoke_conditional" => {
+                if self.legacy_id_only_revoke {
+                    return refused(404);
+                }
+                if self.omit_key_matched {
+                    // Simulates an unsupported server that omits `key_matched`.
+                    return (200, json!({ "found": true }));
+                }
+                if !body.as_object().is_some_and(|o| o.contains_key("expected_ed25519_pubkey")) {
+                    return refused(400);
+                }
+                let expected_key = body["expected_ed25519_pubkey"].as_str();
+                let found = self.devices.iter_mut().find(|d| {
+                    d["device_id"] == body["device_id"] && d["ed25519_pubkey"].as_str() == expected_key
+                });
+                if let Some(d) = found {
+                    d["revoked"] = true.into();
+                    (200, json!({ "found": true, "key_matched": true }))
+                } else {
+                    let id_exists = self.devices.iter().any(|d| d["device_id"] == body["device_id"]);
+                    (200, json!({ "found": false, "key_matched": !id_exists }))
+                }
+            }
             "/v1/devices/revoke" => {
+                // Real legacy ID-only mutating endpoint: immediately revokes by device_id ignoring any key!
                 let found = self.devices.iter_mut().find(|d| d["device_id"] == body["device_id"]);
                 (200, json!({ "found": found.map(|d| d["revoked"] = true.into()).is_some() }))
             }
@@ -2733,5 +2762,2520 @@ async fn what_is_left_of_a_revocation_after_a_reset_does_not_use_the_relay_from_
     assert_eq!(d.ok(CONFIGURE, plain(&url)).await["connection_state"], "relay_connected");
     let r = d.ok(revoke, phone).await;
     assert_eq!((&r["relay"], &r["complete"]), (&json!("revoked"), &json!(true)), "{r}");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_from_remote_to_local_with_atomic_relay_patch_never_dials_old_relay_and_rolls_back_ca() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_url = format!("ws://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            count.fetch_add(1, SeqCst);
+            drop(sock);
+        }
+    });
+    let new_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let new_url = format!("ws://{}", new_listener.local_addr().unwrap());
+
+    let own_ca = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap().cert.pem();
+    let w = World::new(None);
+    let mut d = w.start().await;
+    d.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    d.ok("m2.home.start", json!({})).await;
+    let st = d
+        .ok(
+            CONFIGURE,
+            json!({
+                "relay_url": old_url,
+                "relay_ca_pem": own_ca,
+                "allow_insecure_loopback": true,
+                "enabled": true,
+                "start_home": true,
+            }),
+        )
+        .await;
+    assert_eq!(st["relay"]["own_ca"], true);
+
+    // 1. Trigger a REAL failure AFTER `self.save(new)` inside `reconfigure()` so `roll_back()` executes!
+    let mut keys = vec![];
+    find_files(&w.path("state"), "pk8", &mut keys);
+    if keys.is_empty() {
+        d.state.m2_home_runtime_for_test().await.unwrap().relay_public_key().unwrap();
+        find_files(&w.path("state"), "pk8", &mut keys);
+    }
+    let good_pk8 = fs::read(&keys[0]).unwrap();
+    d.ok("m2.home.stop", json!({})).await;
+    fs::write(&keys[0], "damaged").unwrap();
+
+    let rollback_err = d
+        .call(
+            SET,
+            json!({
+                "home_mode": LOCAL,
+                "lan_access": true,
+                "relay": {
+                    "relay_url": new_url,
+                    "allow_insecure_loopback": true,
+                    "enabled": true,
+                    "start_home": true,
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !rollback_err.contains("ERR_ENDPOINT_NOT_ALLOWED"),
+        "expected start_home failure: {rollback_err}"
+    );
+    // Verify `roll_back()` restored BOTH status AND exact persisted `own_ca` PEM bytes in SQLite!
+    let after_rb = d.ok("v2.home.status", json!({})).await;
+    assert_eq!(after_rb["relay"]["url"], old_url);
+    assert_eq!(after_rb["relay"]["own_ca"], true);
+    assert_eq!(after_rb["relay"]["enabled"], true);
+    assert_eq!(after_rb["autostart"], true);
+    assert_eq!(after_rb["lan_access"], false);
+    let persisted_ca: String = {
+        let mut s = None;
+        for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
+            let db = f.path().join("workbench_v2.db");
+            if db.exists() {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                let raw: String =
+                    conn.query_row("SELECT body FROM v2_onboarding WHERE id = 1", [], |r| r.get(0)).unwrap();
+                let parsed: Value = serde_json::from_str(&raw).unwrap();
+                s = parsed["relay"]["ca_pem"].as_str().map(ToOwned::to_owned);
+            }
+        }
+        s.expect("persisted relay.ca_pem found in v2_onboarding")
+    };
+    assert_eq!(persisted_ca.trim(), own_ca.trim(), "roll_back must preserve exact CA PEM bytes");
+    fs::write(&keys[0], good_pk8).unwrap();
+    d.stop().await;
+
+    // 2. True `remote_self_hosted_home` + `relay_enabled=true` + `home_autostart=true` -> `local_embedded_home`
+    //    with atomic `relay: { relay_url: null }` MUST dial the old relay 0 times!
+    let w2 = World::new(None);
+    let mut d2 = w2.start().await;
+    d2.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    d2.ok(SET, json!({ "home_mode": LOCAL })).await;
+    d2.ok(
+        CONFIGURE,
+        json!({
+            "relay_url": old_url,
+            "relay_ca_pem": own_ca,
+            "allow_insecure_loopback": true,
+            "enabled": true,
+            "start_home": false,
+        }),
+    )
+    .await;
+    d2.ok(
+        SET,
+        json!({
+            "home_mode": "remote_self_hosted_home",
+            "remote": {
+                "device_id": "home-elsewhere",
+                "lan_addr": "127.0.0.1:7001",
+                "home_cert_fp": "a".repeat(64),
+            }
+        }),
+    )
+    .await;
+    d2.stop().await;
+    // Flip `home_autostart = true` in persisted state so a naive 2-RPC switch-back WOULD dial `old_url`!
+    for f in std::fs::read_dir(w2.path("state").join("workbench")).into_iter().flatten().flatten() {
+        let db = f.path().join("workbench_v2.db");
+        if db.exists() {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let raw: String =
+                conn.query_row("SELECT body FROM v2_onboarding WHERE id = 1", [], |r| r.get(0)).unwrap();
+            let mut parsed: Value = serde_json::from_str(&raw).unwrap();
+            parsed["home_autostart"] = json!(true);
+            conn.execute("UPDATE v2_onboarding SET body = ?1 WHERE id = 1", [parsed.to_string()]).unwrap();
+        }
+    }
+    hits.store(0, SeqCst);
+    let mut d2 = w2.start().await;
+    let pre = d2.ok("v2.home.status", json!({})).await;
+    assert_eq!(
+        (&pre["home_mode"], &pre["autostart"], &pre["relay"]["enabled"]),
+        (&json!("remote_self_hosted_home"), &json!(true), &json!(true))
+    );
+    d2.ok(
+        SET,
+        json!({
+            "home_mode": LOCAL,
+            "lan_access": false,
+            "relay": { "relay_url": null }
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(hits.load(SeqCst), 0, "remote+autostart=true -> local/remove must never dial old relay");
+    let after_ok = d2.ok("v2.home.status", json!({})).await;
+    assert_eq!(after_ok["home_mode"], LOCAL);
+    assert_eq!(after_ok["relay"], Value::Null);
+    d2.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_device_enforces_expected_login_epoch_and_device_key_across_account_switch_and_relogin() {
+    let (svc_a, svc_b) = (AccountService::start().await, AccountService::start().await);
+    let key_1 = URL_SAFE_NO_PAD.encode([1u8; 32]);
+    let key_2 = URL_SAFE_NO_PAD.encode([2u8; 32]);
+    let key_wrong = URL_SAFE_NO_PAD.encode([9u8; 32]);
+    svc_a.with(|s| {
+        s.who = "acc-a".into();
+        s.devices.push(json!({
+            "device_id": "shared-phone",
+            "display_name": "Phone A",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": key_1,
+            "revoked": false,
+        }));
+    });
+    svc_b.with(|s| {
+        s.who = "acc-b".into();
+        s.devices.push(json!({
+            "device_id": "shared-phone",
+            "display_name": "Phone B",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": key_2,
+            "revoked": false,
+        }));
+    });
+
+    let w = World::new(Some(svc_a.config()));
+    let mut d = w.start().await;
+    let s1 = sign_in(&mut d, None).await.unwrap();
+    let epoch_a1 = s1["login_epoch"].as_str().expect("login_epoch present").to_owned();
+    assert_eq!(s1["account"]["login_epoch"], epoch_a1);
+    let dir_a1 = d.ok("v2.home.devices", json!({})).await;
+    assert_eq!(dir_a1["login_epoch"], epoch_a1);
+
+    // 0. Independent branch: SAME valid login_epoch + WRONG expected_device_key MUST be rejected!
+    let err_wrong_key_same_epoch = d
+        .call(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "shared-phone",
+                "expected_login_epoch": epoch_a1,
+                "expected_device_key": key_wrong,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err_wrong_key_same_epoch.contains("ERR_ACCOUNT_CHANGED"), "{err_wrong_key_same_epoch}");
+    assert!(!svc_a.with(|s| s.devices[0]["revoked"].as_bool().unwrap()));
+
+    // 1. Account switch A -> B between reading directory and confirming revocation
+    let s_b = sign_in(&mut d, Some(&svc_b)).await.unwrap();
+    let epoch_b = s_b["login_epoch"].as_str().expect("login_epoch B").to_owned();
+    assert_ne!(epoch_a1, epoch_b);
+
+    let err_switch = d
+        .call(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "shared-phone",
+                "expected_login_epoch": epoch_a1,
+                "expected_device_key": key_1,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err_switch.contains("ERR_ACCOUNT_CHANGED"), "{err_switch}");
+    assert!(!svc_b.with(|s| s.devices[0]["revoked"].as_bool().unwrap()));
+
+    // 2. Same-account re-login produces a new login_epoch; stale epoch from first login is rejected!
+    let s_a2 = sign_in(&mut d, Some(&svc_a)).await.unwrap();
+    let epoch_a2 = s_a2["login_epoch"].as_str().expect("login_epoch A2").to_owned();
+    assert_ne!(epoch_a1, epoch_a2);
+
+    let err_relogin = d
+        .call(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "shared-phone",
+                "expected_login_epoch": epoch_a1,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err_relogin.contains("ERR_ACCOUNT_CHANGED"), "{err_relogin}");
+    assert!(!svc_a.with(|s| s.devices[0]["revoked"].as_bool().unwrap()));
+
+    // 3. Matching current login_epoch + matching device key succeeds cleanly and reports login_epoch!
+    let ok_res = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "shared-phone",
+                "expected_login_epoch": epoch_a2,
+                "expected_device_key": key_1,
+            }),
+        )
+        .await;
+    assert_eq!(ok_res["login_epoch"], epoch_a2);
+    assert_eq!(ok_res["account"], "revoked");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_device_blocks_midflight_login_drift_key_conflict_and_between_read_key_swap() {
+    let (svc_a, svc_b) = (AccountService::start().await, AccountService::start().await);
+    svc_a.with(|s| s.who = "acc-conflict".into());
+    svc_b.with(|s| s.who = "acc-other".into());
+    let key_k2 = URL_SAFE_NO_PAD.encode([22u8; 32]);
+    let key_swap1 = URL_SAFE_NO_PAD.encode([31u8; 32]);
+    let key_swap2 = URL_SAFE_NO_PAD.encode([32u8; 32]);
+
+    let w = World::new(Some(svc_a.config()));
+    let mut d = w.start().await;
+    let signed = sign_in(&mut d, None).await.unwrap();
+    let epoch = signed["login_epoch"].as_str().unwrap().to_owned();
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    d.ok("m2.home.start", json!({})).await;
+
+    // Pair a real device `"phone"` at Home (Home records its real Ed25519 key K1)
+    let (_dead, dead) = dead_end().await;
+    let (_relay, rurl) = start_relay().await;
+    d.ok(CONFIGURE, plain(&rurl)).await;
+    pair_through_relay(&mut d, "Home Phone K1", "phone", &dead).await;
+
+    // Add a DIFFERENT device with the SAME id `"phone"` and key K2 in Account directory!
+    svc_a.with(|s| {
+        s.devices.push(json!({
+            "device_id": "phone",
+            "display_name": "Account Phone K2",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": key_k2,
+            "revoked": false,
+        }));
+        s.devices.push(json!({
+            "device_id": "swap-phone",
+            "display_name": "Swap Phone",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": key_swap1,
+            "revoked": false,
+        }));
+    });
+
+    // A. Dual-directory key conflict: MUST NOT merge into one row; must flag `key_conflict`
+    //    AND return per-row `device_sources` (both on same page and across `offset` pagination)!
+    let dir = d.ok("v2.home.devices", json!({})).await;
+    let devices_arr = dir["devices"].as_array().unwrap();
+    let device_sources = dir["device_sources"].as_array().unwrap();
+    assert_eq!(devices_arr.len(), device_sources.len(), "device_sources must align 1:1 with devices");
+    let phone_rows: Vec<(&Value, &Value)> =
+        devices_arr.iter().zip(device_sources.iter()).filter(|(x, _)| x["device_id"] == "phone").collect();
+    assert_eq!(phone_rows.len(), 2, "conflicting keys on same device_id must NOT be merged: {dir}");
+    let (home_row, home_src) =
+        phone_rows.iter().find(|(p, _)| p["ed25519_pubkey"].as_str() != Some(key_k2.as_str())).unwrap();
+    let (acct_row, acct_src) =
+        phone_rows.iter().find(|(p, _)| p["ed25519_pubkey"].as_str() == Some(key_k2.as_str())).unwrap();
+    assert_eq!(*home_src, &json!(["home", "key_conflict"]));
+    assert_eq!(*acct_src, &json!(["account", "key_conflict"]));
+    let key_k1 = home_row["ed25519_pubkey"].as_str().expect("Home phone K1 pubkey present").to_owned();
+    assert_eq!(acct_row["ed25519_pubkey"].as_str(), Some(key_k2.as_str()));
+    // Cross-page pagination check: offset to the second conflicting row keeps isolated `device_sources`!
+    let acct_idx = devices_arr
+        .iter()
+        .position(|x| x["device_id"] == "phone" && x["ed25519_pubkey"].as_str() == Some(key_k2.as_str()))
+        .unwrap();
+    let paged = d.ok("v2.home.devices", json!({ "offset": acct_idx })).await;
+    assert_eq!(paged["devices"][0]["ed25519_pubkey"], key_k2);
+    assert_eq!(paged["device_sources"][0], json!(["account", "key_conflict"]));
+
+    // Ambiguous revoke without expected_device_key MUST fail with ERR_DEVICE_KEY_CONFLICT!
+    let conflict_err = d.call("v2.home.revoke_device", json!({ "device_id": "phone" })).await.unwrap_err();
+    assert!(conflict_err.contains("ERR_DEVICE_KEY_CONFLICT"), "{conflict_err}");
+
+    // Helper to count open revocations and verify Home phone stays unrevoked.
+    let count_open_revocations = |world: &World| -> i64 {
+        let mut total = 0;
+        for f in std::fs::read_dir(world.path("state").join("workbench")).into_iter().flatten().flatten() {
+            let db = f.path().join("workbench_v2.db");
+            if db.exists() {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                let n: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM v2_open_revocations", [], |r| r.get(0)).unwrap();
+                total += n;
+            }
+        }
+        total
+    };
+    let assert_home_phone_active = |world: &World| {
+        let home_dir = home_file(world, "home_ticket_relay");
+        let home_devs = wovra_store::home_device_records(home_dir.parent().unwrap()).unwrap().unwrap();
+        assert!(
+            home_devs.iter().any(|dev| dev.device_id == "phone" && !dev.revoked),
+            "Home phone must NOT be revoked when CAS rejects"
+        );
+    };
+    // Deterministic stage-gate helper right AFTER `routes_of` and IMMEDIATELY BEFORE `save_initial_revocation`!
+    let make_cas_gate = || {
+        let entered = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let e2 = Arc::clone(&entered);
+        let r2 = Arc::clone(&release);
+        let hook: wovra_m1::StageHook = Arc::new(move |stage: &str| {
+            if stage == "before_initial_revocation" {
+                let (m, cv) = &*e2;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+                let (rm, rcv) = &*r2;
+                let mut g = rm.lock().unwrap();
+                while !*g {
+                    g = rcv.wait(g).unwrap();
+                }
+            }
+        });
+        (entered, release, hook)
+    };
+    let wait_entered = |entered: &Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>| {
+        let (m, cv) = &**entered;
+        let mut g = m.lock().unwrap();
+        while !*g {
+            g = cv.wait(g).unwrap();
+        }
+    };
+    let release_gate = |release: &Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>| {
+        let (m, cv) = &**release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    };
+
+    // B1. Deterministic CAS right BEFORE `save_initial_revocation` (after `routes_of`): Account switch A -> B!
+    let (entered, release, hook) = make_cas_gate();
+    d.state.set_onboarding_revoke_stage_hook_for_test(Some(hook));
+    let in_flight = d.meanwhile(
+        &w,
+        "v2.home.revoke_device",
+        json!({
+            "device_id": "phone",
+            "expected_login_epoch": epoch,
+            "expected_device_key": key_k1,
+        }),
+    );
+    wait_entered(&entered);
+    sign_in(&mut d, Some(&svc_b)).await.unwrap();
+    release_gate(&release);
+    d.state.set_onboarding_revoke_stage_hook_for_test(None);
+    let drift_err = in_flight.await.unwrap().unwrap_err();
+    assert!(drift_err.contains("ERR_ACCOUNT_CHANGED"), "A->B CAS: {drift_err}");
+    assert_home_phone_active(&w);
+    assert_eq!(count_open_revocations(&w), 0, "A->B CAS must leave 0 pending rows");
+
+    // B2. Deterministic CAS right BEFORE `save_initial_revocation`: Same-account re-login A1 -> A2!
+    let s_a1 = sign_in(&mut d, Some(&svc_a)).await.unwrap();
+    let epoch_a1 = s_a1["login_epoch"].as_str().unwrap().to_owned();
+    let (entered, release, hook) = make_cas_gate();
+    d.state.set_onboarding_revoke_stage_hook_for_test(Some(hook));
+    let in_flight_relogin = d.meanwhile(
+        &w,
+        "v2.home.revoke_device",
+        json!({
+            "device_id": "phone",
+            "expected_login_epoch": epoch_a1,
+            "expected_device_key": key_k1,
+        }),
+    );
+    wait_entered(&entered);
+    sign_in(&mut d, Some(&svc_a)).await.unwrap();
+    release_gate(&release);
+    d.state.set_onboarding_revoke_stage_hook_for_test(None);
+    let relogin_err = in_flight_relogin.await.unwrap().unwrap_err();
+    assert!(relogin_err.contains("ERR_ACCOUNT_CHANGED"), "same-account relogin CAS: {relogin_err}");
+    assert_home_phone_active(&w);
+    assert_eq!(count_open_revocations(&w), 0, "relogin CAS must leave 0 pending rows");
+
+    // B3. Deterministic CAS right BEFORE `save_initial_revocation`: Offline (`account: None`) across `reset()`!
+    d.ok("v2.onboarding.reset", json!({})).await;
+    d.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    let (entered, release, hook) = make_cas_gate();
+    d.state.set_onboarding_revoke_stage_hook_for_test(Some(hook));
+    let in_flight_offline_reset = d.meanwhile(
+        &w,
+        "v2.home.revoke_device",
+        json!({
+            "device_id": "phone",
+            "expected_login_epoch": null,
+            "expected_device_key": key_k1,
+        }),
+    );
+    wait_entered(&entered);
+    // Reset increments `setup` while `account` remains `None` before and after!
+    d.ok("v2.onboarding.reset", json!({})).await;
+    release_gate(&release);
+    d.state.set_onboarding_revoke_stage_hook_for_test(None);
+    let offline_reset_err = in_flight_offline_reset.await.unwrap().unwrap_err();
+    assert!(offline_reset_err.contains("ERR_ACCOUNT_CHANGED"), "offline reset CAS: {offline_reset_err}");
+    assert_home_phone_active(&w);
+    assert_eq!(count_open_revocations(&w), 0, "offline reset CAS must leave 0 pending rows");
+
+    // B4. Offline -> sign-in -> reset (account returns to None, setup incremented) at CAS gate!
+    d.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    let (entered, release, hook) = make_cas_gate();
+    d.state.set_onboarding_revoke_stage_hook_for_test(Some(hook));
+    let in_flight_roundtrip = d.meanwhile(
+        &w,
+        "v2.home.revoke_device",
+        json!({
+            "device_id": "phone",
+            "expected_login_epoch": null,
+            "expected_device_key": key_k1,
+        }),
+    );
+    wait_entered(&entered);
+    sign_in(&mut d, Some(&svc_a)).await.unwrap();
+    d.ok("v2.onboarding.reset", json!({})).await;
+    release_gate(&release);
+    d.state.set_onboarding_revoke_stage_hook_for_test(None);
+    let roundtrip_err = in_flight_roundtrip.await.unwrap().unwrap_err();
+    assert!(roundtrip_err.contains("ERR_ACCOUNT_CHANGED"), "offline->signin->reset CAS: {roundtrip_err}");
+    assert_home_phone_active(&w);
+    assert_eq!(count_open_revocations(&w), 0);
+
+    // Sign back into svc_a and restore local mode for key-scoped, keyless, GET#2->POST, and retry tests!
+    let s_back = sign_in(&mut d, Some(&svc_a)).await.unwrap();
+    let epoch_back = s_back["login_epoch"].as_str().unwrap().to_owned();
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+
+    // C. Key-scoped revoke of Home K1 revokes ONLY Home K1, returns `ed25519_pubkey == key_k1`,
+    //    and leaves Account K2 untouched!
+    let res_k1 = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone",
+                "expected_login_epoch": epoch_back,
+                "expected_device_key": key_k1,
+            }),
+        )
+        .await;
+    assert_eq!(res_k1["home"], "revoked");
+    assert_eq!(res_k1["account"], "not_listed");
+    assert_eq!(res_k1["ed25519_pubkey"], key_k1);
+    assert!(
+        !svc_a.with(|s| {
+            s.devices.iter().find(|x| x["device_id"] == "phone").unwrap()["revoked"].as_bool().unwrap()
+        }),
+        "Account K2 must NOT be revoked when revoking Home K1"
+    );
+
+    // D. P1 #2: Same-epoch explicit keyless confirmation (`expected_device_key: null`) MUST reject
+    //    when `null -> K2` happens before revoke, and MUST succeed when device stays keyless!
+    svc_a.with(|s| {
+        s.devices.push(json!({
+            "device_id": "keyless-upgraded",
+            "display_name": "Keyless Upgraded",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": Value::Null,
+            "revoked": false,
+        }));
+        s.devices.push(json!({
+            "device_id": "still-keyless",
+            "display_name": "Still Keyless",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": Value::Null,
+            "revoked": false,
+        }));
+    });
+    // Account upgrades `keyless-upgraded` from `null` to `key_swap2` on the SAME epoch!
+    svc_a.with(|s| {
+        let dev = s.devices.iter_mut().find(|x| x["device_id"] == "keyless-upgraded").unwrap();
+        dev["ed25519_pubkey"] = json!(key_swap2);
+    });
+    let null_to_key_err = d
+        .call(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "keyless-upgraded",
+                "expected_login_epoch": epoch_back,
+                "expected_device_key": null,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(null_to_key_err.contains("ERR_ACCOUNT_CHANGED"), "null->K2 must fail: {null_to_key_err}");
+    assert!(
+        !svc_a.with(|s| {
+            s.devices.iter().find(|x| x["device_id"] == "keyless-upgraded").unwrap()["revoked"]
+                .as_bool()
+                .unwrap()
+        }),
+        "keyless-upgraded/K2 must stay unrevoked"
+    );
+    // Explicit `expected_device_key: null` revokes a row that genuinely remains keyless:
+    let keyless_ok = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "still-keyless",
+                "expected_login_epoch": epoch_back,
+                "expected_device_key": null,
+            }),
+        )
+        .await;
+    assert_eq!(keyless_ok["account"], "revoked");
+    assert_eq!(keyless_ok["ed25519_pubkey"], Value::Null);
+
+    // E. P1 #1 (Foreground): Hold the SECOND `/v1/devices` GET (`asked + 2`, AFTER server has
+    //    already built the K1 response!), swap `swap-phone` from K1 -> K2 while held, then release!
+    //    Client receives K1 from GET #2 and sends conditional POST `{expected_ed25519_pubkey: K1}`:
+    //    K2 MUST stay active (`revoked: false`)!
+    let hold_second_get = svc_a.with(|s| {
+        let next = s.asked("/v1/devices ") + 2;
+        s.hold_list = next;
+        next
+    });
+    let swap_req = d.meanwhile(
+        &w,
+        "v2.home.revoke_device",
+        json!({
+            "device_id": "swap-phone",
+            "expected_login_epoch": epoch_back,
+            "expected_device_key": key_swap1,
+        }),
+    );
+    while svc_a.with(|s| s.asked("/v1/devices ")) < hold_second_get {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    svc_a.with(|s| {
+        let dev = s.devices.iter_mut().find(|x| x["device_id"] == "swap-phone").unwrap();
+        dev["ed25519_pubkey"] = json!(key_swap2);
+        s.hold_list = 0;
+    });
+    let swap_res = swap_req.await.unwrap();
+    assert!(
+        swap_res.is_err() || swap_res.as_ref().unwrap()["account"] == "not_listed",
+        "unexpected GET#2->POST swap result: {swap_res:?}"
+    );
+    assert!(
+        !svc_a.with(|s| {
+            s.devices.iter().find(|x| x["device_id"] == "swap-phone").unwrap()["revoked"].as_bool().unwrap()
+        }),
+        "swap-phone with new key K2 must NOT be revoked when swapped between GET#2 and POST"
+    );
+    assert_eq!(count_open_revocations(&w), 0);
+
+    // F. P1 #1 (Real legacy ID-only HTTP server + GET#2 swap): server ONLY implements mutating
+    //    `/v1/devices/revoke` (404 on `/v1/devices/revoke_conditional`). Swap K1 -> K2 on GET#2:
+    //    client MUST NEVER call `/v1/devices/revoke` and K2 MUST remain unrevoked!
+    let key_legacy1 = URL_SAFE_NO_PAD.encode([44u8; 32]);
+    let key_legacy2 = URL_SAFE_NO_PAD.encode([45u8; 32]);
+    svc_a.with(|s| {
+        s.devices.push(json!({
+            "device_id": "legacy-srv-phone",
+            "display_name": "Legacy Server Phone",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": key_legacy1,
+            "revoked": false,
+        }));
+        s.legacy_id_only_revoke = true;
+    });
+    let hold_legacy_get2 = svc_a.with(|s| {
+        let next = s.asked("/v1/devices ") + 2;
+        s.hold_list = next;
+        next
+    });
+    let legacy_req = d.meanwhile(
+        &w,
+        "v2.home.revoke_device",
+        json!({
+            "device_id": "legacy-srv-phone",
+            "expected_login_epoch": epoch_back,
+            "expected_device_key": key_legacy1,
+        }),
+    );
+    while svc_a.with(|s| s.asked("/v1/devices ")) < hold_legacy_get2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    svc_a.with(|s| {
+        let dev = s.devices.iter_mut().find(|x| x["device_id"] == "legacy-srv-phone").unwrap();
+        dev["ed25519_pubkey"] = json!(key_legacy2);
+        s.hold_list = 0;
+    });
+    let legacy_res = legacy_req.await.unwrap().unwrap();
+    assert_eq!(legacy_res["account"], "pending", "legacy 404 must not confirm revoke: {legacy_res}");
+    assert!(legacy_res["account_error"].is_string());
+    assert_eq!(
+        svc_a.with(|s| s.asked("/v1/devices/revoke ")),
+        0,
+        "must NEVER fall back to legacy ID-only /v1/devices/revoke"
+    );
+    assert!(
+        !svc_a.with(|s| {
+            s.devices.iter().find(|x| x["device_id"] == "legacy-srv-phone").unwrap()["revoked"]
+                .as_bool()
+                .unwrap()
+        }),
+        "legacy ID-only server must NOT have revoked K2"
+    );
+
+    // Also verify response validation when conditional endpoint omits `key_matched`:
+    svc_a.with(|s| {
+        s.legacy_id_only_revoke = false;
+        s.omit_key_matched = true;
+        let dev = s.devices.iter_mut().find(|x| x["device_id"] == "legacy-srv-phone").unwrap();
+        dev["ed25519_pubkey"] = json!(key_legacy1);
+    });
+    let omit_res = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "legacy-srv-phone",
+                "expected_login_epoch": epoch_back,
+                "expected_device_key": key_legacy1,
+            }),
+        )
+        .await;
+    assert_eq!(omit_res["account"], "pending", "omitted key_matched must not confirm revoke: {omit_res}");
+    assert_eq!(svc_a.with(|s| s.asked("/v1/devices/revoke ")), 0);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_retry_conditional_revoke_protects_swapped_key_after_get() {
+    // Completely isolated World with ZERO leftover pending rows so the retry GET & conditional POST
+    // are guaranteed to belong exclusively to `retry-phone/K1`!
+    let svc = AccountService::start().await;
+    let w = World::new(Some(svc.config()));
+    let mut d = w.start().await;
+    let signed = sign_in(&mut d, None).await.unwrap();
+    let epoch = signed["login_epoch"].as_str().unwrap().to_owned();
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+
+    let key_retry1 = URL_SAFE_NO_PAD.encode([51u8; 32]);
+    let key_retry2 = URL_SAFE_NO_PAD.encode([52u8; 32]);
+    svc.with(|s| {
+        s.devices.push(json!({
+            "device_id": "retry-phone",
+            "display_name": "Retry Phone",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": key_retry1,
+            "revoked": false,
+        }));
+    });
+    d.ok("v2.home.devices", json!({})).await;
+    svc.with(|s| s.down = true);
+    let queued = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "retry-phone",
+                "expected_login_epoch": epoch,
+                "expected_device_key": key_retry1,
+            }),
+        )
+        .await;
+    assert_eq!(queued["account"], "pending");
+    d.stop().await;
+
+    let count_open = |world: &World| -> i64 {
+        let mut total = 0;
+        for f in std::fs::read_dir(world.path("state").join("workbench")).into_iter().flatten().flatten() {
+            let db = f.path().join("workbench_v2.db");
+            if db.exists() {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                total += conn
+                    .query_row("SELECT COUNT(*) FROM v2_open_revocations", [], |r| r.get::<_, i64>(0))
+                    .unwrap();
+            }
+        }
+        total
+    };
+    assert_eq!(count_open(&w), 1, "exactly 1 pending row before restart");
+
+    let posts_before = svc.with(|s| s.asked("/v1/devices/revoke_conditional "));
+    svc.with(|s| {
+        s.down = false;
+        s.hold_list = s.asked("/v1/devices ") + 1;
+    });
+    let target_get = svc.with(|s| s.hold_list);
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    for _ in 0..200 {
+        if svc.with(|s| s.asked("/v1/devices ")) >= target_get {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        svc.with(|s| s.asked("/v1/devices ")) >= target_get,
+        "retry GET for retry-phone must have been intercepted"
+    );
+    // Swap retry-phone from K1 -> K2 AFTER server already serialized K1 into the held GET response!
+    svc.with(|s| {
+        let dev = s.devices.iter_mut().find(|x| x["device_id"] == "retry-phone").unwrap();
+        dev["ed25519_pubkey"] = json!(key_retry2);
+        s.hold_list = 0;
+    });
+    for _ in 0..100 {
+        if count_open(&w) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(count_open(&w), 0, "background retry must settle cleanly");
+    assert_eq!(
+        svc.with(|s| s.asked("/v1/devices/revoke_conditional ")),
+        posts_before + 1,
+        "retry must actually issue 1 conditional POST for retry-phone/K1 after receiving K1 from GET"
+    );
+    assert!(
+        svc.with(|s| s.seen.iter().any(|entry| {
+            entry.starts_with("/v1/devices/revoke_conditional ")
+                && entry.contains("\"device_id\":\"retry-phone\"")
+                && entry.contains(&key_retry1)
+        })),
+        "conditional POST must carry retry-phone + K1"
+    );
+    assert_eq!(svc.with(|s| s.asked("/v1/devices/revoke ")), 0);
+    assert!(
+        !svc.with(|s| {
+            s.devices.iter().find(|x| x["device_id"] == "retry-phone").unwrap()["revoked"].as_bool().unwrap()
+        }),
+        "retry-phone swapped to K2 after retry GET must remain unrevoked"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_keyless_and_keyed_directory_separates_rows_and_revokes_each_side_independently() {
+    let svc = AccountService::start().await;
+    let w = World::new(Some(svc.config()));
+    let mut d = w.start().await;
+    let signed = sign_in(&mut d, None).await.unwrap();
+    let epoch = signed["login_epoch"].as_str().unwrap().to_owned();
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    d.ok("m2.home.start", json!({})).await;
+
+    let (_dead, dead) = dead_end().await;
+    let (_relay, rurl) = start_relay().await;
+    d.ok(CONFIGURE, plain(&rurl)).await;
+    pair_through_relay(&mut d, "Home Keyed Phone", "phone-k1", &dead).await;
+    pair_through_relay(&mut d, "Home Keyless Phone", "phone-null", &dead).await;
+
+    // Make `phone-null` a valid legacy keyless Home record by deleting its `home_device_detail` row!
+    let home_db = home_file(&w, "home_device_detail");
+    {
+        let conn = rusqlite::Connection::open(&home_db).unwrap();
+        conn.execute("DELETE FROM home_device_detail WHERE device_id = 'phone-null'", []).unwrap();
+    }
+    let key_acct_k2 = URL_SAFE_NO_PAD.encode([72u8; 32]);
+    svc.with(|s| {
+        // Direction 1: Home `phone-null` (keyless) + Account `phone-null` (key K2)
+        s.devices.push(json!({
+            "device_id": "phone-null",
+            "display_name": "Account Phone K2",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": key_acct_k2,
+            "revoked": false,
+        }));
+        // Direction 2: Home `phone-k1` (key K1) + Account `phone-k1` (keyless)
+        s.devices.push(json!({
+            "device_id": "phone-k1",
+            "display_name": "Account Keyless Alias",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": Value::Null,
+            "revoked": false,
+        }));
+    });
+
+    let dir = d.ok("v2.home.devices", json!({})).await;
+    let devs = dir["devices"].as_array().unwrap();
+    let srcs = dir["device_sources"].as_array().unwrap();
+    assert_eq!(devs.len(), srcs.len());
+
+    // Direction 1 assertions: Home phone-null (null) vs Account phone-null (K2)
+    let d1: Vec<(&Value, &Value)> =
+        devs.iter().zip(srcs.iter()).filter(|(x, _)| x["device_id"] == "phone-null").collect();
+    assert_eq!(d1.len(), 2, "Home/null + Account/K2 must NOT merge: {dir}");
+    let (d1_home, d1_home_src) = d1.iter().find(|(x, _)| x["ed25519_pubkey"].is_null()).unwrap();
+    let (d1_acct, d1_acct_src) =
+        d1.iter().find(|(x, _)| x["ed25519_pubkey"].as_str() == Some(key_acct_k2.as_str())).unwrap();
+    assert_eq!(*d1_home_src, &json!(["home", "key_conflict"]));
+    assert_eq!(*d1_acct_src, &json!(["account", "key_conflict"]));
+    assert_ne!(d1_home["display_name"], "Account Phone K2", "account name must not overwrite Home row");
+    assert_eq!(d1_acct["display_name"], "Account Phone K2");
+
+    // Direction 2 assertions: Home phone-k1 (K1) vs Account phone-k1 (null)
+    let d2: Vec<(&Value, &Value)> =
+        devs.iter().zip(srcs.iter()).filter(|(x, _)| x["device_id"] == "phone-k1").collect();
+    assert_eq!(d2.len(), 2, "Home/K1 + Account/null must NOT merge: {dir}");
+    let (d2_home, d2_home_src) = d2.iter().find(|(x, _)| x["ed25519_pubkey"].is_string()).unwrap();
+    let (d2_acct, d2_acct_src) = d2.iter().find(|(x, _)| x["ed25519_pubkey"].is_null()).unwrap();
+    assert_eq!(*d2_home_src, &json!(["home", "key_conflict"]));
+    assert_eq!(*d2_acct_src, &json!(["account", "key_conflict"]));
+    assert_ne!(d2_home["display_name"], "Account Keyless Alias");
+    assert_eq!(d2_acct["display_name"], "Account Keyless Alias");
+    let home_k1 = d2_home["ed25519_pubkey"].as_str().unwrap().to_owned();
+
+    // Cross-page offset check for both mixed conflict sets:
+    for (id, key_val, expected_src) in [
+        ("phone-null", json!(key_acct_k2), json!(["account", "key_conflict"])),
+        ("phone-k1", Value::Null, json!(["account", "key_conflict"])),
+    ] {
+        let pos = devs.iter().position(|x| x["device_id"] == id && x["ed25519_pubkey"] == key_val).unwrap();
+        let page = d.ok("v2.home.devices", json!({ "offset": pos })).await;
+        assert_eq!(page["devices"][0]["device_id"], id);
+        assert_eq!(page["devices"][0]["ed25519_pubkey"], key_val);
+        assert_eq!(page["device_sources"][0], expected_src);
+    }
+
+    // Joint ID-only revoke without expected_device_key MUST be refused in BOTH directions!
+    assert!(
+        d.call("v2.home.revoke_device", json!({ "device_id": "phone-null" }))
+            .await
+            .unwrap_err()
+            .contains("ERR_DEVICE_KEY_CONFLICT")
+    );
+    assert!(
+        d.call("v2.home.revoke_device", json!({ "device_id": "phone-k1" }))
+            .await
+            .unwrap_err()
+            .contains("ERR_DEVICE_KEY_CONFLICT")
+    );
+
+    // Direction 1 independent revokes: Home `phone-null` (null) leaves Account `K2` untouched!
+    let r_d1_home = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-null",
+                "expected_login_epoch": epoch,
+                "expected_device_key": null,
+            }),
+        )
+        .await;
+    assert_eq!(r_d1_home["home"], "revoked");
+    assert_eq!(r_d1_home["account"], "not_listed");
+    assert_eq!(r_d1_home["ed25519_pubkey"], Value::Null);
+    assert!(!svc.with(|s| s.revoked("phone-null")), "Account K2 must stay active");
+
+    // Direction 2 independent revokes: Account `phone-k1` (null) leaves Home `K1` untouched!
+    let r_d2_acct = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-k1",
+                "expected_login_epoch": epoch,
+                "expected_device_key": null,
+            }),
+        )
+        .await;
+    assert_eq!(r_d2_acct["home"], "not_paired");
+    assert_eq!(r_d2_acct["account"], "revoked");
+    assert!(svc.with(|s| s.revoked("phone-k1")));
+    let home_devs = wovra_store::home_device_records(home_db.parent().unwrap()).unwrap().unwrap();
+    assert!(
+        home_devs.iter().any(|dev| dev.device_id == "phone-k1" && !dev.revoked),
+        "Home phone-k1/K1 must stay active when revoking Account phone-k1/null"
+    );
+
+    // Now revoke Home `phone-k1` explicitly by K1:
+    let r_d2_home = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-k1",
+                "expected_login_epoch": epoch,
+                "expected_device_key": home_k1,
+                "target_source": "home",
+            }),
+        )
+        .await;
+    assert_eq!(r_d2_home["home"], "revoked");
+    assert_eq!(r_d2_home["account"], "not_listed");
+    assert_eq!(r_d2_home["target_source"], "home");
+
+    // Round 6 P1 #1A: Dual-keyless (`Home phone-dual/null` + `Account phone-dual/null`) when Account
+    // swaps from K2 -> null right before revoke: MUST NOT merge, MUST NOT expand Home-only revoke
+    // to Account, and MUST refuse `target_source: "both"` or omitted source!
+    pair_through_relay(&mut d, "Home Dual Keyless", "phone-dual", &dead).await;
+    {
+        let conn = rusqlite::Connection::open(&home_db).unwrap();
+        conn.execute("DELETE FROM home_device_detail WHERE device_id = 'phone-dual'", []).unwrap();
+    }
+    svc.with(|s| {
+        s.devices.push(json!({
+            "device_id": "phone-dual",
+            "display_name": "Account Dual Keyless",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": Value::Null,
+            "revoked": false,
+        }));
+    });
+    let dir_dual = d.ok("v2.home.devices", json!({})).await;
+    let dual_rows: Vec<(&Value, &Value)> = dir_dual["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(dir_dual["device_sources"].as_array().unwrap().iter())
+        .filter(|(x, _)| x["device_id"] == "phone-dual")
+        .collect();
+    assert_eq!(dual_rows.len(), 2, "dual-null must NOT merge on null==null: {dir_dual}");
+    assert_eq!(*dual_rows[0].1, json!(["home", "key_conflict"]));
+    assert_ne!(dual_rows[0].0["display_name"], "Account Dual Keyless");
+    assert_eq!(*dual_rows[1].1, json!(["account", "key_conflict"]));
+    assert_eq!(dual_rows[1].0["display_name"], "Account Dual Keyless");
+
+    assert!(
+        d.call(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-dual",
+                "expected_login_epoch": epoch,
+                "expected_device_key": null,
+                "target_source": "both",
+            }),
+        )
+        .await
+        .unwrap_err()
+        .contains("ERR_DEVICE_KEY_CONFLICT")
+    );
+    assert!(
+        d.call(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-dual",
+                "expected_login_epoch": epoch,
+                "expected_device_key": null,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .contains("ERR_DEVICE_KEY_CONFLICT")
+    );
+    let r_dual_home = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-dual",
+                "expected_login_epoch": epoch,
+                "expected_device_key": null,
+                "target_source": "home",
+            }),
+        )
+        .await;
+    assert_eq!(r_dual_home["home"], "revoked");
+    assert_eq!(r_dual_home["account"], "not_listed");
+    assert_eq!(r_dual_home["target_source"], "home");
+    assert!(!svc.with(|s| s.revoked("phone-dual")), "Home-only keyless revoke must NOT touch Account");
+
+    // Round 6/7 P1 #1B: Account is offline while revoking Home keyless `phone-off`:
+    //   1. Omitted `expected_device_key` + `target_source: "both"` MUST fail with `ERR_DEVICE_KEY_CONFLICT`!
+    //   2. Explicit `expected_device_key: null` + `target_source: "both"` MUST fail with `ERR_DEVICE_KEY_CONFLICT`!
+    //   3. Omitted `expected_device_key` + `target_source: "account"` (unlocated while offline) MUST fail!
+    //   4. Omitted `expected_device_key` + omitted `target_source` pins strictly to Home-only (0 account pending)!
+    //   5. Explicit `expected_device_key: null` + `target_source: "home"` revokes Home-only (0 account pending)!
+    pair_through_relay(&mut d, "Home Offline Keyless", "phone-off", &dead).await;
+    pair_through_relay(&mut d, "Home Offline Omit", "phone-omit", &dead).await;
+    {
+        let conn = rusqlite::Connection::open(&home_db).unwrap();
+        conn.execute("DELETE FROM home_device_detail WHERE device_id IN ('phone-off', 'phone-omit')", [])
+            .unwrap();
+    }
+    svc.with(|s| s.down = true);
+    assert!(
+        d.call(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-off",
+                "expected_login_epoch": epoch,
+                "target_source": "both",
+            }),
+        )
+        .await
+        .unwrap_err()
+        .contains("ERR_DEVICE_KEY_CONFLICT"),
+        "omitted expected_device_key + target_source: both on keyless Home must be refused"
+    );
+    assert!(
+        d.call(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-off",
+                "expected_login_epoch": epoch,
+                "expected_device_key": null,
+                "target_source": "both",
+            }),
+        )
+        .await
+        .unwrap_err()
+        .contains("ERR_DEVICE_KEY_CONFLICT"),
+        "explicit null + target_source: both on keyless Home must be refused"
+    );
+    assert!(
+        d.call(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-off",
+                "expected_login_epoch": epoch,
+                "target_source": "account",
+            }),
+        )
+        .await
+        .is_err(),
+        "unlocated account-only keyless revoke while offline must be refused"
+    );
+    let r_omit_home = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-omit",
+                "expected_login_epoch": epoch,
+            }),
+        )
+        .await;
+    assert_eq!(r_omit_home["home"], "revoked");
+    assert_eq!(r_omit_home["account"], "not_listed");
+    assert_eq!(r_omit_home["target_source"], "home");
+    assert_eq!(r_omit_home["complete"], true);
+
+    let r_off_home = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-off",
+                "expected_login_epoch": epoch,
+                "expected_device_key": null,
+                "target_source": "home",
+            }),
+        )
+        .await;
+    assert_eq!(r_off_home["home"], "revoked");
+    assert_eq!(r_off_home["account"], "not_listed");
+    assert_eq!(r_off_home["complete"], true);
+    d.stop().await;
+
+    svc.with(|s| {
+        s.down = false;
+        for id in ["phone-off", "phone-omit"] {
+            s.devices.push(json!({
+                "device_id": id,
+                "display_name": "Account Offline Keyless",
+                "platform": "ios",
+                "role": "ios_companion",
+                "online": true,
+                "ed25519_pubkey": Value::Null,
+                "revoked": false,
+            }));
+        }
+    });
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    d.ok("v2.home.devices", json!({})).await;
+    assert!(
+        !svc.with(|s| s.revoked("phone-off")),
+        "Account keyless phone-off appearing after outage must NEVER be revoked by earlier Home-only revoke"
+    );
+    assert!(
+        !svc.with(|s| s.revoked("phone-omit")),
+        "Account keyless phone-omit appearing after outage must NEVER be revoked by omitted-key Home-only revoke"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn home_background_retry_verifies_key_and_home_id_leaving_k2_and_ticket_valid() {
+    // Round 6 P1 #3 + P2 #4:
+    // Verify BOTH (A) same Home ID + wrong key K1 vs K2 AND (B) SAME device ID + SAME key K2
+    // when persisted `home.db` workspace.home_id (`home-persisted-B`) differs from derived config
+    // Home ID (`config_home_id_A`), using a real positive control revocation to observe retry completion!
+    let svc = AccountService::start().await;
+    let (_dead, dead) = dead_end().await;
+    let (relay, rurl) = start_relay().await;
+    let w = World::new(Some(svc.config()));
+    let mut d = w.start().await;
+    let signed = sign_in(&mut d, None).await.unwrap();
+    let epoch = signed["login_epoch"].as_str().unwrap().to_owned();
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    let _st = d.ok(CONFIGURE, plain(&rurl)).await;
+    let relay_takes = async |id: &PairedIdentity| {
+        let r = id.relay.as_ref().unwrap();
+        let ticket = wovra_relay::RedactedTicket::new(r.ticket.as_str());
+        wovra_relay::RelayClient::connect_tcp(
+            relay.local_addr(),
+            &r.route.home_route_id,
+            &ticket,
+            wovra_relay::TicketPurpose::DeviceStream,
+            wovra_relay::TicketTransport::Header,
+            Default::default(),
+        )
+        .await
+        .is_ok()
+    };
+    let phone_k2 = pair_through_relay(&mut d, "Real Home Phone K2", "phone", &dead).await;
+    assert!(relay_takes(&phone_k2).await, "phone K2 relay ticket works before restart");
+    let home_status = d.ok("v2.home.status", json!({})).await;
+    let config_home_id_a = home_status["home"]["home_id"].as_str().unwrap().to_owned();
+    let home_db_path = home_file(&w, "home_ticket_relay");
+
+    // Seed positive control 1 in Account so we observe `retry_revocations()` actually completing!
+    let ctrl_key_1 = URL_SAFE_NO_PAD.encode([91u8; 32]);
+    let ctrl_key_2 = URL_SAFE_NO_PAD.encode([92u8; 32]);
+    svc.with(|s| {
+        s.devices.push(json!({
+            "device_id": "ctrl-retry-1",
+            "display_name": "Control 1",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": ctrl_key_1,
+            "revoked": false,
+        }));
+        s.devices.push(json!({
+            "device_id": "ctrl-retry-2",
+            "display_name": "Control 2",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": ctrl_key_2,
+            "revoked": false,
+        }));
+    });
+    d.ok("v2.home.devices", json!({})).await;
+    svc.with(|s| s.down = true);
+    let ctrl1_q = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "ctrl-retry-1",
+                "expected_login_epoch": epoch,
+                "expected_device_key": ctrl_key_1,
+                "target_source": "account",
+            }),
+        )
+        .await;
+    assert_eq!(ctrl1_q["account"], "pending");
+    d.stop().await;
+
+    // A. Same Home ID + WRONG key K1 (`home: pending`) alongside positive control 1!
+    let key_k1 = URL_SAFE_NO_PAD.encode([81u8; 32]);
+    let mut db_path = None;
+    for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
+        let db = f.path().join("workbench_v2.db");
+        if db.exists() {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let pending_k1 = json!({
+                "device_id": "phone",
+                "home_id": config_home_id_a,
+                "home": "pending",
+                "relay": "not_used",
+                "account": "not_signed_in",
+                "id_at_home": "phone",
+                "id_at_account": "phone",
+                "account_key": "",
+                "login_epoch": null,
+                "key": key_k1,
+                "routes": { "ticket_id": null, "revoked_generation": null, "relays": [] }
+            });
+            conn.execute(
+                "INSERT INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                rusqlite::params!["old-pending-k1-row", pending_k1.to_string()],
+            )
+            .unwrap();
+            db_path = Some(db);
+        }
+    }
+    let db_path = db_path.expect("workbench_v2.db found");
+
+    svc.with(|s| s.down = false);
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    for _ in 0..100 {
+        if svc.with(|s| s.revoked("ctrl-retry-1")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(svc.with(|s| s.revoked("ctrl-retry-1")), "positive control 1 must prove retry_revocations ran");
+    for _ in 0..100 {
+        if d.ok("v2.home.status", json!({})).await["connection_state"] == "relay_connected" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let home_devs = wovra_store::home_device_records(home_db_path.parent().unwrap()).unwrap().unwrap();
+    assert!(
+        home_devs.iter().any(|dev| dev.device_id == "phone" && !dev.revoked),
+        "Home phone/K2 must NOT be revoked by stale pending K1 revocation"
+    );
+    assert!(relay_takes(&phone_k2).await, "phone/K2 relay ticket must remain valid");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM v2_open_revocations", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "conflicting K1 pending row must remain preserved");
+    }
+
+    // B. Exact Round 6 P1 #3 repro: Persisted `home.db` workspace.home_id is `home-persisted-B`,
+    //    daemon's config-derived home_id is STILL `config_home_id_a`, pending row targets
+    //    `config_home_id_a` with the EXACT SAME `device_id` ("phone-b") AND EXACT SAME KEY (`real_k2_b`)!
+    d.stop().await;
+
+    // Rewrite `home.db` persisted `workspace.home_id` to `"home-persisted-B"` (differs from config ID A!)
+    {
+        let hconn = rusqlite::Connection::open(&home_db_path).unwrap();
+        let raw_ws: String =
+            hconn.query_row("SELECT body FROM workspace WHERE id = 1", [], |r| r.get(0)).unwrap();
+        let mut ws: Value = serde_json::from_str(&raw_ws).unwrap();
+        ws["home_id"] = json!("home-persisted-B");
+        hconn.execute("UPDATE workspace SET body = ?1 WHERE id = 1", [ws.to_string()]).unwrap();
+        // Record restore lineage from `config_home_id_a` so `role.rs` recognizes Home B as a
+        // legitimate restored successor while `home_persisted_id` is `"home-persisted-B"`.
+        hconn
+            .execute(
+                "INSERT OR REPLACE INTO home_restore_origin
+                 (id, old_home_id, old_home_epoch, old_home_sealed, restore_instance_id)
+                 VALUES (1, ?1, 1, 1, 'restore-test-b')",
+                [&config_home_id_a],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        wovra_store::home_persisted_id(home_db_path.parent().unwrap()).unwrap().as_deref(),
+        Some("home-persisted-B")
+    );
+
+    // Restart Home B and pair `phone-b` legitimately under Home B so its relay ticket belongs to Home B!
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    for _ in 0..100 {
+        if d.ok("v2.home.status", json!({})).await["connection_state"] == "relay_connected" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let st_b = d.ok("v2.home.status", json!({})).await;
+    assert_eq!(st_b["connection_state"], "relay_connected", "Home B must connect to relay: {st_b}");
+    assert_eq!(st_b["home"]["home_id"], "home-persisted-B", "Home B must report persisted ID B: {st_b}");
+    let phone_b = pair_through_relay(&mut d, "Real Home B Phone", "phone-b", &dead).await;
+    assert!(relay_takes(&phone_b).await, "Home B phone-b relay ticket works before retry");
+    let real_k2_b = wovra_store::home_device_records(home_db_path.parent().unwrap())
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .find(|dev| dev.device_id == "phone-b")
+        .unwrap()
+        .ed25519_pubkey
+        .expect("paired phone-b has pubkey");
+
+    // Queue positive control 2 while svc is down, then inject a pending row targeting CONFIG ID A +
+    // SAME device "phone-b" + SAME key `real_k2_b`!
+    svc.with(|s| s.down = true);
+    let ctrl2_q = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "ctrl-retry-2",
+                "expected_login_epoch": epoch,
+                "expected_device_key": ctrl_key_2,
+                "target_source": "account",
+            }),
+        )
+        .await;
+    assert_eq!(ctrl2_q["account"], "pending");
+    d.stop().await;
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM v2_open_revocations WHERE body LIKE '%\"device_id\":\"phone\"%'", [])
+            .unwrap();
+        let pending_same_key_wrong_home = json!({
+            "device_id": "phone-b",
+            "home_id": config_home_id_a,
+            "home": "pending",
+            "relay": "not_used",
+            "account": "not_signed_in",
+            "id_at_home": "phone-b",
+            "id_at_account": "phone-b",
+            "account_key": "",
+            "login_epoch": null,
+            "key": real_k2_b,
+            "routes": { "ticket_id": null, "revoked_generation": null, "relays": [] }
+        });
+        conn.execute(
+            "INSERT INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+            rusqlite::params!["pending-config-id-a-same-k2", pending_same_key_wrong_home.to_string()],
+        )
+        .unwrap();
+    }
+
+    svc.with(|s| s.down = false);
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    for _ in 0..100 {
+        if svc.with(|s| s.revoked("ctrl-retry-2")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(svc.with(|s| s.revoked("ctrl-retry-2")), "positive control 2 must prove retry_revocations ran");
+    for _ in 0..100 {
+        if d.ok("v2.home.status", json!({})).await["connection_state"] == "relay_connected" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Actual persisted Home ID is still B, AND `phone-b` (same ID + same key!) MUST remain unrevoked with valid relay ticket!
+    assert_eq!(
+        wovra_store::home_persisted_id(home_db_path.parent().unwrap()).unwrap().as_deref(),
+        Some("home-persisted-B")
+    );
+    let home_devs = wovra_store::home_device_records(home_db_path.parent().unwrap()).unwrap().unwrap();
+    assert!(
+        home_devs.iter().any(|dev| dev.device_id == "phone-b" && !dev.revoked),
+        "Home B phone-b must NOT be revoked by pending row targeting config Home ID A"
+    );
+    assert!(relay_takes(&phone_b).await, "Home B phone-b relay ticket must remain valid");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM v2_open_revocations", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "mismatched Home ID A pending row must remain preserved");
+    }
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_three_tuple_open_revocations_migrate_and_settle_without_duplicates() {
+    let svc = AccountService::start().await;
+    let w = World::new(Some(svc.config()));
+    let mut d = w.start().await;
+    let signed = sign_in(&mut d, None).await.unwrap();
+    let epoch = signed["login_epoch"].as_str().unwrap().to_owned();
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    let key_old = URL_SAFE_NO_PAD.encode([61u8; 32]);
+    svc.with(|s| {
+        s.devices.push(json!({
+            "device_id": "legacy-pending-phone",
+            "display_name": "Legacy Pending Phone",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": key_old,
+            "revoked": false,
+        }));
+    });
+    // Populate cache, then take svc down so a pending revocation row is persisted in SQLite.
+    d.ok("v2.home.devices", json!({})).await;
+    svc.with(|s| s.down = true);
+    let r = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "legacy-pending-phone",
+                "expected_login_epoch": epoch,
+                "expected_device_key": key_old,
+            }),
+        )
+        .await;
+    assert_eq!(r["account"], "pending");
+    d.stop().await;
+
+    // Rewrite the row's primary key in SQLite to the OLD 3-tuple digest (simulating pre-migration DB
+    // upgraded from `f7addb6`)!
+    let mut db_path = None;
+    let mut canonical_id = String::new();
+    let mut legacy_id = String::new();
+    let mut base_body = Value::Null;
+    for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
+        let db = f.path().join("workbench_v2.db");
+        if db.exists() {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let (id, body): (String, String) = conn
+                .query_row("SELECT id, body FROM v2_open_revocations LIMIT 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            canonical_id = id.clone();
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            let legacy_what = serde_json::to_string(&(
+                parsed["account_key"].as_str().unwrap(),
+                parsed["home_id"].as_str().unwrap(),
+                parsed["id_at_home"].as_str().unwrap(),
+            ))
+            .unwrap();
+            legacy_id = wovra_m1::util::sha256_hex(legacy_what.as_bytes());
+            assert_ne!(legacy_id, canonical_id, "legacy 3-tuple id must differ from canonical 4-tuple id");
+            base_body = parsed;
+            conn.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [&id]).unwrap();
+            conn.execute(
+                "INSERT INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                rusqlite::params![legacy_id, body],
+            )
+            .unwrap();
+            db_path = Some(db);
+        }
+    }
+    let db_path = db_path.expect("workbench_v2.db found");
+
+    // 1. Restart while service is STILL down (single legacy 3-tuple row): migration MUST rekey to 1
+    //    canonical row (NEVER 2 rows)!
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let ids: Vec<String> = {
+            let mut q = conn.prepare("SELECT id FROM v2_open_revocations").unwrap();
+            q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(ids, vec![canonical_id.clone()], "migration must produce exactly 1 canonical row");
+    }
+    d.stop().await;
+
+    // 2. P1 #3: Coexisting legacy 3-tuple row with DIFFERENT state (`home: revoked, account: not_listed,
+    //    relay: pending`) AND canonical 4-tuple row (`home: revoked, account: pending, relay: revoked`
+    //    on same ticket+gen): migration MUST NOT let `account: not_listed` swallow `account: pending`!
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut canonical_row = base_body.clone();
+        canonical_row["home"] = json!("revoked");
+        canonical_row["account"] = json!("pending");
+        canonical_row["relay"] = json!("revoked");
+        canonical_row["routes"] = json!({
+            "ticket_id": "t-same",
+            "revoked_generation": 5,
+            "relays": [{ "relay_url": "wss://relay.example", "confirmed_generation": 5 }]
+        });
+        let mut legacy_row = base_body.clone();
+        legacy_row["home"] = json!("revoked");
+        legacy_row["account"] = json!("not_listed");
+        legacy_row["relay"] = json!("pending");
+        legacy_row["routes"] = json!({
+            "ticket_id": "t-same",
+            "revoked_generation": 5,
+            "relays": [{ "relay_url": "wss://relay.example", "confirmed_generation": null }]
+        });
+        conn.execute(
+            "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+            rusqlite::params![canonical_id, canonical_row.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+            rusqlite::params![legacy_id, legacy_row.to_string()],
+        )
+        .unwrap();
+    }
+    // Restart while svc is STILL down: merged row MUST stay in DB with `account == "pending"`!
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let rows: Vec<(String, String)> = {
+            let mut q = conn.prepare("SELECT id, body FROM v2_open_revocations").unwrap();
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(rows.len(), 1, "merged rows must collapse to 1 canonical row (not 0 or 2)");
+        assert_eq!(rows[0].0, canonical_id);
+        let parsed: Value = serde_json::from_str(&rows[0].1).unwrap();
+        assert_eq!(
+            parsed["account"], "pending",
+            "legacy NotListed must NOT swallow canonical Pending account revocation"
+        );
+    }
+    d.stop().await;
+
+    // 3. Bring svc back up -> restart settles the preserved Pending account revocation to 0 rows!
+    svc.with(|s| s.down = false);
+    let revokes_before = svc.with(|s| s.asked("/v1/devices/revoke_conditional "));
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    for _ in 0..100 {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM v2_open_revocations", [], |r| r.get(0)).unwrap();
+        if count == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM v2_open_revocations", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "migrated legacy revocation must settle to 0 open rows");
+    }
+    assert!(svc.with(|s| s.revoked("legacy-pending-phone")));
+    let revokes_after_settle = svc.with(|s| s.asked("/v1/devices/revoke_conditional "));
+    assert_eq!(revokes_after_settle, revokes_before + 1, "must send exactly 1 conditional revoke request");
+    d.stop().await;
+
+    // 4. Restart again and verify ZERO duplicate revoke requests!
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        svc.with(|s| s.asked("/v1/devices/revoke_conditional ")),
+        revokes_after_settle,
+        "restart after settlement must issue 0 duplicate revoke requests"
+    );
+
+    // 5. Round 6 P1 #2: End-to-end migration -> first retry -> second restart when legacy 3-tuple
+    //    carries unconfirmed `t-old/3` and canonical 4-tuple carries confirmed `t-new/7` (both with
+    //    `home=revoked, account=revoked`) while Home has NO record for the device (empty routes)!
+    //    Use a positive control revocation to prove `retry_revocations()` actually completed!
+    let ctrl_key = URL_SAFE_NO_PAD.encode([62u8; 32]);
+    svc.with(|s| {
+        s.devices.push(json!({
+            "device_id": "ctrl-ticket-phone",
+            "display_name": "Control Ticket Phone",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": ctrl_key,
+            "revoked": false,
+        }));
+    });
+    d.ok("v2.home.devices", json!({})).await;
+    svc.with(|s| s.down = true);
+    let ctrl_q = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "ctrl-ticket-phone",
+                "expected_login_epoch": epoch,
+                "expected_device_key": ctrl_key,
+                "target_source": "account",
+            }),
+        )
+        .await;
+    assert_eq!(ctrl_q["account"], "pending");
+    d.stop().await;
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut canonical_new = base_body.clone();
+        canonical_new["home"] = json!("revoked");
+        canonical_new["account"] = json!("revoked");
+        canonical_new["relay"] = json!("revoked");
+        canonical_new["routes"] = json!({
+            "ticket_id": "t-new",
+            "revoked_generation": 7,
+            "relays": [{ "relay_url": "wss://relay.example", "confirmed_generation": 7 }]
+        });
+        let mut legacy_old = base_body.clone();
+        legacy_old["home"] = json!("revoked");
+        legacy_old["account"] = json!("revoked");
+        legacy_old["relay"] = json!("pending");
+        legacy_old["routes"] = json!({
+            "ticket_id": "t-old",
+            "revoked_generation": 3,
+            "relays": [{ "relay_url": "wss://relay.example", "confirmed_generation": null }]
+        });
+        conn.execute(
+            "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+            rusqlite::params![canonical_id, canonical_new.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+            rusqlite::params![legacy_id, legacy_old.to_string()],
+        )
+        .unwrap();
+    }
+    svc.with(|s| s.down = false);
+    // Restart #1: migration merges `t-old/3` + `t-new/7`, THEN `retry_revocations()` runs!
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    for _ in 0..100 {
+        if svc.with(|s| s.revoked("ctrl-ticket-phone")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(svc.with(|s| s.revoked("ctrl-ticket-phone")), "positive control proves first retry ran");
+    let assert_t_old_preserved = |stage: &str| {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let body: String = conn
+            .query_row("SELECT body FROM v2_open_revocations WHERE id = ?1", [&canonical_id], |r| r.get(0))
+            .unwrap_or_else(|e| panic!("{stage}: unconfirmed t-old/3 row was erroneously deleted: {e}"));
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["relay"], "pending", "{stage}: relay must remain pending: {parsed}");
+        let items = parsed["pending_relays"].as_array().expect("pending_relays present");
+        assert!(
+            items.iter().any(|item| {
+                item["ticket_id"] == "t-old"
+                    && item["revoked_generation"] == 3
+                    && item["confirmed_generation"].is_null()
+            }),
+            "{stage}: t-old/3 obligation must survive retry: {parsed}"
+        );
+    };
+    assert_t_old_preserved("after migration + first retry");
+    d.stop().await;
+
+    // Restart #2: verify `t-old/3` survives a second daemon restart & retry pass too!
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_t_old_preserved("after second restart");
+
+    // 6. Round 7 P1 #3 (Path 1): Foreground re-submit (`account-only`) on the same keyed device
+    //    MUST NOT overwrite or delete the preserved `t-old/3` pending relay obligation!
+    let re_acct = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "legacy-pending-phone",
+                "expected_login_epoch": epoch,
+                "expected_device_key": key_old,
+                "target_source": "account",
+            }),
+        )
+        .await;
+    assert_eq!(re_acct["relay"], "pending", "account-only resubmit must preserve pending t-old/3: {re_acct}");
+    assert_eq!(re_acct["complete"], false, "account-only resubmit must not falsely report complete");
+    assert_t_old_preserved("after foreground account-only resubmit");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_unproven_keyless_pending_row_never_auto_revokes_after_upgrade() {
+    // Round 7 P1 #2: A pre-`target_source` 4-tuple row (`key: null`, NO `target_source` field,
+    // `home: revoked, account: pending`) upgraded from an older build MUST NOT auto-revoke a
+    // keyless device appearing on Account after restart!
+    let svc = AccountService::start().await;
+    let w = World::new(Some(svc.config()));
+    let mut d = w.start().await;
+    let signed = sign_in(&mut d, None).await.unwrap();
+    let epoch = signed["login_epoch"].as_str().unwrap().to_owned();
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+
+    let ctrl_key = URL_SAFE_NO_PAD.encode([95u8; 32]);
+    svc.with(|s| {
+        s.devices.push(json!({
+            "device_id": "ctrl-upgrade-check",
+            "display_name": "Control Upgrade Check",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": ctrl_key,
+            "revoked": false,
+        }));
+    });
+    d.ok("v2.home.devices", json!({})).await;
+    svc.with(|s| s.down = true);
+    let ctrl_q = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "ctrl-upgrade-check",
+                "expected_login_epoch": epoch,
+                "expected_device_key": ctrl_key,
+                "target_source": "account",
+            }),
+        )
+        .await;
+    assert_eq!(ctrl_q["account"], "pending");
+    d.stop().await;
+
+    // Extract exact `account_key` and `home_id`, then inject BOTH legacy unproven keyless formats:
+    //   1. Pre-`target_source` 4-tuple row (`key: null`, NO `target_source` field, `home=revoked, account=pending`)
+    //   2. Parent `e52ceb2` 5-tuple row (`key: null`, `target_source: "both"`, `home=revoked, account=pending`,
+    //      plus an unconfirmed old relay obligation `t-legacy-both/2`)!
+    let mut db_path = None;
+    let mut legacy_unproven_id = String::new();
+    let mut legacy_both_id = String::new();
+    for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
+        let db = f.path().join("workbench_v2.db");
+        if db.exists() {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let body: String =
+                conn.query_row("SELECT body FROM v2_open_revocations LIMIT 1", [], |r| r.get(0)).unwrap();
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            let account_key = parsed["account_key"].as_str().unwrap().to_owned();
+            let home_id = parsed["home_id"].as_str().unwrap().to_owned();
+            let legacy_what = serde_json::to_string(&(
+                &account_key,
+                &home_id,
+                "legacy-null-phone",
+                &Option::<String>::None,
+            ))
+            .unwrap();
+            legacy_unproven_id = wovra_m1::util::sha256_hex(legacy_what.as_bytes());
+            let legacy_body = json!({
+                "device_id": "legacy-null-phone",
+                "home_id": home_id,
+                "home": "revoked",
+                "relay": "not_used",
+                "account": "pending",
+                "id_at_home": "legacy-null-phone",
+                "id_at_account": "legacy-null-phone",
+                "account_key": account_key,
+                "login_epoch": epoch,
+                "key": Value::Null,
+                "routes": { "ticket_id": null, "revoked_generation": null, "relays": [] }
+            });
+            conn.execute(
+                "INSERT INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                rusqlite::params![legacy_unproven_id, legacy_body.to_string()],
+            )
+            .unwrap();
+
+            let legacy_both_what = serde_json::to_string(&(
+                &account_key,
+                &home_id,
+                "legacy-both-phone",
+                &Option::<String>::None,
+                &Some("both"),
+            ))
+            .unwrap();
+            legacy_both_id = wovra_m1::util::sha256_hex(legacy_both_what.as_bytes());
+            let legacy_both_body = json!({
+                "device_id": "legacy-both-phone",
+                "home_id": home_id,
+                "home": "revoked",
+                "relay": "pending",
+                "account": "pending",
+                "id_at_home": "legacy-both-phone",
+                "id_at_account": "legacy-both-phone",
+                "account_key": account_key,
+                "login_epoch": epoch,
+                "key": Value::Null,
+                "target_source": "both",
+                "routes": {
+                    "ticket_id": "t-legacy-both",
+                    "revoked_generation": 2,
+                    "relays": [{ "relay_url": "wss://legacy-both.example", "confirmed_generation": null }]
+                },
+                "pending_relays": [{
+                    "relay_url": "wss://legacy-both.example",
+                    "ticket_id": "t-legacy-both",
+                    "revoked_generation": 2,
+                    "confirmed_generation": null
+                }]
+            });
+            conn.execute(
+                "INSERT INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                rusqlite::params![legacy_both_id, legacy_both_body.to_string()],
+            )
+            .unwrap();
+            db_path = Some(db);
+        }
+    }
+    let db_path = db_path.expect("workbench_v2.db found");
+
+    // Account comes back online with BOTH keyless devices:
+    svc.with(|s| {
+        s.down = false;
+        for (id, name) in [
+            ("legacy-null-phone", "New Account Keyless Phone"),
+            ("legacy-both-phone", "New Account Both Keyless Phone"),
+        ] {
+            s.devices.push(json!({
+                "device_id": id,
+                "display_name": name,
+                "platform": "ios",
+                "role": "ios_companion",
+                "online": true,
+                "ed25519_pubkey": Value::Null,
+                "revoked": false,
+            }));
+        }
+    });
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    for _ in 0..100 {
+        if svc.with(|s| s.revoked("ctrl-upgrade-check")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(svc.with(|s| s.revoked("ctrl-upgrade-check")), "positive control proves retry ran");
+    for id in ["legacy-null-phone", "legacy-both-phone"] {
+        assert!(
+            !svc.with(|s| s.revoked(id)),
+            "unproven legacy keyless row ({id}) MUST NOT auto-revoke Account keyless device"
+        );
+        assert!(
+            !svc.with(|s| s
+                .seen
+                .iter()
+                .any(|entry| entry.starts_with("/v1/devices/revoke") && entry.contains(id))),
+            "must issue 0 revoke requests for unproven legacy keyless row ({id})"
+        );
+    }
+    // Both quarantined rows are visibly surfaced in `v2.home.devices.reconfirmation_pending`!
+    let dir = d.ok("v2.home.devices", json!({})).await;
+    let reconf = dir["reconfirmation_pending"].as_array().expect("reconfirmation_pending array");
+    assert!(
+        reconf.iter().any(|x| x["device_id"] == "legacy-null-phone" && x["reconfirmation_required"] == true),
+        "4-tuple unproven row must be visible in reconfirmation_pending: {dir}"
+    );
+    assert!(
+        reconf.iter().any(|x| x["device_id"] == "legacy-both-phone" && x["reconfirmation_required"] == true),
+        "5-tuple both unproven row must be visible in reconfirmation_pending: {dir}"
+    );
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for qid in [&legacy_unproven_id, &legacy_both_id] {
+            let body: String = conn
+                .query_row("SELECT body FROM v2_open_revocations WHERE id = ?1", [qid], |r| r.get(0))
+                .expect("unproven legacy keyless row must stay preserved awaiting explicit re-confirmation");
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["home"], "revoked");
+            assert_eq!(parsed["account"], "pending");
+        }
+    }
+
+    // Round 8 P2 #1: Explicitly re-confirming `legacy-null-phone` on `account` atomically settles
+    // its original 4-tuple row (`1 -> 0` for that device) without touching `legacy-both-phone`!
+    let reconf_null = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "legacy-null-phone",
+                "expected_login_epoch": epoch,
+                "expected_device_key": null,
+                "target_source": "account",
+            }),
+        )
+        .await;
+    assert_eq!(reconf_null["account"], "revoked");
+    assert_eq!(reconf_null["complete"], true);
+    assert!(svc.with(|s| s.revoked("legacy-null-phone")));
+    assert!(!svc.with(|s| s.revoked("legacy-both-phone")), "unconfirmed legacy-both-phone stays untouched");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining_null: i64 = conn
+            .query_row("SELECT COUNT(*) FROM v2_open_revocations WHERE id = ?1", [&legacy_unproven_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining_null, 0, "explicitly re-confirmed 4-tuple row must settle and delete");
+    }
+
+    // Explicitly re-confirming `legacy-both-phone` on `account` settles `account=revoked` while
+    // PRESERVING its unconfirmed `t-legacy-both/2` relay obligation AND exposing it separately in
+    // BOTH the single-side receipt (`legacy_pending`) AND subsequent `v2.home.devices`!
+    let reconf_both = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "legacy-both-phone",
+                "expected_login_epoch": epoch,
+                "expected_device_key": null,
+                "target_source": "account",
+            }),
+        )
+        .await;
+    assert_eq!(reconf_both["home"], "not_paired", "single-side receipt must not merge Home identity");
+    assert_eq!(reconf_both["account"], "revoked");
+    assert_eq!(reconf_both["relay"], "not_used");
+    assert_eq!(reconf_both["complete"], true);
+    let receipt_legacy = reconf_both["legacy_pending"].as_array().expect("legacy_pending present");
+    assert_eq!(receipt_legacy.len(), 1, "remaining historical relay obligation must be surfaced on receipt");
+    assert_eq!(receipt_legacy[0]["device_id"], "legacy-both-phone");
+    assert_eq!(receipt_legacy[0]["home"], "revoked");
+    assert_eq!(receipt_legacy[0]["account"], "revoked");
+    assert_eq!(receipt_legacy[0]["relay"], "pending");
+    assert_eq!(receipt_legacy[0]["reconfirmation_required"], false);
+    assert_eq!(receipt_legacy[0]["pending"], json!(["relay"]));
+    assert!(
+        receipt_legacy[0]["pending_relays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["ticket_id"] == "t-legacy-both" && o["revoked_generation"] == 2),
+        "t-legacy-both/2 must be visible on receipt legacy_pending: {reconf_both}"
+    );
+    assert!(svc.with(|s| s.revoked("legacy-both-phone")));
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let body: String = conn
+            .query_row("SELECT body FROM v2_open_revocations WHERE id = ?1", [&legacy_both_id], |r| r.get(0))
+            .expect("legacy-both-phone row must remain for its unconfirmed t-legacy-both/2 relay");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["account"], "revoked", "re-confirmed account side settled on quarantined row");
+        assert_eq!(parsed["relay"], "pending", "unconfirmed relay obligation must stay preserved");
+    }
+    // Subsequent `v2.home.devices` MUST still surface `legacy-both-phone` with its remaining
+    // historical relay pending state (`reconfirmation_required=false, relay="pending"`) while
+    // `legacy-null-phone` (fully settled) is gone!
+    let dir_after = d.ok("v2.home.devices", json!({})).await;
+    let remaining_list = dir_after["reconfirmation_pending"].as_array().unwrap();
+    assert_eq!(dir_after["reconfirmation_total"], 1, "only legacy-both-phone remains open: {dir_after}");
+    assert_eq!(remaining_list.len(), 1);
+    assert_eq!(remaining_list[0]["device_id"], "legacy-both-phone");
+    assert_eq!(remaining_list[0]["reconfirmation_required"], false);
+    assert_eq!(remaining_list[0]["account"], "revoked");
+    assert_eq!(remaining_list[0]["relay"], "pending");
+    assert_eq!(remaining_list[0]["pending"], json!(["relay"]));
+    assert!(
+        remaining_list[0]["pending_relays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["ticket_id"] == "t-legacy-both" && o["revoked_generation"] == 2),
+        "directory must keep surfacing unsettled historical relay ticket: {dir_after}"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_migration_preserves_unconfirmed_old_ticket_and_account_in_both_insertion_orders() {
+    // Round 9 P1: When a legacy 3-tuple row (carrying unconfirmed `t-old/3` + optional pending
+    // `account`) coexists with a canonical 4-tuple row (carrying confirmed `t-new/7` PLUS a
+    // duplicate pre-revoke `(null, null)` placeholder on `t-new`), startup migration MUST yield
+    // the exact same merged row in BOTH insertion orders (`canonical` first vs `legacy` first)
+    // and preserve `t-old/3` (and `account=pending` when present) across two restarts!
+    for legacy_first in [false, true] {
+        for legacy_account_pending in [false, true] {
+            let svc = AccountService::start().await;
+            let w = World::new(Some(svc.config()));
+            let mut d = w.start().await;
+            let signed = sign_in(&mut d, None).await.unwrap();
+            let epoch = signed["login_epoch"].as_str().unwrap().to_owned();
+            d.ok(SET, json!({ "home_mode": LOCAL })).await;
+
+            // Create a positive-control pending row to extract exact `account_key` and `home_id`.
+            let key_ctrl = URL_SAFE_NO_PAD.encode([101u8; 32]);
+            let key_target = URL_SAFE_NO_PAD.encode([102u8; 32]);
+            svc.with(|s| {
+                s.devices.push(json!({
+                    "device_id": "ctrl-order-phone",
+                    "display_name": "Ctrl Order Phone",
+                    "platform": "ios",
+                    "role": "ios_companion",
+                    "online": true,
+                    "ed25519_pubkey": key_ctrl,
+                    "revoked": false,
+                }));
+            });
+            d.ok("v2.home.devices", json!({})).await;
+            svc.with(|s| s.down = true);
+            let ctrl_q = d
+                .ok(
+                    "v2.home.revoke_device",
+                    json!({
+                        "device_id": "ctrl-order-phone",
+                        "expected_login_epoch": epoch,
+                        "expected_device_key": key_ctrl,
+                        "target_source": "account",
+                    }),
+                )
+                .await;
+            assert_eq!(ctrl_q["account"], "pending");
+            d.stop().await;
+
+            let mut db_path = None;
+            let mut canonical_id = String::new();
+            let mut legacy_id = String::new();
+            for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
+                let db = f.path().join("workbench_v2.db");
+                if db.exists() {
+                    let conn = rusqlite::Connection::open(&db).unwrap();
+                    let raw: String = conn
+                        .query_row("SELECT body FROM v2_open_revocations LIMIT 1", [], |r| r.get(0))
+                        .unwrap();
+                    let sample: Value = serde_json::from_str(&raw).unwrap();
+                    let account_key = sample["account_key"].as_str().unwrap().to_owned();
+                    let home_id = sample["home_id"].as_str().unwrap().to_owned();
+
+                    canonical_id = wovra_m1::util::sha256_hex(
+                        serde_json::to_string(&(
+                            &account_key,
+                            &home_id,
+                            "order-phone",
+                            &Some(key_target.as_str()),
+                        ))
+                        .unwrap()
+                        .as_bytes(),
+                    );
+                    legacy_id = wovra_m1::util::sha256_hex(
+                        serde_json::to_string(&(&account_key, &home_id, "order-phone")).unwrap().as_bytes(),
+                    );
+                    // Canonical row has `t-new/7` confirmed PLUS a duplicate `(null, null)`
+                    // placeholder on `t-new` (so compacting this snapshot alone makes `pending()`
+                    // empty!).
+                    let canonical_body = json!({
+                        "device_id": "order-phone",
+                        "home_id": home_id,
+                        "home": "revoked",
+                        "relay": "pending",
+                        "account": if legacy_account_pending { "not_listed" } else { "revoked" },
+                        "id_at_home": "order-phone",
+                        "id_at_account": "order-phone",
+                        "account_key": account_key,
+                        "login_epoch": epoch,
+                        "key": key_target,
+                        "routes": {
+                            "ticket_id": "t-new",
+                            "revoked_generation": 7,
+                            "relays": [{ "relay_url": "wss://relay.example", "confirmed_generation": 7 }]
+                        },
+                        "pending_relays": [
+                            {
+                                "relay_url": "wss://relay.example",
+                                "ticket_id": "t-new",
+                                "revoked_generation": 7,
+                                "confirmed_generation": 7
+                            },
+                            {
+                                "relay_url": "wss://relay.example",
+                                "ticket_id": "t-new",
+                                "revoked_generation": Value::Null,
+                                "confirmed_generation": Value::Null
+                            }
+                        ]
+                    });
+                    // Legacy 3-tuple row has unconfirmed `t-old/3` (and optionally `account: pending`).
+                    let legacy_body = json!({
+                        "device_id": "order-phone",
+                        "home_id": home_id,
+                        "home": "revoked",
+                        "relay": "pending",
+                        "account": if legacy_account_pending { "pending" } else { "revoked" },
+                        "id_at_home": "order-phone",
+                        "id_at_account": "order-phone",
+                        "account_key": account_key,
+                        "login_epoch": epoch,
+                        "key": key_target,
+                        "routes": {
+                            "ticket_id": "t-old",
+                            "revoked_generation": 3,
+                            "relays": [{ "relay_url": "wss://relay.example", "confirmed_generation": Value::Null }]
+                        },
+                        "pending_relays": []
+                    });
+                    let pair = if legacy_first {
+                        [(&legacy_id, &legacy_body), (&canonical_id, &canonical_body)]
+                    } else {
+                        [(&canonical_id, &canonical_body), (&legacy_id, &legacy_body)]
+                    };
+                    for (id, body) in pair {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                            rusqlite::params![id, body.to_string()],
+                        )
+                        .unwrap();
+                    }
+                    db_path = Some(db);
+                }
+            }
+            let db_path = db_path.expect("workbench_v2.db found");
+            if legacy_account_pending {
+                svc.with(|s| {
+                    s.devices.push(json!({
+                        "device_id": "order-phone",
+                        "display_name": "Order Phone",
+                        "platform": "ios",
+                        "role": "ios_companion",
+                        "online": true,
+                        "ed25519_pubkey": key_target,
+                        "revoked": false,
+                    }));
+                });
+            }
+            // Bring Account back online so positive control (`ctrl-order-phone`) settles and,
+            // when `legacy_account_pending`, `order-phone` is ALSO revoked on Account while `t-old/3`
+            // remains pending!
+            svc.with(|s| s.down = false);
+
+            let assert_preserved = |stage: &str| {
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let legacy_exists: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM v2_open_revocations WHERE id = ?1", [&legacy_id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    legacy_exists, 0,
+                    "{stage} (legacy_first={legacy_first}, acct_pending={legacy_account_pending}): 3-tuple row must be deleted"
+                );
+                let body: String = conn
+                    .query_row("SELECT body FROM v2_open_revocations WHERE id = ?1", [&canonical_id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{stage} (legacy_first={legacy_first}, acct_pending={legacy_account_pending}): canonical row was deleted: {e}"
+                        )
+                    });
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(parsed["relay"], "pending", "{stage}: {parsed}");
+                let items = parsed["pending_relays"].as_array().unwrap();
+                assert!(
+                    items.iter().any(|o| {
+                        o["ticket_id"] == "t-old"
+                            && o["revoked_generation"] == 3
+                            && o["confirmed_generation"].is_null()
+                    }),
+                    "{stage}: t-old/3 unconfirmed obligation lost: {parsed}"
+                );
+                let t_new_count = items.iter().filter(|o| o["ticket_id"] == "t-new").count();
+                assert_eq!(
+                    t_new_count, 1,
+                    "{stage}: duplicate (null,null) placeholder on t-new must be compacted to 1 entry: {parsed}"
+                );
+            };
+
+            // Restart #1
+            let mut d = w.start().await;
+            let _ = d.status().await;
+            for _ in 0..100 {
+                if svc.with(|s| s.revoked("ctrl-order-phone")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(svc.with(|s| s.revoked("ctrl-order-phone")));
+            if legacy_account_pending {
+                for _ in 0..100 {
+                    if svc.with(|s| s.revoked("order-phone")) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert!(
+                    svc.with(|s| s.revoked("order-phone")),
+                    "legacy_first={legacy_first}: legacy account=pending must survive migration and execute"
+                );
+            }
+            assert_preserved("restart #1");
+            d.stop().await;
+
+            // Restart #2
+            let mut d = w.start().await;
+            let _ = d.status().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_preserved("restart #2");
+            d.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_legacy_reconfirmation_backlog_paginates_within_directory_byte_limit() {
+    // Round 9 P2 #2: Even with 1,800 valid legacy 4-tuple keyless rows in `v2_open_revocations`
+    // for the same `(account_key, home_id)`, `v2.home.devices` at `offset = 0, 1, 100` MUST
+    // succeed within `DeviceDirectory::parse`'s 256 KiB byte limit, AND iterating
+    // `reconfirmation_offset` via `reconfirmation_next_offset` MUST make strict forward progress
+    // across all 1,800 rows with zero duplicates and zero skips!
+    let svc = AccountService::start().await;
+    let w = World::new(Some(svc.config()));
+    let mut d = w.start().await;
+    let signed = sign_in(&mut d, None).await.unwrap();
+    let epoch = signed["login_epoch"].as_str().unwrap().to_owned();
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+
+    // Seed 120 account devices so `offset=0, 1, 100` are all real non-empty device offsets, plus
+    // 1 pending control row to grab exact `account_key` and `home_id`.
+    let key_for = |i: usize| {
+        let mut bytes = [0u8; 32];
+        bytes[0] = (i & 0xff) as u8;
+        bytes[1] = ((i >> 8) & 0xff) as u8;
+        bytes[2] = 0x7a;
+        URL_SAFE_NO_PAD.encode(bytes)
+    };
+    svc.with(|s| {
+        for i in 0..120 {
+            s.devices.push(json!({
+                "device_id": format!("acct-dev-{i:03}"),
+                "display_name": format!("Account Device {i:03}"),
+                "platform": "ios",
+                "role": "ios_companion",
+                "online": true,
+                "ed25519_pubkey": key_for(i),
+                "revoked": false,
+            }));
+        }
+    });
+    d.ok("v2.home.devices", json!({})).await;
+    svc.with(|s| s.down = true);
+    let ctrl = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "acct-dev-000",
+                "expected_login_epoch": epoch,
+                "expected_device_key": key_for(0),
+                "target_source": "account",
+            }),
+        )
+        .await;
+    assert_eq!(ctrl["account"], "pending");
+    d.stop().await;
+
+    let backlog_count = 1_800usize;
+    for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
+        let db = f.path().join("workbench_v2.db");
+        if db.exists() {
+            let mut conn = rusqlite::Connection::open(&db).unwrap();
+            let raw: String =
+                conn.query_row("SELECT body FROM v2_open_revocations LIMIT 1", [], |r| r.get(0)).unwrap();
+            let sample: Value = serde_json::from_str(&raw).unwrap();
+            let account_key = sample["account_key"].as_str().unwrap().to_owned();
+            let home_id = sample["home_id"].as_str().unwrap().to_owned();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare("INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)")
+                    .unwrap();
+                for i in 0..backlog_count {
+                    let dev_id = format!("legacy-backlog-{i:04}");
+                    let row_id = wovra_m1::util::sha256_hex(
+                        serde_json::to_string(&(&account_key, &home_id, &dev_id, &Option::<String>::None))
+                            .unwrap()
+                            .as_bytes(),
+                    );
+                    let body = json!({
+                        "device_id": dev_id,
+                        "home_id": home_id,
+                        "home": "revoked",
+                        "relay": "not_used",
+                        "account": "pending",
+                        "id_at_home": dev_id,
+                        "id_at_account": dev_id,
+                        "account_key": account_key,
+                        "login_epoch": epoch,
+                        "key": Value::Null,
+                        "routes": { "ticket_id": Value::Null, "revoked_generation": Value::Null, "relays": [] }
+                    });
+                    stmt.execute(rusqlite::params![row_id, body.to_string()]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+    }
+
+    svc.with(|s| s.down = false);
+    let mut d = w.start().await;
+    // 1. Device pages at offset = 0, 1, 100 MUST all succeed within wire byte limit!
+    for off in [0usize, 1, 100] {
+        let page = d.ok("v2.home.devices", json!({ "offset": off })).await;
+        assert!(
+            wovra_net::DeviceDirectory::parse(&page.to_string()).is_ok(),
+            "offset={off} page must satisfy DeviceDirectory::parse byte limit"
+        );
+        assert_eq!(page["reconfirmation_total"], backlog_count);
+        assert!(
+            !page["reconfirmation_pending"].as_array().unwrap().is_empty(),
+            "offset={off} must return a bounded non-empty legacy slice"
+        );
+        assert!(
+            page["reconfirmation_next_offset"].as_u64().is_some(),
+            "offset={off} must return forward reconfirmation_next_offset"
+        );
+    }
+
+    // 2. Paginate the entire 1,800-row historical backlog via `reconfirmation_offset`!
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cursor = 0usize;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages <= 200, "pagination must converge cleanly");
+        let page = d.ok("v2.home.devices", json!({ "offset": 0, "reconfirmation_offset": cursor })).await;
+        assert!(wovra_net::DeviceDirectory::parse(&page.to_string()).is_ok());
+        assert_eq!(page["reconfirmation_total"], backlog_count);
+        let items = page["reconfirmation_pending"].as_array().unwrap();
+        assert!(!items.is_empty(), "every page before end must make forward progress");
+        for item in items {
+            let id = item["device_id"].as_str().unwrap().to_owned();
+            assert!(seen.insert(id), "duplicate legacy item returned across pages");
+        }
+        match page["reconfirmation_next_offset"].as_u64() {
+            Some(next) => {
+                let next = next as usize;
+                assert!(next > cursor, "cursor must strictly advance: {next} <= {cursor}");
+                cursor = next;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), backlog_count, "all 1,800 legacy rows must be visited exactly once");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_single_side_resubmit_preserves_other_side_pending_until_restart_settles() {
+    // Round 7 P1 #3 (Path 2): Real paired device with SAME key K on Home and Account.
+    //   1. Account is offline -> `both` returns `home=revoked, account=pending` (1 pending row).
+    //   2. Foreground re-submits `home-only` -> MUST NOT drop `account=pending` or report complete!
+    //   3. Bring Account back online and restart -> background retry settles Account to revoked & 0 rows!
+    let svc = AccountService::start().await;
+    let (_dead, dead) = dead_end().await;
+    let (_relay, rurl) = start_relay().await;
+    let w = World::new(Some(svc.config()));
+    let mut d = w.start().await;
+    let signed = sign_in(&mut d, None).await.unwrap();
+    let epoch = signed["login_epoch"].as_str().unwrap().to_owned();
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    d.ok(CONFIGURE, plain(&rurl)).await;
+    pair_through_relay(&mut d, "Shared Phone", "phone-both", &dead).await;
+
+    let home_db = home_file(&w, "home_device_detail");
+    let shared_key = wovra_store::home_device_records(home_db.parent().unwrap())
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .find(|dev| dev.device_id == "phone-both")
+        .unwrap()
+        .ed25519_pubkey
+        .expect("paired phone-both has pubkey");
+
+    svc.with(|s| {
+        s.devices.push(json!({
+            "device_id": "phone-both",
+            "display_name": "Shared Phone",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": shared_key,
+            "revoked": false,
+        }));
+    });
+    d.ok("v2.home.devices", json!({})).await;
+
+    // 1. Account goes offline; submit `both`:
+    svc.with(|s| s.down = true);
+    let r_both = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-both",
+                "expected_login_epoch": epoch,
+                "expected_device_key": shared_key,
+                "target_source": "both",
+            }),
+        )
+        .await;
+    assert_eq!(r_both["home"], "revoked");
+    assert_eq!(r_both["account"], "pending");
+    assert_eq!(r_both["complete"], false);
+
+    // 2. Round 8 P2 #2: Simulate a pre-revoke placeholder `(revoked_generation: null, confirmed: null)`
+    //    persisted on the same concrete `ticket_id` while Home has ALREADY revoked at generation `g`!
+    //    Re-submitting foreground `home-only` MUST promote the placeholder in-place to `(g, g)`
+    //    (1 entry, NOT duplicate `(g, g)` + `(null, null)`!) while STILL preserving `account=pending`!
+    for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
+        let db = f.path().join("workbench_v2.db");
+        if db.exists() {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let (id, raw): (String, String) = conn
+                .query_row("SELECT id, body FROM v2_open_revocations LIMIT 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            let mut parsed: Value = serde_json::from_str(&raw).unwrap();
+            let ticket_id = parsed["routes"]["ticket_id"].clone();
+            assert!(ticket_id.is_string(), "paired device has concrete relay ticket_id: {parsed}");
+            parsed["relay"] = json!("pending");
+            parsed["routes"]["revoked_generation"] = Value::Null;
+            parsed["routes"]["relays"] = json!([{ "relay_url": rurl, "confirmed_generation": Value::Null }]);
+            parsed["pending_relays"] = json!([{
+                "relay_url": rurl,
+                "ticket_id": ticket_id,
+                "revoked_generation": Value::Null,
+                "confirmed_generation": Value::Null
+            }]);
+            conn.execute(
+                "UPDATE v2_open_revocations SET body = ?1 WHERE id = ?2",
+                rusqlite::params![parsed.to_string(), id],
+            )
+            .unwrap();
+        }
+    }
+
+    // Foreground re-submits `home-only` while Account is still pending:
+    let r_home_only = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "phone-both",
+                "expected_login_epoch": epoch,
+                "expected_device_key": shared_key,
+                "target_source": "home",
+            }),
+        )
+        .await;
+    assert_eq!(r_home_only["home"], "revoked");
+    assert_eq!(
+        r_home_only["relay"], "revoked",
+        "placeholder (null,null) must be promoted in-place to confirmed (g,g) on same ticket: {r_home_only}"
+    );
+    assert_eq!(
+        r_home_only["pending_relays"].as_array().unwrap().len(),
+        1,
+        "must NOT leave duplicate (g,g) + (null,null) on same ticket: {r_home_only}"
+    );
+    assert_eq!(
+        r_home_only["account"], "pending",
+        "home-only resubmit must preserve pending account obligation: {r_home_only}"
+    );
+    assert_eq!(r_home_only["complete"], false);
+    d.stop().await;
+
+    let count_open = || -> i64 {
+        let mut total = 0;
+        for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
+            let db = f.path().join("workbench_v2.db");
+            if db.exists() {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                total += conn
+                    .query_row("SELECT COUNT(*) FROM v2_open_revocations", [], |r| r.get::<_, i64>(0))
+                    .unwrap();
+            }
+        }
+        total
+    };
+    assert_eq!(count_open(), 1, "pending account row must survive home-only resubmit");
+
+    // 3. Bring Account back online and restart -> background retry revokes Account and clears DB to 0!
+    let posts_before = svc.with(|s| s.asked("/v1/devices/revoke_conditional "));
+    svc.with(|s| s.down = false);
+    let mut d = w.start().await;
+    let _ = d.status().await;
+    for _ in 0..100 {
+        if count_open() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(count_open(), 0, "account obligation must settle cleanly to 0 rows after restart");
+    assert!(svc.with(|s| s.revoked("phone-both")), "Account phone-both must be revoked after restart");
+    assert_eq!(
+        svc.with(|s| s.asked("/v1/devices/revoke_conditional ")),
+        posts_before + 1,
+        "must send exactly 1 conditional revoke POST for phone-both"
+    );
     d.stop().await;
 }

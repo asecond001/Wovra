@@ -628,6 +628,49 @@ pub fn home_device_records(dir: &Path) -> Result<Option<Vec<HomeDeviceRecord>>> 
     read_device_records(&conn).map(Some)
 }
 
+/// Reads the current persisted `workspace.home_id` from `dir/home.db` without opening a writer
+/// or consulting restore lineage. Returns `None` if `home.db` or its `workspace` row does not exist.
+pub fn home_persisted_id(dir: &Path) -> Result<Option<String>> {
+    let file = dir.join("home.db");
+    if !file.try_exists()? {
+        return Ok(None);
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(file, flags)?;
+    conn.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)?;
+    let has_workspace: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'workspace')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_workspace {
+        return Ok(None);
+    }
+    let home_id: Option<String> = conn
+        .query_row("SELECT json_extract(body, '$.home_id') FROM workspace WHERE id = 1", [], |r| r.get(0))
+        .optional()?;
+    Ok(home_id.filter(|id| !id.is_empty()))
+}
+
+/// Target identity verified inside the `BEGIN IMMEDIATE` write transaction before a Home device
+/// revocation commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokeTargetCheck<'a> {
+    pub expected_home_id: &'a str,
+    pub device_id: &'a str,
+    pub expected_pubkey: Option<&'a str>,
+}
+
+/// Result of [`HomeDb::handle_revoke_checked`].
+#[derive(Debug)]
+pub enum CheckedRevokeOutcome {
+    Applied(Decision),
+    AlreadyRevoked,
+    NotPaired,
+    HomeIdMismatch { actual: String },
+    KeyConflict,
+}
+
 impl HomeDb {
     /// `dir` holds `home.db` and `objects/`.
     pub fn open(dir: impl AsRef<Path>, durability: Durability) -> Result<Self> {
@@ -765,6 +808,62 @@ impl HomeDb {
     /// the actions only once this returns. After any error, drop and reopen.
     pub fn handle(&mut self, input: &Input, now: Now) -> Result<Decision> {
         self.handle_inner(input, None, None, now)
+    }
+
+    /// Atomically verifies the live persisted `workspace.home_id` (not restore lineage), device
+    /// presence, and `home_device_detail.ed25519_pubkey` inside the SAME `BEGIN IMMEDIATE` write
+    /// transaction as the revocation decision. Performs zero writes on mismatch or absence.
+    pub fn handle_revoke_checked(
+        &mut self,
+        check: RevokeTargetCheck<'_>,
+        input: &Input,
+        now: Now,
+    ) -> Result<CheckedRevokeOutcome> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        let live_home_id: Option<String> = tx
+            .query_row("SELECT json_extract(body, '$.home_id') FROM workspace WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        let actual = live_home_id.unwrap_or_default();
+        if actual != check.expected_home_id {
+            return Ok(CheckedRevokeOutcome::HomeIdMismatch { actual });
+        }
+        let exists: Option<i64> =
+            tx.query_row("SELECT 1 FROM device WHERE id = ?1", [check.device_id], |r| r.get(0)).optional()?;
+        if exists.is_none() {
+            return Ok(CheckedRevokeOutcome::NotPaired);
+        }
+        let has_detail: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'home_device_detail')",
+            [],
+            |r| r.get(0),
+        )?;
+        let live_key: Option<String> = if has_detail {
+            tx.query_row(
+                "SELECT ed25519_pubkey FROM home_device_detail WHERE device_id = ?1",
+                [check.device_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        if live_key.as_deref() != check.expected_pubkey {
+            return Ok(CheckedRevokeOutcome::KeyConflict);
+        }
+        if self.state.devices.get(check.device_id).is_some_and(|d| d.revoked) {
+            return Ok(CheckedRevokeOutcome::AlreadyRevoked);
+        }
+        let d = self.state.decide(input, now);
+        if d.changes.iter().any(|c| !matches!(c, Change::Liveness(..))) {
+            for c in &d.changes {
+                persist(&tx, c, now)?;
+            }
+            record_device_revocations(&tx, &self.state, &d.changes)?;
+            tx.commit()?;
+        }
+        d.changes.iter().for_each(|c| self.state.apply(c));
+        Ok(CheckedRevokeOutcome::Applied(d))
     }
 
     /// Fences a Submit before the caller consults dynamic project policy or its Git worktree.

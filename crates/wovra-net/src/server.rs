@@ -912,6 +912,12 @@ impl HomeRuntime {
         Ok(())
     }
 
+    /// Returns the actual current `workspace.home_id` of this running Home.
+    pub fn home_id(&self) -> Result<String> {
+        let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+        Ok(db.state().ws().home_id.clone())
+    }
+
     /// Revokes a device via Home state machine, bumps `policy_generation`, and immediately
     /// sends high-priority `Error(REVOKED)` + closes all active WSS connections of that device.
     /// Protects `home-local` from accidental self-lockout.
@@ -930,6 +936,76 @@ impl HomeRuntime {
             Body::Accepted(_) => Ok(()),
             Body::Error(e) => Err(error_from_proto(&e)),
             _ => Ok(()),
+        }
+    }
+
+    /// Atomically verifies `expected_home_id`, `device_id`, and `expected_pubkey` inside the same
+    /// `BEGIN IMMEDIATE` write transaction as the revocation decision. Returns `Ok(true)` if the
+    /// matching device was revoked (or already revoked), `Ok(false)` if not paired, or an error
+    /// naming `ERR_HOME_ID_MISMATCH` / `ERR_DEVICE_KEY_CONFLICT` with zero writes on mismatch.
+    pub fn revoke_device_checked(
+        &self,
+        expected_home_id: &str,
+        device_id: &str,
+        expected_pubkey: Option<&str>,
+    ) -> Result<bool> {
+        if device_id == LOCAL_OPERATOR_DEVICE {
+            return Err(NetError::PermissionDenied(
+                "cannot revoke the built-in local operator device".into(),
+            ));
+        }
+        let cmd_id = format!("revoke-{}", hex(&random_bytes(8)?));
+        let frame =
+            freeze_command(&cmd_id, Kind::RevokeDevice(v1::RevokeDevice { device: device_id.to_owned() }))
+                .map_err(|e| NetError::Invalid(e.to_string()))?;
+        let from = Identity { workspace: self.workspace.clone(), device: LOCAL_OPERATOR_DEVICE.to_owned() };
+        let input = Input::Message { from, body: Body::Command(frame) };
+        let outcome = {
+            let mut db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            db.handle_revoke_checked(
+                wovra_store::RevokeTargetCheck { expected_home_id, device_id, expected_pubkey },
+                &input,
+                self.now(),
+            )?
+        };
+        let d = match outcome {
+            wovra_store::CheckedRevokeOutcome::Applied(d) => d,
+            wovra_store::CheckedRevokeOutcome::AlreadyRevoked => return Ok(true),
+            wovra_store::CheckedRevokeOutcome::NotPaired => return Ok(false),
+            wovra_store::CheckedRevokeOutcome::HomeIdMismatch { .. } => {
+                return Err(NetError::Invalid(
+                    "ERR_HOME_ID_MISMATCH: revocation targets a different Home".into(),
+                ));
+            }
+            wovra_store::CheckedRevokeOutcome::KeyConflict => {
+                return Err(NetError::Invalid(
+                    "ERR_DEVICE_KEY_CONFLICT: Home paired device key does not match revocation target".into(),
+                ));
+            }
+        };
+        let events: Vec<v1::Event> = d
+            .changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Event(ev) => Some(ev.clone()),
+                _ => None,
+            })
+            .collect();
+        let disconnects: Vec<String> = d
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Disconnect { device } => Some(device.clone()),
+                _ => None,
+            })
+            .collect();
+        self.broadcast_events(&events);
+        self.disconnect_devices(&disconnects);
+        let operator_reply =
+            d.send.iter().find(|(to, _)| to == LOCAL_OPERATOR_DEVICE).map(|(_, b)| b.clone());
+        match operator_reply {
+            Some(Body::Error(e)) => Err(error_from_proto(&e)),
+            _ => Ok(true),
         }
     }
 
