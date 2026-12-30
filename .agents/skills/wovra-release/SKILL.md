@@ -22,7 +22,9 @@ Confirm the target version `X.Y.Z` (tag `vX.Y.Z`), ensure `git status` is clean,
 gh secret list --repo asecond001/Wovra
 ```
 
-- **macOS signed + notarized CI** requires: `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`.
+- **Recommended macOS signed + notarized CI config:** `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`.
+  - `.github/workflows/release.yml` also accepts `MAC_CSC_NAME` for signing and legacy Apple ID notarization (`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`); do not configure both notarization sets at once (both are validated, and `app-builder-lib` currently prefers Apple ID).
+  - If macOS signing/notarization secrets are absent, `release.yml` still succeeds with an **unsigned/unnotarized** build and publishes the release — so for signed/notarized releases, verify the required secrets are present *before* tagging.
 - **Windows signed CI** uses: `WIN_CSC_LINK`, `WIN_CSC_KEY_PASSWORD` (if absent, CI still builds an unsigned NSIS installer).
 - Only read [references/signing-and-secrets.md](references/signing-and-secrets.md) when a required secret is missing, a certificate expired, or signing is being onboarded. Do not overwrite working CI secrets during routine releases.
 
@@ -97,36 +99,50 @@ Confirm `WOVRA_DESKTOP_E2E={"ok":true,...,"failed":0}`, 0 CSP violations, and un
 
 ### 4.4 macOS packaged bundle, G5 fuses, and isolated app smoke
 
-Check whether a valid local `Developer ID Application` identity exists (`security find-identity -v -p codesigning`):
+Check whether a valid local `Developer ID Application` identity exists (`security find-identity -v -p codesigning`) and run **exactly one** of the two mutually exclusive packaging commands below:
 
-- If present, pass `CSC_NAME="<Name> (<TeamID>)"` **without** the `"Developer ID Application: "` prefix (electron-builder rejects `CSC_NAME` values that include the prefix) so Hardened Runtime and `desktop/build/entitlements.mac.plist` are verified under a real signature.
-- Otherwise run `sh scripts/package-mac.sh` unsigned for local verification.
+- **Signed (preferred when a local `Developer ID Application` identity exists):** pass `CSC_NAME="<Name> (<TeamID>)"` **without** the `"Developer ID Application: "` prefix (electron-builder rejects `CSC_NAME` values that include the prefix) so Hardened Runtime and `desktop/build/entitlements.mac.plist` are verified under a real signature:
+  ```sh
+  CSC_NAME="<Name> (<TeamID>)" sh scripts/package-mac.sh && \
+  codesign --verify --deep --strict --verbose=2 desktop/dist/mac-arm64/Wovra.app && \
+  for t in desktop/dist/mac-arm64/Wovra.app \
+           desktop/dist/mac-arm64/Wovra.app/Contents/Resources/bin/wovrad \
+           desktop/dist/mac-arm64/Wovra.app/Contents/Resources/bin/wovra; do
+    info="$(codesign -dvv "$t" 2>&1)" && \
+      printf '%s\n' "$info" | grep -Eq '^Authority=Developer ID Application:' && \
+      printf '%s\n' "$info" | grep -Eq 'flags=.*runtime' && \
+      printf '%s\n' "$info" | grep -Eq '^TeamIdentifier=<TeamID>$' || exit 1
+  done
+  ```
+- **Unsigned (only when no local Developer ID identity is installed):**
+  ```sh
+  sh scripts/package-mac.sh
+  ```
+
+Then run G5 fuse readback and isolated packaged app smoke on the resulting `desktop/dist/` before cleaning up:
 
 ```sh
-# With local Developer ID identity (omit "Developer ID Application: " prefix):
-# CSC_NAME="<Name> (<TeamID>)" sh scripts/package-mac.sh
-sh scripts/package-mac.sh
 WOVRA_APP_DIST=desktop/dist ./scripts/node desktop/scripts/verify-g5-shell.mjs
 ./scripts/node desktop/scripts/smoke-packaged-mac.mjs
 rm -rf desktop/dist
 ```
 
 Confirm:
-- `verify-g5-shell.mjs`: `electron-fuse-config: PASS`, `electron-fuse-readback: PASS`, `desktop-unit-tests: PASS`, `mac-entitlements-manifest: PASS`, and check `mac-entitlement-exceptions` (if `desktop/build/entitlements.mac.plist` changed, verify with a real Developer ID signature).
-- `smoke-packaged-mac.mjs`: `WOVRA_PACKAGED_SMOKE={"ok":true,...}` with bundled `wovrad` version `X.Y.Z`, `0` `WOVRA_TEST_FAKE`, `0` leftover processes, and untouched host Keychain.
+- Signed local build (when `CSC_NAME` was used): `codesign --verify --deep --strict` exits 0, and `Wovra.app`, `wovrad`, and `wovra` all report `Authority=Developer ID Application:`, `flags=...runtime`, and the same `TeamIdentifier`.
+- `verify-g5-shell.mjs`: `electron-fuse-config: PASS`, `electron-fuse-readback: PASS`, `desktop-unit-tests: PASS`, `mac-entitlements-manifest: PASS`, and check `mac-entitlement-exceptions` (if `desktop/build/entitlements.mac.plist` changed, verify under a real Developer ID signature).
+- `smoke-packaged-mac.mjs`: `WOVRA_PACKAGED_SMOKE={"ok":true,...}` verifying `Info.plist` `CFBundleShortVersionString` and bundled `wovra --version` == `X.Y.Z`, bundled `wovrad` executable path + `0` `WOVRA_TEST_FAKE` strings + live RPC/PTY checks, `0` leftover processes, and untouched host Keychain.
 - `desktop/dist` is removed and `git status -s` is clean.
 
 ## 5. Merge, Tag, Push & Verify GitHub Release
 
 After explicit user authorization to publish:
 
-1. Merge the verified release branch into `main` (prefer `--ff-only` when linear; otherwise `--no-ff`), and verify `git status -s` is empty and `desktop/package.json` version equals `X.Y.Z`.
-2. Create an annotated tag and push `main` + tag:
+1. Merge the verified release branch into `main` (prefer `--ff-only` when linear). If merging into `main` introduces any code change or non-fast-forward merge commit, re-run Section 4 verification on `main` before tagging. Confirm `git status -s` is empty, `main` HEAD is the exact verified commit, and `desktop/package.json` version equals `X.Y.Z`.
+2. Create the annotated tag and atomically push both `refs/heads/main` and `refs/tags/vX.Y.Z` in a single interlocked command (`&&` + `--atomic`) so tag creation failure or a rejected `main` push stops immediately and never pushes a tag alone (`.github/workflows/release.yml` triggers on any `v*` tag regardless of `main` ancestry and `--clobber`s an existing release of the same tag):
 
 ```sh
-git tag -a "vX.Y.Z" -m "Release vX.Y.Z"
-git push origin main
-git push origin "vX.Y.Z"
+git tag -a "vX.Y.Z" -m "Release vX.Y.Z" && \
+  git push --atomic origin refs/heads/main "refs/tags/vX.Y.Z"
 ```
 
 3. Monitor `.github/workflows/release.yml` (3 jobs: `macos-arm64`, `windows-x64`, `publish-release`):
@@ -138,9 +154,9 @@ gh release view "vX.Y.Z" --repo asecond001/Wovra
 ```
 
 Confirm:
-- `macos-arm64` passes `codesign --verify --deep --strict`, matching `TeamIdentifier`, `xcrun stapler validate`, and `spctl --assess`.
-- `windows-x64` passes Rust tests/clippy (`--exclude wovra-ffi`) and produces `Wovra-Setup-X.Y.Z.exe` + `latest.yml`.
-- `publish-release` verifies tag == `desktop/package.json` version and SHA-512/size of all artifacts in `latest-mac.yml` and `latest.yml`, and publishes `Wovra-X.Y.Z-arm64.dmg`, `Wovra-X.Y.Z-arm64-mac.zip`, `latest-mac.yml`, `Wovra-Setup-X.Y.Z.exe`, `latest.yml`, and `.blockmap` files.
+- `macos-arm64`: when releasing signed + notarized macOS builds, verify in the step logs that `Verify macOS signature & notarization` actually ran and passed `codesign --verify --deep --strict`, matching `TeamIdentifier`, `xcrun stapler validate`, and `spctl --assess` (rather than skipping because signing/notarization secrets were unset).
+- `windows-x64`: passes Rust tests/clippy (`--exclude wovra-ffi`) and produces `Wovra-Setup-X.Y.Z.exe` + `latest.yml`.
+- `publish-release`: verifies tag == `desktop/package.json` version and SHA-512/size of all artifacts in `latest-mac.yml` and `latest.yml`, and publishes `Wovra-X.Y.Z-arm64.dmg`, `Wovra-X.Y.Z-arm64-mac.zip`, `latest-mac.yml`, `Wovra-Setup-X.Y.Z.exe`, `latest.yml`, and `.blockmap` files.
 
 ## Failure Recovery
 

@@ -32,14 +32,17 @@ base64 -i /path/to/developer-id-application.p12 | tr -d '\n' | gh secret set MAC
 
 ## 3. Apple Notarization (`APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`)
 
-`.github/workflows/release.yml` prefers App Store Connect API Key notarization (already wired in the `macos-arm64` job):
+Recommended setup is App Store Connect API Key notarization (already wired in `.github/workflows/release.yml` `macos-arm64`):
 
 1. In App Store Connect -> Users and Access -> Integrations -> App Store Connect API, create a Team Key with **Developer** (or App Manager / Admin) role and download `AuthKey_<KEY_ID>.p8` (one-time download).
 2. Set the three GitHub Secrets:
-   - `APPLE_API_KEY_P8`: full PEM contents of `AuthKey_<KEY_ID>.p8` (must include `-----BEGIN PRIVATE KEY-----`)
+   - `APPLE_API_KEY_P8`: full PEM contents of `AuthKey_<KEY_ID>.p8` (must include `-----BEGIN PRIVATE KEY-----`; `release.yml` also accepts legacy `APPLE_API_KEY` if it contains `BEGIN PRIVATE KEY`)
    - `APPLE_API_KEY_ID`: Key ID (`[A-Za-z0-9_-]+`)
    - `APPLE_API_ISSUER`: Issuer UUID from the API Keys page
-3. `.github/workflows/release.yml` also supports legacy Apple ID credentials (`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`), and fails fast if notarization secrets are configured without `MAC_CSC_LINK`/`MAC_CSC_NAME`.
+3. `.github/workflows/release.yml` also accepts `MAC_CSC_NAME` as an alternative signing identity selector and Apple ID notarization (`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`):
+   - It fails fast if notarization secrets are configured without `MAC_CSC_LINK`/`MAC_CSC_NAME`.
+   - Do **not** configure both App Store Connect API Key and Apple ID notarization secrets simultaneously: `release.yml` validates both sets, and `app-builder-lib` currently prioritizes Apple ID when both are present.
+   - If neither signing nor notarization secrets are set, `release.yml` falls back to an unsigned/unnotarized build and still publishes the release, so verify secret presence before tagging and confirm the CI `Verify macOS signature & notarization` log actually ran `codesign`, `xcrun stapler validate`, and `spctl --assess`.
 
 ## 4. Windows Code Signing (`WIN_CSC_LINK`, `WIN_CSC_KEY_PASSWORD` or Azure Trusted Signing)
 

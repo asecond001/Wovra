@@ -10,7 +10,7 @@
 - **待办事项**：
   - [ ] 选定并落地 Windows 云签方案（Microsoft Artifact Signing / Azure Trusted Signing、开源 SignPath 或传统 CA 云签）。
   - [ ] 在 GitHub Actions / 发布环境配置对应签名 Secrets（或 `azureSignOptions`），并接入 `.github/workflows/release.yml` 与 `scripts/package-win.ps1`。
-  - [ ] 在 `desktop/package.json` 的 `build.win` 补齐 `publisherName`，确保生成的 `latest.yml` / `app-update.yml` 与签名证书主体一致并通过 `verify-g5-shell.mjs` 的 `updater-windows-publisher-config` 校验。
+  - [ ] 在 `desktop/package.json` 的 `build.win.signtoolOptions.publisherName` 或 `build.win.azureSignOptions.publisherName` 补齐发布者主体，确保生成的 `app-update.yml` 及实际代码签名与签名证书主体一致（`latest.yml` 校验文件 SHA-512 与字节大小），并通过 `verify-g5-shell.mjs` 的 `updater-windows-publisher-config` 校验。
   - [ ] 在真实 Windows 主机上完成全链路实测：签名安装器安装/卸载、自动更新签名校验、Windows `Credential Manager` 凭据读写、命名管道（Named Pipe）本地 IPC 以及全量桌面 E2E。
   - [ ] （参考文档：`docs/desktop-packaging-and-windows.md`）
 
