@@ -1,6 +1,6 @@
 /**
- * Pure, testable isolation, process-ownership, PTY-verification, screenshot, and cleanup helpers
- * for `desktop/scripts/smoke-packaged-mac.mjs`.
+ * Pure, testable isolation, process-ownership, lifecycle/signal, PTY-verification, and screenshot
+ * helpers for `desktop/scripts/smoke-packaged-mac.mjs`.
  */
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -35,8 +35,11 @@ export function buildIsolatedGitEnv({ homeDir, tmpDir, baseEnv = process.env }) 
 
 /**
  * Builds a strict allowlist environment for the packaged `Wovra.app` and bundled `wovra`/`wovrad`.
- * Prevents inheritance of host provider credentials/configs (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
- * `GEMINI_CONFIG_DIR`, API keys, CLI overrides, Homebrew PATH, host Git vars, or dev E2E overrides).
+ * - Strips all host Git vars, API keys, host PATH (Homebrew/user bins), and dev overrides.
+ * - Explicitly overrides `WOVRA_CODEX_BIN`, `WOVRA_CLAUDE_BIN`, `WOVRA_AGY_BIN`, `WOVRA_ACP_BIN`
+ *   to non-existent paths inside a private empty directory (`<home>/.disabled-providers/`) so
+ *   adapters NEVER fall back to absolute-path discovery (`/Applications/ChatGPT.app/...`,
+ *   `/opt/homebrew/bin/...`) and NEVER spawn real host provider CLIs!
  */
 export function buildIsolatedAppEnv({
   homeDir,
@@ -47,6 +50,7 @@ export function buildIsolatedAppEnv({
   workspace = "smoke-w1",
   baseEnv = process.env,
 }) {
+  const disabledBinDir = path.join(homeDir, ".disabled-providers");
   const env = {
     ...buildIsolatedGitEnv({ homeDir, tmpDir, baseEnv }),
     XDG_DATA_HOME: path.join(homeDir, ".local", "share"),
@@ -54,6 +58,11 @@ export function buildIsolatedAppEnv({
     CODEX_HOME: path.join(homeDir, ".codex-empty"),
     CLAUDE_CONFIG_DIR: path.join(homeDir, ".claude-empty"),
     GEMINI_CONFIG_DIR: path.join(homeDir, ".gemini-empty"),
+    ANTIGRAVITY_CONFIG_DIR: path.join(homeDir, ".antigravity-empty"),
+    WOVRA_CODEX_BIN: path.join(disabledBinDir, "codex-disabled"),
+    WOVRA_CLAUDE_BIN: path.join(disabledBinDir, "claude-disabled"),
+    WOVRA_AGY_BIN: path.join(disabledBinDir, "agy-disabled"),
+    WOVRA_ACP_BIN: path.join(disabledBinDir, "acp-disabled"),
     WOVRA_KEYCHAIN_FILE: kcFile,
     WOVRA_WORKSPACE_DIR: workspaceDir,
     WOVRA_ACCOUNT: account,
@@ -93,11 +102,12 @@ export function readHostKeychainSnapshot(runCmd = spawnSync) {
 }
 
 /**
- * Strictly enumerates running processes via `/bin/ps`.
+ * Strictly enumerates running processes via `/bin/ps` including `lstart` (start timestamp) so PID
+ * identity can be verified across reparenting and against PID reuse before signaling.
  * NEVER masks `ps` failure (`error`, `status !== 0`, or `status === null`) as an empty list!
  */
 export function listProcessesStrict(runCmd = spawnSync) {
-  const res = runCmd("/bin/ps", ["-axo", "pid=,ppid=,command="], {
+  const res = runCmd("/bin/ps", ["-axo", "pid=,ppid=,lstart=,command="], {
     encoding: "utf8",
     timeout: 10_000,
     maxBuffer: 16 * 1024 * 1024,
@@ -114,29 +124,81 @@ export function listProcessesStrict(runCmd = spawnSync) {
   for (const line of (res.stdout || "").split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const m = /^(\d+)\s+(\d+)\s+([\s\S]+)$/.exec(trimmed);
+    // macOS `lstart` is always 5 whitespace-delimited fields: e.g. `Tue Dec 30 21:17:00 2026`.
+    const m = /^(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d{4})\s+([\s\S]+)$/.exec(trimmed);
     if (!m) continue;
-    out.push({ pid: Number(m[1]), ppid: Number(m[2]), command: m[3] });
+    out.push({ pid: Number(m[1]), ppid: Number(m[2]), lstart: m[3], command: m[4] });
   }
   return out;
 }
 
+function pathVariants(p) {
+  const set = new Set([p]);
+  try {
+    set.add(fs.realpathSync(p));
+  } catch {
+    // ignore non-existent path
+  }
+  return [...set];
+}
+
+function commandStartsWithExec(command, execPath) {
+  for (const variant of pathVariants(execPath)) {
+    if (command === variant || command.startsWith(`${variant} `)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function commandStartsWithPrefix(command, prefix) {
+  for (const variant of pathVariants(prefix)) {
+    if (command.startsWith(variant)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function commandHasExactFlagValue(command, flag, value) {
+  const variants = pathVariants(value);
+  for (const v of variants) {
+    // Match `<flag> <value>` (delimited by whitespace or EOL) or `<flag>=<value>` (whitespace or EOL).
+    const sepPair = ` ${flag} ${v}`;
+    const eqPair = ` ${flag}=${v}`;
+    for (const needle of [sepPair, eqPair]) {
+      let idx = 0;
+      while ((idx = command.indexOf(needle, idx)) !== -1) {
+        const after = idx + needle.length;
+        if (after === command.length || /\s/.test(command[after])) {
+          return true;
+        }
+        idx += 1;
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Selects ONLY processes strictly owned by this smoke run:
- * - Main packaged `Wovra` process (`pid === appPid` and command references `appBundle`)
- * - Packaged Electron helpers under `appBundle` bound to our exact `--user-data-dir=` OR direct/
- *   transitive descendants of `appPid` whose command runs from `appBundle`
- * - Bundled `wovrad` running `bundledWovrad` on our exact `sockPath` (and matching `wovradPid`
- *   when recorded)
- * - Direct/transitive child shells spawned by our owned `wovradPid`
- * NEVER matches unrelated processes merely mentioning a temp directory substring!
+ * Selects ONLY processes strictly verified as owned by this smoke run, and updates `registry`
+ * (`Map<number, { pid, lstart, role, command }>`) continuously so reparented children (moved to
+ * `ppid=1` after parent exit) remain tracked by their verified `(pid, lstart)` identity AND
+ * replacement daemon instances serving our private `sockPath` are always discovered!
+ *
+ * Strictly rejects unrelated processes (e.g. `grep ... Wovra.app --user-data-dir=...` or
+ * `tail -f .../wovrad.log .../wovrad.sock.log`) by checking exact executable prefixes and exact
+ * whitespace-delimited CLI arguments rather than loose full-line substring matching.
  */
 export function filterOwnedProcesses(
   allProcs,
-  { appPid, appBundle, userDataDir, bundledWovrad, sockPath, wovradPid }
+  { appPid, appBundle, userDataDir, bundledWovrad, sockPath, registry = null }
 ) {
   const byPid = new Map();
   for (const p of allProcs) byPid.set(p.pid, p);
+
+  const appExec = path.join(appBundle, "Contents", "MacOS", "Wovra");
+  const frameworksPrefix = path.join(appBundle, "Contents", "Frameworks") + path.sep;
 
   const isDescendantOf = (pid, ancestorPid) => {
     if (!ancestorPid || pid === ancestorPid) return false;
@@ -151,42 +213,32 @@ export function filterOwnedProcesses(
     return false;
   };
 
-  const userDataFlag = `--user-data-dir=${userDataDir}`;
-  const realUserDataFlag = (() => {
-    try {
-      return `--user-data-dir=${fs.realpathSync(userDataDir)}`;
-    } catch {
-      return userDataFlag;
-    }
-  })();
-
-  const owned = [];
+  // 1) Match ALL bundled `wovrad` processes whose executable IS `bundledWovrad` AND whose exact
+  // `--socket` argument IS `sockPath` (discovers both original and any replacement daemon PID!).
   const ownedWovradPids = new Set();
-
   for (const p of allProcs) {
-    const matchesBundledDaemon =
-      p.command.includes(bundledWovrad) &&
-      p.command.includes(sockPath) &&
-      (!wovradPid || p.pid === wovradPid);
-    if (matchesBundledDaemon) {
+    if (
+      commandStartsWithExec(p.command, bundledWovrad) &&
+      commandHasExactFlagValue(p.command, "--socket", sockPath)
+    ) {
       ownedWovradPids.add(p.pid);
     }
   }
-  if (wovradPid && byPid.has(wovradPid)) {
-    const wp = byPid.get(wovradPid);
-    if (wp.command.includes(bundledWovrad) && wp.command.includes(sockPath)) {
-      ownedWovradPids.add(wovradPid);
-    }
-  }
 
+  // 2) Match main `Wovra` process, `Wovra Helper` processes (strictly executable inside
+  // `<appBundle>/Contents/Frameworks/` with exact `--user-data-dir=<userDataDir>` OR descendant of
+  // `appPid`), owned `wovrad` processes, descendants of owned `wovrad`, AND any previously verified
+  // process in `registry` whose `(pid, lstart)` STILL matches (catches reparented children under
+  // PID 1 without ever matching a reused PID!).
+  const owned = [];
   for (const p of allProcs) {
-    const isAppMain = Boolean(appPid && p.pid === appPid && p.command.includes(appBundle));
+    const isAppMain = Boolean(appPid && p.pid === appPid && commandStartsWithExec(p.command, appExec));
     const isAppHelper =
-      p.command.includes(appBundle) &&
-      (p.command.includes(userDataFlag) ||
-        p.command.includes(realUserDataFlag) ||
+      commandStartsWithPrefix(p.command, frameworksPrefix) &&
+      (commandHasExactFlagValue(p.command, "--user-data-dir", userDataDir) ||
         isDescendantOf(p.pid, appPid));
     const isOwnedDaemon = ownedWovradPids.has(p.pid);
+
     let isDaemonChild = false;
     for (const dpid of ownedWovradPids) {
       if (isDescendantOf(p.pid, dpid)) {
@@ -194,20 +246,57 @@ export function filterOwnedProcesses(
         break;
       }
     }
-    if (isAppMain || isAppHelper || isOwnedDaemon || isDaemonChild) {
-      owned.push({
-        ...p,
-        role: isOwnedDaemon
-          ? "wovrad"
-          : isDaemonChild
-            ? "wovrad_child"
-            : isAppMain
-              ? "app_main"
-              : "app_helper",
-      });
+
+    const prevReg = registry?.get(p.pid) ?? null;
+    const matchesRegistryIdentity = Boolean(
+      prevReg && p.lstart && prevReg.lstart && p.lstart === prevReg.lstart
+    );
+
+    if (isAppMain || isAppHelper || isOwnedDaemon || isDaemonChild || matchesRegistryIdentity) {
+      const role = isOwnedDaemon
+        ? "wovrad"
+        : isDaemonChild
+          ? "wovrad_child"
+          : isAppMain
+            ? "app_main"
+            : isAppHelper
+              ? "app_helper"
+              : prevReg.role;
+      const entry = { ...p, role };
+      owned.push(entry);
+      if (registry && p.lstart) {
+        registry.set(p.pid, { pid: p.pid, lstart: p.lstart, role, command: p.command });
+      }
     }
   }
   return owned;
+}
+
+/**
+ * Re-verifies process identity (`pid` + `lstart` + ownership) immediately before sending a signal,
+ * refusing to signal if the process already exited or its identity changed (PID reuse protection).
+ */
+export function signalVerifiedOwnedProcess(
+  target,
+  signal,
+  { ownership, listProcs = listProcessesStrict, killFn = process.kill }
+) {
+  const fresh = filterOwnedProcesses(listProcs(), ownership);
+  const matched = fresh.find(
+    (p) => p.pid === target.pid && p.lstart && target.lstart && p.lstart === target.lstart
+  );
+  if (!matched) {
+    return { signaled: false, reason: "exited_or_identity_changed" };
+  }
+  try {
+    killFn(matched.pid, signal);
+    return { signaled: true, reason: "sent" };
+  } catch (err) {
+    if (err && err.code === "ESRCH") {
+      return { signaled: false, reason: "already_exited" };
+    }
+    throw err;
+  }
 }
 
 /**
@@ -333,6 +422,9 @@ function isPngValid(filePath, minBytes = 4096) {
  * Safely captures a macOS window screenshot into a unique private temporary file first, validates
  * PNG integrity, and delivers to `targetPath` ONLY via non-clobbering `COPYFILE_EXCL`.
  * NEVER deletes or overwrites a pre-existing file at `targetPath` on either failure or success!
+ * Classifies as `permission_denied` ONLY when stderr contains explicit permission-denial wording;
+ * generic failures such as `could not create image from window` are classified as `capture_failed`
+ * with raw `exitCode`/`signal`/`stderr` preserved.
  */
 export function captureWindowScreenshot({
   pid,
@@ -384,11 +476,10 @@ export function captureWindowScreenshot({
     if (cap.status !== 0) {
       const lower = rawStderr.toLowerCase();
       const explicitPerm =
-        lower.includes("could not create image from window") ||
         lower.includes("screen recording") ||
         lower.includes("not permitted") ||
-        lower.includes("permission") ||
-        lower.includes("denied");
+        lower.includes("permission denied") ||
+        lower.includes("denied by tcc");
       return {
         attempted: true,
         status: explicitPerm ? "permission_denied" : "capture_failed",
@@ -446,18 +537,84 @@ export function captureWindowScreenshot({
 }
 
 /**
- * Wraps an async cleanup procedure so multiple callers (normal exit, catch block, SIGINT/SIGTERM)
- * share a single idempotent execution promise.
+ * Manages process-level signal protection across the main flow AND the entire async teardown:
+ * - Uses persistent `.on` listeners (NOT `.once`) so repeated SIGINT/SIGTERM/SIGHUP signals during
+ *   cleanup are absorbed instead of abruptly killing the process mid-teardown!
+ * - Stops the main flow immediately via `isAborted()` / `assertNotAborted()` on first signal.
+ * - Keeps signal listeners armed UNTIL teardown has completely finished, only unregistering them
+ *   after `runTeardown()` settles!
  */
-export function createCleanupController(fn) {
-  let promise = null;
-  return {
-    run: (...args) => {
-      if (!promise) {
-        promise = Promise.resolve().then(() => fn(...args));
+export function createLifecycleController({
+  teardown,
+  onSignalExit,
+  target = process,
+}) {
+  const signalCodes = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+  let teardownPromise = null;
+  let abortedSignal = null;
+  let signalCount = 0;
+  let armed = false;
+  let signalExitScheduled = false;
+  const listeners = new Map();
+
+  const runTeardown = () => {
+    if (!teardownPromise) {
+      try {
+        teardownPromise = Promise.resolve(teardown());
+      } catch (err) {
+        teardownPromise = Promise.reject(err);
       }
-      return promise;
+    }
+    return teardownPromise;
+  };
+
+  const disarm = () => {
+    if (!armed) return;
+    armed = false;
+    for (const [sig, fn] of listeners.entries()) {
+      target.removeListener(sig, fn);
+    }
+    listeners.clear();
+  };
+
+  const arm = () => {
+    if (armed) return;
+    armed = true;
+    for (const [sig, code] of Object.entries(signalCodes)) {
+      const handler = () => {
+        signalCount += 1;
+        if (!abortedSignal) abortedSignal = sig;
+        if (signalExitScheduled) {
+          // Repeated signal while teardown is already in flight: absorb so cleanup completes!
+          return;
+        }
+        signalExitScheduled = true;
+        void runTeardown()
+          .catch(() => {
+            // Teardown error is still reported by the caller or signal exit handler.
+          })
+          .finally(() => {
+            disarm();
+            onSignalExit(sig, code);
+          });
+      };
+      listeners.set(sig, handler);
+      target.on(sig, handler);
+    }
+  };
+
+  return {
+    arm,
+    disarm,
+    runTeardown,
+    isAborted: () => abortedSignal !== null,
+    getAbortedSignal: () => abortedSignal,
+    getSignalCount: () => signalCount,
+    isArmed: () => armed,
+    assertNotAborted: (step) => {
+      if (abortedSignal) {
+        throw new Error(`aborted by ${abortedSignal} before ${step}`);
+      }
     },
-    hasStarted: () => promise !== null,
   };
 }

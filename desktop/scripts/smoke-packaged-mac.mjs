@@ -4,11 +4,14 @@
  *
  * Isolation & verification scope:
  * - Uses a strict minimal environment allowlist from the very first Git/CLI/App subprocess:
- *   private temp HOME, TMPDIR, fixed `/bin/sh`, minimal system PATH (`/usr/bin:/bin:/usr/sbin:/sbin`
- *   so host provider CLIs are not discovered), disabled host Git config/hooks (`GIT_CONFIG_NOSYSTEM=1`,
- *   `GIT_CONFIG_GLOBAL=/dev/null`, `core.hooksPath=/dev/null`, zero `GIT_DIR`/`GIT_WORK_TREE`/
- *   `GIT_INDEX_FILE`), empty private `CODEX_HOME`/`CLAUDE_CONFIG_DIR`/`GEMINI_CONFIG_DIR`/`XDG_*`,
- *   and a standalone ephemeral Keychain file (`WOVRA_KEYCHAIN_FILE`) that scopes Wovra's own
+ *   private temp HOME, TMPDIR, fixed `/bin/sh`, minimal system PATH (`/usr/bin:/bin:/usr/sbin:/sbin`),
+ *   disabled host Git config/hooks (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+ *   `core.hooksPath=/dev/null`, zero `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE`), empty private
+ *   `CODEX_HOME`/`CLAUDE_CONFIG_DIR`/`GEMINI_CONFIG_DIR`/`ANTIGRAVITY_CONFIG_DIR`/`XDG_*`, and
+ *   explicit non-existent overrides for `WOVRA_CODEX_BIN`/`WOVRA_CLAUDE_BIN`/`WOVRA_AGY_BIN`/
+ *   `WOVRA_ACP_BIN` inside a private read-only directory so adapters NEVER fall back to absolute-
+ *   path host CLI discovery (`/Applications/...`, `/opt/homebrew/bin/...`)!
+ * - Uses a standalone ephemeral Keychain file (`WOVRA_KEYCHAIN_FILE`) that scopes Wovra's own
  *   credential backend and verifies host `default-keychain` / `list-keychains` invariance
  *   (note: absolute OS-wide zero-keychain-write isolation requires a separate macOS user account).
  * - Launches the real packaged `Wovra.app/Contents/MacOS/Wovra` without `WOVRA_DAEMON_BIN` so the
@@ -16,10 +19,11 @@
  * - Verifies all 6 Electron Fuses, 0 `WOVRA_TEST_FAKE` strings in bundled `wovrad`, 0 `.node`
  *   native addons, `Info.plist` `CFBundleShortVersionString` & bundled `wovra --version` == expected
  *   version, live sandboxed Renderer process, bundled `wovrad` executable path, `ping` PID/account/
- *   workspace/role-mode + `daemon.update.preflight` `daemon_pid`/`daemon_instance_id`, onboarding &
- *   project RPCs, canonical repo_path/PTY cwd match + split-token standalone PTY output verification,
- *   safe non-destructive optional window screenshot capture, unified idempotent shutdown/signal
- *   cleanup with strict `ps` ownership verification and 0 leftover owned processes.
+ *   workspace/role-mode + `daemon.update.preflight` `daemon_pid`/`daemon_instance_id`, onboarding
+ *   probes confirming 0 host provider CLIs discovered/authenticated, canonical repo_path/PTY cwd
+ *   match + split-token standalone PTY output verification, safe non-destructive optional window
+ *   screenshot capture, and signal-protected idempotent teardown with continuous `(pid, lstart)`
+ *   process tracking (preserving temp artifacts if any process exit cannot be verified).
  */
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -33,12 +37,13 @@ import {
   buildIsolatedAppEnv,
   buildIsolatedGitEnv,
   captureWindowScreenshot,
-  createCleanupController,
+  createLifecycleController,
   filterOwnedProcesses,
   hasStandalonePtyOutputLine,
   listProcessesStrict,
   matchCanonicalProject,
   readHostKeychainSnapshot,
+  signalVerifiedOwnedProcess,
 } from "./smoke-packaged-mac-helpers.mjs";
 
 const require = createRequire(import.meta.url);
@@ -150,6 +155,9 @@ async function main() {
   const logPath = path.join(tmpDir, "app.log");
   const sockPath = path.join(homeDir, ".wovra", "wovrad.sock");
 
+  // Continuous `(pid, lstart)` registry so reparented children & replacement daemons are tracked!
+  const ownedRegistry = new Map();
+
   let appProc = null;
   let appExited = null;
   let appSpawnError = null;
@@ -159,185 +167,236 @@ async function main() {
   let activePty = null;
   let appLogText = "";
 
+  const ownershipCtx = () => ({
+    appPid: appProc?.pid ?? null,
+    appBundle,
+    userDataDir,
+    bundledWovrad,
+    sockPath,
+    registry: ownedRegistry,
+  });
+
   const teardownState = {
-    appExitMode: "not_started",
+    appExit: { mode: "not_started", code: null, signal: null },
+    daemonShutdownRpc: { status: "not_requested", error: null },
     daemonExitMode: "not_started",
     forceKilledPids: [],
-    remainingOwnedProcesses: 0,
+    remainingOwnedProcesses: null,
+    processCleanupVerified: false,
+    preservedTempDir: null,
     keychainDefaultUnchanged: false,
     keychainListUnchanged: false,
   };
 
-  const cleanupCtrl = createCleanupController(async () => {
-    const errors = [];
+  const lifecycle = createLifecycleController({
+    onSignalExit: (sig, exitCode) => {
+      console.error(`smoke-packaged-mac: terminated cleanly after ${sig}`);
+      process.exit(exitCode);
+    },
+    teardown: async () => {
+      const errors = [];
 
-    if (ipcClient && activePty) {
-      try {
-        await ipcClient.m1Call("v2.pty.kill", activePty, 3_000);
-      } catch {
-        // best-effort PTY teardown
-      }
-      activePty = null;
-    }
-
-    let ipcShutdownRequested = false;
-    if (ipcClient && daemonInstanceId) {
-      try {
-        await ipcClient.m1Call("daemon.shutdown", { daemon_instance_id: daemonInstanceId }, 5_000);
-        ipcShutdownRequested = true;
-      } catch {
-        ipcShutdownRequested = true;
-      }
-    }
-    if (ipcClient) {
-      try {
-        ipcClient.close();
-      } catch {}
-      ipcClient = null;
-    }
-
-    if (appProc) {
-      if (appExited !== null || appSpawnError !== null) {
-        teardownState.appExitMode = "already_exited";
-      } else {
+      // 1. Kill any active PTY we spawned before shutting down daemon.
+      if (ipcClient && activePty) {
         try {
-          appProc.kill("SIGTERM");
-        } catch {}
-        const stopDeadline = Date.now() + 8_000;
-        while (Date.now() < stopDeadline && appExited === null) {
-          await sleep(100);
+          await ipcClient.m1Call("v2.pty.kill", activePty, 3_000);
+        } catch {
+          // best-effort PTY teardown
         }
-        if (appExited !== null) {
-          teardownState.appExitMode = "graceful";
+        activePty = null;
+      }
+
+      // Snapshot owned processes BEFORE shutdown so any children (e.g. PTY shells) are registered
+      // with `(pid, lstart)` before daemon exit could reparent them under PID 1!
+      try {
+        filterOwnedProcesses(listProcessesStrict(), ownershipCtx());
+      } catch {
+        // will be strictly re-checked below
+      }
+
+      // 2. Request clean bundled wovrad shutdown via daemon.shutdown IPC, distinguishing
+      // confirmed reply vs expected socket disconnect vs explicit RPC error.
+      if (ipcClient && daemonInstanceId) {
+        try {
+          await ipcClient.m1Call("daemon.shutdown", { daemon_instance_id: daemonInstanceId }, 5_000);
+          teardownState.daemonShutdownRpc = { status: "confirmed", error: null };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isDisconnect =
+            /closed|ECONNRESET|EPIPE|EOF|end of stream|disconnect/i.test(msg);
+          teardownState.daemonShutdownRpc = {
+            status: isDisconnect ? "socket_closed" : "failed",
+            error: msg,
+          };
+        }
+      }
+      if (ipcClient) {
+        try {
+          ipcClient.close();
+        } catch {}
+        ipcClient = null;
+      }
+
+      // 3. Gracefully terminate packaged Wovra.app and record exact exit code/signal.
+      if (appProc) {
+        if (appSpawnError !== null) {
+          teardownState.appExit = { mode: "spawn_error", code: null, signal: null };
+        } else if (appExited !== null) {
+          teardownState.appExit = {
+            mode: "exited_before_teardown",
+            code: appExited.code,
+            signal: appExited.sig,
+          };
         } else {
-          teardownState.appExitMode = "force_killed";
-          if (appProc.pid) teardownState.forceKilledPids.push(appProc.pid);
           try {
-            appProc.kill("SIGKILL");
+            appProc.kill("SIGTERM");
           } catch {}
-          const killDeadline = Date.now() + 3_000;
-          while (Date.now() < killDeadline && appExited === null) {
+          const stopDeadline = Date.now() + 8_000;
+          while (Date.now() < stopDeadline && appExited === null) {
             await sleep(100);
+          }
+          if (appExited !== null) {
+            const expectedClean = appExited.code === 0 || appExited.sig === "SIGTERM";
+            teardownState.appExit = {
+              mode: expectedClean ? "graceful_sigterm" : "unexpected_exit",
+              code: appExited.code,
+              signal: appExited.sig,
+            };
+          } else {
+            if (appProc.pid) teardownState.forceKilledPids.push(appProc.pid);
+            try {
+              appProc.kill("SIGKILL");
+            } catch {}
+            const killDeadline = Date.now() + 3_000;
+            while (Date.now() < killDeadline && appExited === null) {
+              await sleep(100);
+            }
+            teardownState.appExit = {
+              mode: "force_killed",
+              code: appExited?.code ?? null,
+              signal: appExited?.sig ?? "SIGKILL",
+            };
           }
         }
       }
-    }
 
-    const ownedFilter = () =>
-      filterOwnedProcesses(listProcessesStrict(), {
-        appPid: appProc?.pid ?? null,
-        appBundle,
-        userDataDir,
-        bundledWovrad,
-        sockPath,
-        wovradPid,
-      });
+      // 4. Wait for ALL verified owned processes (including replacement daemons & reparented
+      // children) to exit; re-verify `(pid, lstart)` immediately before sending ANY signal!
+      let verifiedZeroRemaining = false;
+      try {
+        const ownership = ownershipCtx();
+        const graceDeadline = Date.now() + 5_000;
+        let remaining = filterOwnedProcesses(listProcessesStrict(), ownership);
+        while (remaining.length > 0 && Date.now() < graceDeadline) {
+          await sleep(150);
+          remaining = filterOwnedProcesses(listProcessesStrict(), ownership);
+        }
 
-    try {
-      const graceDeadline = Date.now() + 5_000;
-      let remaining = ownedFilter();
-      while (remaining.length > 0 && Date.now() < graceDeadline) {
-        await sleep(150);
-        remaining = ownedFilter();
+        if (remaining.length === 0) {
+          if (wovradPid || ownedRegistry.size > 0) {
+            if (teardownState.daemonShutdownRpc.status === "confirmed") {
+              teardownState.daemonExitMode = "ipc_shutdown_confirmed";
+            } else if (teardownState.daemonShutdownRpc.status === "socket_closed") {
+              teardownState.daemonExitMode = "ipc_shutdown_disconnect";
+            } else if (wovradPid) {
+              teardownState.daemonExitMode = "exited_without_ipc_shutdown";
+            }
+          }
+        } else {
+          let sentTermToDaemon = false;
+          for (const p of remaining) {
+            const res = signalVerifiedOwnedProcess(p, "SIGTERM", { ownership });
+            if (res.signaled && p.role === "wovrad") sentTermToDaemon = true;
+          }
+          const termDeadline = Date.now() + 4_000;
+          while (remaining.length > 0 && Date.now() < termDeadline) {
+            await sleep(150);
+            remaining = filterOwnedProcesses(listProcessesStrict(), ownership);
+          }
+          if (remaining.length === 0 && sentTermToDaemon) {
+            teardownState.daemonExitMode = "sigterm";
+          } else if (remaining.length > 0) {
+            for (const p of remaining) {
+              const res = signalVerifiedOwnedProcess(p, "SIGKILL", { ownership });
+              if (res.signaled) {
+                teardownState.forceKilledPids.push(p.pid);
+                if (p.role === "wovrad") teardownState.daemonExitMode = "sigkill";
+              }
+            }
+            const killDeadline = Date.now() + 2_000;
+            while (remaining.length > 0 && Date.now() < killDeadline) {
+              await sleep(100);
+              remaining = filterOwnedProcesses(listProcessesStrict(), ownership);
+            }
+          }
+        }
+
+        const finalOwned = filterOwnedProcesses(listProcessesStrict(), ownership);
+        teardownState.remainingOwnedProcesses = finalOwned.length;
+        if (finalOwned.length > 0) {
+          teardownState.daemonExitMode = "still_running";
+          errors.push(`owned processes still alive after cleanup: ${JSON.stringify(finalOwned)}`);
+        } else {
+          verifiedZeroRemaining = true;
+          teardownState.processCleanupVerified = true;
+        }
+      } catch (psErr) {
+        teardownState.daemonExitMode = "unverified";
+        teardownState.remainingOwnedProcesses = null;
+        errors.push(`process verification during cleanup failed: ${psErr.message}`);
       }
-      if (remaining.length === 0) {
-        if (wovradPid) {
-          teardownState.daemonExitMode = ipcShutdownRequested ? "ipc_shutdown" : "graceful";
+
+      try {
+        if (fs.existsSync(logPath)) {
+          appLogText = fs.readFileSync(logPath, "utf8").trim();
+        }
+      } catch {}
+
+      // 5. Delete ephemeral keychain & temp directory ONLY when 0 owned processes are verified!
+      // Otherwise preserve the temp directory & keychain on disk for diagnosis and report error!
+      if (verifiedZeroRemaining) {
+        if (fs.existsSync(kcFile)) {
+          const del = spawnSync("/usr/bin/security", ["delete-keychain", kcFile], { encoding: "utf8" });
+          if (del.error || del.status !== 0) {
+            errors.push(
+              `failed to delete ephemeral keychain: status=${String(del.status)} ${del.stderr || ""}`
+            );
+          }
+        }
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch (rmErr) {
+          errors.push(`failed to remove temp dir ${tmpDir}: ${rmErr.message}`);
         }
       } else {
-        let sentTermToDaemon = false;
-        for (const p of remaining) {
-          if (p.role === "wovrad") sentTermToDaemon = true;
-          try {
-            process.kill(p.pid, "SIGTERM");
-          } catch {}
+        teardownState.preservedTempDir = tmpDir;
+        errors.push(`preserved ${tmpDir} because process cleanup was not verified zero-remaining`);
+      }
+
+      // 6. Always verify host macOS keychain default & search list invariance on EVERY exit path!
+      try {
+        const keychainAfter = readHostKeychainSnapshot();
+        teardownState.keychainDefaultUnchanged = keychainAfter.def === keychainBefore.def;
+        teardownState.keychainListUnchanged = keychainAfter.list === keychainBefore.list;
+        if (!teardownState.keychainDefaultUnchanged) {
+          errors.push("host default-keychain changed during packaged smoke test!");
         }
-        const termDeadline = Date.now() + 4_000;
-        while (remaining.length > 0 && Date.now() < termDeadline) {
-          await sleep(150);
-          remaining = ownedFilter();
+        if (!teardownState.keychainListUnchanged) {
+          errors.push("host list-keychains changed during packaged smoke test!");
         }
-        if (remaining.length === 0 && wovradPid && sentTermToDaemon) {
-          teardownState.daemonExitMode = "sigterm";
-        } else if (remaining.length > 0) {
-          for (const p of remaining) {
-            if (p.role === "wovrad") teardownState.daemonExitMode = "sigkill";
-            teardownState.forceKilledPids.push(p.pid);
-            try {
-              process.kill(p.pid, "SIGKILL");
-            } catch {}
-          }
-          const killDeadline = Date.now() + 2_000;
-          while (remaining.length > 0 && Date.now() < killDeadline) {
-            await sleep(100);
-            remaining = ownedFilter();
-          }
-        }
+      } catch (kcErr) {
+        errors.push(`host keychain invariance check failed: ${kcErr.message}`);
       }
-      const finalOwned = ownedFilter();
-      teardownState.remainingOwnedProcesses = finalOwned.length;
-      if (finalOwned.length > 0) {
-        errors.push(`owned processes still alive after cleanup: ${JSON.stringify(finalOwned)}`);
-      }
-    } catch (psErr) {
-      errors.push(`process verification during cleanup failed: ${psErr.message}`);
-    }
 
-    try {
-      if (fs.existsSync(logPath)) {
-        appLogText = fs.readFileSync(logPath, "utf8").trim();
+      if (errors.length > 0) {
+        throw new Error(errors.join("; "));
       }
-    } catch {}
-
-    if (fs.existsSync(kcFile)) {
-      const del = spawnSync("/usr/bin/security", ["delete-keychain", kcFile], { encoding: "utf8" });
-      if (del.error || del.status !== 0) {
-        errors.push(
-          `failed to delete ephemeral keychain: status=${String(del.status)} ${del.stderr || ""}`
-        );
-      }
-    }
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch (rmErr) {
-      errors.push(`failed to remove temp dir ${tmpDir}: ${rmErr.message}`);
-    }
-
-    try {
-      const keychainAfter = readHostKeychainSnapshot();
-      teardownState.keychainDefaultUnchanged = keychainAfter.def === keychainBefore.def;
-      teardownState.keychainListUnchanged = keychainAfter.list === keychainBefore.list;
-      if (!teardownState.keychainDefaultUnchanged) {
-        errors.push("host default-keychain changed during packaged smoke test!");
-      }
-      if (!teardownState.keychainListUnchanged) {
-        errors.push("host list-keychains changed during packaged smoke test!");
-      }
-    } catch (kcErr) {
-      errors.push(`host keychain invariance check failed: ${kcErr.message}`);
-    }
-
-    if (errors.length > 0) {
-      throw new Error(errors.join("; "));
-    }
+    },
   });
 
-  const onSignal = (sig, exitCode) => {
-    void cleanupCtrl
-      .run()
-      .catch((err) => {
-        console.error(`smoke-packaged-mac: cleanup error on ${sig}: ${err.message}`);
-      })
-      .finally(() => {
-        process.exit(exitCode);
-      });
-  };
-  const onSigInt = () => onSignal("SIGINT", 130);
-  const onSigTerm = () => onSignal("SIGTERM", 143);
-  const onSigHup = () => onSignal("SIGHUP", 129);
-  process.once("SIGINT", onSigInt);
-  process.once("SIGTERM", onSigTerm);
-  process.once("SIGHUP", onSigHup);
+  // Arm persistent signal listeners BEFORE creating temp state, and keep them armed until
+  // teardown has COMPLETELY finished!
+  lifecycle.arm();
 
   let mainErr = null;
   let summary = null;
@@ -347,9 +406,19 @@ async function main() {
     fs.mkdirSync(workspaceDir, { recursive: true });
     fs.mkdirSync(userDataDir, { recursive: true });
     fs.mkdirSync(kcDir, { recursive: true, mode: 0o700 });
-    for (const sub of [".config", ".local/share", ".cache", ".codex-empty", ".claude-empty", ".gemini-empty"]) {
+    for (const sub of [
+      ".config",
+      ".local/share",
+      ".cache",
+      ".codex-empty",
+      ".claude-empty",
+      ".gemini-empty",
+      ".antigravity-empty",
+    ]) {
       fs.mkdirSync(path.join(homeDir, sub), { recursive: true });
     }
+    const disabledBinDir = path.join(homeDir, ".disabled-providers");
+    fs.mkdirSync(disabledBinDir, { recursive: true, mode: 0o500 });
 
     const gitEnv = buildIsolatedGitEnv({ homeDir, tmpDir: privateTmpDir });
     const appEnv = buildIsolatedAppEnv({
@@ -361,7 +430,7 @@ async function main() {
       workspace: "smoke-w1",
     });
 
-    // Verify bundled wovra CLI version under the same minimal allowlist env.
+    lifecycle.assertNotAborted("bundled CLI version check");
     const cliVersionRes = spawnSync(bundledWovra, ["--version"], {
       env: appEnv,
       encoding: "utf8",
@@ -375,13 +444,14 @@ async function main() {
       `bundled wovra version mismatch: ${JSON.stringify(cliVersionJson)}`
     );
 
+    lifecycle.assertNotAborted("ephemeral keychain creation");
     execFileSync("/usr/bin/security", ["create-keychain", "-p", "wovra-smoke", kcFile], { env: gitEnv });
     execFileSync("/usr/bin/security", ["set-keychain-settings", kcFile], { env: gitEnv });
     const keychainAfterCreate = readHostKeychainSnapshot();
     assert.equal(keychainAfterCreate.def, keychainBefore.def, "create-keychain mutated default keychain");
     assert.equal(keychainAfterCreate.list, keychainBefore.list, "create-keychain mutated keychain list");
 
-    // Initialize an isolated scratch Git repo using minimal env & core.hooksPath=/dev/null.
+    lifecycle.assertNotAborted("scratch git repo init");
     execFileSync("git", ["-c", "core.hooksPath=/dev/null", "init", "-q", "-b", "main"], {
       cwd: workspaceDir,
       env: gitEnv,
@@ -410,6 +480,7 @@ async function main() {
       { cwd: workspaceDir, env: gitEnv }
     );
 
+    lifecycle.assertNotAborted("packaged app spawn");
     const logFd = fs.openSync(logPath, "w");
     appProc = spawn(appExec, [`--user-data-dir=${userDataDir}`], {
       env: appEnv,
@@ -426,6 +497,7 @@ async function main() {
     const readyPath = `${sockPath}.ready`;
     const deadline = Date.now() + 20_000;
     while (Date.now() < deadline) {
+      lifecycle.assertNotAborted("waiting for wovrad.sock");
       if (appSpawnError) {
         throw new Error(`failed to spawn Wovra.app: ${appSpawnError.message}`);
       }
@@ -441,18 +513,11 @@ async function main() {
     assert.ok(fs.existsSync(readyPath), `wovrad.sock.ready not created at ${readyPath}`);
 
     await sleep(2500);
+    lifecycle.assertNotAborted("post-startup verification");
     assert.equal(appSpawnError, null, `Wovra.app spawn error: ${appSpawnError?.message}`);
     assert.equal(appExited, null, `Wovra.app crashed after startup: ${JSON.stringify(appExited)}`);
 
-    const allProcs = listProcessesStrict();
-    const ownedProcs = filterOwnedProcesses(allProcs, {
-      appPid: appProc.pid,
-      appBundle,
-      userDataDir,
-      bundledWovrad,
-      sockPath,
-      wovradPid: null,
-    });
+    const ownedProcs = filterOwnedProcesses(listProcessesStrict(), ownershipCtx());
     const rendererProcs = ownedProcs.filter(
       (p) => p.role === "app_helper" && p.command.includes("Wovra Helper (Renderer)")
     );
@@ -472,6 +537,7 @@ async function main() {
     ipcClient = new LocalIpcClient(sockPath, bundledProto);
     await ipcClient.connect();
 
+    lifecycle.assertNotAborted("IPC ping");
     const ping = await ipcClient.ping();
     assert.equal(ping.pid, wovradPid, `wovrad ping pid mismatch: ping=${ping.pid}, ps=${wovradPid}`);
     assert.equal(
@@ -482,6 +548,7 @@ async function main() {
     assert.equal(ping.accountId, "packaged-smoke");
     assert.equal(ping.workspace, "smoke-w1");
 
+    lifecycle.assertNotAborted("daemon.update.preflight");
     const preflight = await ipcClient.m1Call("daemon.update.preflight", {}, 5000);
     assert.equal(
       preflight.daemon_pid,
@@ -494,18 +561,40 @@ async function main() {
     );
     daemonInstanceId = preflight.daemon_instance_id;
 
-    const onboarding = await ipcClient.m1Call("v2.onboarding.status", { include_probes: false }, 5000);
+    // Probe onboarding with include_probes=true to prove ZERO real host provider CLIs (e.g.
+    // /Applications/ChatGPT.app/.../codex, /opt/homebrew/bin/claude|agy) were discovered or probed!
+    lifecycle.assertNotAborted("v2.onboarding.status");
+    const onboarding = await ipcClient.m1Call("v2.onboarding.status", { include_probes: true }, 10_000);
     assert.equal(onboarding.completed, false, "fresh isolated HOME should start with completed=false");
+    const providerProbes = Array.isArray(onboarding.providers) ? onboarding.providers : [];
+    const realDisabledDir = fs.realpathSync(disabledBinDir);
+    for (const p of providerProbes) {
+      assert.equal(
+        p.authenticated,
+        false,
+        `isolated smoke must NEVER authenticate a host provider: ${JSON.stringify(p)}`
+      );
+      if (typeof p.binary_path === "string" && p.binary_path.length > 0) {
+        const bp = p.binary_path;
+        assert.ok(
+          bp.startsWith(disabledBinDir) || bp.startsWith(realDisabledDir),
+          `host provider CLI leaked through isolation: ${JSON.stringify(p)}`
+        );
+      }
+    }
 
+    lifecycle.assertNotAborted("v2.home.status");
     const homeStatus = await ipcClient.m1Call("v2.home.status", {}, 5000);
     assert.ok(homeStatus && typeof homeStatus === "object", "v2.home.status must return object");
 
+    lifecycle.assertNotAborted("v2.project.list");
     const projects = await ipcClient.m1Call("v2.project.list", {}, 5000);
     assert.ok(Array.isArray(projects.projects), "v2.project.list must return array");
 
     const targetProject = matchCanonicalProject(projects.projects, workspaceDir);
     const expectedRepoReal = fs.realpathSync(workspaceDir);
 
+    lifecycle.assertNotAborted("v2.pty.spawn");
     const ptyStarted = await ipcClient.m1Call(
       "v2.pty.spawn",
       { project_id: targetProject.project_id, cols: 80, rows: 24 },
@@ -515,6 +604,9 @@ async function main() {
     const ptyId = ptyInfo.pty_id;
     assert.ok(ptyId, `v2.pty.spawn failed: ${JSON.stringify(ptyStarted)}`);
     activePty = { pty_id: ptyId, project_id: targetProject.project_id };
+
+    // Snapshot owned process tree while PTY child is alive so `(pid, lstart)` is recorded in registry!
+    filterOwnedProcesses(listProcessesStrict(), ownershipCtx());
 
     assert.ok(
       typeof ptyInfo.cwd === "string" && ptyInfo.cwd.length > 0,
@@ -542,6 +634,7 @@ async function main() {
     let ptyOutput = "";
     let ptyExecuted = false;
     for (let i = 0; i < 30; i++) {
+      lifecycle.assertNotAborted("waiting for PTY output");
       await sleep(150);
       const attached = await ipcClient.m1Call(
         "v2.pty.attach",
@@ -565,6 +658,7 @@ async function main() {
     );
     activePty = null;
 
+    lifecycle.assertNotAborted("optional screenshot capture");
     const screenshotResult = screenshotOut
       ? captureWindowScreenshot({
           pid: appProc.pid,
@@ -590,6 +684,7 @@ async function main() {
       daemonInstanceId,
       rendererProcessCount: rendererProcs.length,
       onboardingCompleted: onboarding.completed,
+      hostProviderClisIsolated: true,
       ptyCwdVerified: true,
       ptySplitExecVerified: true,
       screenshot: screenshotResult,
@@ -597,14 +692,14 @@ async function main() {
   } catch (err) {
     mainErr = err;
   } finally {
-    process.removeListener("SIGINT", onSigInt);
-    process.removeListener("SIGTERM", onSigTerm);
-    process.removeListener("SIGHUP", onSigHup);
+    // Keep signal listeners ARMED during the ENTIRE teardown, and ONLY disarm AFTER teardown settles!
     let cleanupErr = null;
     try {
-      await cleanupCtrl.run();
+      await lifecycle.runTeardown();
     } catch (err) {
       cleanupErr = err;
+    } finally {
+      lifecycle.disarm();
     }
     if (mainErr) {
       if (cleanupErr) {
@@ -617,10 +712,12 @@ async function main() {
     }
   }
 
-  summary.appExitMode = teardownState.appExitMode;
+  summary.appExit = teardownState.appExit;
+  summary.daemonShutdownRpc = teardownState.daemonShutdownRpc;
   summary.daemonExitMode = teardownState.daemonExitMode;
   summary.forceKilledPids = teardownState.forceKilledPids;
   summary.remainingProcessesAfterExit = teardownState.remainingOwnedProcesses;
+  summary.processCleanupVerified = teardownState.processCleanupVerified;
   summary.keychainDefaultUnchanged = teardownState.keychainDefaultUnchanged;
   summary.keychainListUnchanged = teardownState.keychainListUnchanged;
   summary.appLogLines = appLogText ? appLogText.split(/\r?\n/).slice(0, 10) : [];
