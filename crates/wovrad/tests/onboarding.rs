@@ -1358,6 +1358,9 @@ async fn a_reset_alone_does_not_bring_the_relay_back_after_a_restart() {
     d.ok("m2.home.start", json!({})).await;
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_ne!(relay.home_state(&route), RelayState::Active, "nobody has chosen anything yet");
+    // Named again, it is used again, also without starting by itself and before a Home is chosen.
+    d.ok(CONFIGURE, json!({ "enabled": true, "start_home": false })).await;
+    d.home("the relay named", |s| s["connection_state"] == "relay_connected").await;
     // The Home that is chosen again has its relay again.
     d.ok("m2.home.stop", json!({})).await;
     d.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
@@ -2554,6 +2557,26 @@ async fn what_is_left_of_a_revocation_after_a_reset_does_not_use_the_relay_from_
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(calls.load(SeqCst), before, "the relay was contacted");
     assert_ne!(relay.home_state(&route), RelayState::Active);
+
+    // Nor does a setting that does not name the relay, for the Home that runs, for the next one,
+    // or for one that it starts.
+    for (setting, stopped) in [(json!({ "start_home": false }), false), (json!({ "start_home": true }), true)]
+    {
+        if stopped {
+            d.ok("m2.home.stop", json!({})).await;
+        }
+        d.ok(CONFIGURE, setting.clone()).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(calls.load(SeqCst), before, "{setting} contacted the relay");
+        assert_eq!(d.ok("v2.home.status", json!({})).await["home"]["running"], true);
+        d.ok("m2.home.stop", json!({})).await;
+        d.ok("m2.home.start", json!({})).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(calls.load(SeqCst), before, "{setting} changed the next start");
+        let r = d.ok(revoke, phone.clone()).await;
+        assert_eq!((&r["home"], &r["relay"]), (&json!("revoked"), &json!("pending")), "{r}");
+        assert_eq!(calls.load(SeqCst), before);
+    }
 
     // Chosen again, it hears of it.
     d.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;

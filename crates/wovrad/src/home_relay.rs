@@ -627,7 +627,7 @@ impl HomeRelayManager {
                 let params = (new.lan_access != old.lan_access).then(|| start_params(&new));
                 self.p.m2.set_elsewhere(false).await;
                 let start = new.comes_back();
-                let done = self.reconfigure(&old, &new, params, start).await;
+                let done = self.reconfigure(&old, &new, params, start, false).await;
                 if done.is_err() {
                     self.p.m2.set_elsewhere(is_elsewhere(old.home_mode)).await;
                 }
@@ -701,13 +701,15 @@ impl HomeRelayManager {
 
     /// Replaces the settings of the local Home, which starts again if they concern it. While it is
     /// busy nothing changes, and if it does not start it comes back as it was. `params` of `None`
-    /// are those it runs with. Needs `hold`, so that what is looked at here is what is stopped.
+    /// are those it runs with, and `names_relay` says that the user has just chosen the relay of
+    /// `new`, or none. Needs `hold`, so that what is looked at here is what is stopped.
     async fn reconfigure(
         &self,
         old: &OnboardingState,
         new: &OnboardingState,
         params: Option<String>,
         start: bool,
+        names_relay: bool,
     ) -> Result<(), M1Error> {
         if self.is_closing() {
             return Err(M1Error::new(
@@ -717,11 +719,14 @@ impl HomeRelayManager {
         }
         let m2 = &self.p.m2;
         let next_relay = m2.next_relay();
-        // After a reset the relay from before is chosen again only by saying so.
-        let chosen = start || new.home_mode.is_some() || new.relay_in_use() != old.relay_in_use();
+        // After a reset the relay in the settings is only remembered. Until the user names it or
+        // chooses a Home, both the Home that runs and the next one keep the route they have.
+        let in_force = next_relay.is_some() && next_relay == old.relay_in_use();
+        let chosen = names_relay || new.home_mode.is_some() || in_force;
+        let relay = if chosen { new.relay_in_use() } else { next_relay.clone() };
         let running = m2.launched().await;
         let is_changed = |running: &HomeLaunch| {
-            running.relay != new.relay_in_use() || params.as_ref().is_some_and(|p| *p != running.params)
+            chosen && running.relay != relay || params.as_ref().is_some_and(|p| *p != running.params)
         };
         let gate = match &running {
             Some(running) if is_changed(running) => Some(self.p.gate.close_if_idle().await?),
@@ -730,16 +735,16 @@ impl HomeRelayManager {
         let done = async {
             // Written down first: a Home must never use a relay nobody can see in the settings.
             self.save(new)?;
-            if chosen {
-                m2.set_relay(new.relay_in_use());
-            }
+            m2.set_relay(relay.clone());
             match &running {
                 Some(running) if is_changed(running) => {
                     m2.stop_if_running().await;
                     let params = params.clone().unwrap_or_else(|| running.params.clone());
-                    m2.start_home(&HomeLaunch { relay: new.relay_in_use(), params }).await
+                    m2.start_home(&HomeLaunch { relay: relay.clone(), params }).await
                 }
-                None if start => m2.start_home(&launch_of(new)).await,
+                None if start => {
+                    m2.start_home(&HomeLaunch { relay: relay.clone(), params: start_params(new) }).await
+                }
                 _ => Ok(()),
             }
         }
@@ -788,7 +793,7 @@ impl HomeRelayManager {
         new.home_mode = Some(HomeMode::LocalEmbedded);
         (new.relay_enabled, new.home_autostart, new.lan_access) = (false, false, false);
         let open = self.p.m2.running_runtime().await.is_some_and(|rt| is_reachable(rt.sync_addr()));
-        self.reconfigure(&old, &new, open.then(|| start_params(&new)), false).await?;
+        self.reconfigure(&old, &new, open.then(|| start_params(&new)), false, false).await?;
         self.p.m2.set_elsewhere(false).await;
         Ok(())
     }
@@ -814,9 +819,10 @@ impl HomeRelayManager {
         let held = self.hold().await;
         let old = load_state(&self.p.store)?;
         self.runs_home(&old)?;
+        let names_relay = a.relay_url.is_some() || a.enabled.is_some();
         let new = a.applied_to(&old)?;
         let start = new.home_autostart && new.relay_in_use().is_some();
-        self.reconfigure(&old, &new, None, start).await?;
+        self.reconfigure(&old, &new, None, start, names_relay).await?;
         drop(held);
         if start {
             self.wait_for_relay(CONFIGURE_WAIT).await;
