@@ -8603,3 +8603,144 @@ async fn round13_sentence_period_role_verbs_and_symmetric_slot_parsing() {
 
     d.stop().await;
 }
+
+/// Round-14 regression test covering BOTH remaining P1s + P2 end-to-end via real RPC + Workers:
+/// - P1 #1: Bare post-positioned `as <Role>` without `use` or `@` (`missing as implementer, verifier astra`,
+///   `missing.go as implementer, verifier astra`) MUST block in `awaiting_auth` with ZERO workers /
+///   ZERO M1 attempts across both `create` AND empty `v2.team.resume`, symmetric with known
+///   `astra as implementer, verifier neon`.
+/// - P1 #2: Explicit assignment RHS (`编码模型=code，审查模型=astra`, `编码模型=build，审查模型=astra`,
+///   `implementer: code, reviewer: astra`, `编码模型=，审查模型=astra`) MUST NEVER drop stop-word /
+///   role-verb collisions or empty RHS — MUST block in `awaiting_auth` with ZERO workers / ZERO M1 attempts!
+/// - P2: Ordinary technical prose `use <file/library>` (`use @astra to implement a parser that can
+///   use @main.go as input`, `use @astra to implement a parser that can use SQLite`,
+///   `...that can use config.toml`) MUST pass preflight cleanly with `implementer = gpt-6.3-astra`
+///   and ZERO false unresolved slots, while `use @missing.go as implementer, verifier @astra` STILL blocks!
+#[tokio::test(flavor = "multi_thread")]
+async fn round14_bare_post_as_explicit_rhs_and_prose_use_guard() {
+    let w = World::new();
+    write_verify_json(&w.alpha, "true");
+    let mut d = w.start().await;
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let m1_db = find_db(&w.dir().join("state"), "m1.db");
+
+    // ------------------------------------------------------------------ P1 #1 & #2: Blocked unknown/empty slots (ZERO workers & attempts!)
+    let attempts_before: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    for (label, goal, expected_tok) in [
+        ("bare_as_missing", "missing as implementer, verifier astra", "missing"),
+        ("bare_as_missing_go", "missing.go as implementer, verifier astra", "missing.go"),
+        ("eq_code", "编码模型=code，审查模型=astra", "code"),
+        ("eq_build", "编码模型=build，审查模型=astra", "build"),
+        ("colon_code", "implementer: code, reviewer: astra", "code"),
+        ("eq_empty_rhs", "编码模型=，审查模型=astra", "<missing>"),
+        ("use_missing_go_as_impl", "use @missing.go as implementer, verifier @astra", "@missing.go"),
+    ] {
+        let c = d.ok("v2.team.create", json!({ "project_id": "proj-default", "goal": goal })).await;
+        assert_eq!(c["preflight_ok"], false, "R14 blocked ({label}): create MUST block preflight: {c}");
+        assert_eq!(
+            c["team"]["status"], "awaiting_auth",
+            "R14 blocked ({label}): MUST enter awaiting_auth: {c}"
+        );
+        assert!(
+            c["workers"].as_array().is_some_and(|w| w.is_empty()),
+            "R14 blocked ({label}): MUST dispatch ZERO workers: {c}"
+        );
+        assert!(
+            c["team"]["role_bindings"].get("implementer").is_none(),
+            "R14 blocked ({label}): MUST NOT silently inject default implementer: {c}"
+        );
+        assert!(
+            c["team"]["unresolved_roles"].as_array().is_some_and(|u| u.iter().any(|slot| {
+                slot["role"] == "implementer"
+                    && slot["token"].as_str().is_some_and(|t| t.contains(expected_tok))
+            })),
+            "R14 blocked ({label}): unresolved_roles must contain (implementer, {expected_tok}): {c}"
+        );
+
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let res = d.ok("v2.team.resume", json!({ "team_id": tid })).await;
+        assert_eq!(
+            res["preflight_ok"], false,
+            "R14 blocked ({label}): empty resume MUST stay blocked: {res}"
+        );
+        assert_eq!(
+            res["team"]["status"], "awaiting_auth",
+            "R14 blocked ({label}): empty resume MUST stay awaiting_auth: {res}"
+        );
+        let exec_cnt: i64 = {
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            tc.query_row("SELECT COUNT(*) FROM team_executions WHERE team_id = ?1", [&tid], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(exec_cnt, 0, "R14 blocked ({label}): ZERO executions allowed!");
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+    let attempts_after: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(
+        attempts_after, attempts_before,
+        "R14 blocked cases MUST cause ZERO M1 engine attempts across create + empty resume!"
+    );
+
+    // ------------------------------------------------------------------ Positive contrasts (P1 #1 known + P2 prose `use`)
+    for (label, goal, exp_impl, exp_rev) in [
+        ("bare_as_known", "astra as implementer, verifier neon", "gpt-6.3-astra", Some("gemini-4-neon-high")),
+        (
+            "prose_use_main_go_input",
+            "use @astra to implement a parser that can use @main.go as input",
+            "gpt-6.3-astra",
+            None,
+        ),
+        ("prose_use_sqlite", "use @astra to implement a parser that can use SQLite", "gpt-6.3-astra", None),
+        (
+            "prose_use_config_toml",
+            "use @astra to implement a CLI that can use config.toml",
+            "gpt-6.3-astra",
+            None,
+        ),
+    ] {
+        let c = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": goal,
+                    "features": [{ "feature_id": format!("f-r14-{label}"), "title": label }]
+                }),
+            )
+            .await;
+        assert_eq!(c["preflight_ok"], true, "R14 positive ({label}): MUST pass preflight: {c}");
+        assert!(
+            c["team"]["unresolved_roles"].as_array().is_some_and(|u| u.is_empty()),
+            "R14 positive ({label}): MUST have zero unresolved roles: {c}"
+        );
+        assert_eq!(
+            c["team"]["role_bindings"]["implementer"]["model"], exp_impl,
+            "R14 positive ({label}): implementer must bind to {exp_impl}: {c}"
+        );
+        if let Some(rm) = exp_rev {
+            assert_eq!(c["team"]["role_bindings"]["reviewer"]["model"], rm);
+        }
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let done = d.wait_team_status(&tid, &["awaiting_integration"]).await;
+        let workers = done["workers"].as_array().unwrap();
+        assert!(
+            workers.iter().any(|wk| wk["role"] == "implementer" && wk["model"] == exp_impl),
+            "R14 positive ({label}): actual implementer worker MUST use {exp_impl}, got: {workers:?}"
+        );
+        if let Some(rm) = exp_rev {
+            assert!(
+                workers.iter().any(|wk| wk["role"] == "reviewer" && wk["model"] == rm),
+                "R14 positive ({label}): actual reviewer worker MUST use {rm}, got: {workers:?}"
+            );
+        }
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    d.stop().await;
+}

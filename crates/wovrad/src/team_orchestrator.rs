@@ -8667,21 +8667,28 @@ pub fn parse_nl_roles_strict_with_catalog(
         }
     }
 
-    // 3. Scan EVERY clause for ALL explicit model slots symmetrically (Round-13 P1 #2):
-    //    (a) explicit preposition-introduced slots (`用`, `使用`, `with`, `using`, `by`, `use`),
-    //    (b) explicit role-assignment slots (`编码模型=missing`, `编码模型=@missing.go`,
+    // 3. Scan EVERY clause for ALL explicit model slots symmetrically (Round-13 & Round-14 P1/P2):
+    //    (a) explicit preposition-introduced slots (`用`, `使用`, `with`, `using`, `by`, plus
+    //        locally role-bound `use <cands> to/as/for <Role>` — never prose `use SQLite`),
+    //    (b) explicit role-assignment slots (`编码模型=code`, `编码模型=build`, `编码模型=@missing.go`,
     //        `implementer: missing`, `verifier @missing`) — accepting BOTH bare and `@` tokens
-    //        WITHOUT premature file-extension stripping, AND
-    //    (c) preposition-less role-position `@` mentions (`@missing实现`, `@missing as implementer`,
-    //        `@astra和@missing审查`), excluding ordinary file references & email addresses!
+    //        WITHOUT prose stop-word filtering on `=`/`＝`/`<Label>:` RHS or file-extension stripping,
+    //    (c) post-positioned `<tok> as <Role>` / `<tok> 作为<Role>` slots symmetrically for BOTH
+    //        bare (`missing as implementer`, `missing.go as implementer`) AND `@`-prefixed tokens,
+    //    (d) remaining preposition-less role-position `@` mentions (`@missing实现`, `@astra和@missing审查`),
+    //        excluding ordinary prose file references (`@src/lib.rs`, `@main.go`) & email addresses!
     for clause in &clauses {
         let mut unknown_spans: Vec<(usize, usize, String, Option<&'static str>)> =
-            extract_all_explicit_model_tokens(&lower, clause.start, clause.end, &alias_set, &known_models)
-                .into_iter()
-                .map(|(s, e, t)| (s, e, t, None))
-                .collect();
+            extract_all_explicit_model_tokens(&lower, clause.start, clause.end, &alias_set, &known_models);
         for item in
             extract_role_assignment_model_tokens(&lower, clause.start, clause.end, &alias_set, &known_models)
+        {
+            if !unknown_spans.iter().any(|&(s, e, _, _)| item.0 < e && item.1 > s) {
+                unknown_spans.push(item);
+            }
+        }
+        for item in
+            extract_post_as_role_model_tokens(&lower, clause.start, clause.end, &alias_set, &known_models)
         {
             if !unknown_spans.iter().any(|&(s, e, _, _)| item.0 < e && item.1 > s) {
                 unknown_spans.push(item);
@@ -9136,9 +9143,12 @@ fn split_clauses(s: &str) -> Vec<ClauseSpan<'_>> {
 }
 
 /// Shared coordinated model-list reader starting at byte offset `start_pos` inside `clause`
-/// (Round-13 P1 #2): reads one or more `@`-prefixed or bare model tokens joined by `,`/`，`/`、`/
-/// `和`/`与`/`跟`/`及`/`以及`/`+`/`and`/`or` (including Oxford `, and`) WITHOUT running file-ref
-/// stripping, because the caller has already established an explicit model slot!
+/// (Round-13 P1 #2, Round-14 P1 #2):
+/// - Reads one or more `@`-prefixed or bare model tokens joined by `,`/`，`/`、`/`和`/`与`/`跟`/`及`/
+///   `以及`/`+`/`and`/`or` (including Oxford `, and`) WITHOUT running file-ref stripping.
+/// - When `is_explicit_assignment == true` (`=`/`＝` or `<Label>:`/`<Label>：`), prose stop-words and
+///   role-verb collisions (`编码模型=code`, `编码模型=build`) are NEVER dropped!
+/// - Returns `(items, end_pos_in_clause)`.
 #[allow(clippy::too_many_arguments)]
 fn read_coordinated_model_list(
     cstart: usize,
@@ -9147,8 +9157,9 @@ fn read_coordinated_model_list(
     alias_set: &HashSet<String>,
     known_models: &HashSet<String>,
     allow_bare: bool,
+    is_explicit_assignment: bool,
     extra_bare_stops: &[&str],
-) -> Vec<(usize, usize, String)> {
+) -> (Vec<(usize, usize, String)>, usize) {
     const BASE_STOP_WORDS: &[&str] = &[
         "this", "that", "it", "each", "all", "code", "tests", "feature", "features", "and", "or", "then",
         "as", "to", "for",
@@ -9157,6 +9168,7 @@ fn read_coordinated_model_list(
 
     let mut out = Vec::new();
     let mut pos = start_pos;
+    let mut last_end_pos = start_pos;
     loop {
         let rest = &clause[pos..];
         let ws_len = rest.len() - rest.trim_start().len();
@@ -9173,14 +9185,14 @@ fn read_coordinated_model_list(
         let tok = resolve_token_with_context(raw_body, after_char, alias_set, known_models);
         let tail_after_tok = &clause[tok_start_rel + raw_end..];
         let trimmed_after_tok = tail_after_tok.trim_start();
-        if tok.is_empty()
-            || (!has_at
-                && (BASE_STOP_WORDS.contains(&tok)
-                    || extra_bare_stops.contains(&tok)
-                    || ROLE_CUES.iter().any(|c| c.text == tok)
-                    || is_english_article_before_noun(tok, trimmed_after_tok)
-                    || is_count_before_classifier(tok, trimmed_after_tok)))
-        {
+        let skip_bare = !has_at
+            && !is_explicit_assignment
+            && (BASE_STOP_WORDS.contains(&tok)
+                || extra_bare_stops.contains(&tok)
+                || ROLE_CUES.iter().any(|c| c.text == tok)
+                || is_english_article_before_noun(tok, trimmed_after_tok)
+                || is_count_before_classifier(tok, trimmed_after_tok));
+        if tok.is_empty() || skip_bare {
             break;
         }
         let abs_start = cstart + tok_start_rel + body_off;
@@ -9190,6 +9202,7 @@ fn read_coordinated_model_list(
             out.push((abs_start, abs_end, rendered));
         }
         pos = tok_start_rel + raw_end;
+        last_end_pos = pos;
         let tail = &clause[pos..];
         let tail_ws = tail.len() - tail.trim_start().len();
         let trimmed_tail = &tail[tail_ws..];
@@ -9240,7 +9253,42 @@ fn read_coordinated_model_list(
             None => break,
         }
     }
-    out
+    (out, last_end_pos)
+}
+
+/// Resolves an adjacent role phrase immediately following `use <candidates>` (Round-14 P2):
+/// ONLY `to <Verb>`, `as <RoleCue>`, or `for <RoleCue>` (`use @missing to review.`,
+/// `use @missing.go as implementer`, `use @missing for review.`) bind `use` to a model role —
+/// ordinary technical prose (`that can use SQLite`, `that can use @main.go as input`) returns `None`!
+fn resolve_use_following_role(after_cands: &str) -> Option<&'static str> {
+    if let Some(role) = resolve_post_as_role(after_cands) {
+        return Some(role);
+    }
+    let trimmed = after_cands.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("to ") {
+        let r = rest.trim_start();
+        return ROLE_CUES
+            .iter()
+            .filter(|c| c.kind == RoleCueKind::Verb)
+            .filter_map(|c| {
+                if !r.starts_with(c.text) {
+                    return None;
+                }
+                if c.text.is_ascii() && !is_ascii_role_cue_right_boundary(&r[c.text.len()..]) {
+                    return None;
+                }
+                Some((c.role, c.text.len()))
+            })
+            .max_by_key(|&(_, len)| len)
+            .map(|(role, _)| role);
+    }
+    if let Some(rest) = trimmed.strip_prefix("for ") {
+        let r = rest.trim_start();
+        if r.starts_with("implementation") && is_ascii_role_cue_right_boundary(&r["implementation".len()..]) {
+            return Some("implementer");
+        }
+    }
+    None
 }
 
 fn extract_all_explicit_model_tokens(
@@ -9249,13 +9297,15 @@ fn extract_all_explicit_model_tokens(
     cend: usize,
     alias_set: &HashSet<String>,
     known_models: &HashSet<String>,
-) -> Vec<(usize, usize, String)> {
-    // #8, Round-8 #4, Round-9 #2, Round-10 #2 & Round-13 P1 #2:
-    // Unified explicit model preposition extraction (`用`, `使用`, `with`, `using`, `by`, `use`).
-    // ASCII prepositions enforce a left token boundary so `reuse ` / `nearby ` NEVER false-match!
+) -> Vec<(usize, usize, String, Option<&'static str>)> {
+    // #8, Round-8 #4, Round-9 #2, Round-10 #2, Round-13 P1 #2 & Round-14 P2:
+    // - Unconditional model prepositions: `用`, `使用`, `with`, `using`, `by` (with left ASCII boundary).
+    // - Role-scoped `use `: ONLY binds candidates when IMMEDIATELY followed by `to <Verb>`,
+    //   `as <RoleCue>`, or `for <RoleCue>` (`use @missing.go as implementer`, `use @missing to review.`),
+    //   so technical prose like `that can use SQLite` or `that can use @main.go as input` is NEVER misread!
     let clause = &full[cstart..cend];
-    let mut found = Vec::new();
-    for marker in ["用 ", "用", "使用 ", "使用", "with ", "using ", "by ", "use "] {
+    let mut found: Vec<(usize, usize, String, Option<&'static str>)> = Vec::new();
+    for marker in ["用 ", "用", "使用 ", "使用", "with ", "using ", "by "] {
         let is_ascii_marker = marker.is_ascii();
         let mut offset = 0usize;
         while let Some(rel) = clause[offset..].find(marker) {
@@ -9265,11 +9315,40 @@ fn extract_all_explicit_model_tokens(
             if is_ascii_marker && clause[..match_pos].chars().next_back().is_some_and(is_model_token_char) {
                 continue;
             }
-            for item in
-                read_coordinated_model_list(cstart, clause, next_pos, alias_set, known_models, true, &[])
-            {
-                if !found.iter().any(|&(s, e, _)| item.0 < e && item.1 > s) {
-                    found.push(item);
+            let (items, _) = read_coordinated_model_list(
+                cstart,
+                clause,
+                next_pos,
+                alias_set,
+                known_models,
+                true,
+                false,
+                &[],
+            );
+            for (s, e, tok) in items {
+                if !found.iter().any(|&(fs, fe, _, _)| s < fe && e > fs) {
+                    found.push((s, e, tok, None));
+                }
+            }
+        }
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = clause[offset..].find("use ") {
+        let match_pos = offset + rel;
+        let next_pos = match_pos + 4;
+        offset = next_pos;
+        if clause[..match_pos].chars().next_back().is_some_and(is_model_token_char) {
+            continue;
+        }
+        let (items, end_pos) =
+            read_coordinated_model_list(cstart, clause, next_pos, alias_set, known_models, true, false, &[]);
+        if items.is_empty() {
+            continue;
+        }
+        if let Some(role) = resolve_use_following_role(&clause[end_pos..]) {
+            for (s, e, tok) in items {
+                if !found.iter().any(|&(fs, fe, _, _)| s < fe && e > fs) {
+                    found.push((s, e, tok, Some(role)));
                 }
             }
         }
@@ -9279,11 +9358,12 @@ fn extract_all_explicit_model_tokens(
 }
 
 /// Extracts explicit role-assignment model slots symmetrically for BOTH bare and `@`-prefixed
-/// tokens (including dotted custom aliases like `@missing.go`, Round-13 P1 #2):
-/// - Punctuated `=` / `＝` after ANY cue in `ROLE_CUES`: accepts BOTH bare and `@` tokens
-///   (`编码模型=missing`, `编码模型=@missing.go`, `impl=missing`, `review=missing`).
-/// - Punctuated `:` / `：` after `RoleCueKind::Label`: accepts BOTH bare and `@` tokens
-///   (`编码模型: missing`, `implementer: missing`, `verifier: @missing`).
+/// tokens (including dotted custom aliases like `@missing.go` AND stop-word/role-verb collisions
+/// like `编码模型=code`, `编码模型=build`, Round-13 P1 #2, Round-14 P1 #2):
+/// - Punctuated `=` / `＝` after ANY cue in `ROLE_CUES`: explicit assignment (`is_explicit_assignment=true`),
+///   accepting BOTH bare and `@` tokens without prose stop-word filtering!
+/// - Punctuated `:` / `：` after `RoleCueKind::Label`: explicit assignment (`is_explicit_assignment=true`),
+///   accepting BOTH bare and `@` tokens without prose stop-word filtering!
 /// - Punctuated `:` / `：` after `RoleCueKind::Verb`: accepts `@` tokens (`审查：@missing`,
 ///   `review: @missing`), leaving prose descriptions (`review: check auth`) untouched.
 /// - Space-separated `RoleCueKind::Label` (`实现者 @missing`, `编码模型 missing`, `implementer @missing`,
@@ -9333,37 +9413,119 @@ fn extract_role_assignment_model_tokens(
 
         let is_label = ROLE_CUES.iter().any(|c| c.text == cue.text && c.kind == RoleCueKind::Label);
         let also_verb = ROLE_CUES.iter().any(|c| c.text == cue.text && c.kind == RoleCueKind::Verb);
+        // `(val_start, allow_bare, is_explicit_assignment, extra_stops)`
         let assignment = if let Some(after_eq) =
             after_ws1.strip_prefix('=').or_else(|| after_ws1.strip_prefix('＝'))
         {
             let sep_len = after_ws1.len() - after_eq.len();
-            Some((cue_end + ws1 + sep_len, true, &[][..]))
+            Some((cue_end + ws1 + sep_len, true, true, &[][..]))
         } else if let Some(after_col) = after_ws1.strip_prefix(':').or_else(|| after_ws1.strip_prefix('：'))
         {
             let sep_len = after_ws1.len() - after_col.len();
-            Some((cue_end + ws1 + sep_len, is_label, &[][..]))
+            Some((cue_end + ws1 + sep_len, is_label, is_label, &[][..]))
         } else if is_label && (ws1 > 0 || after_ws1.starts_with('@')) {
-            Some((cue_end + ws1, !also_verb, LABEL_SPACE_BARE_STOPS))
+            Some((cue_end + ws1, !also_verb, false, LABEL_SPACE_BARE_STOPS))
         } else {
             None
         };
 
-        if let Some((val_start, allow_bare, extra_stops)) = assignment {
-            for (s, e, rendered) in read_coordinated_model_list(
+        if let Some((val_start, allow_bare, is_explicit_assignment, extra_stops)) = assignment {
+            let (items, _) = read_coordinated_model_list(
                 cstart,
                 clause,
                 val_start,
                 alias_set,
                 known_models,
                 allow_bare,
+                is_explicit_assignment,
                 extra_stops,
-            ) {
+            );
+            if items.is_empty() && is_explicit_assignment {
+                // Explicit assignment (`编码模型=`, `implementer:`) with missing or non-resolvable
+                // RHS MUST stay unresolved rather than silently falling back to default model!
+                let abs_pos = cstart + val_start;
+                if !found.iter().any(|&(fs, fe, _, _)| abs_pos >= fs && abs_pos <= fe) {
+                    found.push((abs_pos, abs_pos, "<missing>".to_owned(), Some(cue.role)));
+                }
+            }
+            for (s, e, rendered) in items {
                 if !found.iter().any(|&(fs, fe, _, _)| s < fe && e > fs) {
                     found.push((s, e, rendered, Some(cue.role)));
                 }
             }
         }
         scan = cue_end;
+    }
+    found.sort_by_key(|t| t.0);
+    found
+}
+
+/// Scans a clause backward from explicit post-positioned role markers (`as <Role>`, `作为<Role>`,
+/// `担任<Role>`, `充当<Role>`) to extract BOTH bare (`missing as implementer`, `missing.go as implementer`)
+/// AND `@`-prefixed model tokens symmetrically — independent of registration, `use`, or `@` (Round-14 P1 #1)!
+fn extract_post_as_role_model_tokens(
+    full: &str,
+    cstart: usize,
+    cend: usize,
+    alias_set: &HashSet<String>,
+    known_models: &HashSet<String>,
+) -> Vec<(usize, usize, String, Option<&'static str>)> {
+    const BARE_PRONOUN_STOPS: &[&str] = &[
+        "it", "this", "that", "them", "him", "her", "one", "which", "who", "what", "model", "agent", "worker",
+    ];
+    let clause = &full[cstart..cend];
+    let mut found: Vec<(usize, usize, String, Option<&'static str>)> = Vec::new();
+    for marker in ["as ", "作为", "担任", "充当"] {
+        let is_ascii_marker = marker.is_ascii();
+        let mut offset = 0usize;
+        while let Some(rel) = clause[offset..].find(marker) {
+            let match_pos = offset + rel;
+            offset = match_pos + marker.len();
+            if is_ascii_marker && clause[..match_pos].chars().next_back().is_some_and(is_model_token_char) {
+                continue;
+            }
+            let Some(role) = resolve_post_as_role(&clause[match_pos..]) else {
+                continue;
+            };
+            // Walk backward from `match_pos` through one or more coordinated tokens (`missing`,
+            // `missing.go`, `@missing.go`, `astra and missing`).
+            let mut end_pos = match_pos;
+            loop {
+                let prefix = clause[..end_pos].trim_end();
+                let tok_len: usize =
+                    prefix.chars().rev().take_while(|&c| is_model_token_char(c)).map(char::len_utf8).sum();
+                if tok_len == 0 {
+                    break;
+                }
+                let tok_start_rel = prefix.len() - tok_len;
+                let has_at = tok_start_rel > 0
+                    && prefix.as_bytes()[tok_start_rel - 1] == b'@'
+                    && prefix[..tok_start_rel - 1]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !is_model_token_char(c));
+                let raw_body = &prefix[tok_start_rel..];
+                let after_char = clause[prefix.len()..].chars().next();
+                let tok = resolve_token_with_context(raw_body, after_char, alias_set, known_models);
+                if tok.is_empty()
+                    || (!has_at
+                        && (BARE_PRONOUN_STOPS.contains(&tok) || ROLE_CUES.iter().any(|c| c.text == tok)))
+                {
+                    break;
+                }
+                let abs_start = cstart + tok_start_rel;
+                let abs_end = abs_start + tok.len();
+                let rendered = if has_at { format!("@{tok}") } else { tok.to_owned() };
+                if !found.iter().any(|&(fs, fe, _, _)| abs_start < fe && abs_end > fs) {
+                    found.push((abs_start, abs_end, rendered, Some(role)));
+                }
+                let before_tok = &prefix[..if has_at { tok_start_rel - 1 } else { tok_start_rel }];
+                match strip_trailing_model_coordinator(before_tok) {
+                    Some(head) => end_pos = head.len(),
+                    None => break,
+                }
+            }
+        }
     }
     found.sort_by_key(|t| t.0);
     found
@@ -10905,6 +11067,86 @@ mod tests {
         assert_eq!(r_prose_files.bindings.get("implementer").map(String::as_str), Some("neon"));
         assert_eq!(r_prose_files.bindings.get("reviewer").map(String::as_str), Some("astra"));
         assert!(r_prose_files.unresolved.is_empty(), "{:?}", r_prose_files.unresolved);
+
+        // Round-14 P1 #1: Bare post-positioned `as <Role>` (`missing as implementer`, `missing.go as implementer`)
+        // MUST be parsed symmetrically with known `astra as implementer`!
+        let r_bare_as_known = parse_nl_roles_strict("astra as implementer, verifier neon", &aliases);
+        assert_eq!(r_bare_as_known.bindings.get("implementer").map(String::as_str), Some("astra"));
+        assert_eq!(r_bare_as_known.bindings.get("reviewer").map(String::as_str), Some("neon"));
+        assert!(r_bare_as_known.unresolved.is_empty());
+
+        for (goal, exp_tok) in [
+            ("missing as implementer, verifier astra", "missing"),
+            ("missing.go as implementer, verifier astra", "missing.go"),
+            ("missing.go 作为实现者，审查者 astra", "missing.go"),
+        ] {
+            let r = parse_nl_roles_strict(goal, &aliases);
+            assert!(
+                !r.bindings.contains_key("implementer"),
+                "Round-14 P1 #1 goal={goal:?}: implementer MUST be blocked: {:?}",
+                r.bindings
+            );
+            assert_eq!(r.bindings.get("reviewer").map(String::as_str), Some("astra"), "goal={goal:?}");
+            assert!(
+                r.unresolved.iter().any(|(role, tok, _)| role == "implementer" && tok.contains(exp_tok)),
+                "Round-14 P1 #1 goal={goal:?}: expected (implementer, {exp_tok}) in {:?}",
+                r.unresolved
+            );
+        }
+
+        // Round-14 P1 #2: Explicit assignment RHS (`=`, `＝`, `<Label>:`) MUST NOT drop stop-words
+        // or role-verb collisions (`code`, `build`) or empty RHS!
+        for (goal, exp_tok) in [
+            ("编码模型=code，审查模型=astra", "code"),
+            ("编码模型=build，审查模型=astra", "build"),
+            ("implementer: code, reviewer: astra", "code"),
+            ("implementer=build, reviewer=astra", "build"),
+            ("编码模型=，审查模型=astra", "<missing>"),
+        ] {
+            let r = parse_nl_roles_strict(goal, &aliases);
+            assert!(
+                !r.bindings.contains_key("implementer"),
+                "Round-14 P1 #2 goal={goal:?}: implementer MUST be blocked: {:?}",
+                r.bindings
+            );
+            assert_eq!(r.bindings.get("reviewer").map(String::as_str), Some("astra"), "goal={goal:?}");
+            assert!(
+                r.unresolved.iter().any(|(role, tok, _)| role == "implementer" && tok.contains(exp_tok)),
+                "Round-14 P1 #2 goal={goal:?}: expected (implementer, {exp_tok}) in {:?}",
+                r.unresolved
+            );
+        }
+
+        // Round-14 P2: Ordinary English `use <file/library>` without adjacent role phrase MUST NOT
+        // be flagged as an unresolved model, while `use @missing.go as implementer` STILL blocks!
+        for prose_goal in [
+            "use @astra to implement a parser that can use @main.go as input",
+            "use @astra to implement a parser that can use SQLite",
+            "use @astra to implement a CLI that can use config.toml and use SQLite",
+        ] {
+            let r = parse_nl_roles_strict(prose_goal, &aliases);
+            assert_eq!(
+                r.bindings.get("implementer").map(String::as_str),
+                Some("astra"),
+                "Round-14 P2 prose={prose_goal:?}: {:?}",
+                r.bindings
+            );
+            assert!(
+                r.unresolved.is_empty(),
+                "Round-14 P2 prose={prose_goal:?} MUST NOT report false unresolved: {:?}",
+                r.unresolved
+            );
+        }
+        let r_use_bad = parse_nl_roles_strict("use @missing.go as implementer, verifier @astra", &aliases);
+        assert!(!r_use_bad.bindings.contains_key("implementer"));
+        assert!(
+            r_use_bad
+                .unresolved
+                .iter()
+                .any(|(role, tok, _)| role == "implementer" && tok.contains("@missing.go")),
+            "{:?}",
+            r_use_bad.unresolved
+        );
     }
 
     #[test]
