@@ -6,7 +6,7 @@
 
 use crate::{
     Durability, HOME_SCHEMA_VERSION, ObjectKind, ObjectStore, Result, StoreError, connect,
-    home::{M2_EXTRA_SCHEMA, SCHEMA, ensure_m2_migrations, load, persist},
+    home::{M2_EXTRA_SCHEMA, SCHEMA, ensure_device_history, ensure_m2_migrations, load, persist},
     schema_version,
     util::{canonical_json, framed_digest, immediate, is_object_digest, wall_ms},
 };
@@ -49,6 +49,7 @@ pub(crate) fn open_home(dir: &Path, durability: Durability) -> Result<Connection
             return Err(StoreError::Corrupt(format!("unsupported home.db schema version {v}")));
         }
     }
+    ensure_device_history(&conn)?;
     Ok(conn)
 }
 

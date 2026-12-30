@@ -361,17 +361,24 @@ impl RemoteLink {
     }
 }
 
-pub(crate) struct RevokedAtHome {
-    pub policy_generation: u64,
-    pub routes: Routes,
-}
-
 /// The ways to this Home that a device was given.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Routes {
     pub ticket_id: Option<String>,
+    /// Policy generation with which the Home revoked the device first.
+    #[serde(default)]
+    pub revoked_generation: Option<u64>,
     /// Every relay that was told to let the ticket through, and whether it confirmed the end.
     pub relays: Vec<TicketRelay>,
+}
+
+impl Routes {
+    /// The relays that have not confirmed the revocation of this device. What they confirmed of an
+    /// earlier policy does not count.
+    pub fn unconfirmed(&self) -> impl Iterator<Item = &TicketRelay> {
+        let since = self.revoked_generation;
+        self.relays.iter().filter(move |t| since.is_none() || t.confirmed_generation < since)
+    }
 }
 
 /// Proof that nothing else starts, stops or configures the Home.
@@ -407,9 +414,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl HomeRelayManager {
     pub(crate) fn new(p: Parts) -> Result<Self, M1Error> {
         let state = load_state(&p.store)?;
-        // Whoever starts the Home, it registers with the relay the user allowed. Before anything
-        // is chosen again after a reset, nothing is.
-        p.m2.set_relay(state.home_mode.and_then(|_| state.relay_in_use()));
+        p.m2.set_relay(allowed_relay(&state));
         p.m2.begin_elsewhere(is_elsewhere(state.home_mode));
         Ok(Self {
             role: p.m2.mode(),
@@ -423,8 +428,9 @@ impl HomeRelayManager {
     }
 
     /// After a reset no Home is chosen, here or elsewhere. Returns when a connection to one has
-    /// ended.
+    /// ended. A local Home that runs goes on, but none is started with the relay from before.
     pub async fn forget_choice(&self, held: &Held<'_>) {
+        self.p.m2.set_relay(None);
         self.p.m2.set_elsewhere(false).await;
         self.apply_link(held).await;
     }
@@ -710,6 +716,9 @@ impl HomeRelayManager {
             ));
         }
         let m2 = &self.p.m2;
+        let next_relay = m2.next_relay();
+        // After a reset the relay from before is chosen again only by saying so.
+        let chosen = start || new.home_mode.is_some() || new.relay_in_use() != old.relay_in_use();
         let running = m2.launched().await;
         let is_changed = |running: &HomeLaunch| {
             running.relay != new.relay_in_use() || params.as_ref().is_some_and(|p| *p != running.params)
@@ -721,7 +730,9 @@ impl HomeRelayManager {
         let done = async {
             // Written down first: a Home must never use a relay nobody can see in the settings.
             self.save(new)?;
-            m2.set_relay(new.relay_in_use());
+            if chosen {
+                m2.set_relay(new.relay_in_use());
+            }
             match &running {
                 Some(running) if is_changed(running) => {
                     m2.stop_if_running().await;
@@ -735,7 +746,7 @@ impl HomeRelayManager {
         .await;
         let done = match done {
             Ok(()) => Ok(()),
-            Err(e) => self.roll_back(old, running.as_ref()).await.and(Err(e)),
+            Err(e) => self.roll_back(old, running.as_ref(), next_relay).await.and(Err(e)),
         };
         if let Some(gate) = gate {
             gate.open().await;
@@ -743,12 +754,17 @@ impl HomeRelayManager {
         done
     }
 
-    async fn roll_back(&self, old: &OnboardingState, running: Option<&HomeLaunch>) -> Result<(), M1Error> {
+    async fn roll_back(
+        &self,
+        old: &OnboardingState,
+        running: Option<&HomeLaunch>,
+        next_relay: Option<(String, Option<String>)>,
+    ) -> Result<(), M1Error> {
         let back = match running {
             Some(launch) => self.p.m2.start_home(launch).await,
             None => Ok(()),
         };
-        self.p.m2.set_relay(old.relay_in_use());
+        self.p.m2.set_relay(next_relay);
         self.save(old)?;
         back.map_err(|e| {
             let why = "ERR_HOME_STOPPED: the Home started neither with the new nor with the old settings";
@@ -927,7 +943,9 @@ impl HomeRelayManager {
             let state = load_state(&self.p.store)?;
             self.runs_home(&state)?;
             if a.start_home && self.p.m2.running_runtime().await.is_none() {
-                self.p.m2.start_home(&launch_of(&state)).await?;
+                // Offering this computer to a device does not choose a relay.
+                let relay = self.p.m2.next_relay();
+                self.p.m2.start_home(&HomeLaunch { relay, params: start_params(&state) }).await?;
             }
             state
         };
@@ -1090,7 +1108,7 @@ impl HomeRelayManager {
 
     /// Ends every access of one device: its session at the Home and its route at the relay.
     /// `None` if the records of the Home do not contain it.
-    pub async fn revoke_paired(&self, device_id: &str) -> Result<Option<RevokedAtHome>, M1Error> {
+    pub async fn revoke_paired(&self, device_id: &str) -> Result<Option<Routes>, M1Error> {
         if !self.role.may_run_home() {
             return Ok(None);
         }
@@ -1102,9 +1120,10 @@ impl HomeRelayManager {
             return Ok(None);
         }
         // A stopped Home has to learn it too, or the device is let in at its next start. It runs
-        // for this alone and takes on nothing else.
+        // for this alone and takes on nothing else. It uses the relay it would use anyway, which
+        // is none after a reset, and leaves that as it was.
         let gate = self.p.gate.close_if_idle().await?;
-        let relay = load_state(&self.p.store)?.relay_in_use();
+        let relay = self.p.m2.next_relay();
         let started = self.p.m2.start_home(&HomeLaunch { relay, params: "{}".into() }).await;
         let out = match (started, self.p.m2.running_runtime().await) {
             (Err(e), _) => Err(e),
@@ -1145,18 +1164,18 @@ impl HomeRelayManager {
         Ok(records.into_iter().find(|r| r.device_id == device_id).map(routes_in).unwrap_or_default())
     }
 
-    /// Why `relay_url` has not confirmed something yet.
-    pub async fn relay_error(&self, relay_url: &str) -> &'static str {
+    /// Why this relay has not confirmed something yet.
+    pub async fn relay_error(&self, relay_url: Option<&str>) -> &'static str {
+        let Some(relay_url) = relay_url else { return "ERR_RELAY_UNKNOWN" };
         let link = self.p.m2.running_runtime().await.and_then(|rt| rt.relay_link());
         let in_use = match link {
             Some((route, _)) => route.relay_url == relay_url,
-            None => load_state(&self.p.store)
-                .is_ok_and(|s| s.relay_in_use().is_some_and(|(url, _)| url == relay_url)),
+            None => self.p.m2.next_relay().is_some_and(|(url, _)| url == relay_url),
         };
         if in_use { "ERR_RELAY_UNAVAILABLE" } else { "ERR_RELAY_NOT_IN_USE" }
     }
 
-    async fn revoke_at(&self, rt: &HomeRuntime, device_id: &str) -> Result<Option<RevokedAtHome>, M1Error> {
+    async fn revoke_at(&self, rt: &HomeRuntime, device_id: &str) -> Result<Option<Routes>, M1Error> {
         let known = rt.device_records().map_err(map_net_err)?;
         let device =
             known.into_iter().find(|d| d.device_id == device_id && device_id != LOCAL_OPERATOR_DEVICE);
@@ -1165,15 +1184,13 @@ impl HomeRelayManager {
             rt.revoke_device(device_id).map_err(map_net_err)?;
         }
         self.refresh_devices(Some(rt))?;
-        let policy_generation = rt.status(true).map_err(map_net_err)?.policy_generation;
         // The Home refuses the device from here on. The relay hears about it right away as well,
         // or else as soon as it is back.
         if rt.relay_link().is_some() {
             let _ = rt.sync_relay().await;
         }
         let records = rt.device_records().map_err(map_net_err)?;
-        let routes = records.into_iter().find(|r| r.device_id == device_id).map(routes_in);
-        Ok(Some(RevokedAtHome { policy_generation, routes: routes.unwrap_or_default() }))
+        Ok(records.into_iter().find(|r| r.device_id == device_id).map(routes_in))
     }
 
     // ----------------------------------------------------------------- Link to a remote Home
@@ -1378,11 +1395,17 @@ impl LinkTask {
 // ------------------------------------------------------------------------------------ Helpers
 
 fn routes_in(r: HomeDeviceRecord) -> Routes {
-    Routes { ticket_id: r.relay_ticket_id, relays: r.relays }
+    Routes { ticket_id: r.relay_ticket_id, revoked_generation: r.revoked_generation, relays: r.relays }
 }
 
 fn start_params(state: &OnboardingState) -> String {
     if state.lan_access { json!({ "bind_host": "0.0.0.0" }).to_string() } else { "{}".into() }
+}
+
+/// The relay the Home may use if somebody starts it now. Before a Home is chosen again after a
+/// reset, none.
+fn allowed_relay(state: &OnboardingState) -> Option<(String, Option<String>)> {
+    state.home_mode.and_then(|_| state.relay_in_use())
 }
 
 fn launch_of(state: &OnboardingState) -> HomeLaunch {

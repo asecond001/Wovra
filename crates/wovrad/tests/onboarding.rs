@@ -1215,8 +1215,8 @@ async fn a_late_renewal_neither_replaces_a_new_sign_in_nor_reaches_its_service()
         .unwrap();
     assert_eq!((&s["account"]["account_id"], &s["device_registered"]), (&json!("acc-2"), &json!(true)));
     one.with(|s| s.hold = false);
-    let late = late.await.unwrap().unwrap();
-    assert_eq!(late["account_error"], "ERR_ACCOUNT_CHANGED");
+    let late = late.await.unwrap().unwrap_err();
+    assert!(late.contains("ERR_ACCOUNT_CHANGED"), "{late}");
 
     assert_eq!(d.status().await["account"]["account_id"], "acc-2");
     assert_eq!(d.ok("v2.home.devices", json!({})).await["account_error"], Value::Null);
@@ -1348,11 +1348,21 @@ async fn a_reset_alone_does_not_bring_the_relay_back_after_a_restart() {
     let st = d.ok(CONFIGURE, plain(&url)).await;
     let route = st["relay"]["home_route_id"].as_str().unwrap().to_owned();
     d.ok("v2.onboarding.reset", json!({})).await;
+    // Neither if only the Home starts again, nor if the whole daemon does.
+    d.ok("m2.home.stop", json!({})).await;
+    d.ok("m2.home.start", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_ne!(relay.home_state(&route), RelayState::Active, "nobody has chosen anything yet");
     d.stop().await;
     let mut d = w.start().await;
     d.ok("m2.home.start", json!({})).await;
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_ne!(relay.home_state(&route), RelayState::Active, "nobody has chosen anything yet");
+    // The Home that is chosen again has its relay again.
+    d.ok("m2.home.stop", json!({})).await;
+    d.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    d.ok(CONFIGURE, plain(&url)).await;
+    assert_eq!(relay.home_state(&route), RelayState::Active);
     d.stop().await;
 }
 
@@ -2102,7 +2112,7 @@ async fn a_revocation_stays_with_the_account_it_was_asked_for() {
     sign_in(&mut d, Some(&two)).await.unwrap();
     assert!(!late.is_finished());
     one.with(|s| (s.hold, s.lives_secs) = (false, 3600));
-    assert_eq!(other.await.unwrap().unwrap()["account_error"], "ERR_ACCOUNT_CHANGED");
+    assert!(other.await.unwrap().unwrap_err().contains("ERR_ACCOUNT_CHANGED"));
     let r = late.await.unwrap().unwrap();
     assert_eq!((&r["account"], &r["revoked"]), (&json!("pending"), &json!(false)));
     assert_eq!(r["account_error"], "ERR_ACCOUNT_CHANGED");
@@ -2280,5 +2290,276 @@ async fn every_relay_that_knew_a_device_has_to_confirm() {
         assert_eq!(relay["confirmed_generation"].is_u64(), relay["relay_url"] == json!(b), "{r}");
     }
     assert_eq!(r["relays"].as_array().unwrap().len(), 2);
+    d.stop().await;
+}
+
+/// Everything that is asked for belongs to whoever was signed in then, also if it had to wait.
+async fn a_revocation_that_waits_for_its_turn_is_void_after(again: bool) {
+    let (one, two) = (AccountService::start().await, AccountService::start().await);
+    two.with(|s| s.who = "acc-2".into());
+    for s in [&one, &two] {
+        s.with(|s| s.devices.extend(["phone", "tablet"].map(|id| listed_as(id, &other_identity()))));
+    }
+    let next = if again { &one } else { &two };
+    let w = World::new(Some(one.config()));
+    let mut d = w.start().await;
+    sign_in(&mut d, None).await.unwrap();
+    // The first one has its turn and waits for the list of the account.
+    let first_list = one.with(|s| {
+        s.hold_list = s.asked("/v1/devices ") + 1;
+        s.hold_list
+    });
+    let revoke = "v2.home.revoke_device";
+    let first = d.meanwhile(&w, revoke, json!({ "device_id": "phone" }));
+    while one.with(|s| s.asked("/v1/devices ")) < first_list {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let second = d.meanwhile(&w, revoke, json!({ "device_id": "tablet" }));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!second.is_finished(), "it did not wait");
+    sign_in(&mut d, Some(next)).await.unwrap();
+    one.with(|s| s.hold_list = 0);
+    for late in [first, second] {
+        let e = late.await.unwrap().unwrap_err();
+        assert!(e.contains("ERR_ACCOUNT_CHANGED"), "{e}");
+    }
+    // Nor is it left for later.
+    d.stop().await;
+    let mut d = w.start().await;
+    d.status().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for s in [&one, &two] {
+        assert_eq!(s.with(|s| s.asked("/v1/devices/revoke")), 0, "somebody else's sign-in was used");
+    }
+    // Whoever is there now can ask for it.
+    let r = d.ok(revoke, json!({ "device_id": "tablet" })).await;
+    assert_eq!(r["account"], "revoked");
+    assert!(next.with(|s| s.revoked("tablet") && !s.revoked("phone")));
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_revocation_does_not_use_another_account() {
+    a_revocation_that_waits_for_its_turn_is_void_after(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_revocation_does_not_use_a_later_sign_in_of_the_same_account() {
+    a_revocation_that_waits_for_its_turn_is_void_after(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_shown_the_devices_of_the_account_before() {
+    let (one, two) = (AccountService::start().await, AccountService::start().await);
+    let mut hidden = listed_as("only-of-one", &other_identity());
+    hidden["lan_addrs"] = json!(["192.168.77.7:4242"]);
+    one.with(|s| s.devices.push(hidden));
+    two.with(|s| s.who = "acc-2".into());
+    let w = World::new(Some(one.config()));
+    let mut d = w.start().await;
+    sign_in(&mut d, None).await.unwrap();
+    let devices = "v2.home.devices";
+    let shows = |answer: &str| answer.contains("only-of-one") || answer.contains("192.168.77.7");
+    assert!(shows(&d.ok(devices, json!({})).await.to_string()));
+
+    // One list is on its way when the other account takes over.
+    let list = one.with(|s| {
+        s.hold_list = s.asked("/v1/devices ") + 1;
+        s.hold_list
+    });
+    let late = d.meanwhile(&w, devices, json!({}));
+    while one.with(|s| s.asked("/v1/devices ")) < list {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    sign_in(&mut d, Some(&two)).await.unwrap();
+    one.with(|s| s.hold_list = 0);
+    let late = late.await.unwrap().expect_err("it was answered for the account before");
+    assert!(late.contains("ERR_ACCOUNT_CHANGED") && !shows(&late), "{late}");
+    assert!(!shows(&d.ok(devices, json!({})).await.to_string()));
+    // Neither when its own service cannot be asked.
+    two.with(|s| s.down = true);
+    let r = d.ok(devices, json!({})).await;
+    assert!(r["account_error"].is_string() && !shows(&r.to_string()), "{r}");
+
+    // Nothing of it is left for a later sign-in at the first account either.
+    let file = home_file(&w, "v2_account_devices");
+    let db = rusqlite::Connection::open(file).unwrap();
+    let kept: Vec<String> = db
+        .prepare("SELECT body FROM v2_account_devices")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!shows(&kept.join("\n")));
+    // The sign-in that is there still has its own when its service is away.
+    two.with(|s| {
+        s.down = false;
+        s.devices.push(listed_as("of-two", &other_identity()));
+    });
+    d.ok(devices, json!({})).await;
+    two.with(|s| s.down = true);
+    let r = d.ok(devices, json!({})).await;
+    assert!(r["account_error"].is_string() && r.to_string().contains("of-two"), "{r}");
+    d.stop().await;
+}
+
+/// The database below the state directory that has this table.
+fn home_file(w: &World, table: &str) -> PathBuf {
+    let mut all = vec![];
+    for extension in ["db", "sqlite", "sqlite3"] {
+        find_files(w.tmp.path(), extension, &mut all);
+    }
+    let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)";
+    all.retain(|f| {
+        let db = rusqlite::Connection::open(f).unwrap();
+        db.query_row(sql, [table], |r| r.get(0)).unwrap_or(false)
+    });
+    assert_eq!(all.len(), 1, "{table}: {all:?}");
+    all.remove(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_another_device_does_not_change_a_revocation() {
+    let (_relay, url) = start_relay().await;
+    let (_dead, dead) = dead_end().await;
+    let w = World::new(None);
+    let mut d = w.start().await;
+    d.ok("v2.onboarding.skip_local", json!({})).await;
+    d.ok(CONFIGURE, plain(&url)).await;
+    pair_through_relay(&mut d, "iPhone", "phone", &dead).await;
+    pair_through_relay(&mut d, "iPad", "tablet", &dead).await;
+    let revoke = "v2.home.revoke_device";
+    let (phone, tablet) = (json!({ "device_id": "phone" }), json!({ "device_id": "tablet" }));
+    let first = d.ok(revoke, phone.clone()).await;
+    let second = d.ok(revoke, tablet.clone()).await;
+    let generation = |r: &Value| r["policy_generation"].as_u64().unwrap();
+    assert!(generation(&second) > generation(&first), "{first} {second}");
+    for r in [&first, &second] {
+        assert_eq!((&r["relay"], &r["complete"]), (&json!("revoked"), &json!(true)), "{r}");
+        assert!(r["relays"][0]["confirmed_generation"].as_u64().unwrap() >= generation(r));
+    }
+    // Asked for again, each is what it was, whatever happened since.
+    assert_eq!(d.ok(revoke, phone.clone()).await, first);
+    assert_eq!(d.ok(revoke, tablet.clone()).await, second);
+    d.stop().await;
+    let mut d = w.start().await;
+    d.home("the relay is back", |s| s["connection_state"] == "relay_connected").await;
+    assert_eq!(d.ok(revoke, phone).await, first);
+    assert_eq!(d.ok(revoke, tablet).await, second);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_from_before_relays_were_recorded_is_never_taken_as_unused() {
+    let ((_relay_a, a), (_relay_b, b)) = (start_relay().await, start_relay().await);
+    let (_dead, dead) = dead_end().await;
+    for (next, relays) in [(None, 1), (Some(plain(&b)), 2)] {
+        let w = World::new(None);
+        let mut d = w.start().await;
+        d.ok("v2.onboarding.skip_local", json!({})).await;
+        d.ok(CONFIGURE, plain(&a)).await;
+        pair_through_relay(&mut d, "iPhone", "phone", &dead).await;
+        d.ok(CONFIGURE, json!({ "enabled": false })).await;
+        d.stop().await;
+        // As the version before left it.
+        let db = rusqlite::Connection::open(home_file(&w, "home_ticket_relay")).unwrap();
+        db.execute_batch(
+            "DROP TABLE home_ticket_relay; DROP TABLE home_device_detail; DROP TABLE home_device_revocation;",
+        )
+        .unwrap();
+        drop(db);
+
+        let mut d = w.start().await;
+        if let Some(next) = next {
+            d.ok(CONFIGURE, next).await;
+        }
+        let revoke = "v2.home.revoke_device";
+        let mut last = Value::Null;
+        for _ in 0..2 {
+            let r = d.ok(revoke, json!({ "device_id": "phone" })).await;
+            assert_eq!((&r["home"], &r["relay"]), (&json!("revoked"), &json!("pending")), "{r}");
+            assert_eq!((&r["pending"], &r["complete"]), (&json!(["relay"]), &json!(false)));
+            assert_eq!(r["relay_error"], "ERR_RELAY_UNKNOWN");
+            let known = r["relays"].as_array().unwrap();
+            assert_eq!(known.len(), relays, "{r}");
+            assert_eq!(known[0], json!({ "relay_url": null, "confirmed_generation": null }));
+            // The one that is known has done its part.
+            assert!(known[1..].iter().all(|t| t["confirmed_generation"].is_u64()), "{r}");
+            assert!(last.is_null() || last == r);
+            last = r;
+        }
+        d.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_left_of_a_revocation_after_a_reset_does_not_use_the_relay_from_before() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (relay, _) = start_relay().await;
+    let to = relay.local_addr();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    tokio::spawn(async move {
+        while let Ok((mut a, _)) = listener.accept().await {
+            count.fetch_add(1, SeqCst);
+            tokio::spawn(async move {
+                if let Ok(mut b) = TcpStream::connect(to).await {
+                    let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                }
+            });
+        }
+    });
+    let (_dead, dead) = dead_end().await;
+    let w = World::new(None);
+    let mut d = w.start().await;
+    d.ok("v2.onboarding.skip_local", json!({})).await;
+    let st = d.ok(CONFIGURE, plain(&url)).await;
+    let route = st["relay"]["home_route_id"].as_str().unwrap().to_owned();
+    pair_through_relay(&mut d, "iPhone", "phone", &dead).await;
+    d.ok("m2.home.stop", json!({})).await;
+    // While an update is prepared, the stopped Home cannot be started for this. The timer of that
+    // pause has to end before this process can open the same state again.
+    d.state.set_drain_lease_ttl_for_test(Duration::from_secs(2));
+    d.ok("daemon.update.preflight", json!({ "pause_new_tasks": true })).await;
+    let revoke = "v2.home.revoke_device";
+    let phone = json!({ "device_id": "phone" });
+    let r = d.ok(revoke, phone.clone()).await;
+    assert_eq!((&r["home"], &r["relay"]), (&json!("pending"), &json!("pending")), "{r}");
+    d.ok("v2.onboarding.reset", json!({})).await;
+    d.stop().await;
+    let before = calls.load(SeqCst);
+    assert!(before > 0);
+
+    // The relay can still be reached, and the daemon goes on with what is left.
+    let mut d = w.start().await;
+    d.status().await;
+    let home = home_file(&w, "home_ticket_relay");
+    let records = || wovra_store::home_device_records(home.parent().unwrap()).unwrap().unwrap();
+    let revoked = || records().iter().any(|d| d.device_id == "phone" && d.revoked);
+    for _ in 0..200 {
+        if revoked() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(revoked(), "the Home was not told");
+    let r = d.ok(revoke, phone.clone()).await;
+    assert_eq!((&r["home"], &r["relay"]), (&json!("revoked"), &json!("pending")), "{r}");
+    assert_eq!(r["relay_error"], "ERR_RELAY_NOT_IN_USE");
+    // What was started for that alone has not changed how the Home starts.
+    d.ok("m2.home.start", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(calls.load(SeqCst), before, "the relay was contacted");
+    assert_ne!(relay.home_state(&route), RelayState::Active);
+
+    // Chosen again, it hears of it.
+    d.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    assert_eq!(d.ok(CONFIGURE, plain(&url)).await["connection_state"], "relay_connected");
+    let r = d.ok(revoke, phone).await;
+    assert_eq!((&r["relay"], &r["complete"]), (&json!("revoked"), &json!(true)), "{r}");
     d.stop().await;
 }

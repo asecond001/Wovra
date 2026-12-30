@@ -148,6 +148,11 @@ impl M2HomeManager {
         *self.relay.lock().unwrap_or_else(|e| e.into_inner()) = relay;
     }
 
+    /// The relay the Home registers with if it is started now.
+    pub(crate) fn next_relay(&self) -> Option<(String, Option<String>)> {
+        self.relay.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub(crate) fn remote_sync(&self) -> &Versioned<SyncClient> {
         &self.remote_sync
     }
@@ -357,7 +362,7 @@ impl M2HomeManager {
                     let mut cfg = HomeServerConfig::local(&self.home_dir, &self.workspace);
                     cfg.home_id = self.home_id.clone();
                     cfg.draining_for_update = Arc::clone(&self.draining_for_update);
-                    let relay = self.relay.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let relay = self.next_relay();
                     let launch = HomeLaunch { relay: relay.clone(), params: params.to_owned() };
                     if let Some((url, ca)) = relay {
                         (cfg.relay_url, cfg.relay_ca_pem) = (Some(url), ca);

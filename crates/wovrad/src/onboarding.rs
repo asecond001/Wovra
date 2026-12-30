@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS v2_account_devices (
 );
 -- What is left to do of revocations that not everybody has confirmed. `id` is a digest of the
 -- account, the Home and the device, so that those of another account are never replaced.
+-- A table v2_revocations was only written by an unreleased build. It is not taken over.
 CREATE TABLE IF NOT EXISTS v2_open_revocations (
     id TEXT PRIMARY KEY,
     body TEXT NOT NULL
@@ -827,9 +828,7 @@ impl OnboardingManager {
             {
                 let held = self.p.home.hold().await;
                 update_state_and(&self.p.store, |tx, s| {
-                    if let Some(a) = &s.account {
-                        tx.execute("DELETE FROM v2_account_devices WHERE account = ?1", [a.key()?])?;
-                    }
+                    tx.execute("DELETE FROM v2_account_devices", [])?;
                     s.setup += 1;
                     (s.completed, s.current_step) = (false, 1);
                     (s.auth_mode, s.account) = (AuthMode::Uninitialized, None);
@@ -900,9 +899,13 @@ impl OnboardingManager {
             })
             .await;
         let published = match stored {
-            Ok(()) => update_state(&self.p.store, |s| {
+            Ok(()) => update_state_and(&self.p.store, |tx, s| {
                 let wanted = still_wanted(s);
                 if wanted {
+                    // What one sign-in was shown is not for the next one.
+                    if !s.account.as_ref().is_some_and(|a| a.same_login(&record)) {
+                        tx.execute("DELETE FROM v2_account_devices", [])?;
+                    }
                     s.account = Some(record);
                 }
                 Ok(wanted)
@@ -960,6 +963,17 @@ impl OnboardingManager {
     /// The account as it is now, if it is still the sign-in `of`.
     fn still(&self, of: &AccountRecord) -> Result<AccountRecord, M1Error> {
         self.state()?.account.filter(|a| a.same_login(of)).ok_or_else(account_changed)
+    }
+
+    /// Fails unless the same sign-in, or nobody, is still there.
+    fn unchanged(&self, since: Option<&AccountRecord>) -> Result<(), M1Error> {
+        let now = self.state()?.account;
+        let same = match (&now, since) {
+            (Some(a), Some(b)) => a.same_login(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same { Ok(()) } else { Err(account_changed()) }
     }
 
     /// The sign-in `of` with a token that is valid for a while, renewed if necessary. Never one of
@@ -1044,7 +1058,8 @@ impl OnboardingManager {
     }
 
     /// The devices of the sign-in `of`, and why its service could not be asked. Then they are
-    /// those it listed last.
+    /// those it listed last. If another sign-in has taken its place that is an error, and nothing
+    /// of the earlier one is returned.
     async fn listed(
         &self,
         of: Option<&AccountRecord>,
@@ -1052,15 +1067,19 @@ impl OnboardingManager {
         let Some(of) = of else { return Ok((vec![], None)) };
         let key = of.key()?;
         let asked = self.with_account(of, |service, token| async move { service.devices(&token).await });
-        let kept = match asked.await {
-            Err(e) => Err(e),
-            Ok(devices) => {
-                self.p.store.write(|tx| {
-                    // Signed out meanwhile, it was forgotten and is not remembered again.
-                    let now = read_state(tx)?.and_then(|s| s.account);
-                    if !now.is_some_and(|a| a.same_login(of)) {
-                        return Ok(Err(account_changed()));
-                    }
+        let asked = asked.await;
+        if let Err(e) = &asked
+            && code_of(e) == code_of(&account_changed())
+        {
+            return Err(account_changed());
+        }
+        self.p.store.write(|tx| {
+            // Checked together with what is written or read.
+            if !read_state(tx)?.and_then(|s| s.account).is_some_and(|a| a.same_login(of)) {
+                return Err(account_changed());
+            }
+            match asked {
+                Ok(devices) => {
                     tx.execute("DELETE FROM v2_account_devices WHERE account = ?1", [&key])?;
                     for d in &devices {
                         tx.execute(
@@ -1068,23 +1087,20 @@ impl OnboardingManager {
                             params![key, d.device_id, serde_json::to_string(d)?],
                         )?;
                     }
-                    Ok(Ok(devices))
-                })?
+                    Ok((devices, None))
+                }
+                Err(e) => {
+                    let mut q = tx.prepare(
+                        "SELECT body FROM v2_account_devices WHERE account = ?1 ORDER BY device_id",
+                    )?;
+                    let rows = q.query_map([key], |r| r.get::<_, String>(0))?;
+                    let known: Result<Vec<DeviceEntry>, M1Error> =
+                        rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect();
+                    let offline = known?.into_iter().map(|d| DeviceEntry { online: false, ..d });
+                    Ok((offline.collect(), Some(e)))
+                }
             }
-        };
-        match kept {
-            Ok(devices) => Ok((devices, None)),
-            Err(e) => {
-                let db = self.p.store.db();
-                let mut q =
-                    db.prepare("SELECT body FROM v2_account_devices WHERE account = ?1 ORDER BY device_id")?;
-                let rows = q.query_map([key], |r| r.get::<_, String>(0))?;
-                let known: Result<Vec<DeviceEntry>, M1Error> =
-                    rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect();
-                let offline = known?.into_iter().map(|d| DeviceEntry { online: false, ..d });
-                Ok((offline.collect(), Some(e)))
-            }
-        }
+        })
     }
 
     /// The devices from the `offset`th on. As many as a reader of the directory accepts at once;
@@ -1094,6 +1110,9 @@ impl OnboardingManager {
         let (listed, error) = self.listed(state.account.as_ref()).await?;
         let own = self.p.home.own_entry(&state).await?;
         let paired = self.p.home.paired_devices().await?;
+        if state.account.is_some() {
+            self.unchanged(state.account.as_ref())?;
+        }
         let all = merge_devices(own, paired, listed);
         let rest = all.get(offset..).unwrap_or_default();
         let answer = |n: usize| {
@@ -1130,9 +1149,11 @@ impl OnboardingManager {
     /// relay and at the account. Each says for itself whether it did. What did not work yet is
     /// written down and tried again.
     async fn revoke_device(&self, device_id: &str) -> Result<Value, M1Error> {
-        let _one = self.revoking.lock().await;
-        // Everything below is about the account of this moment, whoever signs in meanwhile.
+        // This is asked for by whoever is signed in at this moment. To anybody who signs in while it
+        // waits for its turn, or later, the same name may be another device.
         let state = self.state()?;
+        let _one = self.revoking.lock().await;
+        self.unchanged(state.account.as_ref())?;
         let (listed, error) = self.listed(state.account.as_ref()).await?;
         let paired = self.p.home.paired_devices().await?;
         // A device has one name at the Home and another at the account, but one key.
@@ -1161,19 +1182,17 @@ impl OnboardingManager {
             id_at_account: at_account,
             account_key: account.unwrap_or_default(),
             key: entry.and_then(|d| d.ed25519_pubkey.clone()),
-            policy_generation: None,
         };
         r.relay = r.relay_step();
         // Asked for again, it goes on where it was. What is confirmed stays confirmed.
-        if let Some(before) = self.open_revocation(&r.id()?)? {
-            r.policy_generation = before.policy_generation;
-            if before.account == Step::Revoked {
-                r.account = before.account;
-            }
+        if let Some(before) = self.open_revocation(&r.id()?)?
+            && before.account == Step::Revoked
+        {
+            r.account = before.account;
         }
         // Written down first, so that it is finished also if the daemon stops in the middle.
         self.save_revocation(&mut r, None)?;
-        let (mut errors, by) = self.advance(&mut r).await;
+        let (mut errors, by) = self.advance(&mut r, state.account.as_ref()).await;
         if !self.save_revocation(&mut r, by.as_ref())? {
             errors.insert("account_error".into(), code_of(&account_changed()).into());
         }
@@ -1215,19 +1234,19 @@ impl OnboardingManager {
         })
     }
 
-    /// Tries everything that is pending. Returns why something still is, and the sign-in the
-    /// account answered to.
-    async fn advance(&self, r: &mut Revocation) -> (serde_json::Map<String, Value>, Option<AccountRecord>) {
+    /// Tries everything that is pending, at the account only with the sign-in `of`. Returns why
+    /// something still is, and that sign-in if the account answered to it.
+    async fn advance(
+        &self,
+        r: &mut Revocation,
+        of: Option<&AccountRecord>,
+    ) -> (serde_json::Map<String, Value>, Option<AccountRecord>) {
         let mut errors = serde_json::Map::new();
         let mut failed = |field: &str, code: String| _ = errors.insert(field.to_owned(), code.into());
         if r.home == Step::Pending {
             match self.p.home.revoke_paired(&r.id_at_home).await {
                 Ok(None) => r.home = Step::NotPaired,
-                Ok(Some(done)) => {
-                    r.home = Step::Revoked;
-                    r.policy_generation.get_or_insert(done.policy_generation);
-                    r.routes = done.routes;
-                }
+                Ok(Some(routes)) => (r.home, r.routes) = (Step::Revoked, routes),
                 Err(e) => failed("home_error", code_of(&e)),
             }
         } else if r.relay == Step::Pending {
@@ -1237,15 +1256,15 @@ impl OnboardingManager {
             }
         }
         r.relay = r.relay_step();
-        if let Some(open) = r.routes.relays.iter().find(|t| t.confirmed_generation.is_none()) {
-            failed("relay_error", self.p.home.relay_error(&open.relay_url).await.into());
+        if let Some(open) = r.routes.unconfirmed().next() {
+            failed("relay_error", self.p.home.relay_error(open.relay_url.as_deref()).await.into());
         }
         let mut by = None;
         if r.account == Step::Pending {
-            match self.revoke_at_account(r).await {
-                Ok((account, found)) => {
+            match self.revoke_at_account(r, of).await {
+                Ok(found) => {
                     r.account = if found { Step::Revoked } else { Step::NotListed };
-                    by = Some(account);
+                    by = of.cloned();
                 }
                 Err(e) => failed("account_error", code_of(&e)),
             }
@@ -1253,28 +1272,24 @@ impl OnboardingManager {
         (errors, by)
     }
 
-    /// Whether the account had the device, and the one sign-in that was used to ask and to revoke.
-    async fn revoke_at_account(&self, r: &Revocation) -> Result<(AccountRecord, bool), M1Error> {
-        let account = self.state()?.account.ok_or_else(account_changed)?;
+    /// Whether the account had the device. Asks and revokes with the sign-in `of` or not at all.
+    async fn revoke_at_account(&self, r: &Revocation, of: Option<&AccountRecord>) -> Result<bool, M1Error> {
+        let account = of.ok_or_else(account_changed)?;
         if account.key()? != r.account_key {
             return Err(account_changed());
         }
-        let (listed, error) = self.listed(Some(&account)).await?;
+        let (listed, error) = self.listed(Some(account)).await?;
         if let Some(e) = error {
             return Err(e);
         }
         let same =
             |d: &&DeviceEntry| d.device_id == r.id_at_account || r.key.is_some() && d.ed25519_pubkey == r.key;
-        let Some(id) = listed.iter().find(same).map(|d| d.device_id.clone()) else {
-            return Ok((account, false));
-        };
-        let found = self
-            .with_account(&account, |service, token| {
-                let id = id.clone();
-                async move { service.revoke(&token, &id).await }
-            })
-            .await?;
-        Ok((account, found))
+        let Some(id) = listed.iter().find(same).map(|d| d.device_id.clone()) else { return Ok(false) };
+        self.with_account(account, |service, token| {
+            let id = id.clone();
+            async move { service.revoke(&token, &id).await }
+        })
+        .await
     }
 
     async fn retry_revocations(&self) -> Result<(), M1Error> {
@@ -1287,7 +1302,10 @@ impl OnboardingManager {
         for body in open {
             let old: Revocation = serde_json::from_str(&body)?;
             let mut r = old.clone();
-            let (errors, by) = self.advance(&mut r).await;
+            // Every attempt belongs to one sign-in, which may be a later one than it was asked for
+            // with, but only at the same account.
+            let account = self.state()?.account;
+            let (errors, by) = self.advance(&mut r, account.as_ref()).await;
             if r != old && (self.save_revocation(&mut r, by.as_ref())? || r != old) {
                 self.p.events.emit("home.devices_changed", r.report(&errors));
             }
@@ -1327,8 +1345,6 @@ struct Revocation {
     /// Another account is not asked.
     account_key: String,
     key: Option<String>,
-    /// With which the Home revoked it.
-    policy_generation: Option<u64>,
     /// As the Home has them on record. A relay counts as told only if it confirmed it itself,
     /// also if another one or none is used now.
     routes: Routes,
@@ -1342,11 +1358,10 @@ impl Revocation {
     }
 
     fn relay_step(&self) -> Step {
-        let relays = &self.routes.relays;
-        match relays.iter().all(|t| t.confirmed_generation.is_some()) {
-            _ if relays.is_empty() => Step::NotUsed,
-            true => Step::Revoked,
-            false => Step::Pending,
+        match self.routes.unconfirmed().next() {
+            _ if self.routes.relays.is_empty() => Step::NotUsed,
+            None => Step::Revoked,
+            Some(_) => Step::Pending,
         }
     }
 
@@ -1377,7 +1392,8 @@ impl Revocation {
             "home_error": errors.get("home_error"),
             "relay_error": errors.get("relay_error"),
             "account_error": errors.get("account_error"),
-            "policy_generation": self.policy_generation,
+            // Of the first revocation, however often it is asked for.
+            "policy_generation": self.routes.revoked_generation,
             "relay_ticket_id": self.routes.ticket_id,
             "relays": self.routes.relays,
         })
