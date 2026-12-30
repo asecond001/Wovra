@@ -28,9 +28,10 @@ use crate::{
         FeatureWorkerSlot, HARD_MAX_REVIEW_ROUNDS, IntegrationProposal, MissingProviderDetail,
         NewExecutionIntentInput, NewTeamFeatureInput, NewTeamRunInput, NewTeamWorkerInput, OwnedBranchRecord,
         PendingInputAction, ProposalSnapshot, ReviewFinding, ReviewReport, ReviewVerdict, RoleRuntimeBinding,
-        SCRUB_KEEP_KEYS, SaveTemplateInput, TeamExecutionRecord, TeamFeature, TeamFeatureStatus, TeamRun,
-        TeamRunStatus, TeamStore, TeamWorker, TeamWorkerMessage, TeamWorkerStatus, UnresolvedRoleSlot,
-        WorkspaceMode, WorktreeOwnershipUpdate, compute_publish_binding_digest, validate_loop_policy,
+        SCRUB_KEEP_KEYS, SaveTemplateInput, TeamExecutionRecord, TeamFeature, TeamFeatureStatus,
+        TeamGeneration, TeamRun, TeamRunStatus, TeamStore, TeamWorker, TeamWorkerMessage, TeamWorkerStatus,
+        UnresolvedRoleSlot, WorkspaceMode, WorktreeOwnershipUpdate, compute_publish_binding_digest,
+        validate_loop_policy,
     },
     v2_store::{
         ApprovalRecord, ApprovalRequest, DEFAULT_TASK_BUDGET_USD, MAX_TASK_BUDGET_USD, NewSessionInput,
@@ -3998,21 +3999,42 @@ impl TeamOrchestrator {
         });
     }
 
+    /// The result of `read`, or of writing what follows from it. As long as the storage fails, nobody
+    /// knows whether something still holds, so whoever asks waits until that is known or the daemon
+    /// ends.
+    fn once_storage_works<T>(&self, read: impl Fn() -> Result<T, M1Error>) -> Result<T, M1Error> {
+        let mut pause = POLL_INTERVAL;
+        loop {
+            match read() {
+                Err(e) if e.code() == ErrorCode::Storage && !self.closing.load(Ordering::SeqCst) => {
+                    if pause == POLL_INTERVAL {
+                        eprintln!("wovrad: the state of a team is not known, trying again: {e}");
+                        self.fire_stage_hook("team_state_unknown");
+                    }
+                    thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_secs(1));
+                }
+                res => return res,
+            }
+        }
+    }
+
     /// Fails or suspends a team for what went wrong when it was driven at the generation `seen`.
-    /// Returns whether it is of another one by now: then this says nothing about the team, which has
-    /// to be driven again.
-    fn settle_driver_error(&self, team_id: &str, seen: Option<(u64, u64)>, e: &M1Error) -> bool {
+    /// Returns whether it is of another one by now, or `seen` is not known: then this says nothing
+    /// about the team, which has to be driven again. If it was right, it goes wrong again.
+    fn settle_driver_error(&self, team_id: &str, seen: Option<TeamGeneration>, e: &M1Error) -> bool {
         let why = e.to_string();
+        // That a reviewer has changed something does not show again. It counts as long as the team.
+        let is_final = e.message().contains("ERR_READONLY_VIOLATION");
         loop {
             // The generation is read after the version, so nothing can come in between unnoticed.
-            let Ok(team) = self.team_store.get_team(team_id) else { return false };
+            let read = || Ok((self.team_store.get_team(team_id)?, self.team_store.team_generation(team_id)?));
+            let Ok((team, now)) = self.once_storage_works(read) else { return false };
             if !team.status.is_active() {
                 return false;
             }
-            if let (Some(seen), Ok(now)) = (seen, self.team_store.team_generation(team_id))
-                && seen != now
-            {
-                eprintln!("wovrad: ignored what went wrong before team {team_id} was resumed: {why}");
+            if seen.is_none_or(|s| s.team != now.team || (s.workers != now.workers && !is_final)) {
+                eprintln!("wovrad: team {team_id} is driven again, as it was changed meanwhile: {why}");
                 return true;
             }
             let (settled, action) = if is_auth_or_quota_error(&why) {
@@ -4025,17 +4047,20 @@ impl TeamOrchestrator {
                     reason: why.clone(),
                     required_action: action_for_error(&why, "provider"),
                 }];
-                let version = Some(team.version);
-                (self.team_store.suspend_for_auth_cas(team_id, version, &missing, &why), "awaiting_auth")
+                let suspend =
+                    || self.team_store.suspend_for_auth_cas(team_id, Some(team.version), &missing, &why);
+                (self.once_storage_works(suspend), "awaiting_auth")
             } else {
-                let failed = self.team_store.transition_team_status_cas(
-                    team_id,
-                    Some(team.version),
-                    &[TeamRunStatus::Planning, TeamRunStatus::Running],
-                    TeamRunStatus::Failed,
-                    Some(&why),
-                );
-                (failed, "failed")
+                let fail = || {
+                    self.team_store.transition_team_status_cas(
+                        team_id,
+                        Some(team.version),
+                        &[TeamRunStatus::Planning, TeamRunStatus::Running],
+                        TeamRunStatus::Failed,
+                        Some(&why),
+                    )
+                };
+                (self.once_storage_works(fail), "failed")
             };
             match settled {
                 Ok(team) => self.emit_team_updated(&team, action),
@@ -4048,14 +4073,16 @@ impl TeamOrchestrator {
 
     /// Whether what `worker` was given for `team`, both as they were then, does not count any more:
     /// one of them was stopped, even if it goes on by now, or the policy changed. Whoever did that
-    /// also has the team driven again if it goes on.
-    fn is_superseded(&self, team: &TeamRun, worker: &TeamWorker) -> bool {
-        let now = (self.team_store.get_team(&team.team_id), self.team_store.get_worker(&worker.worker_id));
-        let (Ok(team_now), Ok(worker_now)) = now else { return false };
-        !team_now.status.is_active()
+    /// also has the team driven again if it goes on. Fails if that cannot be found out, which is
+    /// neither a yes nor a no.
+    fn is_superseded(&self, team: &TeamRun, worker: &TeamWorker) -> Result<bool, M1Error> {
+        let read =
+            || Ok((self.team_store.get_team(&team.team_id)?, self.team_store.get_worker(&worker.worker_id)?));
+        let (team_now, worker_now) = self.once_storage_works(read)?;
+        Ok(!team_now.status.is_active()
             || team_now.policy_version != team.policy_version
             || !worker_now.is_dispatchable()
-            || worker_now.stop_gen != worker.stop_gen
+            || worker_now.stop_gen != worker.stop_gen)
     }
 
     /// The result of what `worker` was given, unless that failed only because it was superseded.
@@ -4066,8 +4093,12 @@ impl TeamOrchestrator {
         res: Result<bool, M1Error>,
     ) -> Result<bool, M1Error> {
         match res {
-            // That a reviewer has changed something is reported in any case.
-            Err(e) if !e.message().contains("ERR_READONLY_VIOLATION") && self.is_superseded(team, worker) => {
+            // That a reviewer has changed something is reported in any case. And if it is not known
+            // whether it was superseded, whoever settles the error finds that out.
+            Err(e)
+                if !e.message().contains("ERR_READONLY_VIOLATION")
+                    && matches!(self.is_superseded(team, worker), Ok(true)) =>
+            {
                 eprintln!("wovrad: worker {} was stopped meanwhile: {e}", worker.worker_id);
                 Ok(false)
             }
@@ -4076,13 +4107,15 @@ impl TeamOrchestrator {
     }
 
     /// Sets `seen` to the generation of the team that is driven, for what may go wrong.
-    fn drive_team(self: &Arc<Self>, team_id: &str, seen: &mut Option<(u64, u64)>) -> Result<(), M1Error> {
+    fn drive_team(self: &Arc<Self>, team_id: &str, seen: &mut Option<TeamGeneration>) -> Result<(), M1Error> {
         loop {
             if self.closing.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            *seen = Some(self.team_store.team_generation(team_id)?);
+            *seen = None;
+            let generation = self.team_store.team_generation(team_id)?;
             let team = self.team_store.get_team(team_id)?;
+            *seen = Some(generation);
             if !team.status.is_active() {
                 return Ok(());
             }
@@ -5601,17 +5634,24 @@ impl TeamOrchestrator {
             M1Error::new(ErrorCode::Internal, "feature in reviewing state has no implementer worker")
         })?;
         let impl_worker = self.team_store.get_worker(impl_wid)?;
-        let worktree_path =
-            PathBuf::from(impl_worker.worktree_path.as_deref().ok_or_else(|| {
-                M1Error::new(ErrorCode::Internal, "implementer worker has no worktree_path")
-            })?);
+        let Some(worktree_path) = impl_worker.worktree_path.as_deref().map(PathBuf::from) else {
+            // Because it was discarded, or else something is wrong.
+            let (id, policy) = (&team.team_id, project.policy_version);
+            return match self.team_store.check_reviewable(id, policy, &feature.feature_id, &impl_worker) {
+                Err(e) if is_team_superseded_error(&e) => Ok(false),
+                Err(e) => Err(e),
+                Ok(()) => Err(M1Error::new(ErrorCode::Internal, "implementer worker has no worktree_path")),
+            };
+        };
+        self.fire_stage_hook("before_reviewer_admitted");
 
         // #1 & #6: Atomically bind Reviewer worker to `(team_id, feature_id)` in ONE transaction!
-        let (reviewer_worker, spawned_now) = self.team_store.spawn_or_get_feature_worker(
+        // But only if the implementer has not been stopped: then whoever did that goes on with the team.
+        let admitted = self.team_store.spawn_or_get_reviewer(
             &team.team_id,
             project.policy_version,
             &feature.feature_id,
-            FeatureWorkerSlot::Reviewer,
+            &impl_worker,
             NewTeamWorkerInput {
                 team_id: team.team_id.clone(),
                 feature_id: Some(feature.feature_id.clone()),
@@ -5629,7 +5669,12 @@ impl TeamOrchestrator {
                 branch_name: None,
                 status: TeamWorkerStatus::Pending,
             },
-        )?;
+        );
+        let (reviewer_worker, spawned_now) = match admitted {
+            Ok(admitted) => admitted,
+            Err(e) if is_team_superseded_error(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        };
         if !reviewer_worker.is_dispatchable() {
             self.fire_stage_hook("reviewer_not_dispatched");
             return Ok(false);
@@ -6844,7 +6889,7 @@ impl TeamOrchestrator {
                     NodeStatus::Discarded => {
                         // #2: If the worker/team is still active (external discard, not our pause/cancel),
                         // freeze into `awaiting_user` reconciling instead of cancelling and re-looping!
-                        if !self.is_superseded(team, worker) {
+                        if !self.is_superseded(team, worker)? {
                             let why = format!(
                                 "ERR_GRAPH_DISCARDED_RECONCILING: worker graph {} was discarded while active; manual reconciliation required",
                                 exec.graph_id
@@ -7227,9 +7272,24 @@ impl TeamOrchestrator {
             }
         };
 
-        let fresh_proj = self.open_project(&team.project_id)?;
-        let fresh_team = self.team_store.get_team(&team.team_id)?;
-        if self.is_superseded(team, worker)
+        self.fire_stage_hook("before_standard_graph_start");
+        // It is started only if it is known that it is still wanted.
+        let read = || {
+            let project = self.once_storage_works(|| self.open_project(&team.project_id))?;
+            let is_superseded = self.is_superseded(team, worker)?;
+            let team = self.once_storage_works(|| self.team_store.get_team(&team.team_id))?;
+            Ok((project, team, is_superseded))
+        };
+        let (fresh_proj, fresh_team, is_superseded) = match read() {
+            Ok(now) => now,
+            Err(e) => {
+                let _ = self.m1.discard_node(&graph.id, NODE);
+                let _ = self.team_store.cancel_execution(&exec.execution_id);
+                return Err(e);
+            }
+        };
+        if is_superseded
+            || !fresh_team.status.is_active()
             || fresh_proj.policy_version != project.policy_version
             || fresh_proj.is_strict()
         {

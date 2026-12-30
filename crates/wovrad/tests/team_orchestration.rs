@@ -10035,3 +10035,159 @@ async fn a_worker_that_is_being_stopped_is_not_dispatched_again() {
     }
     d.stop().await;
 }
+
+/// What is to be reviewed was discarded, or its worker paused, before the reviewer gets it. That is
+/// the end of this review, but not of the team.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_of_a_stopped_implementer_ends_without_the_team() {
+    let w = World::new();
+    let mut d = w.start().await;
+    d.state.enable_team_start_graph_tracking_for_test(true);
+    let goal = "用 neon 实现 2 个 feature，用 astra 审查 SCENARIO_TWO_RECOVER";
+    for (after, stage, nth) in [
+        // After planning, implementing and the turn of the lead.
+        (None, "before_driver_step", 4),
+        (None, "before_reviewer_admitted", 1),
+        (Some("before_reviewer_admitted"), "before_steer_bind", 1),
+        (Some("before_reviewer_admitted"), "before_standard_graph_start", 1),
+    ] {
+        for how in ["discard", "pause", "nothing"] {
+            let context = format!("{how} at {stage}");
+            let held = hold_driver(&d, after, stage, nth);
+            let id = create_team(&mut d, goal, &["recover-1", "recover-2"], "per_feature_review").await;
+            held.there.wait(&context).await;
+            let before = d.ok("v2.team.get", json!({ "team_id": id })).await;
+            let one = find(&before, "features", "feature_id", "recover-1");
+            assert_eq!(one["status"], "reviewing", "{context}: {before}");
+            assert_eq!(before["team"]["lead_step_pending"], false, "{context}");
+            let worker = one["implementer_worker_id"].clone();
+            let teams = rusqlite::Connection::open(find_db(&w.dir().join("state"), "teams_v2.db")).unwrap();
+            let last = "SELECT graph_id FROM team_graphs WHERE team_id = ?1 ORDER BY rowid DESC LIMIT 1";
+            let graph: String = teams.query_row(last, [&id], |r| r.get(0)).unwrap();
+            let has_graph = matches!(stage, "before_steer_bind" | "before_standard_graph_start");
+            match how {
+                "discard" => {
+                    let gone = d.ok("v2.team.worker.discard", json!({ "worker_id": worker })).await;
+                    assert_eq!(gone["worktree_removed"], true, "{context}: {gone}");
+                }
+                "pause" => {
+                    d.ok("v2.team.worker.pause", json!({ "worker_id": worker })).await;
+                }
+                _ => {}
+            }
+            held.go_on.0.set();
+            // Nobody has it reviewed while its worker is paused, unless that has been given already.
+            if how == "pause" && stage != "before_standard_graph_start" {
+                held.exited.wait(&context).await;
+                let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+                assert_eq!(now["team"]["status"], "running", "{context}: {now}");
+                assert_eq!(find(&now, "features", "feature_id", "recover-1")["status"], "reviewing");
+                d.ok("v2.team.worker.pause", json!({ "worker_id": worker, "resume": true })).await;
+            }
+            let done = d.wait_team_status(&id, &["awaiting_integration"]).await;
+            let one = &find(&done, "features", "feature_id", "recover-1")["status"];
+            assert_eq!(one, if how == "discard" { "cancelled" } else { "passed" }, "{context}: {done}");
+            assert_eq!(find(&done, "features", "feature_id", "recover-2")["status"], "passed", "{context}");
+            if how == "discard" {
+                let sql = "SELECT graph_id FROM team_executions
+                           WHERE team_id = ?1 AND feature_id = 'recover-1' AND phase = 'review'";
+                let mut st = teams.prepare(sql).unwrap();
+                let reviews: Vec<String> =
+                    st.query_map([&id], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+                assert_eq!(reviews.len(), usize::from(stage == "before_standard_graph_start"), "{context}");
+                for graph in reviews {
+                    assert_eq!(d.state.team_start_graph_count_for_test(&graph), 0, "{context}");
+                }
+            }
+            if has_graph && (how == "discard" || (how == "pause" && stage == "before_steer_bind")) {
+                assert_eq!(d.state.team_start_graph_count_for_test(&graph), 0, "{context}");
+            }
+            d.ok("v2.team.cancel", json!({ "team_id": id })).await;
+        }
+    }
+
+    // But if nobody has stopped it, something is wrong with the team.
+    let held = hold_driver(&d, None, "before_driver_step", 4);
+    let id = create_team(&mut d, goal, &["recover-1", "recover-2"], "per_feature_review").await;
+    held.there.wait("the review").await;
+    let teams = rusqlite::Connection::open(find_db(&w.dir().join("state"), "teams_v2.db")).unwrap();
+    let lose = "UPDATE team_workers SET worktree_path = NULL WHERE team_id = ?1 AND role = 'implementer'";
+    assert_eq!(teams.execute(lose, [&id]).unwrap(), 1);
+    held.go_on.0.set();
+    let failed = d.wait_team_status(&id, &["failed", "awaiting_integration"]).await;
+    let error = failed["team"]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("implementer worker has no worktree_path"), "{failed}");
+    d.stop().await;
+}
+
+/// As long as it cannot be read whether something still holds, it is not assumed: no graph is
+/// started and nothing is settled. When it can, it goes on by what is so then.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_decided_while_the_state_of_a_team_cannot_be_read() {
+    let w = World::new();
+    let mut d = w.start().await;
+    d.state.enable_team_start_graph_tracking_for_test(true);
+    for (stage, nth, how) in [
+        // The graph of the implementer, after that of the lead.
+        ("before_standard_graph_start", 2, "nothing"),
+        ("before_standard_graph_start", 2, "pause"),
+        // Whatever it does with what it has read then fails.
+        ("before_driver_step", 2, "resume"),
+    ] {
+        let context = format!("{how} at {stage}");
+        let unknown = Signal::default();
+        let held = hold_driver(&d, None, stage, nth);
+        let id = create_team(&mut d, PLAIN_GOAL, &["one"], "per_feature_review").await;
+        held.there.wait(&context).await;
+        let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+        let worker = |team: &Value| find(team, "workers", "role", "implementer")["worker_id"].clone();
+        match how {
+            "pause" => {
+                d.ok("v2.team.worker.pause", json!({ "worker_id": worker(&now) })).await;
+            }
+            "resume" => {
+                change_policy_twice(&mut d).await;
+                d.ok("v2.team.resume", json!({ "team_id": id })).await;
+            }
+            _ => {}
+        }
+        let teams = rusqlite::Connection::open(find_db(&w.dir().join("state"), "teams_v2.db")).unwrap();
+        teams.busy_timeout(Duration::from_secs(5)).unwrap();
+        let state = |c: &rusqlite::Connection| -> (String, i64) {
+            let sql = "SELECT status, version FROM team_runs WHERE team_id = ?1";
+            c.query_row(sql, [&id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        let last = "SELECT graph_id FROM team_graphs WHERE team_id = ?1 ORDER BY rowid DESC LIMIT 1";
+        let graph: String = teams.query_row(last, [&id], |r| r.get(0)).unwrap();
+        let starts = d.state.team_start_graph_count_for_test(&graph);
+        let before = state(&teams);
+        teams.execute_batch("ALTER TABLE team_workers RENAME COLUMN stop_gen TO unreadable").unwrap();
+        let (saw, exited) = (unknown.clone(), held.exited.clone());
+        d.state.set_team_stage_hook_for_test(Some(Arc::new(move |at: &str| match at {
+            "team_state_unknown" => saw.set(),
+            "after_driver_exit" => exited.set(),
+            _ => {}
+        })));
+        held.go_on.0.set();
+        unknown.wait(&context).await;
+        let (after, exited) = (state(&teams), held.exited.is_set());
+        let started = d.state.team_start_graph_count_for_test(&graph);
+        teams.execute_batch("ALTER TABLE team_workers RENAME COLUMN unreadable TO stop_gen").unwrap();
+        assert_eq!(after, before, "{context}");
+        assert_eq!((started, exited), (starts, false), "{context}");
+        if how == "pause" {
+            held.exited.wait(&context).await;
+            assert_eq!(d.state.team_start_graph_count_for_test(&graph), 0, "{context}");
+            let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+            assert_eq!(now["team"]["status"], "running", "{context}: {now}");
+            d.ok("v2.team.worker.pause", json!({ "worker_id": worker(&now), "resume": true })).await;
+        }
+        d.wait_team_status(&id, &["awaiting_integration"]).await;
+        if how == "nothing" {
+            assert_eq!(d.state.team_start_graph_count_for_test(&graph), 1, "{context}");
+        }
+        d.state.set_team_stage_hook_for_test(None);
+        d.ok("v2.team.cancel", json!({ "team_id": id })).await;
+    }
+    d.stop().await;
+}

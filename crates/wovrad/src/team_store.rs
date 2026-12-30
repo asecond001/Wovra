@@ -341,6 +341,16 @@ CREATE TABLE IF NOT EXISTS team_used_ids (
 ) WITHOUT ROWID;
 "#;
 
+/// How often a team and its workers were stopped, which they are before anything of them is given to
+/// somebody else or up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeamGeneration {
+    /// Its policy and the stops of its lead. Changes whenever the team as a whole is stopped.
+    pub team: (u64, u64),
+    /// The stops of all its workers. Changes also if only one of them is paused or discarded.
+    pub workers: u64,
+}
+
 /// What a change of a feature was decided on.
 #[derive(Debug, Clone, Copy)]
 pub enum ExpectedTeam<'a> {
@@ -1994,14 +2004,37 @@ impl TeamStore {
         Ok(cmd.flatten())
     }
 
-    /// What changes whenever a team as a whole is stopped, and so before it can be resumed: its
-    /// policy and how often its lead was stopped.
-    pub fn team_generation(&self, team_id: &str) -> Result<(u64, u64), M1Error> {
-        let sql = "SELECT policy_version, (SELECT COALESCE(SUM(stop_gen), 0) FROM team_workers w
-                      WHERE w.team_id = t.team_id AND w.role = 'lead')
+    pub fn team_generation(&self, team_id: &str) -> Result<TeamGeneration, M1Error> {
+        let sql = "SELECT policy_version,
+                     (SELECT COALESCE(SUM(stop_gen), 0) FROM team_workers w
+                      WHERE w.team_id = t.team_id AND w.role = 'lead'),
+                     (SELECT COALESCE(SUM(stop_gen), 0) FROM team_workers w WHERE w.team_id = t.team_id)
                    FROM team_runs t WHERE team_id = ?1";
-        let row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64));
-        Ok(self.db().query_row(sql, [team_id], row)?)
+        let row = |r: &rusqlite::Row<'_>| {
+            let team = (r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64);
+            Ok(TeamGeneration { team, workers: r.get::<_, i64>(2)? as u64 })
+        };
+        let found = self.db().query_row(sql, [team_id], row).optional()?;
+        found.ok_or_else(|| M1Error::new(ErrorCode::NotFound, format!("team {team_id:?} not found")))
+    }
+
+    /// That `implementer`, as it was then, still is the one whose work on a feature is reviewed.
+    /// Fails with `ERR_DISPATCH_SUPERSEDED` and the like if not.
+    pub fn check_reviewable(
+        &self,
+        team_id: &str,
+        policy_version: u64,
+        feature_id: &str,
+        implementer: &TeamWorker,
+    ) -> Result<(), M1Error> {
+        self.write(|tx| {
+            let cur = load_team_in(tx, team_id)?;
+            require_cas_and_non_terminal(&cur, None, &[TeamRunStatus::Running])?;
+            if cur.policy_version != policy_version {
+                return Err(superseded(format!("team is under policy {}", cur.policy_version)));
+            }
+            require_reviewable(tx, &cur, feature_id, Some(implementer))
+        })
     }
 
     pub fn set_needs_resume(&self, team_id: &str, needs: bool) -> Result<(), M1Error> {
@@ -3775,6 +3808,31 @@ impl TeamStore {
         slot: FeatureWorkerSlot,
         input: NewTeamWorkerInput,
     ) -> Result<(TeamWorker, bool), M1Error> {
+        self.spawn_or_get_worker_for(team_id, expected_policy_version, feature_id, slot, None, input)
+    }
+
+    /// The same for a reviewer, if [`Self::check_reviewable`] holds in the same transaction.
+    pub fn spawn_or_get_reviewer(
+        &self,
+        team_id: &str,
+        expected_policy_version: u64,
+        feature_id: &str,
+        implementer: &TeamWorker,
+        input: NewTeamWorkerInput,
+    ) -> Result<(TeamWorker, bool), M1Error> {
+        let (slot, of) = (FeatureWorkerSlot::Reviewer, Some(implementer));
+        self.spawn_or_get_worker_for(team_id, expected_policy_version, feature_id, slot, of, input)
+    }
+
+    fn spawn_or_get_worker_for(
+        &self,
+        team_id: &str,
+        expected_policy_version: u64,
+        feature_id: &str,
+        slot: FeatureWorkerSlot,
+        reviewed: Option<&TeamWorker>,
+        input: NewTeamWorkerInput,
+    ) -> Result<(TeamWorker, bool), M1Error> {
         match slot {
             FeatureWorkerSlot::Implementer => {
                 if input.role == "lead" || input.role == "reviewer" {
@@ -3824,6 +3882,9 @@ impl TeamStore {
                         cur.policy_version
                     ),
                 ));
+            }
+            if reviewed.is_some() {
+                require_reviewable(tx, &cur, feature_id, reviewed)?;
             }
             let feat = cur
                 .features
@@ -4987,6 +5048,11 @@ impl TeamStore {
             }
             let worker = load_worker_in(tx, &input.worker_id)?;
             require_dispatchable(&worker, input.expected_stop_gen)?;
+            if worker.role == "reviewer"
+                && let Some(fid) = input.feature_id.as_deref()
+            {
+                require_reviewable(tx, &cur, fid, None)?;
+            }
             let actual_max_steer: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(id), 0) FROM team_worker_messages
                  WHERE worker_id = ?1 AND direction IN ('user_steer', 'lead_to_worker') AND consumed = 0",
@@ -6850,6 +6916,39 @@ pub struct FeatureAdvance<'a> {
     pub error: Option<&'a str>,
 }
 
+fn superseded(why: String) -> M1Error {
+    M1Error::new(ErrorCode::VersionConflict, format!("ERR_DISPATCH_SUPERSEDED: {why}"))
+}
+
+/// That a feature waits for a review of what its implementer has done, who has not been stopped: not
+/// since it was `seen`, if given, and its worktree is the same. One that was only replaced because
+/// its role is bound to another model has still done it.
+fn require_reviewable(
+    tx: &Transaction<'_>,
+    team: &TeamRun,
+    feature_id: &str,
+    seen: Option<&TeamWorker>,
+) -> Result<(), M1Error> {
+    let feature = team.features.iter().find(|f| f.feature_id == feature_id);
+    let Some(feature) = feature.filter(|f| f.status == TeamFeatureStatus::Reviewing) else {
+        return Err(superseded(format!("feature {feature_id:?} is {:?}", feature.map(|f| f.status))));
+    };
+    let Some(id) = feature.implementer_worker_id.as_deref() else {
+        return Err(M1Error::new(
+            ErrorCode::Internal,
+            format!("feature {feature_id:?} in reviewing state has no implementer worker"),
+        ));
+    };
+    let now = load_worker_in(tx, id)?;
+    let is_same = seen.is_none_or(|s| {
+        s.worker_id == id && s.stop_gen == now.stop_gen && s.worktree_path == now.worktree_path
+    });
+    if is_same && (now.is_dispatchable() || now.superseded_by_rebind) {
+        return Ok(());
+    }
+    Err(superseded(format!("implementer {id:?} is {:?}@gen={}", now.status, now.stop_gen)))
+}
+
 /// That a worker may be given something to do and has not been stopped since `stop_gen`.
 fn require_dispatchable(worker: &TeamWorker, stop_gen: u64) -> Result<(), M1Error> {
     if worker.is_dispatchable() && worker.stop_gen == stop_gen {
@@ -8375,6 +8474,27 @@ mod tests {
             .unwrap();
 
         // #2: `mark_execution_running` MUST refuse unbound `intent` execution!
+        // A review is claimed only for what waits for one.
+        let version = store.get_team(&team.team_id).unwrap().version;
+        store
+            .update_feature_cas(
+                &team.team_id,
+                ExpectedTeam::Version(version),
+                "f1",
+                TeamFeatureStatus::Reviewing,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         let intent = store
             .begin_execution_intent(&NewExecutionIntentInput {
                 team_id: team.team_id.clone(),
