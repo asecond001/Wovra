@@ -611,6 +611,12 @@ impl V2Manager {
             }
             "v2.project.update" => {
                 let a: UpdateProjectArgs = parse_args(params)?;
+                // #13: Hold project pre-lock (`project_lock -> team_lock -> repo_lock`) across
+                // policy update write AND team freeze so `approve_integration` can NEVER interleave
+                // between its final policy check and `git update-ref --stdin`!
+                let proj_lock = self.teams.as_ref().map(|t| t.project_lock(&a.project_id));
+                let _proj_guard = proj_lock.as_ref().map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+
                 let patch = UpdateProjectInput {
                     name: a.name,
                     sensitivity: a.sensitivity,
@@ -660,14 +666,18 @@ impl V2Manager {
             }
             "v2.project.remove" => {
                 let a: ProjectIdArgs = parse_args(params)?;
+                // #14: Hold project pre-lock and REFUSE deleting a project while any team holds an
+                // unreconciled `pending_merge` publish intent so restart reconciliation never loses repo binding!
+                let proj_lock = self.teams.as_ref().map(|t| t.project_lock(&a.project_id));
+                let _proj_guard = proj_lock.as_ref().map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
                 let project = self.store.get_project(&a.project_id)?;
+                if let Some(teams) = &self.teams {
+                    teams.on_project_removed(&a.project_id)?;
+                }
                 let sessions = self.store.list_sessions(Some(&a.project_id), true)?;
                 // Both stay closed until the project is gone.
                 let _stopped = self.turns.as_ref().map(|t| t.close_sessions(&sessions)).transpose()?;
                 let _cut = self.egress.as_ref().map(|e| e.close_project(&a.project_id)).transpose()?;
-                if let Some(teams) = &self.teams {
-                    teams.on_project_removed(&a.project_id);
-                }
                 self.pty.kill_project(&a.project_id);
                 let removed = self.store.remove_project(&a.project_id)?;
                 if let Some(m1) = &self.m1 {
@@ -863,13 +873,15 @@ impl V2Manager {
                 self.engine(method)?;
                 let turns =
                     self.turns.as_ref().ok_or_else(|| M1Error::new(ErrorCode::Internal, "no engine"))?;
-                // #4: Strictly distinguish pre-decision validation/staleness/duplicate-click errors
-                // (`Err` — must NEVER notify or disturb a team waiting on a newer approval) from
-                // post-decision `set_graph_owner`/`start_graph` failures (`DecideOutcome::StartFailed`).
+                // #2 & #4: Pre-decision validation/staleness errors return `Err` without touching
+                // any team; team-originated approvals hand off coordinated graph launch to
+                // `TeamOrchestrator::on_approval_decided` so unbound `intent` graphs NEVER start early!
                 match turns.decide_detailed(&d)? {
                     DecideOutcome::Decided(approval) => {
-                        if let Some(teams) = &self.teams {
-                            teams.on_approval_decided(&approval, d.approve);
+                        if approval.team_id.is_some()
+                            && let Some(teams) = &self.teams
+                        {
+                            teams.on_approval_decided(&approval, d.approve)?;
                         }
                         Ok(json!({ "approval": approval }))
                     }

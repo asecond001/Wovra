@@ -66,7 +66,7 @@ use wovra_client::{
 use wovra_m1::{
     AdapterSettings, AuthenticatedSession, CodexConfig, EngineConfig, ErrorCode, M1Engine, M1Error,
     RunLimits, WorkspaceGuard,
-    util::{sha256_hex, validate_id},
+    util::{ensure_private_dir, sha256_hex, validate_id},
 };
 use wovra_store::{StoreError, replica_origin};
 
@@ -371,7 +371,8 @@ impl DaemonState {
         let v2_store =
             Arc::new(v2_store::V2Store::open_bound(&state_root, &binding, workspace_dir.as_deref())?);
         let team_store = Arc::new(team_store::TeamStore::open_bound(&state_root, &binding)?);
-        let team_worktree_root = binding.workbench_dir(&state_root).join("team-worktrees");
+        let workbench_dir = binding.workbench_dir(&state_root);
+        let team_worktree_root = workbench_dir.join("team-worktrees");
         let presence = Arc::new(presence::SessionPresenceLeaseManager::new(Arc::clone(&events)));
         let (mut settings, credentials, providers) = match config.agents {
             Some(host) => {
@@ -415,7 +416,7 @@ impl DaemonState {
         } else {
             (None, None)
         };
-        let publisher_id = format!("home-{home_id}");
+        let publisher_id = load_or_create_publisher_id(&workbench_dir, &home_id)?;
         let v2 = Arc::new(v2_rpc::V2Manager::new(v2_rpc::Parts {
             store: v2_store,
             team_store,
@@ -1500,6 +1501,46 @@ fn to_proto_next(next: ClientNext) -> NextResponse {
             NextResponse { kind: NextKind::OutdatedHome as i32, ..Default::default() }
         }
     }
+}
+
+/// Loads or atomically creates a persistent per-device identity under the workbench directory so
+/// `publisher_id` binds to a real device identity (`device-<hex>@home-<home_id>`) rather than a
+/// deterministic hash of `(account, workspace)` alone (ADR-002 §1.6).
+fn load_or_create_publisher_id(workbench_dir: &Path, home_id: &str) -> Result<String, M1Error> {
+    ensure_private_dir(workbench_dir)?;
+    let path = workbench_dir.join("publisher_device_id");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(format!("device-{}@{home_id}", trimmed.to_ascii_lowercase()));
+        }
+    }
+    let bytes = wovra_net::pki::random_bytes(16).map_err(|e| {
+        M1Error::new(ErrorCode::Internal, format!("cannot generate publisher device id: {e}"))
+    })?;
+    let hex_id = wovra_protocol::hex(&bytes);
+    let tmp = workbench_dir.join(format!("publisher_device_id.tmp.{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| {
+            M1Error::new(ErrorCode::Internal, format!("cannot create {}: {e}", tmp.display()))
+        })?;
+        f.write_all(hex_id.as_bytes())
+            .map_err(|e| M1Error::new(ErrorCode::Internal, format!("cannot write {}: {e}", tmp.display())))?;
+        let _ = f.sync_all();
+    }
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        M1Error::new(ErrorCode::Internal, format!("cannot persist {}: {e}", path.display()))
+    })?;
+    Ok(format!("device-{hex_id}@{home_id}"))
 }
 
 fn map_error(err: ClientError) -> ResBody {

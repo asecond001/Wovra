@@ -408,9 +408,14 @@ impl TurnRunner {
     /// Distinguishes pre-decision validation/staleness errors (`Err`) from post-decision M1 graph
     /// start failures (`Ok(DecideOutcome::StartFailed)`) so team orchestration ONLY notifies
     /// `on_approval_start_failed` when an actual committed approval failed to launch (#4).
+    /// For team-originated approvals (`approval.team_id.is_some()`), graph launch is coordinated
+    /// by `TeamOrchestrator` so unbound `intent` graphs can NEVER be started prematurely (#2).
     pub fn decide_detailed(self: &Arc<Self>, d: &ApprovalDecision) -> Result<DecideOutcome, M1Error> {
         let approval = self.store.decide_approval(d)?;
         self.announce_approval(&approval);
+        if approval.team_id.is_some() {
+            return Ok(DecideOutcome::Decided(approval));
+        }
         if let Some(id) = &approval.turn_id {
             if let Some(turn) = self.store.find_turn(id)? {
                 self.announce(&turn);
