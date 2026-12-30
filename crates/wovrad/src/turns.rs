@@ -427,6 +427,7 @@ impl TurnRunner {
                 let owner = GraphOwner {
                     project_id: approval.project_id.clone(),
                     policy_version: approval.policy_version,
+                    team_id: approval.team_id.clone(),
                 };
                 if let Err(error) =
                     self.m1.set_graph_owner(graph, &owner).and_then(|()| self.m1.start_graph(graph))
@@ -526,6 +527,7 @@ impl TurnRunner {
                 owner: Some(GraphOwner {
                     project_id: l.project.project_id.clone(),
                     policy_version: l.project.policy_version,
+                    team_id: None,
                 }),
             },
         )?;

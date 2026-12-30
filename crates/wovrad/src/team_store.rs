@@ -6212,6 +6212,36 @@ impl TeamStore {
         .map_err(M1Error::from)
     }
 
+    /// Lists distinct `(project_id, team_id)` pairs that still hold rows in `team_owned_branches`
+    /// so startup recovery can reclaim cleaned branches of terminal teams (Round-8 #7).
+    pub fn list_owned_branch_teams(&self) -> Result<Vec<(String, String)>, M1Error> {
+        let conn = self.db();
+        let mut st = conn.prepare("SELECT DISTINCT project_id, team_id FROM team_owned_branches")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(M1Error::from)
+    }
+
+    pub fn list_owned_branches_for_team(&self, team_id: &str) -> Result<Vec<OwnedBranchRecord>, M1Error> {
+        let conn = self.db();
+        let mut st = conn.prepare(
+            "SELECT repo_path, branch_ref, project_id, team_id, worker_id, expected_sha, created_at_ms
+             FROM team_owned_branches WHERE team_id = ?1
+             ORDER BY created_at_ms ASC",
+        )?;
+        let rows = st.query_map([team_id], |r| {
+            Ok(OwnedBranchRecord {
+                repo_path: r.get(0)?,
+                branch_ref: r.get(1)?,
+                project_id: r.get(2)?,
+                team_id: r.get(3)?,
+                worker_id: r.get(4)?,
+                expected_sha: r.get(5)?,
+                created_at_ms: r.get::<_, i64>(6)?.max(0) as u64,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(M1Error::from)
+    }
+
     pub fn delete_owned_branch(
         &self,
         repo_path: &str,

@@ -183,11 +183,34 @@ impl V2Manager {
         Ok(ids)
     }
 
-    /// Rejects direct `m1.graph.*` write RPCs targeting any persistently team-owned graph (#2).
-    pub fn ensure_not_team_graph_for_direct_write(&self, graph_id: &str) -> Result<(), M1Error> {
-        let team_owned = self.store.is_team_approval_graph(graph_id)?
-            || self.teams.as_ref().is_some_and(|t| t.is_team_graph(graph_id).unwrap_or(false));
-        if team_owned {
+    /// Rejects direct `m1.graph.*` write RPCs targeting any persistently team-owned graph (#2, #3):
+    /// 1. Checks `m1_graph.owner.team_id` (stamped atomically inside M1's insert tx — zero window!).
+    /// 2. Checks `v2_approvals` team ownership AND `TeamStore` (`team_graphs` / `team_executions` /
+    ///    `team_workers`), FAILING CLOSED by propagating ANY database read error (never `.unwrap_or(false)`!).
+    pub fn ensure_not_team_graph_for_direct_write(
+        &self,
+        engine: &M1Engine,
+        graph_id: &str,
+    ) -> Result<(), M1Error> {
+        match engine.get_graph(graph_id) {
+            Ok(g) if g.owner.as_ref().and_then(|o| o.team_id.as_deref()).is_some() => {
+                return Err(M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "ERR_TEAM_GRAPH_MANAGED: graph {graph_id:?} is managed by TeamOrchestrator; use v2.team.* RPCs instead of direct m1.graph.* write methods"
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.code() == ErrorCode::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let approval_team = self.store.is_team_approval_graph(graph_id)?;
+        let store_team = match &self.teams {
+            Some(t) => t.is_team_graph(graph_id)?,
+            None => false,
+        };
+        if approval_team || store_team {
             return Err(M1Error::new(
                 ErrorCode::PolicyDenied,
                 format!(
@@ -223,6 +246,12 @@ impl V2Manager {
     pub fn inject_team_stop_timeout_once_for_test(&self, enabled: bool) {
         if let Some(t) = &self.teams {
             t.inject_stop_timeout_once_for_test(enabled);
+        }
+    }
+
+    pub fn inject_team_publish_git_signal_once_for_test(&self, enabled: bool) {
+        if let Some(t) = &self.teams {
+            t.inject_publish_git_signal_once_for_test(enabled);
         }
     }
 
@@ -1254,7 +1283,11 @@ impl V2Manager {
 }
 
 fn owner_of(project: &ProjectRecord) -> GraphOwner {
-    GraphOwner { project_id: project.project_id.clone(), policy_version: project.policy_version }
+    GraphOwner {
+        project_id: project.project_id.clone(),
+        policy_version: project.policy_version,
+        team_id: None,
+    }
 }
 
 fn parse_args<T: DeserializeOwned>(params: &str) -> Result<T, M1Error> {

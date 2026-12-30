@@ -1290,8 +1290,18 @@ impl M1Engine {
                     "ERR_PROJECT_MISMATCH: this task is of another project",
                 );
             }
+            let existing_team_id = g.owner.as_ref().and_then(|o| o.team_id.clone());
+            if let (Some(existing), Some(incoming)) = (existing_team_id.as_deref(), owner.team_id.as_deref())
+                && existing != incoming
+            {
+                return fail(ErrorCode::PolicyDenied, "ERR_TEAM_MISMATCH: this task belongs to another team");
+            }
             if g.nodes.iter().all(|n| n.status != NodeStatus::Running) {
-                g.owner = Some(owner.clone());
+                let mut next = owner.clone();
+                if next.team_id.is_none() {
+                    next.team_id = existing_team_id;
+                }
+                g.owner = Some(next);
             }
             Ok(())
         })

@@ -215,6 +215,11 @@ impl BudgetView {
 pub struct GraphOwner {
     pub project_id: String,
     pub policy_version: u64,
+    /// Set atomically at graph insertion for TeamOrchestrator-managed graphs so no direct `m1.graph.*`
+    /// write RPC or generic startup resume can ever observe or mutate a team graph before `TeamStore`
+    /// registration finishes (Round-8 #2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

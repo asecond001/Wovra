@@ -6187,11 +6187,8 @@ async fn round7_accepted_approved_m1_write_gate_reverse_stop_reconcile_dotted_an
             fs::write(wt_pb.join("dirty_uncommitted.txt"), "do not lose me\n").unwrap();
             *dirty_wt_cb.lock().unwrap() = Some(wt_pb);
             let tc = rusqlite::Connection::open(&tdb_for_rb).unwrap();
-            tc.execute(
-                "UPDATE team_runs SET policy_version = policy_version + 99 WHERE status IN ('planning','running')",
-                [],
-            )
-            .unwrap();
+            tc.execute("UPDATE team_runs SET status = 'paused' WHERE status IN ('planning','running')", [])
+                .unwrap();
         }
     })));
     let c_rb = d
@@ -6225,9 +6222,45 @@ async fn round7_accepted_approved_m1_write_gate_reverse_stop_reconcile_dotted_an
             .unwrap();
         assert!(br_cnt >= 1, "#8: failed rollback MUST preserve team_owned_branches ownership row!");
     }
-    // Clean dirty file so subsequent repo operations stay clean
-    let _ = fs::remove_file(wt_rb.join("dirty_uncommitted.txt"));
-    let _ = d.call("v2.team.cancel", json!({ "team_id": tid_rb })).await;
+    // Round-8 #7: Clean dirty file -> explicit `v2.team.cancel` MUST succeed AND reclaim the unbound
+    // worktree directory, Git branch, `v2_team_worktrees` row, and `team_owned_branches` row!
+    let rb_branch_ref: String = {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        tc.query_row(
+            "SELECT branch_ref FROM team_owned_branches WHERE team_id = ?1 LIMIT 1",
+            [&tid_rb],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    fs::remove_file(wt_rb.join("dirty_uncommitted.txt")).unwrap();
+    let rb_cancel = d.ok("v2.team.cancel", json!({ "team_id": tid_rb })).await;
+    assert_eq!(rb_cancel["team"]["status"], "cancelled", "{rb_cancel}");
+    assert!(
+        !wt_rb.try_exists().unwrap(),
+        "#8 / Round-8 #7: unbound worktree directory MUST be removed on cancel after cleaning dirt!"
+    );
+    let ref_after = std::process::Command::new("git")
+        .current_dir(&w.alpha)
+        .args(["for-each-ref", "--format=%(refname)", &rb_branch_ref])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&ref_after.stdout).trim().is_empty(),
+        "#8 / Round-8 #7: unbound owned branch {rb_branch_ref:?} MUST be deleted on cancel!"
+    );
+    {
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        let wt_after: i64 = v2c
+            .query_row("SELECT COUNT(*) FROM v2_team_worktrees WHERE team_id = ?1", [&tid_rb], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wt_after, 0, "#8 / Round-8 #7: v2_team_worktrees MUST converge to 0 after cancel!");
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let br_after: i64 = tc
+            .query_row("SELECT COUNT(*) FROM team_owned_branches WHERE team_id = ?1", [&tid_rb], |r| r.get(0))
+            .unwrap();
+        assert_eq!(br_after, 0, "#8 / Round-8 #7: team_owned_branches MUST converge to 0 after cancel!");
+    }
 
     // ------------------------------------------------------------------ #6: Publish evidence (forward & reverse)
     // 6a. Reverse: REAL `approve_integration` -> `after_git_cas` hook deletes `publish_ref` right after
@@ -6403,5 +6436,450 @@ async fn round7_accepted_approved_m1_write_gate_reverse_stop_reconcile_dotted_an
             || repub_err.contains("not awaiting_integration"),
         "#6b: re-publish after deleted ref MUST remain blocked: {repub_err}"
     );
+    d.stop().await;
+}
+
+/// Round-8 end-to-end verification covering all 5 P1 + 2 P2 Astra Round-8 findings:
+/// 1. (P1 #1) `awaiting_approval` startup recovery checks ALL ownership fields (`team_id`, `execution_id`,
+///    `graph_id`, `approval_id`, `project_id`, `policy_version`): BOTH `team_id`-only mismatch AND
+///    `execution_id`-only mismatch freeze reconciling preserving handles, with 0 M1 attempts and 0 approval consumption!
+/// 2. (P2 #6) Startup recovery deduplicates `execution_id` across `starting` and `running` scans:
+///    even when a `starting` execution launches into `running` before its coordinator runs, `start_graph`
+///    is invoked strictly ONCE!
+/// 3. (P1 #2) Zero-window M1 ownership (`GraphOwner.team_id` stamped inside M1 insert tx):
+///    pausing right at `before_register_team_graph` AND restarting with no `team_graphs`/`team_executions`
+///    rows STILL rejects all 4 direct `m1.graph.*` write RPCs with `ERR_TEAM_GRAPH_MANAGED` and 0 attempts!
+/// 4. (P1 #4) Valid alias-syntax tail tokens (`astra..next`, `review.v2`, `a`, `77`, `_1`) all block in
+///    `awaiting_auth` and stay blocked across empty `v2.team.resume`!
+/// 5. (P1 #5) Abnormal Git signal exit (`code=None`) during live `approve_integration` with `publish_ref`
+///    Missing and `target_ref` unchanged freezes `ERR_PUBLISH_OUTCOME_UNKNOWN`, preserves `pending_merge`,
+///    leaves `publish_receipt=null`, blocks re-publish, and remains frozen across restart!
+/// 6. (P1 #3) Database read failure in `is_team_graph` on a standard graph (without `owner.team_id` or
+///    `v2_approvals`) propagates the error (fail-closed) across all 4 `m1.graph.*` write RPCs with 0 node/attempt change!
+#[tokio::test(flavor = "multi_thread")]
+async fn round8_approval_team_mismatch_m1_zero_window_db_error_tail_aliases_git_signal_and_resume_dedup() {
+    let w = World::new();
+    write_verify_json(&w.alpha, "true");
+    fs::create_dir_all(w.dir().join("logins/api-keys")).unwrap();
+    fs::write(w.dir().join("logins/api-keys/OPENAI_API_KEY"), "sk-proj-r8-0123456789abcdefghij").unwrap();
+
+    let mut d = w.start_real_egress().await;
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let v2_db = find_db(&w.dir().join("state"), "workbench_v2.db");
+    let m1_db = find_db(&w.dir().join("state"), "m1.db");
+    let sock_path = w.dir().join("d.sock");
+
+    d.ok("v2.project.update", json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }))
+        .await;
+
+    // ------------------------------------------------------------------ P1 #1 & P2 #6: Setup 3 HighSensitivity teams
+    let c_tm = d
+        .ok(
+            "v2.team.create",
+            json!({ "project_id": "proj-default", "goal": "用 astra 实现 r8-tm，用 astra 审查 SCENARIO_STRICT_SINGLE" }),
+        )
+        .await;
+    let tid_tm = c_tm["team"]["team_id"].as_str().unwrap().to_owned();
+    let app_tm = d.wait_team_status(&tid_tm, &["awaiting_approval"]).await["team"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let c_ex = d
+        .ok(
+            "v2.team.create",
+            json!({ "project_id": "proj-default", "goal": "用 astra 实现 r8-ex，用 astra 审查 SCENARIO_STRICT_SINGLE" }),
+        )
+        .await;
+    let tid_ex = c_ex["team"]["team_id"].as_str().unwrap().to_owned();
+    let app_ex = d.wait_team_status(&tid_ex, &["awaiting_approval"]).await["team"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let c_dedup = d
+        .ok(
+            "v2.team.create",
+            json!({ "project_id": "proj-default", "goal": "用 astra 实现 r8-dedup，用 astra 审查 SCENARIO_STRICT_SINGLE" }),
+        )
+        .await;
+    let tid_dedup = c_dedup["team"]["team_id"].as_str().unwrap().to_owned();
+    let app_dedup = d.wait_team_status(&tid_dedup, &["awaiting_approval"]).await["team"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (gid_tm, gid_ex, exec_dedup, gid_dedup): (String, String, String, String) = {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let g1: String = tc
+            .query_row("SELECT graph_id FROM team_executions WHERE approval_id = ?1", [&app_tm], |r| r.get(0))
+            .unwrap();
+        let g2: String = tc
+            .query_row("SELECT graph_id FROM team_executions WHERE approval_id = ?1", [&app_ex], |r| r.get(0))
+            .unwrap();
+        let (e3, g3): (String, String) = tc
+            .query_row(
+                "SELECT execution_id, graph_id FROM team_executions WHERE approval_id = ?1",
+                [&app_dedup],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        (g1, g2, e3, g3)
+    };
+    d.stop().await;
+
+    {
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let now = now_wall_ms() as i64;
+        // #1a: Tamper ONLY `team_id` (keep `graph_id`, `team_execution_id`, `approval_id` intact) + `state = 'approved'`!
+        v2c.execute(
+            "UPDATE v2_approvals SET state = 'approved', team_id = 'team-foreign', decided_at_ms = ?2 WHERE approval_id = ?1",
+            rusqlite::params![&app_tm, now],
+        )
+        .unwrap();
+        // #1b: Tamper ONLY `team_execution_id` (keep `team_id`, `graph_id`, `approval_id` intact) + `state = 'approved'`!
+        v2c.execute(
+            "UPDATE v2_approvals SET state = 'approved', team_execution_id = 'exec-foreign', decided_at_ms = ?2 WHERE approval_id = ?1",
+            rusqlite::params![&app_ex, now],
+        )
+        .unwrap();
+        // #6: Put `tid_dedup` in `starting` + `planning` + `state = 'approved'` (0 attempts) so Step 1a-bis
+        //     launches it & flips to `running`, then Step 4 immediately scans `list_running_executions`!
+        v2c.execute(
+            "UPDATE v2_approvals SET state = 'approved', decided_at_ms = ?2 WHERE approval_id = ?1",
+            rusqlite::params![&app_dedup, now],
+        )
+        .unwrap();
+        tc.execute("UPDATE team_executions SET status = 'starting' WHERE execution_id = ?1", [&exec_dedup])
+            .unwrap();
+        tc.execute(
+            "UPDATE team_runs SET status = 'planning', approval_id = NULL WHERE team_id = ?1",
+            [&tid_dedup],
+        )
+        .unwrap();
+    }
+
+    let mut d = w.start_real_egress().await;
+
+    // #1 assertions: BOTH `team_id`-only mismatch AND `execution_id`-only mismatch MUST freeze reconciling
+    // preserving handles, with 0 M1 attempts and 0 approval consumption!
+    for (label, tid, gid, app_id) in [
+        ("team_id mismatch", &tid_tm, &gid_tm, &app_tm),
+        ("execution_id mismatch", &tid_ex, &gid_ex, &app_ex),
+    ] {
+        let g = d.ok("v2.team.get", json!({ "team_id": tid })).await;
+        assert_eq!(g["team"]["status"], "awaiting_user", "#1 ({label}): must freeze awaiting_user: {g}");
+        assert!(
+            g["team"]["error"].as_str().unwrap_or("").contains("ERR_APPROVAL_BINDING_MISMATCH"),
+            "#1 ({label}): expected ERR_APPROVAL_BINDING_MISMATCH: {g}"
+        );
+        let lead = g["workers"].as_array().unwrap().iter().find(|x| x["role"] == "lead").unwrap();
+        assert_eq!(lead["status"], "stopping", "#1 ({label}): worker must stay stopping");
+        assert_eq!(
+            lead["active_graph_id"].as_str(),
+            Some(gid.as_str()),
+            "#1 ({label}): active_graph_id preserved"
+        );
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let att_cnt: i64 = m1c
+            .query_row("SELECT COUNT(*) FROM m1_attempt WHERE graph_id = ?1", [gid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(att_cnt, 0, "#1 ({label}): MUST have 0 M1 attempts!");
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        let (st, att_id): (String, Option<String>) = v2c
+            .query_row("SELECT state, attempt_id FROM v2_approvals WHERE approval_id = ?1", [app_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(st, "approved", "#1 ({label}): approval MUST NOT be consumed!");
+        assert!(att_id.is_none(), "#1 ({label}): attempt_id MUST stay NULL!");
+        let _ = d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    // #6 assertion: `starting` execution launched during Step 1a-bis MUST NOT be launched again in Step 4!
+    assert_eq!(
+        d.state.team_start_graph_count_for_test(&gid_dedup),
+        1,
+        "#6: startup resume MUST invoke start_graph strictly ONCE per execution_id!"
+    );
+    for _ in 0..100 {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let st: String = tc
+            .query_row("SELECT status FROM team_executions WHERE execution_id = ?1", [&exec_dedup], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        if st == "settled" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(d.state.team_start_graph_count_for_test(&gid_dedup), 1);
+    let _ = d.ok("v2.team.cancel", json!({ "team_id": tid_dedup })).await;
+
+    // Switch back to Standard + `w.start()` for #2, #4, #5, #3!
+    d.ok(
+        "v2.project.update",
+        json!({ "project_id": "proj-default", "sensitivity": "standard", "subscription_mode": "smooth_attended" }),
+    )
+    .await;
+    d.stop().await;
+    let mut d = w.start().await;
+
+    // ------------------------------------------------------------------ P1 #4: Valid alias-syntax tail tokens
+    for bad_tail in ["astra..next", "review.v2", "a", "77", "_1"] {
+        let goal = format!("implement with neon, review with astra, and {bad_tail}");
+        let cu = d.ok("v2.team.create", json!({ "project_id": "proj-default", "goal": goal })).await;
+        assert_eq!(cu["team"]["status"], "awaiting_auth", "#4 ({bad_tail}): must block awaiting_auth: {cu}");
+        let unresolved = cu["team"]["unresolved_roles"].as_array().unwrap();
+        assert!(
+            unresolved
+                .iter()
+                .any(|u| { u["role"] == "reviewer" && u["token"].as_str().unwrap_or("").contains(bad_tail) }),
+            "#4 ({bad_tail}): expected unresolved token under reviewer: {unresolved:?}"
+        );
+        let tid_u = cu["team"]["team_id"].as_str().unwrap().to_owned();
+        let res_u = d.ok("v2.team.resume", json!({ "team_id": tid_u })).await;
+        assert_eq!(res_u["preflight_ok"], false, "#4 ({bad_tail}): empty resume MUST stay blocked");
+        assert_eq!(res_u["team"]["status"], "awaiting_auth");
+        let _ = d.ok("v2.team.cancel", json!({ "team_id": tid_u })).await;
+    }
+
+    // ------------------------------------------------------------------ P1 #2: Zero-window before `register_team_graph`
+    let entered_reg = Arc::new(AtomicBool::new(false));
+    let release_reg = Arc::new(AtomicBool::new(false));
+    let er2 = Arc::clone(&entered_reg);
+    let rr2 = Arc::clone(&release_reg);
+    d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+        if stage == "before_register_team_graph" && !er2.swap(true, Ordering::SeqCst) {
+            for _ in 0..300 {
+                if rr2.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    })));
+    let c_zw = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 neon 实现 f-r8zw，用 astra 审查",
+                "features": [{ "feature_id": "f-r8zw", "title": "Zero Window Gate" }]
+            }),
+        )
+        .await;
+    let tid_zw = c_zw["team"]["team_id"].as_str().unwrap().to_owned();
+    for _ in 0..150 {
+        if entered_reg.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(entered_reg.load(Ordering::SeqCst), "#2: hook must pause BEFORE register_team_graph");
+    // Locate the newly inserted M1 graph (not yet in `team_graphs` or `team_executions`!)
+    let zw_gid: String = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT id FROM m1_graph ORDER BY updated_at_ms DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap()
+    };
+    {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let in_tg: i64 = tc
+            .query_row("SELECT COUNT(*) FROM team_graphs WHERE graph_id = ?1", [&zw_gid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(in_tg, 0, "#2: test must verify window BEFORE team_graphs registration");
+    }
+    // ALL 4 direct `m1.graph.*` write RPCs MUST ALREADY be rejected via atomic `GraphOwner.team_id`!
+    for (method, params) in [
+        ("m1.graph.start", json!({ "graph_id": zw_gid })),
+        ("m1.graph.retry_node", json!({ "graph_id": zw_gid, "node_id": "worker-1" })),
+        ("m1.graph.discard_node", json!({ "graph_id": zw_gid, "node_id": "worker-1" })),
+        ("m1.graph.integrate", json!({ "graph_id": zw_gid, "approve_merge": true })),
+    ] {
+        let err = d.call(method, params).await.unwrap_err();
+        assert!(
+            err.contains("ERR_TEAM_GRAPH_MANAGED"),
+            "#2 (pre-register pause): {method} MUST be rejected: {err}"
+        );
+    }
+    // Release hook, cancel team, and ALSO test restart with `team_graphs`/`team_executions` deleted (simulating crash right before register)!
+    release_reg.store(true, Ordering::SeqCst);
+    d.state.set_team_stage_hook_for_test(None);
+    let _ = d.wait_team_status(&tid_zw, &["awaiting_integration"]).await;
+    let _ = d.ok("v2.team.cancel", json!({ "team_id": tid_zw })).await;
+
+    // ------------------------------------------------------------------ P1 #5: Git signal exit (`code=None`) + Missing + Target unchanged
+    let c_sig = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 neon 实现 f-r8sig，用 astra 审查",
+                "features": [{ "feature_id": "f-r8sig", "title": "Git Signal Unknown" }]
+            }),
+        )
+        .await;
+    let tid_sig = c_sig["team"]["team_id"].as_str().unwrap().to_owned();
+    let ready_sig = d.wait_team_status(&tid_sig, &["awaiting_integration"]).await;
+    let prop_sig = &ready_sig["team"]["integration_proposal"];
+    d.state.inject_team_publish_git_signal_once_for_test(true);
+    let sig_err = d
+        .call(
+            "v2.team.approve_integration",
+            json!({
+                "team_id": tid_sig,
+                "candidate_sha": prop_sig["candidate_sha"],
+                "expected_target_sha": prop_sig["expected_target_sha"],
+                "test_digest": prop_sig["test_digest"],
+                "policy_version": ready_sig["team"]["policy_version"]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        sig_err.contains("ERR_PUBLISH_OUTCOME_UNKNOWN"),
+        "#5: Git signal exit + Missing + unchanged target MUST return ERR_PUBLISH_OUTCOME_UNKNOWN: {sig_err}"
+    );
+    let after_sig = d.ok("v2.team.get", json!({ "team_id": tid_sig })).await;
+    assert_eq!(after_sig["team"]["status"], "awaiting_user", "{after_sig}");
+    assert!(after_sig["team"]["pending_merge"].is_object(), "#5: pending_merge MUST stay preserved!");
+    assert!(after_sig["team"]["publish_receipt"].is_null(), "#5: publish_receipt MUST be null!");
+    let retry_sig = d
+        .call(
+            "v2.team.approve_integration",
+            json!({
+                "team_id": tid_sig,
+                "candidate_sha": prop_sig["candidate_sha"],
+                "expected_target_sha": prop_sig["expected_target_sha"],
+                "test_digest": prop_sig["test_digest"],
+                "policy_version": ready_sig["team"]["policy_version"]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        retry_sig.contains("ERR_MERGE_IN_PROGRESS")
+            || retry_sig.contains("awaiting_user")
+            || retry_sig.contains("not awaiting_integration"),
+        "#5: re-publish after signal exit MUST remain blocked: {retry_sig}"
+    );
+
+    // Prepare #2 crash-before-register orphan graph (strip `team_graphs` + `team_executions` rows, reset M1 graph
+    // to Pending/started=1 with atomic `owner.team_id` still set!) before restarting daemon!
+    {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        tc.execute("DELETE FROM team_graphs WHERE graph_id = ?1", [&zw_gid]).unwrap();
+        tc.execute("DELETE FROM team_executions WHERE graph_id = ?1", [&zw_gid]).unwrap();
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let raw_body: String =
+            m1c.query_row("SELECT body FROM m1_graph WHERE id = ?1", [&zw_gid], |r| r.get(0)).unwrap();
+        let mut body: Value = serde_json::from_str(&raw_body).unwrap();
+        body["status"] = json!("running");
+        body["started_at_ms"] = json!(now_wall_ms());
+        let raw_node: String = m1c
+            .query_row(
+                "SELECT body FROM m1_node WHERE graph_id = ?1 AND node_id = 'worker-1'",
+                [&zw_gid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut node: Value = serde_json::from_str(&raw_node).unwrap();
+        node["status"] = json!("pending");
+        node["run_count"] = json!(0);
+        node["attempt_token"] = json!(0);
+        node["attempt_id"] = Value::Null;
+        m1c.execute("DELETE FROM m1_attempt WHERE graph_id = ?1", [&zw_gid]).unwrap();
+        m1c.execute(
+            "UPDATE m1_node SET body = ?2 WHERE graph_id = ?1 AND node_id = 'worker-1'",
+            rusqlite::params![&zw_gid, node.to_string()],
+        )
+        .unwrap();
+        m1c.execute(
+            "UPDATE m1_graph SET status = 'running', started = 1, body = ?2 WHERE id = ?1",
+            rusqlite::params![&zw_gid, body.to_string()],
+        )
+        .unwrap();
+    }
+    d.stop().await;
+
+    // Restart daemon -> verify BOTH #2 post-restart orphan gate AND #5 persistent Unknown freeze!
+    let mut d = w.start().await;
+    {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let att_cnt: i64 = m1c
+            .query_row("SELECT COUNT(*) FROM m1_attempt WHERE graph_id = ?1", [&zw_gid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(att_cnt, 0, "#2 (restart): pre-register orphan team graph MUST NOT auto-resume!");
+    }
+    for (method, params) in [
+        ("m1.graph.start", json!({ "graph_id": zw_gid })),
+        ("m1.graph.retry_node", json!({ "graph_id": zw_gid, "node_id": "worker-1" })),
+        ("m1.graph.discard_node", json!({ "graph_id": zw_gid, "node_id": "worker-1" })),
+        ("m1.graph.integrate", json!({ "graph_id": zw_gid, "approve_merge": true })),
+    ] {
+        let err = d.call(method, params).await.unwrap_err();
+        assert!(
+            err.contains("ERR_TEAM_GRAPH_MANAGED"),
+            "#2 (post-restart): {method} MUST stay rejected: {err}"
+        );
+    }
+    let sig_restarted = d.ok("v2.team.get", json!({ "team_id": tid_sig })).await;
+    assert_eq!(sig_restarted["team"]["status"], "awaiting_user", "{sig_restarted}");
+    assert!(
+        sig_restarted["team"]["error"].as_str().unwrap_or("").contains("ERR_PUBLISH_OUTCOME_UNKNOWN"),
+        "#5 (post-restart): MUST remain frozen ERR_PUBLISH_OUTCOME_UNKNOWN: {sig_restarted}"
+    );
+    assert!(sig_restarted["team"]["pending_merge"].is_object());
+    assert!(sig_restarted["team"]["publish_receipt"].is_null());
+
+    // ------------------------------------------------------------------ P1 #3: Fail-closed on `is_team_graph` DB read error
+    // Strip `owner.team_id` from `zw_gid` (simulating a pre-v8 standard team graph with no `v2_approvals`),
+    // then drop `team_graphs` in `teams_v2.db` so `is_team_graph()` returns a SQLite read error!
+    {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let raw_body: String =
+            m1c.query_row("SELECT body FROM m1_graph WHERE id = ?1", [&zw_gid], |r| r.get(0)).unwrap();
+        let mut body: Value = serde_json::from_str(&raw_body).unwrap();
+        body["owner"].as_object_mut().unwrap().remove("team_id");
+        m1c.execute(
+            "UPDATE m1_graph SET body = ?2 WHERE id = ?1",
+            rusqlite::params![&zw_gid, body.to_string()],
+        )
+        .unwrap();
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        tc.execute("DROP TABLE team_graphs", []).unwrap();
+    }
+    for (method, params) in [
+        ("m1.graph.start", json!({ "graph_id": zw_gid })),
+        ("m1.graph.retry_node", json!({ "graph_id": zw_gid, "node_id": "worker-1" })),
+        ("m1.graph.discard_node", json!({ "graph_id": zw_gid, "node_id": "worker-1" })),
+        ("m1.graph.integrate", json!({ "graph_id": zw_gid, "approve_merge": true })),
+    ] {
+        let err = d.call(method, params).await.unwrap_err();
+        assert!(
+            !err.is_empty(),
+            "#3: {method} MUST fail closed when TeamStore::is_team_graph fails to query!"
+        );
+    }
+    {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let att_cnt: i64 = m1c
+            .query_row("SELECT COUNT(*) FROM m1_attempt WHERE graph_id = ?1", [&zw_gid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(att_cnt, 0, "#3: DB read failure MUST leave 0 attempts!");
+        let raw_node: String = m1c
+            .query_row(
+                "SELECT body FROM m1_node WHERE graph_id = ?1 AND node_id = 'worker-1'",
+                [&zw_gid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let node: Value = serde_json::from_str(&raw_node).unwrap();
+        assert_eq!(node["status"], "pending", "#3: DB read failure MUST NOT mutate node status!");
+    }
+    let _ = sock_path;
     d.stop().await;
 }

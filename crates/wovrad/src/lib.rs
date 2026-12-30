@@ -505,6 +505,11 @@ impl DaemonState {
         self.v2.inject_team_stop_timeout_once_for_test(enabled);
     }
 
+    /// Test-only helper to simulate abnormal signal exit (`code=None`) on `git update-ref --stdin` (Round-8 #5).
+    pub fn inject_team_publish_git_signal_once_for_test(&self, enabled: bool) {
+        self.v2.inject_team_publish_git_signal_once_for_test(enabled);
+    }
+
     fn next_conn_id(&self) -> u64 {
         self.conn_seq.fetch_add(1, Ordering::Relaxed)
     }
@@ -825,7 +830,9 @@ impl DaemonState {
         let mut resumed = Vec::new();
         if let Some(engine) = self.engine() {
             let team_gids = self.v2.team_graph_ids()?;
-            resumed.extend(engine.resume_accepted_graphs_where(|g| !team_gids.contains(&g.id))?);
+            resumed.extend(engine.resume_accepted_graphs_where(|g| {
+                g.owner.as_ref().and_then(|o| o.team_id.as_deref()).is_none() && !team_gids.contains(&g.id)
+            })?);
         }
         resumed.extend(self.v2.resume_turns_and_teams()?);
         Ok(resumed)
@@ -972,7 +979,7 @@ impl DaemonState {
                 &method,
                 &params,
                 &|graph| v2.check_start(&m1, graph),
-                &|graph| v2.ensure_not_team_graph_for_direct_write(graph),
+                &|graph| v2.ensure_not_team_graph_for_direct_write(&m1, graph),
                 &|| v2.workspace_owner(),
             );
             // Also after an error: part of it may have been done.

@@ -1235,6 +1235,35 @@ impl V2Store {
         Ok(exists)
     }
 
+    /// Lists distinct `(project_id, team_id)` pairs that still have rows in `v2_team_worktrees`
+    /// so startup recovery can reclaim cleaned unbound worktrees of terminal teams (Round-8 #7).
+    pub fn list_all_team_worktree_owners(&self) -> Result<Vec<(String, String)>, M1Error> {
+        let conn = self.db();
+        let mut st = conn.prepare(
+            "SELECT DISTINCT project_id, team_id FROM v2_team_worktrees
+             WHERE team_id <> ''",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(M1Error::from)
+    }
+
+    /// Lists all `(worker_id, worktree_path)` registrations owned by `(project_id, team_id)` so
+    /// cancel/cleanup can reclaim unbound worktrees left after a failed bind rollback (Round-8 #7).
+    pub fn list_team_worktrees(
+        &self,
+        project_id: &str,
+        team_id: &str,
+    ) -> Result<Vec<(String, String)>, M1Error> {
+        let conn = self.db();
+        let mut st = conn.prepare(
+            "SELECT worker_id, worktree_path FROM v2_team_worktrees
+             WHERE project_id = ?1 AND team_id = ?2
+             ORDER BY created_at_ms ASC",
+        )?;
+        let rows = st.query_map(params![project_id, team_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(M1Error::from)
+    }
+
     /// Unregisters an isolated team worktree ONLY if it belongs to `(project_id, team_id, worker_id)`.
     pub fn unregister_team_worktree(
         &self,
@@ -2115,7 +2144,7 @@ impl V2Store {
     }
 
     /// Spends the approval of a task on one attempt. Refused unless the user approved exactly
-    /// this engine and model for it, under the policy the project has at this moment.
+    /// this engine, model, and team ownership (`team_id`) for it, under the policy the project has at this moment.
     pub fn use_approval(
         &self,
         project_id: &str,
@@ -2123,14 +2152,23 @@ impl V2Store {
         harness: &str,
         model: &str,
         attempt_id: &str,
+        expected_team_id: Option<&str>,
     ) -> Result<ApprovalRecord, M1Error> {
         self.write(|tx| {
             let project = project_in(tx, project_id)?;
             let id: Option<String> = tx
                 .query_row(
                     "SELECT approval_id FROM v2_approvals WHERE graph_id = ?1 AND project_id = ?2
-                       AND state = 'approved' AND policy_version = ?3 AND harness = ?4 AND model = ?5",
-                    params![graph_id, project_id, project.policy_version as i64, harness, model],
+                       AND state = 'approved' AND policy_version = ?3 AND harness = ?4 AND model = ?5
+                       AND ((?6 IS NULL AND team_id IS NULL) OR team_id = ?6)",
+                    params![
+                        graph_id,
+                        project_id,
+                        project.policy_version as i64,
+                        harness,
+                        model,
+                        expected_team_id,
+                    ],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -3692,9 +3730,57 @@ mod tests {
         let l = launch(&s, "main");
         assert_eq!(l.turn.turn_id, "t1");
         assert!(s.bind_turn_graph("t1", "g1", "{}").unwrap());
-        let used = s.use_approval("proj-default", "g1", &a.harness, &a.model, "at1").unwrap();
+        let used = s.use_approval("proj-default", "g1", &a.harness, &a.model, "at1", None).unwrap();
         assert_eq!((used.state.as_str(), used.attempt_id.as_deref()), ("used", Some("at1")));
-        assert!(s.use_approval("proj-default", "g1", &a.harness, &a.model, "at2").is_err());
+        assert!(s.use_approval("proj-default", "g1", &a.harness, &a.model, "at2", None).is_err());
+
+        // Round-8 #1: SQL approval consumption enforces exact `team_id` match!
+        let ta = s
+            .request_team_approval(
+                &ApprovalRequest {
+                    project_id: "proj-default",
+                    graph_id: "g-team-sql",
+                    title: "team sql check",
+                    body: "prompt",
+                    work_dir: &a.work_dir,
+                    allowed_paths: &[".".into()],
+                    harness: &a.harness,
+                    model: &a.model,
+                    effort: None,
+                    budget_usd: 10.0,
+                },
+                "team-real",
+                "exec-real",
+            )
+            .unwrap();
+        s.decide_approval(&decision(&ta, true)).unwrap();
+        assert!(
+            s.use_approval(
+                "proj-default",
+                "g-team-sql",
+                &a.harness,
+                &a.model,
+                "at-wrong-team",
+                Some("team-other")
+            )
+            .is_err(),
+            "mismatched team_id MUST NOT consume team approval"
+        );
+        assert!(
+            s.use_approval("proj-default", "g-team-sql", &a.harness, &a.model, "at-no-team", None).is_err(),
+            "non-team graph MUST NOT consume team approval"
+        );
+        let team_used = s
+            .use_approval(
+                "proj-default",
+                "g-team-sql",
+                &a.harness,
+                &a.model,
+                "at-right-team",
+                Some("team-real"),
+            )
+            .unwrap();
+        assert_eq!(team_used.state, "used");
         s.finish_turn("t1", "completed", true, "done").unwrap();
 
         // Refusing ends the message; the engine never starts.
