@@ -1,21 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  V2DeviceDirectoryEntry,
   V2HomeDevicesPage,
   V2HomePairingPayload,
   V2HomeRevokeDeviceResult,
   V2HomeStatus,
   V2OnboardingStatus,
+  V2RevokeTargetSource,
 } from "../shared/types";
 import { useIme } from "./ime";
 import {
+  buildDirectoryRows,
   canManageLocalHomeControls,
   checkDevicesPageEpoch,
   classifyDeviceRevocationBadge,
   deriveAccountScopeKey,
   describeOnboardingError,
-  deviceRowKey,
-  extractPageRowSources,
+  type DirectoryDeviceRow,
   formatRevocationBreakdown,
   isPairingPayloadUsable,
   shouldUpdateRevocationReport,
@@ -57,6 +57,7 @@ interface PendingRevokeConfirm {
   scopeKey: string;
   loginEpoch: string | null | undefined;
   deviceKey: string | null;
+  targetSource: V2RevokeTargetSource;
 }
 
 export function HomeRelayPanel({
@@ -100,8 +101,7 @@ export function HomeRelayPanel({
     ? (onboarding.login_epoch ?? onboarding.account?.login_epoch ?? null)
     : null;
   const [directoryLoginEpoch, setDirectoryLoginEpoch] = useState<string | null | undefined>(undefined);
-  const [devices, setDevices] = useState<V2DeviceDirectoryEntry[]>([]);
-  const [rowSources, setRowSources] = useState<Record<string, string[]>>({});
+  const [directoryRows, setDirectoryRows] = useState<DirectoryDeviceRow[]>([]);
   const [thisDeviceId, setThisDeviceId] = useState("");
   const [totalDevices, setTotalDevices] = useState(0);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
@@ -121,8 +121,8 @@ export function HomeRelayPanel({
   const mountedEventSeqRef = useRef(lastDeviceEvent?.seq ?? 0);
   const onboardingRef = useRef(onboarding);
   onboardingRef.current = onboarding;
-  const devicesRef = useRef(devices);
-  devicesRef.current = devices;
+  const directoryRowsRef = useRef(directoryRows);
+  directoryRowsRef.current = directoryRows;
   const directoryLoginEpochRef = useRef<string | null | undefined>(directoryLoginEpoch);
   directoryLoginEpochRef.current = directoryLoginEpoch;
   const scopeKeyRef = useRef(accountScopeKey);
@@ -211,8 +211,7 @@ export function HomeRelayPanel({
         (page.account_error && page.account_error.includes("ERR_ACCOUNT_CHANGED"))
       ) {
         // Login epoch mismatch on ANY page (page 0, refresh, or append) -> wipe directory/confirm/report & resync onboarding!
-        setDevices([]);
-        setRowSources({});
+        setDirectoryRows([]);
         setTotalDevices(0);
         setNextOffset(null);
         setConfirmRevoke(null);
@@ -225,34 +224,33 @@ export function HomeRelayPanel({
       }
       setDirectoryStale(false);
       setDirectoryLoginEpoch(epochCheck.epoch);
-      const nextDevices = append
+      const pageRows = buildDirectoryRows(page);
+      const nextRows = append
         ? (() => {
-            const out = [...devicesRef.current];
-            const seen = new Set(out.map((d) => deviceRowKey(d)));
-            for (const d of page.devices) {
-              const k = deviceRowKey(d);
-              if (!seen.has(k)) {
-                seen.add(k);
-                out.push(d);
+            const out = [...directoryRowsRef.current];
+            const seen = new Set(out.map((r) => r.rowKey));
+            for (const row of pageRows) {
+              if (!seen.has(row.rowKey)) {
+                seen.add(row.rowKey);
+                out.push(row);
               }
             }
             return out;
           })()
-        : page.devices;
-      setDevices(nextDevices);
-      // Cancel any pending confirmation whose device disappeared or changed Ed25519 public key on refresh!
+        : pageRows;
+      setDirectoryRows(nextRows);
+      // Cancel any pending confirmation whose device disappeared, changed pubkey, OR changed source!
       setConfirmRevoke((prev) => {
         if (!prev) return null;
         if (prev.scopeKey !== expectedScope || prev.loginEpoch !== epochCheck.epoch) return null;
-        const stillMatches = nextDevices.some(
-          (d) =>
-            d.device_id === prev.deviceId &&
-            (d.ed25519_pubkey ?? null) === prev.deviceKey
+        const stillMatches = nextRows.some(
+          (r) =>
+            r.device.device_id === prev.deviceId &&
+            (r.device.ed25519_pubkey ?? null) === prev.deviceKey &&
+            r.targetSource === prev.targetSource
         );
         return stillMatches ? prev : null;
       });
-      const pageRowSources = extractPageRowSources(page);
-      setRowSources((prev) => (append ? { ...prev, ...pageRowSources } : pageRowSources));
       setThisDeviceId(page.this_device_id);
       setTotalDevices(page.total);
       setNextOffset(page.next_offset);
@@ -261,8 +259,7 @@ export function HomeRelayPanel({
       if (!mountedRef.current || gen !== devicesGenRef.current) return;
       const msg = describeOnboardingError(err);
       if (msg.includes("ERR_ACCOUNT_CHANGED")) {
-        setDevices([]);
-        setRowSources({});
+        setDirectoryRows([]);
         setTotalDevices(0);
         setNextOffset(null);
         setConfirmRevoke(null);
@@ -282,8 +279,7 @@ export function HomeRelayPanel({
   // Reset and reload device directory whenever the signed-in account / login epoch changes
   useEffect(() => {
     devicesGenRef.current += 1;
-    setDevices([]);
-    setRowSources({});
+    setDirectoryRows([]);
     setTotalDevices(0);
     setNextOffset(null);
     setConfirmRevoke(null);
@@ -420,10 +416,12 @@ export function HomeRelayPanel({
     setBusy(true);
     setError(null);
     try {
-      // Server atomically checks `expected_login_epoch` & explicit `expected_device_key` (including explicit `null` for keyless rows)!
+      // Server atomically checks `expected_login_epoch`, explicit `expected_device_key` (including `null`),
+      // AND `target_source` (`home` / `account` / `both`) so keyless confirmations never expand across sides!
       const res = await window.wovra.v2HomeRevokeDevice(confirm.deviceId, {
         ...(confirm.loginEpoch !== undefined ? { expected_login_epoch: confirm.loginEpoch } : {}),
         expected_device_key: confirm.deviceKey,
+        target_source: confirm.targetSource,
       });
       if (!mountedRef.current || confirm.scopeKey !== scopeKeyRef.current) return;
       setRevocationReport(res);
@@ -432,7 +430,9 @@ export function HomeRelayPanel({
       onStatus(
         res.revoked
           ? `设备 ${confirm.deviceId} 已在 Home 确认吊销`
-          : `设备 ${confirm.deviceId} 吊销请求已记录，等待 Home 确认`
+          : res.complete && res.home === "not_paired" && res.account === "revoked"
+            ? `设备 ${confirm.deviceId} 已完成账号目录吊销（本机 Home 未配对）`
+            : `设备 ${confirm.deviceId} 吊销请求已记录，等待 Home 确认`
       );
     } catch (err) {
       if (!mountedRef.current) return;
@@ -440,8 +440,7 @@ export function HomeRelayPanel({
       if (msg.includes("ERR_ACCOUNT_CHANGED")) {
         setConfirmRevoke(null);
         setDirectoryStale(true);
-        setDevices([]);
-        setRowSources({});
+        setDirectoryRows([]);
         setRevocationReport(null);
         void onRefreshOnboardingAndHomeRef.current?.();
         void loadDevicesPage(0, false);
@@ -828,7 +827,7 @@ export function HomeRelayPanel({
       <div className="sub-card info-card home-devices-card" data-home-devices="true">
         <div className="landing-card-head">
           <strong>
-            设备目录（已加载 {devices.length} / 共 {totalDevices} 台）
+            设备目录（已加载 {directoryRows.length} / 共 {totalDevices} 台）
           </strong>
           <button
             type="button"
@@ -853,22 +852,24 @@ export function HomeRelayPanel({
         )}
 
         <div className="home-device-list">
-          {devices.map((d, idx) => {
+          {directoryRows.map((row, idx) => {
+            const d = row.device;
+            const sources = row.sources;
             const isSelf = d.device_id === thisDeviceId;
-            const sources = rowSources[deviceRowKey(d)] ?? [];
             const hasKeyConflict =
               sources.includes("key_conflict") ||
-              devices.some(
+              directoryRows.some(
                 (other) =>
-                  other.device_id === d.device_id &&
-                  (other.ed25519_pubkey ?? null) !== (d.ed25519_pubkey ?? null)
+                  other.rowKey !== row.rowKey &&
+                  other.device.device_id === d.device_id
               );
             const confirming =
               confirmRevoke !== null &&
               confirmRevoke.deviceId === d.device_id &&
               confirmRevoke.scopeKey === accountScopeKey &&
               confirmRevoke.loginEpoch === currentLoginEpoch &&
-              confirmRevoke.deviceKey === (d.ed25519_pubkey ?? null);
+              confirmRevoke.deviceKey === (d.ed25519_pubkey ?? null) &&
+              confirmRevoke.targetSource === row.targetSource;
             const badgeKind = classifyDeviceRevocationBadge(
               d,
               sources,
@@ -877,10 +878,11 @@ export function HomeRelayPanel({
             );
             return (
               <div
-                key={`${d.device_id}:${d.ed25519_pubkey ?? "nokey"}:${idx}`}
+                key={`${row.rowKey}:${idx}`}
                 className="home-device-row"
                 data-home-device-id={d.device_id}
                 data-home-device-key={d.ed25519_pubkey ?? ""}
+                data-home-device-source={row.targetSource}
               >
                 <div className="home-device-info">
                   <div className="home-device-title">
@@ -959,6 +961,7 @@ export function HomeRelayPanel({
                           scopeKey: accountScopeKey,
                           loginEpoch: directoryLoginEpoch,
                           deviceKey: d.ed25519_pubkey ?? null,
+                          targetSource: row.targetSource,
                         })
                       }
                     >
@@ -998,10 +1001,9 @@ export function HomeRelayPanel({
                 className={`host-chip ${breakdown.confirmedRevoked ? "host-ok" : "host-warn"}`}
                 data-revocation-confirmed={String(breakdown.confirmedRevoked)}
                 data-revocation-complete={String(breakdown.complete)}
+                data-revocation-status-kind={breakdown.statusKind}
               >
-                {breakdown.confirmedRevoked
-                  ? "Home 已确认吊销 (revoked=true)"
-                  : "未完成吊销 (revoked=false)"}
+                {breakdown.badgeText}
               </span>
             </div>
             <p className="v2-muted-note">{breakdown.summaryText}</p>

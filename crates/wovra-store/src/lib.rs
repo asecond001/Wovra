@@ -27,9 +27,10 @@ pub use backup::{
 };
 pub use effect_exec::ExternalSend;
 pub use home::{
-    ApprovalMeta, CommitVerificationOutcome, CommitVerificationParams, HomeDb, HomeDeviceRecord,
-    IsolationProofRecord, M3TaskMeta, ObjectKind, PairingInviteRecord, RelayTicketRecord, RestoreOrigin,
-    SealSuccessorOutcome, TicketRelay, VerificationAssignment, VerifyRenewOutcome, home_device_records,
+    ApprovalMeta, CheckedRevokeOutcome, CommitVerificationOutcome, CommitVerificationParams, HomeDb,
+    HomeDeviceRecord, IsolationProofRecord, M3TaskMeta, ObjectKind, PairingInviteRecord, RelayTicketRecord,
+    RestoreOrigin, RevokeTargetCheck, SealSuccessorOutcome, TicketRelay, VerificationAssignment,
+    VerifyRenewOutcome, home_device_records, home_persisted_id,
 };
 pub use jobs::{
     CancelTarget, DeviceHost, DispatchRequest, HostChoice, JobRefusal, JobRenewOutcome, JobReport, JobResult,

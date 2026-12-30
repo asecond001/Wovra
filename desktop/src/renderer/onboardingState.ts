@@ -15,6 +15,7 @@ import type {
   V2Project,
   V2RemoteHomeTarget,
   V2RevocationStep,
+  V2RevokeTargetSource,
   V2Session,
 } from "../shared/types";
 import { errorText } from "./errors";
@@ -935,35 +936,77 @@ export function applyParsedRemoteOffer(
   };
 }
 
-/** Stable per-row identity distinguishing conflicting Ed25519 keys on the same `device_id`. */
+/** Derives the exact provenance scope (`home` / `account` / `both`) for a directory row. */
+export function deriveDeviceTargetSource(
+  sources: string[],
+  device: Pick<V2DeviceDirectoryEntry, "ed25519_pubkey">
+): V2RevokeTargetSource {
+  const hasHome = sources.includes("home");
+  const hasAccount = sources.includes("account");
+  if (hasHome && hasAccount && Boolean(device.ed25519_pubkey)) return "both";
+  if (hasHome) return "home";
+  return "account";
+}
+
+/**
+ * Stable per-row identity distinguishing conflicting Ed25519 keys AND dual-keyless rows
+ * (`Home phone/null` vs `Account phone/null`) on the same `device_id`.
+ */
 export function deviceRowKey(
-  device: Pick<V2DeviceDirectoryEntry, "device_id" | "ed25519_pubkey">
+  device: Pick<V2DeviceDirectoryEntry, "device_id" | "ed25519_pubkey">,
+  sources?: string[]
 ): string {
-  return `${device.device_id}\0${device.ed25519_pubkey ?? ""}`;
+  const scope = sources ? deriveDeviceTargetSource(sources, device) : "";
+  return scope
+    ? `${device.device_id}\0${device.ed25519_pubkey ?? ""}\0${scope}`
+    : `${device.device_id}\0${device.ed25519_pubkey ?? ""}`;
+}
+
+export interface DirectoryDeviceRow {
+  device: V2DeviceDirectoryEntry;
+  sources: string[];
+  targetSource: V2RevokeTargetSource;
+  rowKey: string;
+}
+
+/** Builds typed directory rows with isolated per-row provenance & source-bound row keys. */
+export function buildDirectoryRows(
+  page: Pick<V2HomeDevicesPage, "devices" | "known_from" | "device_sources">
+): DirectoryDeviceRow[] {
+  const perRow =
+    Array.isArray(page.device_sources) && page.device_sources.length === page.devices.length
+      ? page.device_sources
+      : null;
+  return page.devices.map((device, idx) => {
+    const rawSrc = perRow ? perRow[idx] : (page.known_from[device.device_id] ?? []);
+    const sources = Array.isArray(rawSrc) ? [...rawSrc] : [];
+    const targetSource = deriveDeviceTargetSource(sources, device);
+    return {
+      device,
+      sources,
+      targetSource,
+      rowKey: deviceRowKey(device, sources),
+    };
+  });
 }
 
 /**
  * Extracts per-row provenance tags (`home`, `account`, `this_device`, `key_conflict`) keyed by
- * `deviceRowKey(device)` so conflicting rows sharing a `device_id` NEVER share or merge sources
- * across same-page, cross-page append, or refresh.
+ * `deviceRowKey(device, sources)` so conflicting and dual-keyless rows NEVER share or merge sources.
  */
 export function extractPageRowSources(
   page: Pick<V2HomeDevicesPage, "devices" | "known_from" | "device_sources">
 ): Record<string, string[]> {
   const out: Record<string, string[]> = {};
-  const perRow =
-    Array.isArray(page.device_sources) && page.device_sources.length === page.devices.length
-      ? page.device_sources
-      : null;
-  page.devices.forEach((d, idx) => {
-    const src = perRow ? perRow[idx] : (page.known_from[d.device_id] ?? []);
-    out[deviceRowKey(d)] = Array.isArray(src) ? [...src] : [];
-  });
+  for (const row of buildDirectoryRows(page)) {
+    out[row.rowKey] = row.sources;
+  }
   return out;
 }
 
 /**
- * Matches a revocation receipt against a specific directory row on `(login_epoch, device_id, ed25519_pubkey)`.
+ * Matches a revocation receipt against a specific directory row on
+ * `(login_epoch, device_id, ed25519_pubkey, target_source)`.
  * A keyless receipt (missing `ed25519_pubkey` field) NEVER matches a `key_conflict` row or a non-Home row.
  */
 export function doesRevocationReportMatchDevice(
@@ -976,9 +1019,20 @@ export function doesRevocationReportMatchDevice(
   if (currentLoginEpoch !== undefined && (report.login_epoch ?? null) !== currentLoginEpoch) {
     return false;
   }
+  const rowSource = deriveDeviceTargetSource(rowSources, device);
+  if (report.target_source) {
+    if (report.target_source === "home" && !rowSources.includes("home")) return false;
+    if (report.target_source === "account" && !rowSources.includes("account")) return false;
+    if (report.target_source === "home" && rowSource === "account") return false;
+    if (report.target_source === "account" && rowSource === "home") return false;
+  }
   const hasConflict = rowSources.includes("key_conflict");
   if (report.ed25519_pubkey !== undefined) {
-    return (report.ed25519_pubkey ?? null) === (device.ed25519_pubkey ?? null);
+    if ((report.ed25519_pubkey ?? null) !== (device.ed25519_pubkey ?? null)) return false;
+    if (report.ed25519_pubkey === null && hasConflict && !report.target_source) {
+      return false;
+    }
+    return true;
   }
   if (hasConflict) return false;
   return rowSources.includes("home");
@@ -986,7 +1040,7 @@ export function doesRevocationReportMatchDevice(
 
 /**
  * Decides whether an incoming `home.devices_changed` push receipt should update the currently
- * displayed revocation receipt, strictly checking `(login_epoch, device_id, ed25519_pubkey)`.
+ * displayed revocation receipt, strictly checking `(login_epoch, device_id, ed25519_pubkey, target_source)`.
  */
 export function shouldUpdateRevocationReport(
   prev: V2HomeRevokeDeviceResult | null,
@@ -997,7 +1051,10 @@ export function shouldUpdateRevocationReport(
   if (!prev) return true;
   if (prev.device_id !== incoming.device_id) return false;
   if (prev.ed25519_pubkey !== undefined || incoming.ed25519_pubkey !== undefined) {
-    return (prev.ed25519_pubkey ?? null) === (incoming.ed25519_pubkey ?? null);
+    if ((prev.ed25519_pubkey ?? null) !== (incoming.ed25519_pubkey ?? null)) return false;
+  }
+  if (prev.target_source && incoming.target_source && prev.target_source !== incoming.target_source) {
+    return false;
   }
   return true;
 }
@@ -1103,6 +1160,8 @@ export interface RevocationPartyRow {
 export interface RevocationBreakdown {
   confirmedRevoked: boolean;
   complete: boolean;
+  statusKind: "home_revoked" | "account_only_complete" | "pending";
+  badgeText: string;
   summaryText: string;
   unknownRelayCount: number;
   rows: RevocationPartyRow[];
@@ -1172,18 +1231,39 @@ export function formatRevocationBreakdown(result: V2HomeRevokeDeviceResult): Rev
     },
   ];
 
+  let statusKind: "home_revoked" | "account_only_complete" | "pending";
+  let badgeText: string;
   let summaryText: string;
   if (confirmedRevoked && result.complete) {
+    statusKind = "home_revoked";
+    badgeText = "Home 已确认吊销 (revoked=true)";
     summaryText = "设备已在 Home 确认吊销，全部相关方已同步完成。";
   } else if (confirmedRevoked) {
+    statusKind = "home_revoked";
+    badgeText = "Home 已确认吊销 (revoked=true)";
     summaryText = `设备已在 Home 确认吊销（不可再接入），但仍有待同步项：${result.pending.join("、")}（后台自动重试）。`;
+  } else if (result.complete && result.home === "not_paired" && result.account === "revoked") {
+    statusKind = "account_only_complete";
+    badgeText = "仅账号目录已吊销（本机 Home 未配对，revoked=false）";
+    summaryText =
+      "已完成账号目录吊销；该设备未在本机 Home 配对，因此未产生 Home 权威吊销裁决（revoked = false）。";
+  } else if (result.complete && result.home === "decided_elsewhere") {
+    statusKind = "account_only_complete";
+    badgeText = "本端已同步（由远端 Home 裁决，revoked=false）";
+    summaryText =
+      "当前为远端受控节点，需由所属 Home 权威端确认吊销（revoked = false）。";
   } else {
-    summaryText = "Home 尚未确认吊销，因此设备目前仍视为未完成吊销（revoked = false）。";
+    statusKind = "pending";
+    badgeText = "待 Home 确认吊销 (revoked=false)";
+    summaryText =
+      "Home 尚未确认吊销，因此设备目前仍视为未完成吊销（revoked = false，后台自动重试）。";
   }
 
   return {
     confirmedRevoked,
     complete: result.complete,
+    statusKind,
+    badgeText,
     summaryText,
     unknownRelayCount,
     rows,

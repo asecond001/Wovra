@@ -1551,14 +1551,18 @@ export interface V2TicketRelayRecord {
   confirmed_generation?: number | null;
 }
 
+export type V2RevokeTargetSource = "home" | "account" | "both";
+
 export interface V2HomeRevokeDeviceInput {
   expected_login_epoch?: string | null;
   expected_device_key?: string | null;
+  target_source?: V2RevokeTargetSource;
 }
 
 export interface V2HomeRevokeDeviceResult {
   device_id: string;
   ed25519_pubkey?: string | null;
+  target_source?: V2RevokeTargetSource | null;
   login_epoch?: string | null;
   revoked: boolean;
   complete: boolean;

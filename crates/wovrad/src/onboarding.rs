@@ -153,10 +153,11 @@ fn keys_conflict(a: Option<&str>, b: Option<&str>) -> bool {
     matches!((a, b), (Some(x), Some(y)) if x != y)
 }
 
-/// For non-self devices (Home vs Account), identity is only provably identical when BOTH sides
-/// hold the exact same key OR BOTH are keyless. Mixed `None` vs `Some(k)` cannot be proven equal.
+/// For non-self devices (Home vs Account), identity is provably identical ONLY when BOTH sides
+/// hold the exact same Ed25519 public key. Dual-keyless (`None`/`None`) or mixed `None`/`Some`
+/// entries cannot be proven to be the same device and MUST NOT be merged.
 fn device_identities_conflict(a: Option<&str>, b: Option<&str>) -> bool {
-    a != b
+    !matches!((a, b), (Some(x), Some(y)) if x == y)
 }
 
 /// Everything decided so far. No secrets.
@@ -1279,23 +1280,34 @@ impl OnboardingManager {
             None => None,
         };
 
-        let (home_entry, account_entry, target_key): (
+        let (home_entry, account_entry, target_key, effective_source): (
             Option<&DeviceEntry>,
             Option<&DeviceEntry>,
             Option<String>,
+            Option<RevokeTargetSource>,
         ) = match expected_key_spec {
             Some(Some(ek)) => {
-                // Strict key mode: ONLY match entries holding `expected_device_key`, never fall back to ID!
-                let h = paired
-                    .iter()
-                    .find(|d| d.device_id == device_id && d.ed25519_pubkey.as_deref() == Some(ek))
-                    .or_else(|| paired.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(ek)));
-                let a = listed
-                    .iter()
-                    .find(|d| d.device_id == device_id && d.ed25519_pubkey.as_deref() == Some(ek))
-                    .or_else(|| listed.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(ek)));
+                // Strict key mode: ONLY match entries holding `expected_device_key`, bounded by `target_source`!
+                let want_home = !matches!(args.target_source, Some(RevokeTargetSource::Account));
+                let want_account = !matches!(args.target_source, Some(RevokeTargetSource::Home));
+                let h = if want_home {
+                    paired
+                        .iter()
+                        .find(|d| d.device_id == device_id && d.ed25519_pubkey.as_deref() == Some(ek))
+                        .or_else(|| paired.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(ek)))
+                } else {
+                    None
+                };
+                let a = if want_account {
+                    listed
+                        .iter()
+                        .find(|d| d.device_id == device_id && d.ed25519_pubkey.as_deref() == Some(ek))
+                        .or_else(|| listed.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(ek)))
+                } else {
+                    None
+                };
                 if h.is_none() && a.is_none() {
-                    if let Some(e) = &error {
+                    if want_account && let Some(e) = &error {
                         return Err(M1Error::new(
                             ErrorCode::NotFound,
                             format!(
@@ -1306,51 +1318,108 @@ impl OnboardingManager {
                     }
                     return Err(account_changed());
                 }
-                (h, a, Some(ek.to_owned()))
+                (h, a, Some(ek.to_owned()), args.target_source)
             }
             Some(None) => {
-                // Explicit keyless confirmation (`expected_device_key: null`): strictly match ONLY
-                // keyless entries (`ed25519_pubkey: None`) on each side independently, so:
-                // - In mixed directories (Home/null + Account/K2 or Home/K1 + Account/null), the
-                //   confirmed keyless row is revoked without touching the keyed row on the other side.
-                // - If the keyless row was upgraded to a key (`null -> K2`) on the same side and no
-                //   keyless row remains, returns `ERR_ACCOUNT_CHANGED` and never adopts `K2`.
-                let h = paired.iter().find(|d| d.device_id == device_id && d.ed25519_pubkey.is_none());
-                let a = listed.iter().find(|d| d.device_id == device_id && d.ed25519_pubkey.is_none());
-                if h.is_none() && a.is_none() {
-                    if let Some(e) = &error {
-                        return Err(M1Error::new(
-                            ErrorCode::NotFound,
-                            format!(
-                                "{}: the device is not paired here and its account could not be asked",
-                                code_of(e)
-                            ),
-                        ));
-                    }
-                    return Err(account_changed());
+                // Explicit keyless confirmation (`expected_device_key: null`): keyless entries on
+                // Home and Account have no shared cryptographic identity, so `target_source: both`
+                // is forbidden and every keyless revocation is strictly bound to ONE source!
+                if args.target_source == Some(RevokeTargetSource::Both) {
+                    return Err(invalid(
+                        "ERR_DEVICE_KEY_CONFLICT: keyless device cannot be jointly revoked across Home and Account; specify target_source 'home' or 'account'",
+                    ));
                 }
-                (h, a, None)
+                let h_keyless =
+                    paired.iter().find(|d| d.device_id == device_id && d.ed25519_pubkey.is_none());
+                let a_keyless =
+                    listed.iter().find(|d| d.device_id == device_id && d.ed25519_pubkey.is_none());
+                match args.target_source {
+                    Some(RevokeTargetSource::Home) => {
+                        let Some(h) = h_keyless else {
+                            return Err(account_changed());
+                        };
+                        (Some(h), None, None, Some(RevokeTargetSource::Home))
+                    }
+                    Some(RevokeTargetSource::Account) => {
+                        let Some(a) = a_keyless else {
+                            if let Some(e) = &error {
+                                return Err(M1Error::new(
+                                    ErrorCode::NotFound,
+                                    format!(
+                                        "{}: the device is not paired here and its account could not be asked",
+                                        code_of(e)
+                                    ),
+                                ));
+                            }
+                            return Err(account_changed());
+                        };
+                        (None, Some(a), None, Some(RevokeTargetSource::Account))
+                    }
+                    None => match (h_keyless, a_keyless) {
+                        (Some(_), Some(_)) => {
+                            return Err(invalid(
+                                "ERR_DEVICE_KEY_CONFLICT: both Home and account list keyless entries for this device_id; specify target_source 'home' or 'account'",
+                            ));
+                        }
+                        (Some(h), None) => (Some(h), None, None, Some(RevokeTargetSource::Home)),
+                        (None, Some(a)) => (None, Some(a), None, Some(RevokeTargetSource::Account)),
+                        (None, None) => {
+                            if let Some(e) = &error {
+                                return Err(M1Error::new(
+                                    ErrorCode::NotFound,
+                                    format!(
+                                        "{}: the device is not paired here and its account could not be asked",
+                                        code_of(e)
+                                    ),
+                                ));
+                            }
+                            return Err(account_changed());
+                        }
+                    },
+                    Some(RevokeTargetSource::Both) => unreachable!(),
+                }
             }
             None => {
-                let h_by_id = paired.iter().find(|d| d.device_id == device_id);
-                let a_by_id = listed.iter().find(|d| d.device_id == device_id);
+                let want_home = !matches!(args.target_source, Some(RevokeTargetSource::Account));
+                let want_account = !matches!(args.target_source, Some(RevokeTargetSource::Home));
+                let h_by_id = if want_home { paired.iter().find(|d| d.device_id == device_id) } else { None };
+                let a_by_id =
+                    if want_account { listed.iter().find(|d| d.device_id == device_id) } else { None };
                 if let (Some(h), Some(a)) = (h_by_id, a_by_id)
                     && device_identities_conflict(h.ed25519_pubkey.as_deref(), a.ed25519_pubkey.as_deref())
                 {
                     return Err(invalid(
-                        "ERR_DEVICE_KEY_CONFLICT: Home and account list incompatible keys for this device_id; specify expected_device_key",
+                        "ERR_DEVICE_KEY_CONFLICT: Home and account list incompatible or keyless entries for this device_id; specify expected_device_key and target_source",
                     ));
                 }
                 let key = h_by_id
                     .and_then(|d| d.ed25519_pubkey.as_deref())
                     .or_else(|| a_by_id.and_then(|d| d.ed25519_pubkey.as_deref()));
-                let h = h_by_id.or_else(|| {
-                    key.and_then(|k| paired.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(k)))
-                });
-                let a = a_by_id.or_else(|| {
-                    key.and_then(|k| listed.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(k)))
-                });
-                (h, a, key.map(ToOwned::to_owned))
+                let h = if want_home {
+                    h_by_id.or_else(|| {
+                        key.and_then(|k| paired.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(k)))
+                    })
+                } else {
+                    None
+                };
+                let a = if want_account {
+                    a_by_id.or_else(|| {
+                        key.and_then(|k| listed.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(k)))
+                    })
+                } else {
+                    None
+                };
+                let pinned = if key.is_none() {
+                    match (args.target_source, h.is_some(), a.is_some()) {
+                        (Some(s), _, _) => Some(s),
+                        (None, true, false) => Some(RevokeTargetSource::Home),
+                        (None, false, true) => Some(RevokeTargetSource::Account),
+                        _ => None,
+                    }
+                } else {
+                    args.target_source
+                };
+                (h, a, key.map(ToOwned::to_owned), pinned)
             }
         };
 
@@ -1370,7 +1439,11 @@ impl OnboardingManager {
         }
 
         let explicit_key_bound = expected_key_spec.is_some();
-        let home = if !self.p.home.decides_about_devices() {
+        let home_only = effective_source == Some(RevokeTargetSource::Home);
+        let account_only = effective_source == Some(RevokeTargetSource::Account);
+        let home = if account_only {
+            Step::NotPaired
+        } else if !self.p.home.decides_about_devices() {
             Step::DecidedElsewhere
         } else if home_entry.is_none() {
             Step::NotPaired
@@ -1380,29 +1453,32 @@ impl OnboardingManager {
         let account = state.account.as_ref().map(AccountRecord::key).transpose()?;
         let account_step = if account.is_none() {
             Step::NotSignedIn
-        } else if explicit_key_bound && account_entry.is_none() && error.is_none() {
+        } else if home_only || (explicit_key_bound && account_entry.is_none() && error.is_none()) {
             Step::NotListed
         } else {
             Step::Pending
         };
-        let home_id = self.p.home.home_id().to_owned();
+        let home_id = self.p.home.current_home_id().await?;
         let routes = if home == Step::Pending {
             self.p.home.routes_of(&home_id, &at_home, HomeKeyMatch::from_opt(target_key.as_deref())).await?
         } else {
             Routes::default()
         };
+        let pending_relays = extract_relay_obligations(&routes);
         let mut r = Revocation {
             device_id: device_id.to_owned(),
             home,
             relay: Step::NotUsed,
             home_id,
             routes,
+            pending_relays,
             account: account_step,
             id_at_home: at_home,
             id_at_account: at_account,
             account_key: account.unwrap_or_default(),
             login_epoch: current_epoch,
             key: target_key,
+            target_source: effective_source,
         };
         r.relay = r.relay_step();
         // Asked for again, it goes on where it was. What is confirmed stays confirmed.
@@ -1529,21 +1605,41 @@ impl OnboardingManager {
     ) -> (serde_json::Map<String, Value>, Option<AccountRecord>) {
         let mut errors = serde_json::Map::new();
         let mut failed = |field: &str, code: String| _ = errors.insert(field.to_owned(), code.into());
+        // Strictly honor persisted `target_source` on both foreground & background retry so a
+        // Home-only keyless revoke NEVER expands to Account (and vice versa).
+        if r.target_source == Some(RevokeTargetSource::Home) && r.account == Step::Pending {
+            r.account = Step::NotListed;
+        }
+        if r.target_source == Some(RevokeTargetSource::Account) && r.home == Step::Pending {
+            r.home = Step::NotPaired;
+        }
+        r.ensure_relay_obligations();
         let expected_home_key = HomeKeyMatch::from_opt(r.key.as_deref());
         if r.home == Step::Pending {
             match self.p.home.revoke_paired(&r.home_id, &r.id_at_home, expected_home_key).await {
                 Ok(None) => r.home = Step::NotPaired,
-                Ok(Some(routes)) => (r.home, r.routes) = (Step::Revoked, routes),
+                Ok(Some(routes)) => {
+                    r.home = Step::Revoked;
+                    r.reconcile_live_routes(&routes);
+                    r.routes = routes;
+                }
                 Err(e) => failed("home_error", code_of(&e)),
             }
         } else if r.relay == Step::Pending {
             match self.p.home.routes_of(&r.home_id, &r.id_at_home, expected_home_key).await {
-                Ok(routes) => r.routes = routes,
+                Ok(routes) => {
+                    // Reconcile matching `(ticket_id, revoked_generation, relay_url)` ACKs ONLY;
+                    // NEVER wipe out unconfirmed obligations for older/missing tickets!
+                    r.reconcile_live_routes(&routes);
+                    if !routes.relays.is_empty() {
+                        r.routes = routes;
+                    }
+                }
                 Err(e) => failed("relay_error", code_of(&e)),
             }
         }
         r.relay = r.relay_step();
-        if let Some(open) = r.routes.unconfirmed().next() {
+        if let Some(open) = r.first_unconfirmed_relay() {
             failed("relay_error", self.p.home.relay_error(open.relay_url.as_deref()).await.into());
         }
         let mut by = None;
@@ -1628,6 +1724,48 @@ enum Step {
     NotSignedIn,
 }
 
+/// Provenance scope bound to a device revocation confirmation, IPC call, persisted pending work,
+/// retry, and receipt. Keyless revocations MUST be bound to a single side (`Home` or `Account`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RevokeTargetSource {
+    Home,
+    Account,
+    Both,
+}
+
+/// One persisted relay-route revocation obligation bound to exact
+/// `(relay_url, ticket_id, revoked_generation)`. Only a matching confirmation for the SAME
+/// `(relay_url, ticket_id, revoked_generation)` settles this item; older or missing tickets are
+/// preserved across retries and restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingRelayTicket {
+    relay_url: Option<String>,
+    ticket_id: Option<String>,
+    revoked_generation: Option<u64>,
+    #[serde(default)]
+    confirmed_generation: Option<u64>,
+}
+
+impl PendingRelayTicket {
+    fn is_confirmed(&self) -> bool {
+        matches!((self.confirmed_generation, self.revoked_generation), (Some(c), Some(g)) if c >= g)
+    }
+}
+
+fn extract_relay_obligations(routes: &Routes) -> Vec<PendingRelayTicket> {
+    routes
+        .relays
+        .iter()
+        .map(|r| PendingRelayTicket {
+            relay_url: r.relay_url.clone(),
+            ticket_id: routes.ticket_id.clone(),
+            revoked_generation: routes.revoked_generation,
+            confirmed_generation: r.confirmed_generation,
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Revocation {
     device_id: String,
@@ -1642,15 +1780,31 @@ struct Revocation {
     #[serde(default)]
     login_epoch: Option<String>,
     key: Option<String>,
+    #[serde(default)]
+    target_source: Option<RevokeTargetSource>,
     /// As the Home has them on record. A relay counts as told only if it confirmed it itself,
     /// also if another one or none is used now.
     routes: Routes,
+    /// Per-item relay obligations keyed by `(relay_url, ticket_id, revoked_generation)`.
+    #[serde(default)]
+    pending_relays: Vec<PendingRelayTicket>,
 }
 
 impl Revocation {
-    /// Whose revocation of what this is. The relays follow from it, each with its ticket.
+    /// Whose revocation of what this is. For keyless rows, also includes `target_source` so
+    /// Home-keyless and Account-keyless revocations never collide on the same primary key.
     fn id(&self) -> Result<String, M1Error> {
-        let what = serde_json::to_string(&(&self.account_key, &self.home_id, &self.id_at_home, &self.key))?;
+        let what = if self.key.is_none() && self.target_source.is_some() {
+            serde_json::to_string(&(
+                &self.account_key,
+                &self.home_id,
+                &self.id_at_home,
+                &self.key,
+                &self.target_source,
+            ))?
+        } else {
+            serde_json::to_string(&(&self.account_key, &self.home_id, &self.id_at_home, &self.key))?
+        };
         Ok(sha256_hex(what.as_bytes()))
     }
 
@@ -1660,11 +1814,62 @@ impl Revocation {
         Ok(sha256_hex(what.as_bytes()))
     }
 
+    fn ensure_relay_obligations(&mut self) {
+        if self.pending_relays.is_empty() && !self.routes.relays.is_empty() {
+            self.pending_relays = extract_relay_obligations(&self.routes);
+        }
+    }
+
+    fn effective_relay_obligations(&self) -> Vec<PendingRelayTicket> {
+        if !self.pending_relays.is_empty() {
+            self.pending_relays.clone()
+        } else {
+            extract_relay_obligations(&self.routes)
+        }
+    }
+
+    fn first_unconfirmed_relay(&self) -> Option<PendingRelayTicket> {
+        self.effective_relay_obligations().into_iter().find(|o| !o.is_confirmed())
+    }
+
+    /// Reconciles live Home `routes` into `pending_relays`: ONLY confirmations matching the exact
+    /// `(relay_url, ticket_id, revoked_generation)` settle an existing item (or bind a pre-revoke
+    /// `revoked_generation: None` snapshot on the same `ticket_id`). Unconfirmed items for older
+    /// tickets or when Home returns empty routes are preserved untouched!
+    fn reconcile_live_routes(&mut self, live: &Routes) {
+        self.ensure_relay_obligations();
+        for lr in &live.relays {
+            if let Some(existing) = self.pending_relays.iter_mut().find(|o| {
+                o.relay_url == lr.relay_url
+                    && o.ticket_id == live.ticket_id
+                    && (o.revoked_generation == live.revoked_generation
+                        || (o.revoked_generation.is_none() && live.revoked_generation.is_some()))
+            }) {
+                if existing.revoked_generation.is_none() {
+                    existing.revoked_generation = live.revoked_generation;
+                }
+                if lr.confirmed_generation > existing.confirmed_generation {
+                    existing.confirmed_generation = lr.confirmed_generation;
+                }
+            } else {
+                self.pending_relays.push(PendingRelayTicket {
+                    relay_url: lr.relay_url.clone(),
+                    ticket_id: live.ticket_id.clone(),
+                    revoked_generation: live.revoked_generation,
+                    confirmed_generation: lr.confirmed_generation,
+                });
+            }
+        }
+    }
+
     fn relay_step(&self) -> Step {
-        match self.routes.unconfirmed().next() {
-            _ if self.routes.relays.is_empty() => Step::NotUsed,
-            None => Step::Revoked,
-            Some(_) => Step::Pending,
+        let obligations = self.effective_relay_obligations();
+        if obligations.is_empty() {
+            Step::NotUsed
+        } else if obligations.iter().any(|o| !o.is_confirmed()) {
+            Step::Pending
+        } else {
+            Step::Revoked
         }
     }
 
@@ -1680,6 +1885,7 @@ impl Revocation {
         json!({
             "device_id": self.device_id,
             "ed25519_pubkey": self.key,
+            "target_source": self.target_source,
             "login_epoch": self.login_epoch,
             "revoked": revoked,
             "complete": pending.is_empty(),
@@ -1701,6 +1907,7 @@ impl Revocation {
             "policy_generation": self.routes.revoked_generation,
             "relay_ticket_id": self.routes.ticket_id,
             "relays": self.routes.relays,
+            "pending_relays": self.effective_relay_obligations(),
         })
     }
 }
@@ -1718,44 +1925,22 @@ fn merge_step(existing: Step, legacy: Step) -> Step {
 fn merge_revocation_progress(existing: &mut Revocation, legacy: &Revocation) {
     existing.home = merge_step(existing.home, legacy.home);
     existing.account = merge_step(existing.account, legacy.account);
-    if existing.routes.relays.is_empty() && !legacy.routes.relays.is_empty() {
-        existing.routes = legacy.routes.clone();
-    } else if !legacy.routes.relays.is_empty() {
-        let same_ticket_and_gen = existing.routes.ticket_id.is_some()
-            && existing.routes.ticket_id == legacy.routes.ticket_id
-            && existing.routes.revoked_generation.is_some()
-            && existing.routes.revoked_generation == legacy.routes.revoked_generation;
-        if same_ticket_and_gen {
-            for lr in &legacy.routes.relays {
-                if let Some(er) = existing.routes.relays.iter_mut().find(|r| r.relay_url == lr.relay_url) {
-                    if lr.confirmed_generation > er.confirmed_generation {
-                        er.confirmed_generation = lr.confirmed_generation;
-                    }
-                } else {
-                    existing.routes.relays.push(lr.clone());
-                }
+    existing.ensure_relay_obligations();
+    for lo in legacy.effective_relay_obligations() {
+        if let Some(eo) = existing.pending_relays.iter_mut().find(|o| {
+            o.relay_url == lo.relay_url
+                && o.ticket_id == lo.ticket_id
+                && o.revoked_generation == lo.revoked_generation
+        }) {
+            if lo.confirmed_generation > eo.confirmed_generation {
+                eo.confirmed_generation = lo.confirmed_generation;
             }
         } else {
-            // Mismatched ticket_id or revoked_generation: NEVER cross-apply ACKs; preserve every
-            // unconfirmed relay for re-verification!
-            for lr in &legacy.routes.relays {
-                let legacy_unconfirmed = match (lr.confirmed_generation, legacy.routes.revoked_generation) {
-                    (Some(c), Some(g)) => c < g,
-                    _ => true,
-                };
-                if legacy_unconfirmed {
-                    if let Some(er) = existing.routes.relays.iter_mut().find(|r| r.relay_url == lr.relay_url)
-                    {
-                        er.confirmed_generation = None;
-                    } else {
-                        existing.routes.relays.push(wovra_store::TicketRelay {
-                            relay_url: lr.relay_url.clone(),
-                            confirmed_generation: None,
-                        });
-                    }
-                }
-            }
+            existing.pending_relays.push(lo);
         }
+    }
+    if existing.routes.relays.is_empty() && !legacy.routes.relays.is_empty() {
+        existing.routes = legacy.routes.clone();
     }
     existing.relay = existing.relay_step();
 }
@@ -2070,6 +2255,9 @@ struct DeviceArgs {
     /// - `Some(Some(k))`: caller explicitly confirmed a row holding public key `k`
     #[serde(default, deserialize_with = "given_opt")]
     expected_device_key: Option<Option<String>>,
+    /// Provenance scope bound to the user's confirmation (`home`, `account`, or `both`).
+    #[serde(default)]
+    target_source: Option<RevokeTargetSource>,
 }
 
 #[cfg(test)]
@@ -2231,7 +2419,7 @@ mod tests {
 
         // Direction 2: Home phone/K1 + Account phone/null MUST remain 2 separate rows!
         let dir2 = merge_devices(
-            own,
+            own.clone(),
             vec![d("phone", "Home Phone K1", DeviceRole::PairedRemote, Some("k1"))],
             vec![d("phone", "Account Keyless Phone", DeviceRole::IosCompanion, None)],
         );
@@ -2243,6 +2431,21 @@ mod tests {
         assert_eq!(p2[1].0.display_name, "Account Keyless Phone");
         assert_eq!(p2[1].0.ed25519_pubkey, None);
         assert_eq!(p2[1].1, vec!["account", "key_conflict"]);
+
+        // Direction 3: Dual keyless (Home phone/null + Account phone/null) MUST NOT merge!
+        let dir3 = merge_devices(
+            own,
+            vec![d("phone", "Home Legacy Keyless", DeviceRole::PairedRemote, None)],
+            vec![d("phone", "Account Keyless Alias", DeviceRole::IosCompanion, None)],
+        );
+        let p3: Vec<_> = dir3.iter().filter(|(x, _)| x.device_id == "phone").collect();
+        assert_eq!(p3.len(), 2, "dual-null devices must NOT merge on null==null");
+        assert_eq!(p3[0].0.display_name, "Home Legacy Keyless");
+        assert_eq!(p3[0].0.ed25519_pubkey, None);
+        assert_eq!(p3[0].1, vec!["home", "key_conflict"]);
+        assert_eq!(p3[1].0.display_name, "Account Keyless Alias");
+        assert_eq!(p3[1].0.ed25519_pubkey, None);
+        assert_eq!(p3[1].1, vec!["account", "key_conflict"]);
     }
 
     #[test]
@@ -2258,6 +2461,7 @@ mod tests {
             account_key: "acc".into(),
             login_epoch: Some("ep1".into()),
             key: Some("k1".into()),
+            target_source: None,
             routes: Routes {
                 ticket_id: Some(ticket.into()),
                 revoked_generation: Some(generation),
@@ -2266,6 +2470,7 @@ mod tests {
                     confirmed_generation: confirmed,
                 }],
             },
+            pending_relays: vec![],
         };
 
         // 1. Legacy NotListed MUST NOT swallow canonical Pending!

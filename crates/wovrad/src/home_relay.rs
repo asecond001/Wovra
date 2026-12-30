@@ -375,15 +375,6 @@ pub(crate) struct Routes {
     pub relays: Vec<TicketRelay>,
 }
 
-impl Routes {
-    /// The relays that have not confirmed the revocation of this device. What they confirmed of an
-    /// earlier policy does not count.
-    pub fn unconfirmed(&self) -> impl Iterator<Item = &TicketRelay> {
-        let since = self.revoked_generation;
-        self.relays.iter().filter(move |t| since.is_none() || t.confirmed_generation < since)
-    }
-}
-
 /// Proof that nothing else starts, stops or configures the Home.
 pub(crate) type Held<'a> = tokio::sync::MutexGuard<'a, ()>;
 
@@ -1128,8 +1119,8 @@ impl HomeRelayManager {
     }
 
     /// Ends every access of one device: its session at the Home and its route at the relay.
-    /// Verifies `expected_home_id`, `device_id`, and `expected_key` (exact key or keyless) at the
-    /// actual Home record before mutating or starting a stopped Home.
+    /// Verifies the ACTUAL running or on-disk persisted `workspace.home_id` (never just the config
+    /// derived ID or restore lineage), `device_id`, and `expected_key` inside the write transaction.
     /// `None` if the records of the Home do not contain `device_id`.
     /// Returns `ERR_HOME_ID_MISMATCH` / `ERR_DEVICE_KEY_CONFLICT` if the persisted identity does
     /// not match, leaving the currently paired device and its relay ticket untouched.
@@ -1142,15 +1133,22 @@ impl HomeRelayManager {
         if !self.role.may_run_home() {
             return Ok(None);
         }
-        if self.home_id() != expected_home_id {
-            return Err(M1Error::new(
-                ErrorCode::PolicyDenied,
-                "ERR_HOME_ID_MISMATCH: revocation targets a different Home",
-            ));
-        }
         let _held = self.hold().await;
         if let Some(rt) = self.p.m2.running_runtime().await {
-            return self.revoke_at(&rt, device_id, expected_key).await;
+            return self.revoke_at(&rt, expected_home_id, device_id, expected_key).await;
+        }
+        // Stopped Home: verify actual persisted `workspace.home_id` on disk BEFORE starting Home!
+        let persisted_id =
+            wovra_store::home_persisted_id(self.p.m2.home_dir()).map_err(|e| map_net_err(e.into()))?;
+        match persisted_id {
+            Some(ref actual) if actual != expected_home_id => {
+                return Err(M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    "ERR_HOME_ID_MISMATCH: revocation targets a different Home",
+                ));
+            }
+            None => return Ok(None),
+            Some(_) => {}
         }
         let on_disk = self.records_on_disk()?;
         match on_disk.iter().find(|d| d.device_id == device_id && device_id != LOCAL_OPERATOR_DEVICE) {
@@ -1176,7 +1174,7 @@ impl HomeRelayManager {
                 if rt.relay_link().is_some() {
                     self.wait_for_relay(CONFIGURE_WAIT).await;
                 }
-                self.revoke_at(&rt, device_id, expected_key).await
+                self.revoke_at(&rt, expected_home_id, device_id, expected_key).await
             }
         };
         self.p.m2.stop_if_running().await;
@@ -1184,14 +1182,23 @@ impl HomeRelayManager {
         out
     }
 
-    /// The Home this daemon keeps, by the name others know it by.
-    pub fn home_id(&self) -> &str {
-        self.p.m2.home_id()
+    /// The actual current `workspace.home_id` of the running or persisted Home DB, falling back
+    /// to the configured Home ID only when no `home.db` exists yet.
+    pub async fn current_home_id(&self) -> Result<String, M1Error> {
+        if let Some(rt) = self.p.m2.running_runtime().await {
+            return rt.home_id().map_err(map_net_err);
+        }
+        if let Some(id) =
+            wovra_store::home_persisted_id(self.p.m2.home_dir()).map_err(|e| map_net_err(e.into()))?
+        {
+            return Ok(id);
+        }
+        Ok(self.p.m2.home_id().to_owned())
     }
 
     /// Lets the relay that is connected now confirm what is revoked, and returns the routes of the
-    /// device as the Home has them on record (verified against `expected_home_id` and `expected_key`).
-    /// Contacts no relay that is not in use.
+    /// device as the Home has them on record (verified against the actual current `home_id` and
+    /// `expected_key`). Contacts no relay that is not in use.
     pub async fn routes_of(
         &self,
         expected_home_id: &str,
@@ -1201,21 +1208,35 @@ impl HomeRelayManager {
         if !self.role.may_run_home() {
             return Ok(Routes::default());
         }
-        if self.home_id() != expected_home_id {
-            return Err(M1Error::new(
-                ErrorCode::PolicyDenied,
-                "ERR_HOME_ID_MISMATCH: revocation targets a different Home",
-            ));
-        }
         let records = match self.p.m2.running_runtime().await {
             Some(rt) => {
+                let actual_id = rt.home_id().map_err(map_net_err)?;
+                if actual_id != expected_home_id {
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        "ERR_HOME_ID_MISMATCH: revocation targets a different Home",
+                    ));
+                }
                 if rt.relay_link().is_some() {
                     // Whether it worked is on record.
                     let _ = rt.sync_relay().await;
                 }
                 rt.device_records().map_err(map_net_err)?
             }
-            None => self.records_on_disk()?,
+            None => {
+                let persisted_id = wovra_store::home_persisted_id(self.p.m2.home_dir())
+                    .map_err(|e| map_net_err(e.into()))?;
+                match persisted_id {
+                    Some(ref actual) if actual != expected_home_id => {
+                        return Err(M1Error::new(
+                            ErrorCode::PolicyDenied,
+                            "ERR_HOME_ID_MISMATCH: revocation targets a different Home",
+                        ));
+                    }
+                    None => return Ok(Routes::default()),
+                    Some(_) => self.records_on_disk()?,
+                }
+            }
         };
         match records.into_iter().find(|r| r.device_id == device_id) {
             None => Ok(Routes::default()),
@@ -1241,21 +1262,18 @@ impl HomeRelayManager {
     async fn revoke_at(
         &self,
         rt: &HomeRuntime,
+        expected_home_id: &str,
         device_id: &str,
         expected_key: HomeKeyMatch<'_>,
     ) -> Result<Option<Routes>, M1Error> {
-        let known = rt.device_records().map_err(map_net_err)?;
-        let device =
-            known.into_iter().find(|d| d.device_id == device_id && device_id != LOCAL_OPERATOR_DEVICE);
-        let Some(device) = device else { return Ok(None) };
-        if !expected_key.matches(device.ed25519_pubkey.as_deref()) {
-            return Err(M1Error::new(
-                ErrorCode::PolicyDenied,
-                "ERR_DEVICE_KEY_CONFLICT: Home paired device key does not match revocation target",
-            ));
-        }
-        if !device.revoked {
-            rt.revoke_device(device_id).map_err(map_net_err)?;
+        let expected_pubkey = match expected_key {
+            HomeKeyMatch::Exact(k) => Some(k),
+            HomeKeyMatch::Keyless => None,
+        };
+        let applied =
+            rt.revoke_device_checked(expected_home_id, device_id, expected_pubkey).map_err(map_net_err)?;
+        if !applied {
+            return Ok(None);
         }
         self.refresh_devices(Some(rt))?;
         // The Home refuses the device from here on. The relay hears about it right away as well,

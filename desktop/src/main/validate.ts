@@ -1047,10 +1047,20 @@ export function v2HomeDevicesArgs(v: unknown): { offset?: number } {
 export function v2HomeRevokeDeviceOptions(v: unknown): {
   expected_login_epoch?: string | null;
   expected_device_key?: string | null;
+  target_source?: "home" | "account" | "both";
 } {
   if (v === undefined || v === null) return {};
-  const o = record(v, "revokeDeviceOptions", [], ["expected_login_epoch", "expected_device_key"]);
-  const out: { expected_login_epoch?: string | null; expected_device_key?: string | null } = {};
+  const o = record(
+    v,
+    "revokeDeviceOptions",
+    [],
+    ["expected_login_epoch", "expected_device_key", "target_source"]
+  );
+  const out: {
+    expected_login_epoch?: string | null;
+    expected_device_key?: string | null;
+    target_source?: "home" | "account" | "both";
+  } = {};
   if (o.expected_login_epoch !== undefined) {
     out.expected_login_epoch =
       o.expected_login_epoch === null ? null : id(o.expected_login_epoch, "expected_login_epoch");
@@ -1065,6 +1075,12 @@ export function v2HomeRevokeDeviceOptions(v: unknown): {
       }
       out.expected_device_key = trimmed;
     }
+  }
+  if (o.target_source !== undefined) {
+    if (o.target_source !== "home" && o.target_source !== "account" && o.target_source !== "both") {
+      throw new Error("target_source must be 'home', 'account', or 'both'");
+    }
+    out.target_source = o.target_source;
   }
   return out;
 }

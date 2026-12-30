@@ -5,10 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import {
   applyParsedRemoteOffer,
+  buildDirectoryRows,
   canManageLocalHomeControls,
   checkDevicesPageEpoch,
   classifyDeviceRevocationBadge,
   deriveAccountScopeKey,
+  deriveDeviceTargetSource,
   deriveSidebarHomePill,
   describeOnboardingError,
   deviceRowKey,
@@ -929,11 +931,16 @@ test("validate.ts preserves trailing spaces in POSIX project/worktree paths (Pha
     }
   );
   assert.deepEqual(
-    validate.v2HomeRevokeDeviceOptions({ expected_login_epoch: null, expected_device_key: null }),
-    { expected_login_epoch: null, expected_device_key: null }
+    validate.v2HomeRevokeDeviceOptions({
+      expected_login_epoch: null,
+      expected_device_key: null,
+      target_source: "home",
+    }),
+    { expected_login_epoch: null, expected_device_key: null, target_source: "home" }
   );
   assert.throws(() => validate.v2HomeRevokeDeviceOptions({ expected_device_key: "" }));
   assert.throws(() => validate.v2HomeRevokeDeviceOptions({ expected_device_key: "   " }));
+  assert.throws(() => validate.v2HomeRevokeDeviceOptions({ target_source: "other" }));
 });
 
 test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate conflicting keys across same-page, cross-page & refresh", () => {
@@ -974,13 +981,20 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
       ["account", "key_conflict"],
     ],
   });
-  assert.deepEqual(samePage[deviceRowKey(homePhone)], ["home", "key_conflict"]);
-  assert.deepEqual(samePage[deviceRowKey(acctPhoneActive)], ["account", "key_conflict"]);
+  assert.deepEqual(samePage[deviceRowKey(homePhone, ["home", "key_conflict"])], [
+    "home",
+    "key_conflict",
+  ]);
+  assert.deepEqual(samePage[deviceRowKey(acctPhoneActive, ["account", "key_conflict"])], [
+    "account",
+    "key_conflict",
+  ]);
 
   // Home phone/K1 revoked receipt -> ONLY K1 is `home_revoked`, active K2 stays `active`!
   const reportK1: V2HomeRevokeDeviceResult = {
     device_id: "phone",
     ed25519_pubkey: k1,
+    target_source: "home",
     login_epoch: epochA,
     revoked: true,
     complete: true,
@@ -993,13 +1007,18 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
     relay_route_revoked: null,
   };
   assert.equal(
-    classifyDeviceRevocationBadge(homePhone, samePage[deviceRowKey(homePhone)], reportK1, epochA),
+    classifyDeviceRevocationBadge(
+      homePhone,
+      samePage[deviceRowKey(homePhone, ["home", "key_conflict"])],
+      reportK1,
+      epochA
+    ),
     "home_revoked"
   );
   assert.equal(
     classifyDeviceRevocationBadge(
       acctPhoneActive,
-      samePage[deviceRowKey(acctPhoneActive)],
+      samePage[deviceRowKey(acctPhoneActive, ["account", "key_conflict"])],
       reportK1,
       epochA
     ),
@@ -1007,7 +1026,12 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
   );
   // Wrong login_epoch receipt does NOT match K1!
   assert.equal(
-    classifyDeviceRevocationBadge(homePhone, samePage[deviceRowKey(homePhone)], reportK1, epochB),
+    classifyDeviceRevocationBadge(
+      homePhone,
+      samePage[deviceRowKey(homePhone, ["home", "key_conflict"])],
+      reportK1,
+      epochB
+    ),
     "active"
   );
 
@@ -1015,14 +1039,19 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
   assert.equal(
     classifyDeviceRevocationBadge(
       acctPhoneRevoked,
-      samePage[deviceRowKey(acctPhoneRevoked)],
+      samePage[deviceRowKey(acctPhoneRevoked, ["account", "key_conflict"])],
       null,
       epochA
     ),
     "account_only_revoked"
   );
   assert.equal(
-    classifyDeviceRevocationBadge(homePhone, samePage[deviceRowKey(homePhone)], null, epochA),
+    classifyDeviceRevocationBadge(
+      homePhone,
+      samePage[deviceRowKey(homePhone, ["home", "key_conflict"])],
+      null,
+      epochA
+    ),
     "active"
   );
 
@@ -1066,12 +1095,18 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
     device_sources: [["account", "key_conflict"]],
   });
   const appended = { ...page0Sources, ...page1Sources };
-  assert.deepEqual(appended[deviceRowKey(homePhone)], ["home", "key_conflict"]);
-  assert.deepEqual(appended[deviceRowKey(acctPhoneRevoked)], ["account", "key_conflict"]);
+  assert.deepEqual(appended[deviceRowKey(homePhone, ["home", "key_conflict"])], [
+    "home",
+    "key_conflict",
+  ]);
+  assert.deepEqual(appended[deviceRowKey(acctPhoneRevoked, ["account", "key_conflict"])], [
+    "account",
+    "key_conflict",
+  ]);
   assert.equal(
     classifyDeviceRevocationBadge(
       acctPhoneRevoked,
-      appended[deviceRowKey(acctPhoneRevoked)],
+      appended[deviceRowKey(acctPhoneRevoked, ["account", "key_conflict"])],
       reportK1,
       epochA
     ),
@@ -1084,13 +1119,14 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
     known_from: { phone: ["account"] },
     device_sources: [["account"]],
   });
-  assert.equal(refreshed[deviceRowKey(homePhone)], undefined);
-  assert.deepEqual(refreshed[deviceRowKey(acctPhoneActive)], ["account"]);
+  assert.equal(refreshed[deviceRowKey(homePhone, ["home", "key_conflict"])], undefined);
+  assert.deepEqual(refreshed[deviceRowKey(acctPhoneActive, ["account"])], ["account"]);
 
   // 5. Push receipt update guard: K1 push must NOT overwrite displayed K2 receipt or cross epochs!
   const reportK2: V2HomeRevokeDeviceResult = {
     ...reportK1,
     ed25519_pubkey: k2,
+    target_source: "account",
     revoked: false,
     home: "not_paired",
     account: "revoked",
@@ -1102,13 +1138,22 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
   assert.equal(shouldUpdateRevocationReport(null, reportK1, epochB), false);
   assert.equal(shouldUpdateRevocationReport(reportK2, keylessReport, epochA), false);
 
-  // 6. Round 5 P1 #2: Mixed keyless (`null`) + keyed (`K1`/`K2`) rows on the same `device_id`
-  //    MUST stay separated in BOTH directions (same-page & cross-page) and isolate receipts!
+  // 6. Round 5 & 6 P1 #1/#2: Mixed keyless+keyed AND dual-keyless rows stay separated with distinct
+  //    rowKeys, targetSource binding, and receipt isolation!
   const homeKeyless: V2DeviceDirectoryEntry = {
     device_id: "phone",
     display_name: "Home Legacy Keyless",
     platform: "ios",
     role: "paired_remote",
+    online: true,
+    ed25519_pubkey: null,
+    revoked: false,
+  };
+  const acctKeylessActive: V2DeviceDirectoryEntry = {
+    device_id: "phone",
+    display_name: "Account Keyless Active",
+    platform: "ios",
+    role: "ios_companion",
     online: true,
     ed25519_pubkey: null,
     revoked: false,
@@ -1123,35 +1168,43 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
     revoked: true,
   };
 
-  // Direction A: Home phone/null + Account phone/K2
-  const mixedA = extractPageRowSources({
-    devices: [homeKeyless, acctPhoneActive],
+  // Dual-keyless rows produce distinct rowKeys & targetSources ("home" vs "account")!
+  const dualRows = buildDirectoryRows({
+    devices: [homeKeyless, acctKeylessActive],
     known_from: { phone: ["home", "account", "key_conflict"] },
     device_sources: [
       ["home", "key_conflict"],
       ["account", "key_conflict"],
     ],
   });
+  assert.equal(dualRows.length, 2);
+  assert.notEqual(dualRows[0].rowKey, dualRows[1].rowKey);
+  assert.equal(dualRows[0].targetSource, "home");
+  assert.equal(dualRows[1].targetSource, "account");
+  assert.equal(deriveDeviceTargetSource(["home", "account"], homeKeyless), "home");
+  assert.equal(deriveDeviceTargetSource(["home", "account"], homePhone), "both");
+
   const reportKeylessHome: V2HomeRevokeDeviceResult = {
     ...reportK1,
     ed25519_pubkey: null,
+    target_source: "home",
     revoked: true,
     home: "revoked",
     account: "not_listed",
   };
   assert.equal(
-    classifyDeviceRevocationBadge(
-      homeKeyless,
-      mixedA[deviceRowKey(homeKeyless)],
-      reportKeylessHome,
-      epochA
-    ),
+    classifyDeviceRevocationBadge(homeKeyless, dualRows[0].sources, reportKeylessHome, epochA),
     "home_revoked"
+  );
+  // Dual-keyless Account row MUST stay `active` when Home keyless row is revoked!
+  assert.equal(
+    classifyDeviceRevocationBadge(acctKeylessActive, dualRows[1].sources, reportKeylessHome, epochA),
+    "active"
   );
   assert.equal(
     classifyDeviceRevocationBadge(
       acctPhoneActive,
-      mixedA[deviceRowKey(acctPhoneActive)],
+      ["account", "key_conflict"],
       reportKeylessHome,
       epochA
     ),
@@ -1171,16 +1224,40 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
   });
   const mixedB = { ...mixedBPage0, ...mixedBPage1 };
   assert.equal(
-    classifyDeviceRevocationBadge(homePhone, mixedB[deviceRowKey(homePhone)], reportK1, epochA),
+    classifyDeviceRevocationBadge(
+      homePhone,
+      mixedB[deviceRowKey(homePhone, ["home", "key_conflict"])],
+      reportK1,
+      epochA
+    ),
     "home_revoked"
   );
   assert.equal(
     classifyDeviceRevocationBadge(
       acctKeylessRevoked,
-      mixedB[deviceRowKey(acctKeylessRevoked)],
+      mixedB[deviceRowKey(acctKeylessRevoked, ["account", "key_conflict"])],
       reportK1,
       epochA
     ),
     "account_only_revoked"
   );
+
+  // 7. Round 6 P2 #5: Account-only completed revocation (`home=not_paired, account=revoked, complete=true`)
+  //    distinguishes clearly from genuinely pending Home revocation while still keeping `confirmedRevoked=false`!
+  const acctOnlyBreakdown = formatRevocationBreakdown(reportK2);
+  assert.equal(acctOnlyBreakdown.confirmedRevoked, false);
+  assert.equal(acctOnlyBreakdown.complete, true);
+  assert.equal(acctOnlyBreakdown.statusKind, "account_only_complete");
+  assert.match(acctOnlyBreakdown.badgeText, /仅账号目录已吊销.*未配对/);
+  assert.doesNotMatch(acctOnlyBreakdown.badgeText, /未完成吊销|等待 Home/);
+
+  const realPendingBreakdown = formatRevocationBreakdown({
+    ...reportK2,
+    complete: false,
+    pending: ["home"],
+    home: "pending",
+  });
+  assert.equal(realPendingBreakdown.confirmedRevoked, false);
+  assert.equal(realPendingBreakdown.statusKind, "pending");
+  assert.match(realPendingBreakdown.badgeText, /待 Home 确认吊销/);
 });
