@@ -270,7 +270,8 @@ pub struct DaemonState {
     shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
     slow_calls: Arc<Semaphore>,
     /// Keeps the role claimed for as long as this daemon runs.
-    role: RoleGuard,
+    mode: DaemonRoleMode,
+    role: StdMutex<RoleGuard>,
 }
 
 #[derive(Deserialize)]
@@ -292,7 +293,16 @@ impl DaemonState {
     /// Settles the role first, before anything is opened for writing, then opens the replica.
     /// If that belongs to somebody else, nothing is created for this account. Only a daemon
     /// that is itself a Home then opens the workspace engine, which recovers its state.
+    /// Opens everything of a binding and writes its role down, for whoever cannot fail after that.
     pub fn open(config: DaemonConfig) -> Result<Arc<Self>, StartError> {
+        let state = Self::open_launching(config)?;
+        state.keep_role()?;
+        Ok(state)
+    }
+
+    /// Like `open`, but the role is not on record before `keep_role`. Until then the launch may
+    /// still fail without deciding what this machine is.
+    pub fn open_launching(config: DaemonConfig) -> Result<Arc<Self>, StartError> {
         let file = config.db_path.file_name().ok_or_else(|| {
             M1Error::new(
                 ErrorCode::InvalidArgument,
@@ -321,7 +331,7 @@ impl DaemonState {
         {
             return Err(ClientError::from(StoreError::OtherOwner).into());
         }
-        let mut role = RoleGuard::claim(&state_root, &binding, config.mode)?;
+        let role = RoleGuard::claim(&state_root, &binding, config.mode)?;
         let mode = role.mode();
         let owner = Owner { account_id: config.account.clone(), workspace_id: config.workspace.clone() };
         let client = Arc::new(WovraClient::open_with(
@@ -457,7 +467,6 @@ impl DaemonState {
             account: config.account.clone(),
             workspace_dir: workspace_dir.clone(),
         }));
-        role.keep();
         Ok(Arc::new(Self {
             client,
             m1,
@@ -475,7 +484,8 @@ impl DaemonState {
             conn_seq: AtomicU64::new(1),
             shutdown_tx: StdMutex::new(None),
             slow_calls: Arc::new(Semaphore::new(MAX_SLOW_CALLS)),
-            role,
+            mode,
+            role: StdMutex::new(role),
         }))
     }
 
@@ -501,7 +511,12 @@ impl DaemonState {
     }
 
     pub fn role_mode(&self) -> DaemonRoleMode {
-        self.role.mode()
+        self.mode
+    }
+
+    /// Writes the role of this daemon down, and the name of its Home. See `open_launching`.
+    pub fn keep_role(&self) -> Result<(), M1Error> {
+        self.role.lock().unwrap_or_else(|e| e.into_inner()).keep()
     }
 
     pub fn state_root(&self) -> &Path {

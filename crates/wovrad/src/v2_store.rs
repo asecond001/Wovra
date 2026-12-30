@@ -603,8 +603,8 @@ fn conflict(what: impl std::fmt::Display) -> M1Error {
     )
 }
 
-/// Whether the shared database of the first builds belongs to `binding` for certain: no other
-/// binding ever had a role under this state root, and its default project is this workspace.
+/// Whether the shared database of the first builds belongs to `binding`, whose role is claimed, for
+/// certain: no other binding ever had a role under this state root, and its default project is this workspace.
 fn legacy_is_ours(
     state_root: &Path,
     binding: &RoleBinding<'_>,
@@ -612,21 +612,17 @@ fn legacy_is_ours(
     workspace_dir: Option<&Path>,
 ) -> Result<bool, M1Error> {
     let own_record = binding.role_record(state_root);
-    let mut own = false;
     for entry in fs::read_dir(state_root.join("roles"))? {
         let path = entry?.path();
-        if path.to_string_lossy().ends_with(".role.json") {
-            if path.file_name() != own_record.file_name() {
-                return Ok(false);
-            }
-            own = true;
+        if path.to_string_lossy().ends_with(".role.json") && path.file_name() != own_record.file_name() {
+            return Ok(false);
         }
     }
     let path: Option<String> = legacy
         .query_row("SELECT repo_path FROM v2_projects WHERE project_id = 'proj-default'", [], |r| r.get(0))
         .optional()?;
     let here = workspace_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
-    Ok(own && path.is_some() && path.map(PathBuf::from) == here)
+    Ok(path.is_some() && path.map(PathBuf::from) == here)
 }
 
 /// Moves the shared database into `target` if it is this binding's. Otherwise it stays where it
@@ -2997,7 +2993,7 @@ mod tests {
         for (i, (account, workspace)) in bindings.iter().enumerate() {
             let db = tmp.path().join(format!("replica-{i}.db"));
             let binding = RoleBinding { account, workspace, replica_path: &db, remote_identity: None };
-            RoleGuard::claim(&root, &binding, Some(DaemonRoleMode::EmbeddedHome)).unwrap().keep();
+            RoleGuard::claim(&root, &binding, Some(DaemonRoleMode::EmbeddedHome)).unwrap().keep().unwrap();
             let dir = repo(&tmp.path().join(format!("marker-{i}")));
             let s = V2Store::open_bound(&root, &binding, Some(&dir)).unwrap();
             // Each binding gets its own default project, whoever came first.
@@ -3075,7 +3071,10 @@ mod tests {
         let bind =
             |account| RoleBinding { account, workspace: "w1", replica_path: &db, remote_identity: None };
         let claim = |root: &Path, account| {
-            RoleGuard::claim(root, &bind(account), Some(DaemonRoleMode::EmbeddedHome)).unwrap().keep();
+            RoleGuard::claim(root, &bind(account), Some(DaemonRoleMode::EmbeddedHome))
+                .unwrap()
+                .keep()
+                .unwrap();
         };
 
         // One binding, same workspace: it is taken over, and cleaned up on the way.

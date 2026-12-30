@@ -60,6 +60,71 @@ fn only_our_own_stale_socket_is_replaced() {
     assert_eq!(mode(), 0o777);
 }
 
+impl Env {
+    fn roles(&self) -> Vec<std::path::PathBuf> {
+        let dir = fs::read_dir(self.db.parent().unwrap().join("wovra-state/roles"));
+        let all = dir.into_iter().flatten().flatten().map(|e| e.path());
+        all.filter(|p| p.extension().is_some_and(|e| e == "json")).collect()
+    }
+
+    fn in_mode(&self, mode: &str) -> std::process::Command {
+        let mut c = self.command();
+        c.args(["--mode", mode]);
+        c
+    }
+}
+
+#[test]
+fn a_launch_that_cannot_listen_does_not_decide_what_the_machine_is() {
+    let env = Env::new();
+    env.start().stop();
+    fs::remove_dir_all(env.db.parent().unwrap()).unwrap();
+    // A new one, also if nothing was named.
+    fs::write(&env.sock, "notes").unwrap();
+    for command in [env.command(), env.in_mode("embedded-home"), env.in_mode("standalone-home")] {
+        assert!(refused(command).contains("ERR_SOCKET_PATH_TAKEN"));
+        assert_eq!(env.roles(), Vec::<std::path::PathBuf>::new());
+        fs::remove_dir_all(env.db.parent().unwrap()).unwrap();
+    }
+    assert!(refused(env.in_mode("embedded-home")).contains("ERR_SOCKET_PATH_TAKEN"));
+    fs::remove_file(&env.sock).unwrap();
+    let replica = Daemon::spawn(env.in_mode("paired-remote"));
+    assert_eq!(replica.ready["daemon_role_mode"], "paired-remote");
+    replica.stop();
+
+    // One from before a Home had a name keeps its record as it was, until a launch succeeds.
+    fs::remove_dir_all(env.db.parent().unwrap()).unwrap();
+    env.start().stop();
+    let record = env.roles().remove(0);
+    let old = r#"{"schema_version":1,"daemon_role_mode":"embedded-home"}"#;
+    fs::write(&record, old).unwrap();
+    fs::write(&env.sock, "notes").unwrap();
+    assert!(refused(env.command()).contains("ERR_SOCKET_PATH_TAKEN"));
+    assert_eq!(fs::read_to_string(&record).unwrap(), old);
+    fs::remove_file(&env.sock).unwrap();
+    env.start().stop();
+    let named = fs::read_to_string(&record).unwrap();
+    assert!(named.contains(r#""home_id":"home-"#), "{named}");
+    env.start().stop();
+    assert_eq!(fs::read_to_string(&record).unwrap(), named);
+}
+
+#[test]
+fn a_replica_that_never_met_its_home_does_not_become_one() {
+    let env = Env::new();
+    Daemon::spawn(env.in_mode("paired-remote")).stop();
+    fs::remove_file(env.roles().remove(0)).unwrap();
+    assert!(refused(env.command()).contains("ERR_ROLE_MODE_AMBIGUOUS"));
+    assert_eq!(env.roles(), Vec::<std::path::PathBuf>::new());
+    let state = env.db.parent().unwrap().join("wovra-state");
+    let engines = fs::read_dir(&state).unwrap().flatten().filter(|e| e.path().join("m1.db").exists());
+    assert_eq!(engines.count(), 0, "a Home was set up");
+    let again = Daemon::spawn(env.in_mode("paired-remote"));
+    assert_eq!(again.ready["daemon_role_mode"], "paired-remote");
+    again.stop();
+    assert_eq!(Daemon::spawn(env.command()).ready["daemon_role_mode"], "paired-remote");
+}
+
 #[test]
 fn a_daemon_serves_one_workspace_for_life() {
     let env = Env::new();

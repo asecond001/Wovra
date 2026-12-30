@@ -122,7 +122,8 @@ async fn stop_requested() {
 async fn run(config: DaemonConfig) -> Result<(), String> {
     let socket_path = config.socket_path.clone();
     let db_path = config.db_path.clone();
-    let state = DaemonState::open(config).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
+    let state =
+        DaemonState::open_launching(config).map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
     // P1-7: Authoritative Windows IPC token always lives at `<state_dir>/ipc.token`
     // and is echoed verbatim as `ipc_token_path` in the startup ready JSON.
     let listener = LocalListener::bind_with_token_dir(&socket_path, state.state_root())
@@ -134,6 +135,8 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
         None => Default::default(),
     };
     state.resume_turns().map_err(|e| e.to_string())?;
+    // Nothing can stop the launch any more, so this is what the machine is from now on.
+    state.keep_role().map_err(|e| e.to_string())?;
     let mut ready = serde_json::json!({
         "status": "ready",
         "pid": std::process::id(),

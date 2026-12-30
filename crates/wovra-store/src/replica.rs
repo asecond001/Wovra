@@ -729,7 +729,8 @@ pub struct SqlTx<'a> {
 }
 
 /// Every Home id a Home database has gone by: its own and, if it was restored from a backup,
-/// the one before. Reads without changing anything. `None` if there is no such file.
+/// the one before. Reads without changing anything. `None` if there is no such file, and empty if
+/// no Home was ever set up in it.
 pub fn home_lineage(path: &Path) -> Result<Option<Vec<String>>> {
     if !path.try_exists()? {
         return Ok(None);
@@ -749,7 +750,7 @@ pub fn home_lineage(path: &Path) -> Result<Option<Vec<String>>> {
             ids.push(serde_json::from_str::<wovra_core::home::Workspace>(&body)?.home_id);
         }
     }
-    if has("home_restore_origin")? {
+    if !ids.is_empty() && has("home_restore_origin")? {
         let old: Option<String> =
             conn.query_row("SELECT old_home_id FROM home_restore_origin", [], |r| r.get(0)).optional()?;
         ids.extend(old);
