@@ -30,9 +30,9 @@ it was first used with.
 
 --adopt-shared-sessions starts no daemon. The first builds kept the sessions of all accounts in
 one database, which wovrad never uses by itself, as nothing proves whose they are. This confirms
-that they belong to the account and workspace named, which must not be running, and moves them
+that they belong to the account and workspace named, which must not be running, and copies them
 there. It is refused if only others were seen here before, or if a program has the database open.
-Conversations it already has are never replaced, and the original is kept.";
+Conversations it already has are never replaced, and the original stays where it is.";
 
 /// How often postponed erasure and directory removal are tried again.
 const MAINTENANCE: Duration = Duration::from_secs(30);

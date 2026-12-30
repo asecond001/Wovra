@@ -423,15 +423,20 @@ fn read_record(path: &Path) -> Result<Option<RoleRecord>, M1Error> {
 /// sessions, named like their records. A Home that is named was so later. Without a name it is
 /// uncertain, and so is a record that cannot be read.
 pub(crate) fn early_bindings(state_root: &Path) -> Result<Vec<String>, M1Error> {
+    let mut found = recorded_bindings(state_root)?;
+    found.retain(|name| {
+        let path = state_root.join("roles").join(format!("{name}.role.json"));
+        !matches!(read_record(&path), Ok(Some(RoleRecord { home_id: Some(_), .. })))
+    });
+    Ok(found)
+}
+
+/// All bindings with a role under this state root, named like their records.
+pub(crate) fn recorded_bindings(state_root: &Path) -> Result<Vec<String>, M1Error> {
     let mut found = vec![];
     for entry in fs::read_dir(state_root.join("roles"))? {
-        let path = entry?.path();
-        let name = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".role.json"));
-        if let Some(name) = name
-            && !matches!(read_record(&path), Ok(Some(RoleRecord { home_id: Some(_), .. })))
-        {
-            found.push(name.to_owned());
-        }
+        let name = entry?.file_name();
+        found.extend(name.to_str().and_then(|n| n.strip_suffix(".role.json")).map(str::to_owned));
     }
     found.sort();
     Ok(found)

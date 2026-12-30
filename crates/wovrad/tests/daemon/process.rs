@@ -252,16 +252,15 @@ fn whoever_confirms_it_gets_the_shared_database_whole() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let done: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!((&done["status"], &done["sessions"]), (&"adopted".into(), &1.into()));
-    assert!(!it.db.exists());
-    assert_eq!(titles(std::path::Path::new(done["original"].as_str().unwrap())), ["of alice"]);
-    assert_eq!(titles(std::path::Path::new(done["previous"].as_str().unwrap())), ["主对话"]);
+    assert_eq!(done["original"], it.db.to_str().unwrap());
+    assert_eq!(titles(&it.db), ["of alice"]);
     Daemon::spawn(it.of("alice")).stop();
     assert_eq!(titles(&own), ["of alice"]);
     let conn = rusqlite::Connection::open(&own).unwrap();
     let kept = "SELECT (SELECT COUNT(*) FROM v2_devices WHERE device_id = 'd1')
                      + (SELECT COUNT(*) FROM v2_model_aliases WHERE alias = 'mine')";
     assert_eq!(conn.query_row(kept, [], |r| r.get::<_, i64>(0)).unwrap(), 2);
-    assert!(!it.adopt("alice").status.success(), "there is nothing left to take over");
+    assert!(!it.adopt("alice").status.success(), "she has them already");
 }
 
 #[test]
@@ -284,7 +283,7 @@ fn conversations_a_workspace_has_are_never_replaced() {
     // Said explicitly by moving them away, the shared ones are used. A log that was left behind
     // is not taken for theirs.
     let conn = rusqlite::Connection::open(&own).unwrap();
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; UPDATE v2_sessions SET title = 'left behind';")
+    conn.execute_batch("PRAGMA wal_autocheckpoint = 0; UPDATE v2_sessions SET title = 'left behind';")
         .unwrap();
     let log = own.with_file_name("workbench_v2.db-wal");
     let left = fs::read(&log).unwrap();
