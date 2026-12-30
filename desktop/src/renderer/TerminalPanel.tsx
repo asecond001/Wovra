@@ -51,15 +51,22 @@ export interface TerminalState {
   clear(): void;
 }
 
+function normalizeScopeDir(dir: string | null | undefined): string {
+  if (!dir) return "";
+  return dir.replace(/\/+$/, "") || "/";
+}
+
 /**
  * Read-only commands of the active `(projectId, worktreeDir)` on screen. Isolates output
- * history per worktree so switching worktrees inside the same project never mixes command output (P2 #5).
+ * history per worktree so switching worktrees inside the same project never mixes command output (P2 #5),
+ * and rejects responses whose backend `work_dir` diverges from the requested worktree (Round 5 P2 #4).
  */
 export function useTerminal(
   projectId: string | null,
   sessionId: string | null,
   worktreeDir: string | null,
-  onDenied: () => void
+  onDenied: () => void,
+  onWorkDirMismatch?: (returnedWorkDir: string) => void
 ): TerminalState {
   const [running, setRunning] = useState(false);
   const [byScope, setByScope] = useState<Record<string, string[]>>({});
@@ -85,6 +92,15 @@ export function useTerminal(
           projectId ?? undefined,
           projectId && sessionId ? sessionId : undefined
         );
+        if (
+          out.work_dir &&
+          worktreeDir &&
+          normalizeScopeDir(out.work_dir) !== normalizeScopeDir(worktreeDir)
+        ) {
+          append([`[工作树已变更 (${out.work_dir})，已丢弃跨目录输出并同步会话]`]);
+          onWorkDirMismatch?.(out.work_dir);
+          return false;
+        }
         append([
           ...(out.stdout ? [out.stdout.trimEnd()] : []),
           ...(out.stderr ? [`[stderr] ${out.stderr.trimEnd()}`] : []),

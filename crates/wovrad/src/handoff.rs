@@ -461,9 +461,29 @@ pub fn build_packet(
     if !dir.is_dir() {
         incomplete.push("workspace: the directory of this session is gone".into());
     } else if !workspace.is_git_repo {
-        incomplete.push("workspace: Git reports no repository here".into());
-    } else if workspace.head_sha.is_none() {
-        incomplete.push("workspace: there is no commit yet".into());
+        if let Some(err) = &workspace.status_error {
+            incomplete.push(format!("workspace: git inspection failed ({err})"));
+        } else {
+            incomplete.push("workspace: Git reports no repository here".into());
+        }
+    } else {
+        if workspace.head_sha.is_none() {
+            if workspace.unborn_head {
+                incomplete.push("workspace: there is no commit yet".into());
+            } else if workspace.status_error.is_none() {
+                incomplete.push("workspace: HEAD could not be determined".into());
+            }
+        }
+        if !workspace.status_ok {
+            let reason = workspace.status_error.as_deref().unwrap_or("git status inspection failed");
+            incomplete.push(format!("workspace: git status incomplete ({reason})"));
+        } else if workspace.truncated {
+            incomplete.push(format!(
+                "workspace: git status was truncated ({} of {} changed entries listed)",
+                workspace.changed_files.len(),
+                workspace.total_changed_count
+            ));
+        }
     }
     workspace.diff_stat = clip(&workspace.diff_stat, 4000);
 
@@ -615,11 +635,22 @@ fn render(p: &HandoffContextPacket, handoff: bool) -> String {
     let w = &p.workspace;
     if let Some(branch) = &w.branch {
         let head = w.head_sha.as_deref().map_or("no commit", |h| &h[..h.len().min(10)]);
-        line(format!("- Git branch: {branch} (HEAD {head}, {} changed files)", w.changed_files.len()));
+        let changed_summary = if !w.status_ok {
+            "changed files unknown (git status failed)".to_owned()
+        } else {
+            let total = w.total_changed_count.max(w.changed_files.len());
+            if w.truncated {
+                format!("{total} changed files, list truncated")
+            } else {
+                format!("{total} changed files")
+            }
+        };
+        line(format!("- Git branch: {branch} (HEAD {head}, {changed_summary})"));
     }
     if !w.changed_files.is_empty() {
         let shown = w.changed_files.iter().take(MAX_FILES).cloned().collect::<Vec<_>>().join(", ");
-        let more = w.changed_files.len().saturating_sub(MAX_FILES);
+        let total = w.total_changed_count.max(w.changed_files.len());
+        let more = total.saturating_sub(w.changed_files.len().min(MAX_FILES));
         let more = if more > 0 { format!(" and {more} more") } else { String::new() };
         line(format!("- Uncommitted changes, which your copy of the files may lack: {shown}{more}"));
     }
@@ -822,5 +853,99 @@ mod tests {
         w.store.finish_turn("cmd", "completed", true, "the answer").unwrap();
         let talk = read();
         assert_eq!((talk.confirmed, w.condensed()), (101, (92, 93)));
+    }
+
+    #[test]
+    fn handoff_render_and_packet_report_truncated_and_failed_git_status_honestly() {
+        // 1. Failed git status must NEVER report "0 changed files" in rendered prompt.
+        let mut p = HandoffContextPacket {
+            schema_version: 2,
+            handoff_id: "hf-test".into(),
+            session_id: "main".into(),
+            project_id: "p".into(),
+            project_name: "Demo".into(),
+            project_path: "/tmp/demo".into(),
+            from_harness: "codex".into(),
+            from_model: Some("gpt-5".into()),
+            to_harness: "claude".into(),
+            to_model: Some("sonnet".into()),
+            to_effort: None,
+            fresh_session_required: true,
+            boundary_reason: "switch".into(),
+            created_at_ms: 0,
+            confirmed_messages: 0,
+            rolling_summary: String::new(),
+            recent_turns: Vec::new(),
+            unconfirmed_inputs: Vec::new(),
+            workspace: crate::v2_store::GitWorkspaceSnapshot {
+                is_git_repo: true,
+                git_root: Some("/tmp/demo".into()),
+                branch: Some("main".into()),
+                head_sha: Some("abcdef1234567890".into()),
+                unborn_head: false,
+                repo_identity: None,
+                status_ok: false,
+                status_error: Some("git status timed out".into()),
+                status_digest: None,
+                status_short: Vec::new(),
+                diff_stat: String::new(),
+                changed_files: Vec::new(),
+                untracked_files: Vec::new(),
+                total_changed_count: 0,
+                total_untracked_count: 0,
+                truncated: true,
+            },
+            project_memories: Vec::new(),
+            excluded_private_memory: true,
+            incomplete_sources: vec!["workspace: git status incomplete (git status timed out)".into()],
+            rendered_prompt: String::new(),
+            digest: String::new(),
+        };
+        let failed_prompt = render(&p, true);
+        assert!(failed_prompt.contains("changed files unknown"), "{failed_prompt}");
+        assert!(!failed_prompt.contains("0 changed files"), "{failed_prompt}");
+
+        // 2. Truncated git status uses total_changed_count (215), not capped changed_files.len() (200).
+        p.workspace.status_ok = true;
+        p.workspace.status_error = None;
+        p.workspace.changed_files = (0..200).map(|i| format!("f_{i:03}.txt")).collect();
+        p.workspace.total_changed_count = 215;
+        p.workspace.truncated = true;
+        let trunc_prompt = render(&p, true);
+        assert!(trunc_prompt.contains("215 changed files, list truncated"), "{trunc_prompt}");
+        assert!(trunc_prompt.contains(&format!("and {} more", 215 - MAX_FILES)), "{trunc_prompt}");
+
+        // 3. build_packet on a real repo with >200 untracked files records truncation in incomplete_sources.
+        let w = world(2, &[]);
+        let repo_dir = w._tmp.path().join("repo-trunc");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git").args(args).current_dir(&repo_dir).status().unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "T"]);
+        std::fs::write(repo_dir.join("README.md"), "hi\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        for i in 0..205 {
+            std::fs::write(repo_dir.join(format!("u_{i:03}.txt")), "x").unwrap();
+        }
+        let mut proj = w.store.get_project("proj-default").unwrap();
+        proj.repo_path = repo_dir.display().to_string();
+        let sess = w.store.get_session("main").unwrap();
+        let user = AuthenticatedSession::User(wovra_m1::UserSession::from_verified_peer(0));
+        let sources =
+            Sources { store: &w.store, client: &w.fake, engine: None, user: &user, memory_project_id: "p" };
+        let pkt = build_packet(&sources, &proj, &sess, None, "switch", None).unwrap();
+        assert_eq!(pkt.workspace.total_changed_count, 205);
+        assert!(pkt.workspace.truncated);
+        assert!(
+            pkt.incomplete_sources.iter().any(|s| s.contains("truncated") && s.contains("205")),
+            "{:?}",
+            pkt.incomplete_sources
+        );
+        assert!(pkt.rendered_prompt.contains("205 changed files, list truncated"), "{}", pkt.rendered_prompt);
     }
 }

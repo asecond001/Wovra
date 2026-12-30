@@ -289,3 +289,118 @@ test("diffState strictly gates cleanVerified and preserves tracked non-unified/s
   assert.equal(subRes.untrackedFiles.length, 0);
   assert.match(subRes.source.title, /跟踪变更/);
 });
+
+test("diffState flags incomplete & lists omitted tracked items when normal file + submodule change together (Round 5 P1 #2)", () => {
+  const mixedSnap = gitSnap({
+    status_short: [" M a.txt", " M libs/sub"],
+    changed_files: ["a.txt", "libs/sub"],
+    total_changed_count: 2,
+    total_untracked_count: 0,
+  });
+  const loading = beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 10, "/r");
+  const mixedRes = resolveWorkspaceDiffState(loading, {
+    projectId: "p1",
+    worktreeDir: "/r",
+    generation: 10,
+    projectName: "Demo",
+    unstaged: {
+      exit_code: 0,
+      stdout: "diff --git a/a.txt b/a.txt\n@@ -1 +1 @@\n-old\n+new\n",
+      stderr: "",
+    },
+    staged: { exit_code: 0, stdout: "", stderr: "" },
+    beforeStatus: mixedSnap,
+    afterStatus: mixedSnap,
+  });
+  assert.equal(mixedRes.origin, "workspace");
+  assert.equal(mixedRes.source.state, "incomplete");
+  assert.deepEqual(mixedRes.omittedTrackedStatusShort, [" M libs/sub"]);
+  assert.match(mixedRes.warning ?? "", /1 项已跟踪变更未在 unified diff 中完整展示/);
+
+  // When ALL tracked items ARE covered by unified diff, omittedTrackedStatusShort is empty and state is complete
+  const coveredSnap = gitSnap({
+    status_short: [" M a.txt"],
+    changed_files: ["a.txt"],
+    total_changed_count: 1,
+    total_untracked_count: 0,
+  });
+  const loading2 = beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 11, "/r");
+  const coveredRes = resolveWorkspaceDiffState(loading2, {
+    projectId: "p1",
+    worktreeDir: "/r",
+    generation: 11,
+    projectName: "Demo",
+    unstaged: {
+      exit_code: 0,
+      stdout: "diff --git a/a.txt b/a.txt\n@@ -1 +1 @@\n-old\n+new\n",
+      stderr: "",
+    },
+    staged: { exit_code: 0, stdout: "", stderr: "" },
+    beforeStatus: coveredSnap,
+    afterStatus: coveredSnap,
+  });
+  assert.equal(coveredRes.source.state, "complete");
+  assert.deepEqual(coveredRes.omittedTrackedStatusShort, []);
+});
+
+test("diffState cleanVerified rejects missing status_ok, before.truncated=true, and non-git directories (Round 5 P2 #3)", () => {
+  // 1. Missing `status_ok` field -> MUST NOT be treated as ok or cleanVerified
+  const missingStatusOk = { ...gitSnap(), status_ok: undefined } as unknown as V2GitSnapshot;
+  const r1 = resolveWorkspaceDiffState(
+    beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 1, "/r"),
+    {
+      projectId: "p1",
+      worktreeDir: "/r",
+      generation: 1,
+      projectName: "Demo",
+      unstaged: { exit_code: 0, stdout: "", stderr: "" },
+      staged: { exit_code: 0, stdout: "", stderr: "" },
+      beforeStatus: missingStatusOk,
+      afterStatus: missingStatusOk,
+    }
+  );
+  assert.equal(r1.cleanVerified, false);
+  assert.equal(r1.source.state, "incomplete");
+
+  // 2. `before.truncated === true` (even if `after.truncated === false`) -> MUST NOT be cleanVerified
+  const r2 = resolveWorkspaceDiffState(
+    beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 2, "/r"),
+    {
+      projectId: "p1",
+      worktreeDir: "/r",
+      generation: 2,
+      projectName: "Demo",
+      unstaged: { exit_code: 0, stdout: "", stderr: "" },
+      staged: { exit_code: 0, stdout: "", stderr: "" },
+      beforeStatus: gitSnap({ truncated: true }),
+      afterStatus: gitSnap({ truncated: false }),
+    }
+  );
+  assert.equal(r2.cleanVerified, false);
+  assert.equal(r2.statusTruncated, true);
+  assert.equal(r2.source.state, "incomplete");
+
+  // 3. Non-Git directory (`is_git_repo: false`, `status_digest: null`) -> MUST NOT be cleanVerified
+  const nonGit = gitSnap({
+    is_git_repo: false,
+    git_root: null,
+    branch: null,
+    head_sha: null,
+    status_digest: null,
+  });
+  const r3 = resolveWorkspaceDiffState(
+    beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 3, "/r"),
+    {
+      projectId: "p1",
+      worktreeDir: "/r",
+      generation: 3,
+      projectName: "Demo",
+      unstaged: { exit_code: 0, stdout: "", stderr: "" },
+      staged: { exit_code: 0, stdout: "", stderr: "" },
+      beforeStatus: nonGit,
+      afterStatus: nonGit,
+    }
+  );
+  assert.equal(r3.cleanVerified, false);
+  assert.equal(r3.source.state, "incomplete");
+});

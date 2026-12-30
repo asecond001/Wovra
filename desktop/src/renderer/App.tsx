@@ -357,9 +357,13 @@ export function App() {
           .m1ExecTerminal("find . -type f -maxdepth 4", projectId, sessionId)
           .catch(() => null),
       ]);
-      // P2 #4: Reject snapshot when backend's canonical `work_dir` diverges from the requested scope.
+      // Round 5 P2 #4: Verify BOTH `gitRes.work_dir` and `findRes.work_dir` match the requested worktree.
       if (gitRes?.work_dir && !matchesWorkDir(gitRes.work_dir, worktreeDir)) {
         resyncOnWorkDirMismatch(`${projectId}:${worktreeDir ?? ""}->${gitRes.work_dir}`);
+        return;
+      }
+      if (findRes?.work_dir && !matchesWorkDir(findRes.work_dir, worktreeDir)) {
+        resyncOnWorkDirMismatch(`${projectId}:find:${worktreeDir ?? ""}->${findRes.work_dir}`);
         return;
       }
       setGitState((prev) =>
@@ -1520,6 +1524,22 @@ export function App() {
       ]);
       if (generation !== diffGenRef.current) return;
 
+      // Round 5 P2 #4: Verify `work_dir` returned by unstaged diff, staged diff, and `find`.
+      const execMismatchDir = [
+        "work_dir" in unstaged ? unstaged.work_dir : undefined,
+        "work_dir" in staged ? staged.work_dir : undefined,
+        findRes?.work_dir,
+      ].find((d) => d && !matchesWorkDir(d, worktreeDir));
+      if (execMismatchDir) {
+        setDiffState((prev) => {
+          const next = cancelWorkspaceDiffState(prev, ++diffGenRef.current);
+          diffStateRef.current = next;
+          return next;
+        });
+        resyncOnWorkDirMismatch(`${projId}:diff:${worktreeDir ?? ""}->${execMismatchDir}`);
+        return;
+      }
+
       // P1 #1: Structured after-snapshot verifies both HEAD & `status_digest` (in-place staging/edits).
       let afterStatusError: string | null = null;
       const afterRes = await window.wovra
@@ -1675,7 +1695,9 @@ export function App() {
     activeProjectId,
     activeSessionIdForProject ?? null,
     activeWorktreeDir,
-    () => void refresh().catch(() => undefined)
+    () => void refresh().catch(() => undefined),
+    (returnedDir) =>
+      resyncOnWorkDirMismatch(`term:${activeProjectId ?? ""}:${activeWorktreeDir ?? ""}->${returnedDir}`)
   );
 
   const scrubWal = async () => {
@@ -1841,6 +1863,9 @@ export function App() {
             untrackedFiles={diffState.origin === "workspace" ? diffState.untrackedFiles : []}
             untrackedTotalCount={diffState.origin === "workspace" ? diffState.untrackedTotalCount : 0}
             trackedStatusShort={diffState.origin === "workspace" ? diffState.trackedStatusShort : []}
+            omittedTrackedStatusShort={
+              diffState.origin === "workspace" ? diffState.omittedTrackedStatusShort : []
+            }
             totalChangedCount={diffState.origin === "workspace" ? diffState.totalChangedCount : 0}
             cleanVerified={diffState.origin === "empty" && diffState.cleanVerified}
             warning={diffState.origin === "workspace" ? diffState.warning : null}

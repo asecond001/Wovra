@@ -521,6 +521,8 @@ export interface TerminalOutput {
   exit_code: number;
   stdout: string;
   stderr: string;
+  /** Canonical execution directory returned by `v2.terminal.exec` for worktree scope verification. */
+  work_dir?: string;
 }
 
 export interface LargeDiffSample {

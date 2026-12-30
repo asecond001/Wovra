@@ -15,9 +15,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{Mutex, MutexGuard, mpsc},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -2578,6 +2578,7 @@ impl Default for GitInspectBudget {
 #[derive(Debug)]
 enum GitStreamError {
     Spawn(String),
+    Io(String),
     Exit(String),
     TimedOut(Duration),
     ByteLimit { limit: usize },
@@ -2591,6 +2592,7 @@ impl GitStreamError {
     fn describe(&self, label: &str) -> String {
         match self {
             Self::Spawn(e) => format!("{label} spawn failed: {e}"),
+            Self::Io(e) => format!("{label} pipe read error: {e}"),
             Self::Exit(e) => e.clone(),
             Self::TimedOut(d) => format!("{label} timed out after {}ms", d.as_millis()),
             Self::ByteLimit { limit } => {
@@ -2610,9 +2612,26 @@ fn hex_of_sha256(hasher: Sha256) -> String {
     out
 }
 
-/// Runs `program` in `dir` with a strict wall-clock timeout and stdout byte cap, streaming
-/// chunks into `on_chunk` without buffering unbounded output in RAM. Kills the child immediately
-/// on timeout or byte-budget overflow.
+enum StreamChunkMsg {
+    Chunk(Vec<u8>),
+    Eof,
+    ReadErr(String),
+}
+
+/// Kills the entire process group created via `crate::cli::own_group` (including any descendants
+/// that inherited pipes even if the direct leader already exited) and reaps `child`.
+fn kill_stream_group(child: &mut Child, pgid: u32) {
+    #[cfg(unix)]
+    if let Some(pid) = rustix::process::Pid::from_raw(pgid as i32) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    crate::cli::kill_group(child);
+}
+
+/// Runs `program` in `dir` inside its own process group (`crate::cli::own_group`) with a strict
+/// wall-clock deadline and stdout byte cap, streaming chunks into `on_chunk` without unbounded
+/// buffering or unbounded thread joins. Kills the entire process group on timeout, byte overflow,
+/// read error, or lingering descendants holding stdout/stderr pipes open.
 fn run_command_streamed(
     program: &str,
     dir: &Path,
@@ -2621,43 +2640,59 @@ fn run_command_streamed(
     max_bytes: usize,
     mut on_chunk: impl FnMut(&[u8]),
 ) -> Result<(), GitStreamError> {
-    let mut child = Command::new(program)
-        .args(args)
-        .current_dir(dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| GitStreamError::Spawn(e.to_string()))?;
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child =
+        crate::cli::own_group(&mut cmd).spawn().map_err(|e| GitStreamError::Spawn(e.to_string()))?;
+    let pgid = child.id();
 
-    let mut stdout =
-        child.stdout.take().ok_or_else(|| GitStreamError::Spawn("missing stdout pipe".into()))?;
-    let mut stderr =
-        child.stderr.take().ok_or_else(|| GitStreamError::Spawn("missing stderr pipe".into()))?;
+    let (mut stdout, mut stderr) = match (child.stdout.take(), child.stderr.take()) {
+        (Some(o), Some(e)) => (o, e),
+        _ => {
+            kill_stream_group(&mut child, pgid);
+            return Err(GitStreamError::Spawn("missing stdout/stderr pipe".into()));
+        }
+    };
 
-    let stderr_handle = thread::spawn(move || {
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Result<String, String>>(1);
+    thread::spawn(move || {
         let mut buf = Vec::new();
         let mut scratch = [0u8; 4096];
-        while let Ok(n) = stderr.read(&mut scratch) {
-            if n == 0 {
-                break;
+        let result = loop {
+            match stderr.read(&mut scratch) {
+                Ok(0) => break Ok(String::from_utf8_lossy(&buf).trim().to_owned()),
+                Ok(n) => {
+                    if buf.len() < 16 * 1024 {
+                        let take = (16 * 1024 - buf.len()).min(n);
+                        buf.extend_from_slice(&scratch[..take]);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e.to_string()),
             }
-            if buf.len() < 16 * 1024 {
-                let take = (16 * 1024 - buf.len()).min(n);
-                buf.extend_from_slice(&scratch[..take]);
-            }
-        }
-        String::from_utf8_lossy(&buf).trim().to_owned()
+        };
+        let _ = stderr_tx.send(result);
     });
 
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
-    let stdout_handle = thread::spawn(move || {
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel::<StreamChunkMsg>(4);
+    thread::spawn(move || {
         let mut scratch = [0u8; 8192];
-        while let Ok(n) = stdout.read(&mut scratch) {
-            if n == 0 {
-                break;
-            }
-            if tx.send(scratch[..n].to_vec()).is_err() {
-                break;
+        loop {
+            match stdout.read(&mut scratch) {
+                Ok(0) => {
+                    let _ = stdout_tx.send(StreamChunkMsg::Eof);
+                    break;
+                }
+                Ok(n) => {
+                    if stdout_tx.send(StreamChunkMsg::Chunk(scratch[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = stdout_tx.send(StreamChunkMsg::ReadErr(e.to_string()));
+                    break;
+                }
             }
         }
     });
@@ -2666,62 +2701,83 @@ fn run_command_streamed(
     let mut total_bytes: usize = 0;
 
     loop {
-        let now = Instant::now();
-        if now >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(rx);
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(stdout_rx);
+            drop(stderr_rx);
+            kill_stream_group(&mut child, pgid);
             return Err(GitStreamError::TimedOut(timeout));
         }
-        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
-            Ok(chunk) => {
+        match stdout_rx.recv_timeout(remaining) {
+            Ok(StreamChunkMsg::Chunk(chunk)) => {
                 total_bytes = total_bytes.saturating_add(chunk.len());
                 if total_bytes > max_bytes {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    drop(rx);
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    drop(stdout_rx);
+                    drop(stderr_rx);
+                    kill_stream_group(&mut child, pgid);
                     return Err(GitStreamError::ByteLimit { limit: max_bytes });
                 }
                 on_chunk(&chunk);
             }
+            Ok(StreamChunkMsg::Eof) => break,
+            Ok(StreamChunkMsg::ReadErr(err)) => {
+                drop(stdout_rx);
+                drop(stderr_rx);
+                kill_stream_group(&mut child, pgid);
+                return Err(GitStreamError::Io(format!("stdout read error: {err}")));
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(rx);
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                drop(stdout_rx);
+                drop(stderr_rx);
+                kill_stream_group(&mut child, pgid);
                 return Err(GitStreamError::TimedOut(timeout));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                drop(stderr_rx);
+                kill_stream_group(&mut child, pgid);
+                return Err(GitStreamError::Io("stdout reader terminated before EOF".into()));
+            }
         }
     }
 
-    let _ = stdout_handle.join();
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stderr_handle.join();
+                    drop(stderr_rx);
+                    kill_stream_group(&mut child, pgid);
                     return Err(GitStreamError::TimedOut(timeout));
                 }
                 thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stderr_handle.join();
+                drop(stderr_rx);
+                kill_stream_group(&mut child, pgid);
                 return Err(GitStreamError::Spawn(e.to_string()));
             }
         }
     };
-    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    // Wait for stderr EOF within the same wall-clock deadline; if a descendant kept stderr open
+    // after the direct child exited, kill the entire process group and fail with TimedOut.
+    let stderr_text = match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(text)) => text,
+        Ok(Err(err)) => {
+            kill_stream_group(&mut child, pgid);
+            return Err(GitStreamError::Io(format!("stderr read error: {err}")));
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            drop(stderr_rx);
+            kill_stream_group(&mut child, pgid);
+            return Err(GitStreamError::TimedOut(timeout));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            kill_stream_group(&mut child, pgid);
+            return Err(GitStreamError::Io("stderr reader terminated before EOF".into()));
+        }
+    };
+
     if !status.success() {
         return Err(GitStreamError::Exit(if stderr_text.is_empty() {
             format!("{program} {} exited with {status}", args.join(" "))
@@ -2825,6 +2881,8 @@ fn inspect_git_snapshot_inner(
     let mut errors: Vec<String> = Vec::new();
     let mut truncated = false;
 
+    // Only treat HEAD as confirmed unborn when `git rev-parse --verify HEAD` exited cleanly with
+    // "Needed a single revision" (never on timeout, byte limit, spawn, or pipe IO error!).
     let (head_sha, unborn_head, branch) =
         match run_git_small_str(dir, &["rev-parse", "--verify", "HEAD"], small_timeout, 4096) {
             Ok(sha) if !sha.is_empty() => {
@@ -2833,23 +2891,28 @@ fn inspect_git_snapshot_inner(
                     .filter(|s| !s.is_empty());
                 (Some(sha), false, b)
             }
-            Ok(_) => (
-                None,
-                true,
-                run_git_small_str(dir, &["symbolic-ref", "--short", "HEAD"], small_timeout, 4096)
-                    .ok()
-                    .filter(|s| !s.is_empty()),
-            ),
+            Ok(_) => {
+                errors.push("HEAD: git rev-parse --verify HEAD returned empty output".into());
+                (None, false, None)
+            }
             Err(head_err) => {
-                match run_git_small_str(dir, &["symbolic-ref", "--short", "HEAD"], small_timeout, 4096) {
-                    Ok(sym) if !sym.is_empty() => (None, true, Some(sym)),
-                    _ => {
-                        if head_err.is_limit_or_timeout() {
-                            truncated = true;
-                        }
-                        errors.push(format!("HEAD: {}", head_err.describe("git rev-parse HEAD")));
-                        (None, false, None)
+                let looks_unborn = matches!(
+                    &head_err,
+                    GitStreamError::Exit(msg)
+                        if msg.to_ascii_lowercase().contains("needed a single revision")
+                );
+                if looks_unborn
+                    && let Ok(sym) =
+                        run_git_small_str(dir, &["symbolic-ref", "--short", "HEAD"], small_timeout, 4096)
+                    && !sym.is_empty()
+                {
+                    (None, true, Some(sym))
+                } else {
+                    if head_err.is_limit_or_timeout() {
+                        truncated = true;
                     }
+                    errors.push(format!("HEAD: {}", head_err.describe("git rev-parse HEAD")));
+                    (None, false, None)
                 }
             }
         };
@@ -2872,6 +2935,7 @@ fn inspect_git_snapshot_inner(
     let mut total_changed_count: usize = 0;
     let mut total_untracked_count: usize = 0;
     let mut pending_line: Vec<u8> = Vec::new();
+    let mut status_line_truncated = false;
 
     let mut consume_line = |raw_line: &[u8]| {
         let trimmed_end = String::from_utf8_lossy(raw_line).trim_end().to_owned();
@@ -2909,6 +2973,8 @@ fn inspect_git_snapshot_inner(
                     pending_line.clear();
                 } else if pending_line.len() < 4096 {
                     pending_line.push(b);
+                } else {
+                    status_line_truncated = true;
                 }
             }
         },
@@ -2917,6 +2983,10 @@ fn inspect_git_snapshot_inner(
         Ok(()) => {
             if !pending_line.is_empty() {
                 consume_line(&pending_line);
+            }
+            if status_line_truncated {
+                truncated = true;
+                errors.push("git status: one or more status lines exceeded 4096-byte line limit".into());
             }
             if total_changed_count > STATUS_LIMIT || total_untracked_count > STATUS_LIMIT {
                 truncated = true;
@@ -2931,7 +3001,16 @@ fn inspect_git_snapshot_inner(
     }
     let status_stream_hex = hex_of_sha256(status_hasher);
 
-    let diff_stat = run_git_small_str(dir, &["diff", "--stat"], small_timeout, 64 * 1024).unwrap_or_default();
+    let diff_stat = match run_git_small_str(dir, &["diff", "--stat"], small_timeout, 64 * 1024) {
+        Ok(s) => s,
+        Err(err) => {
+            if err.is_limit_or_timeout() {
+                truncated = true;
+            }
+            errors.push(format!("git diff --stat: {}", err.describe("git diff --stat")));
+            String::new()
+        }
+    };
 
     let status_digest = if include_diff_digest && errors.is_empty() {
         let mut combined_hasher = Sha256::new();
@@ -4127,12 +4206,55 @@ mod tests {
         assert!(!status_over.status_ok);
         assert!(status_over.status_error.as_deref().unwrap_or("").contains("byte limit"));
 
-        // 7. Streaming timeout kills hanging child cleanly without blocking
+        // 7. Streaming timeout, process-group descendant cleanup (stdout & stderr), and byte-limit cleanup
+        #[cfg(unix)]
+        let wait_dead = |pid_file: &Path| {
+            let raw = fs::read_to_string(pid_file).unwrap_or_default();
+            let pid_num: i32 = raw.trim().parse().expect("descendant pid written");
+            let pid = rustix::process::Pid::from_raw(pid_num).expect("valid pid");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if rustix::process::test_kill_process(pid).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!("descendant pid {pid_num} was not killed by process-group cleanup");
+        };
+
+        // 7a. Descendant inherits and holds stdout pipe open -> times out & kills whole process group
+        let pid_a = tmp.path().join("desc_stdout.pid");
+        let script_a = format!("sleep 30 & echo $! > {}; wait", pid_a.display());
         let started = Instant::now();
-        let timed =
-            run_command_streamed("sh", &dir, &["-c", "sleep 5"], Duration::from_millis(60), 1024, |_| {});
-        assert!(matches!(timed, Err(GitStreamError::TimedOut(_))));
+        let timed_a =
+            run_command_streamed("sh", &dir, &["-c", &script_a], Duration::from_millis(120), 1024, |_| {});
+        assert!(matches!(timed_a, Err(GitStreamError::TimedOut(_))));
         assert!(started.elapsed() < Duration::from_secs(2));
+        #[cfg(unix)]
+        wait_dead(&pid_a);
+
+        // 7b. Parent exits 0 immediately while ONLY a descendant still holds stderr open ->
+        // deadline kills the surviving process group and returns TimedOut with zero orphans!
+        let pid_b = tmp.path().join("desc_stderr.pid");
+        let script_b = format!("sleep 30 >/dev/null & echo $! > {}; exit 0", pid_b.display());
+        let started = Instant::now();
+        let timed_b =
+            run_command_streamed("sh", &dir, &["-c", &script_b], Duration::from_millis(120), 1024, |_| {});
+        assert!(matches!(timed_b, Err(GitStreamError::TimedOut(_))));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        #[cfg(unix)]
+        wait_dead(&pid_b);
+
+        // 7c. Output exceeds byte limit with a background descendant -> ByteLimit + kills whole group
+        let pid_c = tmp.path().join("desc_limit.pid");
+        let script_c =
+            format!("sleep 30 & echo $! > {}; head -c 16384 /dev/zero | tr '\\0' a; wait", pid_c.display());
+        let started = Instant::now();
+        let lim_c = run_command_streamed("sh", &dir, &["-c", &script_c], Duration::from_secs(2), 128, |_| {});
+        assert!(matches!(lim_c, Err(GitStreamError::ByteLimit { limit: 128 })));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        #[cfg(unix)]
+        wait_dead(&pid_c);
 
         // 8. Modified git submodule (gitlink change) is reported as a tracked change with total_changed_count=1
         // and total_untracked_count=0 so the frontend never mislabels it as clean or untracked-only.

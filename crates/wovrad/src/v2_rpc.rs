@@ -827,7 +827,11 @@ impl V2Manager {
                 let engine = self.engine(method)?;
                 let dir = self.project_dir(&a.project_id, a.session_id.as_deref())?;
                 let out = engine.run_project_terminal(&dir, &a.command)?;
-                Ok(serde_json::to_value(out)?)
+                let mut val = serde_json::to_value(out)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("work_dir".into(), json!(dir.display().to_string()));
+                }
+                Ok(val)
             }
             "v2.worker.create" => {
                 let a: CreateWorkerArgs = parse_args(params)?;

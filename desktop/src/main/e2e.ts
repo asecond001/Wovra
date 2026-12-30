@@ -5076,6 +5076,28 @@ async function checkWorkbenchSessions(): Promise<void> {
     "safe terminal cwd & history isolated on returning to main worktree"
   );
   check("worktree: safe terminal isolates cwd and command history per worktree", true);
+  // Round 5 P2 #4: Verify `v2.terminal.exec` returns real `work_dir` and rebinding the SAME session
+  // to another worktree updates `work_dir`, branch, safe terminal cwd, and Diff cleanly!
+  const execBeforeRebind = await page.js<{ exit_code: number; work_dir?: string }>(
+    `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sideSid)})`
+  );
+  equal("worktree: v2.terminal.exec returns canonical side work_dir", execBeforeRebind.work_dir, canonicalSideWt);
+  await page.js(
+    `window.wovra.v2UpdateSession({ session_id: ${JSON.stringify(sideSid)}, worktree_path: ${JSON.stringify(canonicalSecond)} })`
+  );
+  const execAfterRebind = await page.js<{ exit_code: number; work_dir?: string }>(
+    `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sideSid)})`
+  );
+  equal("worktree: rebinding same session updates v2.terminal.exec work_dir", execAfterRebind.work_dir, canonicalSecond);
+  await open(sideSid);
+  await page.until(
+    `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main" &&
+     document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSecond)}`,
+    "rebound session switched branch and safe terminal cwd to canonicalSecond"
+  );
+  check("worktree: rebinding same session updates UI branch, terminal cwd, and exec work_dir", true);
+  await open(sid);
+
   await openDrawer(page, "diff");
   await page.until(
     `!(document.querySelector(".diff-shell")?.innerText ?? "").includes("edited inside side worktree")`,

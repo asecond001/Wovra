@@ -22,6 +22,8 @@ export interface DiffDrawerState {
   untrackedTotalCount: number;
   /** Tracked non-untracked `status_short` lines when unified diff is empty (e.g. modified submodule). */
   trackedStatusShort: string[];
+  /** Tracked `status_short` entries not covered by any file header in the combined unified diff. */
+  omittedTrackedStatusShort: string[];
   /** Total entries reported by `git status` before truncation. */
   totalChangedCount: number;
   /** True when git status itself hit the 200-entry truncation cap or streaming byte/time budget. */
@@ -56,6 +58,7 @@ export function initialDiffState(
     untrackedFiles: [],
     untrackedTotalCount: 0,
     trackedStatusShort: [],
+    omittedTrackedStatusShort: [],
     totalChangedCount: 0,
     statusTruncated: false,
     cleanVerified: false,
@@ -85,6 +88,7 @@ export function setExplicitDiffState(
     untrackedFiles: [],
     untrackedTotalCount: 0,
     trackedStatusShort: [],
+    omittedTrackedStatusShort: [],
     totalChangedCount: 0,
     statusTruncated: false,
     cleanVerified: false,
@@ -114,6 +118,7 @@ export function switchDiffProjectState(
     untrackedFiles: [],
     untrackedTotalCount: 0,
     trackedStatusShort: [],
+    omittedTrackedStatusShort: [],
     totalChangedCount: 0,
     statusTruncated: false,
     cleanVerified: false,
@@ -179,6 +184,7 @@ export function resolveExplicitDiffState(
     untrackedFiles: [],
     untrackedTotalCount: 0,
     trackedStatusShort: [],
+    omittedTrackedStatusShort: [],
     totalChangedCount: 0,
     statusTruncated: false,
     cleanVerified: false,
@@ -281,32 +287,43 @@ export function resolveWorkspaceDiffState(
   const before = params.beforeStatus ?? null;
   const after = params.afterStatus ?? null;
 
-  const beforeOk = Boolean(before && before.status_ok !== false && !before.status_error);
-  const afterOk = Boolean(after && after.status_ok !== false && !after.status_error);
+  // Strict explicit status_ok === true (never treat missing/undefined status_ok as ok!).
+  const beforeOk = Boolean(before && before.status_ok === true && !before.status_error);
+  const afterOk = Boolean(after && after.status_ok === true && !after.status_error);
+  const isGitRepoVerified = Boolean(before?.is_git_repo === true && after?.is_git_repo === true);
 
   if (!beforeOk) {
-    const why = params.beforeStatusError ?? before?.status_error ?? "读取前置 Git 状态失败";
+    const why = params.beforeStatusError ?? before?.status_error ?? "前置 Git 状态缺少有效 status_ok";
     errors.push(`前置状态校验失败：${why}`);
   }
   if (!afterOk) {
-    const why = params.afterStatusError ?? after?.status_error ?? "读取后置 Git 状态失败";
+    const why = params.afterStatusError ?? after?.status_error ?? "后置 Git 状态缺少有效 status_ok";
     errors.push(`后置状态校验失败：${why}`);
   }
 
   let snapshotDrifted = false;
   if (before && after && beforeOk && afterOk) {
-    const headMoved =
-      before.head_sha !== after.head_sha || Boolean(before.unborn_head) !== Boolean(after.unborn_head);
-    const digestMoved =
-      before.status_digest !== undefined &&
-      after.status_digest !== undefined &&
-      before.status_digest !== after.status_digest;
-    const digestMissing =
-      after.is_git_repo && (before.status_digest == null || after.status_digest == null);
-    if (headMoved || digestMoved) {
+    if (Boolean(before.is_git_repo) !== Boolean(after.is_git_repo)) {
       snapshotDrifted = true;
-    } else if (digestMissing) {
-      errors.push("缺少工作区状态指纹，无法确认 Diff 快照一致性");
+    } else if (isGitRepoVerified) {
+      const headMoved =
+        before.head_sha !== after.head_sha ||
+        Boolean(before.unborn_head) !== Boolean(after.unborn_head);
+      const beforeDigest =
+        typeof before.status_digest === "string" && before.status_digest.length > 0
+          ? before.status_digest
+          : null;
+      const afterDigest =
+        typeof after.status_digest === "string" && after.status_digest.length > 0
+          ? after.status_digest
+          : null;
+      if (headMoved || (beforeDigest && afterDigest && beforeDigest !== afterDigest)) {
+        snapshotDrifted = true;
+      } else if (!beforeDigest || !afterDigest) {
+        errors.push("缺少工作区状态指纹，无法确认 Diff 快照一致性");
+      }
+    } else {
+      errors.push("当前目录不是已确认的 Git 仓库，无法验证工作区是否干净");
     }
   }
 
@@ -314,12 +331,22 @@ export function resolveWorkspaceDiffState(
   const untrackedFiles = untrackedInfo.files;
   const untrackedTotalCount = untrackedInfo.total;
   const trackedStatusShort =
-    after && afterOk ? after.status_short.filter((line) => !line.startsWith("?? ")) : [];
+    after && afterOk
+      ? after.status_short.filter((line) => !line.startsWith("?? ") && !line.startsWith("!! "))
+      : [];
   const totalChangedCount =
     after && afterOk
       ? Math.max(after.total_changed_count ?? 0, trackedStatusShort.length + untrackedTotalCount)
       : 0;
-  const statusTruncated = Boolean(after?.truncated || untrackedTotalCount > untrackedFiles.length);
+  // Treat either before.truncated === true OR after.truncated === true OR missing truncated flag as truncated!
+  const beforeTruncated = Boolean(
+    before && (before.truncated === true || typeof before.truncated !== "boolean")
+  );
+  const afterTruncated = Boolean(
+    after && (after.truncated === true || typeof after.truncated !== "boolean")
+  );
+  const statusTruncated =
+    beforeTruncated || afterTruncated || untrackedTotalCount > untrackedFiles.length;
 
   // Join without `.trimEnd()` so real trailing spaces on unified diff lines are never destroyed.
   const ensureTrailingLf = (t: string) => (t && !t.endsWith("\n") ? `${t}\n` : t);
@@ -347,6 +374,18 @@ export function resolveWorkspaceDiffState(
           ? "未暂存"
           : "";
 
+  // Reconcile `trackedStatusShort` against actual file paths covered in the combined unified diff.
+  // Any tracked item missing from unified diff (e.g. modified git submodule alongside normal file edits)
+  // MUST force `incomplete` and be surfaced explicitly to the user (Round 5 P1 #2)!
+  const coveredDiffPaths = combined ? extractUnifiedDiffPaths(combined) : new Set<string>();
+  const omittedTrackedStatusShort = combined
+    ? trackedStatusShort.filter((line) => {
+        const paths = extractStatusLinePaths(line);
+        if (paths.length === 0) return false;
+        return !paths.some((p) => coveredDiffPaths.has(p));
+      })
+    : [];
+
   const warnings: string[] = [...errors];
   if (diffTruncated) {
     warnings.push("工作区 Diff 接近或超过只读终端 1 MiB 输出上限，内容可能不完整，请谨慎审阅。");
@@ -355,17 +394,33 @@ export function resolveWorkspaceDiffState(
     warnings.push("读取期间工作区 HEAD 或暂存/改动快照已变化，请刷新获取一致的工作区 Diff。");
   }
   if (statusTruncated) {
-    const totalChanged = Math.max(after?.total_changed_count ?? 0, untrackedTotalCount);
+    const totalChanged = Math.max(
+      after?.total_changed_count ?? 0,
+      before?.total_changed_count ?? 0,
+      untrackedTotalCount
+    );
     const shownCount = Math.max(after?.status_short.length ?? 0, untrackedFiles.length);
     const remaining = Math.max(0, totalChanged - shownCount);
     warnings.push(
       untrackedTotalCount > untrackedFiles.length
         ? `工作区变更清单已截断：未跟踪文件共 ${untrackedTotalCount} 个，仅返回前 ${untrackedFiles.length} 个（剩余 ${untrackedTotalCount - untrackedFiles.length} 个未展示）。`
-        : `工作区变更清单已截断：共 ${totalChanged} 项变更，仅返回前 ${shownCount} 项${remaining > 0 ? `（剩余 ${remaining} 项未展示）` : ""}。`
+        : beforeTruncated && !afterTruncated
+          ? "前置工作区变更快照已截断，无法保证工作区 Diff 完整性。"
+          : `工作区变更清单已截断：共 ${totalChanged} 项变更，仅返回前 ${shownCount} 项${remaining > 0 ? `（剩余 ${remaining} 项未展示）` : ""}。`
+    );
+  }
+  if (omittedTrackedStatusShort.length > 0) {
+    warnings.push(
+      `另有 ${omittedTrackedStatusShort.length} 项已跟踪变更未在 unified diff 中完整展示（如子模块或受限项），请核对下方跟踪变更摘要。`
     );
   }
 
-  const incomplete = diffTruncated || errors.length > 0 || snapshotDrifted || statusTruncated;
+  const incomplete =
+    diffTruncated ||
+    errors.length > 0 ||
+    snapshotDrifted ||
+    statusTruncated ||
+    omittedTrackedStatusShort.length > 0;
   const hasTrackedNonUnified =
     !combined && (trackedStatusShort.length > 0 || totalChangedCount > untrackedTotalCount);
 
@@ -377,6 +432,7 @@ export function resolveWorkspaceDiffState(
       untrackedFiles,
       untrackedTotalCount,
       trackedStatusShort,
+      omittedTrackedStatusShort,
       totalChangedCount,
       statusTruncated,
       cleanVerified: false,
@@ -400,6 +456,7 @@ export function resolveWorkspaceDiffState(
       untrackedFiles,
       untrackedTotalCount,
       trackedStatusShort,
+      omittedTrackedStatusShort: trackedStatusShort,
       totalChangedCount,
       statusTruncated,
       cleanVerified: false,
@@ -422,6 +479,7 @@ export function resolveWorkspaceDiffState(
       untrackedFiles,
       untrackedTotalCount,
       trackedStatusShort: [],
+      omittedTrackedStatusShort: [],
       totalChangedCount,
       statusTruncated,
       cleanVerified: false,
@@ -444,6 +502,7 @@ export function resolveWorkspaceDiffState(
       untrackedFiles,
       untrackedTotalCount,
       trackedStatusShort: [],
+      omittedTrackedStatusShort: [],
       totalChangedCount,
       statusTruncated,
       cleanVerified: false,
@@ -457,13 +516,24 @@ export function resolveWorkspaceDiffState(
     };
   }
 
-  // Strictly verified clean: status_ok, not truncated, not drifted, 0 changed, 0 untracked!
+  // Strictly verified clean: explicit is_git_repo=true, status_ok===true, truncated===false on BOTH
+  // before & after, non-empty matching status_digest, 0 changed, 0 untracked!
   const cleanVerified =
+    isGitRepoVerified &&
     beforeOk &&
     afterOk &&
+    before?.truncated === false &&
+    after?.truncated === false &&
+    typeof before?.status_digest === "string" &&
+    before.status_digest.length > 0 &&
+    typeof after?.status_digest === "string" &&
+    after.status_digest.length > 0 &&
+    before.status_digest === after.status_digest &&
     !incomplete &&
-    totalChangedCount === 0 &&
-    untrackedTotalCount === 0;
+    typeof after?.total_changed_count === "number" &&
+    after.total_changed_count === 0 &&
+    typeof after?.total_untracked_count === "number" &&
+    after.total_untracked_count === 0;
 
   return {
     ...prev,
@@ -472,10 +542,65 @@ export function resolveWorkspaceDiffState(
     untrackedFiles: [],
     untrackedTotalCount: 0,
     trackedStatusShort: [],
+    omittedTrackedStatusShort: [],
     totalChangedCount: 0,
     statusTruncated: false,
     cleanVerified,
     warning: warnings.length > 0 ? warnings.join("；") : null,
     source: EMPTY_DIFF,
   };
+}
+
+function unquoteGitPath(raw: string): string {
+  const s = raw.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  }
+  return s;
+}
+
+function stripDiffPrefix(raw: string): string {
+  const clean = unquoteGitPath(raw).replace(/\/+$/, "");
+  if (clean.startsWith("a/") || clean.startsWith("b/")) return clean.slice(2);
+  return clean;
+}
+
+function extractStatusLinePaths(line: string): string[] {
+  const rest = line.slice(3).trim();
+  if (!rest) return [];
+  const arrow = rest.indexOf(" -> ");
+  if (arrow >= 0) {
+    return [
+      unquoteGitPath(rest.slice(0, arrow)).replace(/\/+$/, ""),
+      unquoteGitPath(rest.slice(arrow + 4)).replace(/\/+$/, ""),
+    ].filter(Boolean);
+  }
+  return [unquoteGitPath(rest).replace(/\/+$/, "")].filter(Boolean);
+}
+
+function extractUnifiedDiffPaths(diffText: string): Set<string> {
+  const paths = new Set<string>();
+  const lines = diffText.split(/\r?\n/);
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      const rest = line.slice("diff --git ".length).trim();
+      const quoted = /^"([^"]+)"\s+"([^"]+)"$/.exec(rest);
+      if (quoted) {
+        paths.add(stripDiffPrefix(quoted[1]));
+        paths.add(stripDiffPrefix(quoted[2]));
+      } else {
+        const bIdx = rest.lastIndexOf(" b/");
+        if (bIdx > 0) {
+          paths.add(stripDiffPrefix(rest.slice(0, bIdx)));
+          paths.add(stripDiffPrefix(rest.slice(bIdx + 1)));
+        }
+      }
+    } else if (line.startsWith("--- ") && !line.startsWith("--- /dev/null")) {
+      paths.add(stripDiffPrefix(line.slice(4)));
+    } else if (line.startsWith("+++ ") && !line.startsWith("+++ /dev/null")) {
+      paths.add(stripDiffPrefix(line.slice(4)));
+    }
+  }
+  paths.delete("");
+  return paths;
 }

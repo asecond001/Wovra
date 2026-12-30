@@ -36,6 +36,8 @@ export interface CodeMirrorDiffViewerProps {
   untrackedTotalCount?: number;
   /** Tracked non-untracked `status_short` lines when unified diff is empty (e.g. modified git submodule). */
   trackedStatusShort?: string[];
+  /** Tracked `status_short` lines not covered by any unified diff header (mixed edits + submodule). */
+  omittedTrackedStatusShort?: string[];
   /** Total changed entries reported by git status before truncation. */
   totalChangedCount?: number;
   /** True ONLY when workspace inspection verified 0 changed & 0 untracked with status_ok & !truncated. */
@@ -204,6 +206,7 @@ export function CodeMirrorDiffViewer({
   untrackedFiles = [],
   untrackedTotalCount = untrackedFiles.length,
   trackedStatusShort = [],
+  omittedTrackedStatusShort = [],
   totalChangedCount = trackedStatusShort.length + untrackedTotalCount,
   cleanVerified = false,
   warning = null,
@@ -684,6 +687,21 @@ export function CodeMirrorDiffViewer({
               <span className="wv-minus">-{f.removed}</span>
             </button>
           ))}
+        </div>
+      )}
+
+      {!outdated && activeIndex.lineCount > 0 && omittedTrackedStatusShort.length > 0 && (
+        <div className="diff-untracked-inline" data-diff-omitted-tracked="true">
+          <div className="diff-untracked-inline-head">
+            <strong>
+              另有 {omittedTrackedStatusShort.length} 项已跟踪变更未在 unified diff 中展示（如子模块或受限项）
+            </strong>
+          </div>
+          <div className="diff-untracked-chips">
+            {omittedTrackedStatusShort.map((line) => (
+              <code key={line}>{line}</code>
+            ))}
+          </div>
         </div>
       )}
 
