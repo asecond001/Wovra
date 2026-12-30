@@ -315,7 +315,6 @@ impl DaemonState {
             remote_identity: remote_identity.as_deref(),
         };
         let home_dir = binding.home_dir(&state_root);
-        let home_id = binding.home_id();
         let origin = replica_origin(&db_path).map_err(ClientError::from)?;
         if let Some(o) = origin.and_then(|o| o.owner)
             && (o.account_id != config.account || o.workspace_id != config.workspace)
@@ -344,7 +343,7 @@ impl DaemonState {
         let m2 = Arc::new(m2_rpc::M2HomeManager::new(
             home_dir,
             config.workspace.clone(),
-            home_id,
+            role.home_id().map(str::to_owned),
             Arc::clone(&client),
             config.workspace_dir.clone(),
             Arc::clone(&draining_for_update),

@@ -867,8 +867,17 @@ impl HomeRelayManager {
         if state.relay_in_use().is_none() {
             return (if lan { "lan_ready" } else { "relay_unconfigured" }, None);
         }
-        let Some((_, link)) = rt.and_then(HomeRuntime::relay_link) else {
+        let Some(rt) = rt else {
             return ("relay_error", Some("ERR_HOME_NOT_RUNNING".into()));
+        };
+        let Some((_, link)) = rt.relay_link() else {
+            // It runs without the relay in the settings. After a reset that is as it should be: the
+            // relay is only remembered until it is chosen again.
+            return match state.home_mode {
+                None if lan => ("lan_ready", None),
+                None => ("relay_unconfigured", Some("ERR_RELAY_NOT_IN_USE".into())),
+                Some(_) => ("relay_error", Some("ERR_RELAY_NOT_IN_USE".into())),
+            };
         };
         match link.state {
             RelayLinkState::Connected => ("relay_connected", None),
@@ -1146,8 +1155,8 @@ impl HomeRelayManager {
         out
     }
 
-    /// The Home this daemon keeps, by the name others know it by.
-    pub fn home_id(&self) -> &str {
+    /// The Home this daemon keeps, by the name others know it by. `None` if it keeps none.
+    pub fn home_id(&self) -> Option<&str> {
         self.p.m2.home_id()
     }
 

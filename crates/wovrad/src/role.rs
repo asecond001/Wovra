@@ -4,6 +4,9 @@
 //! role is therefore fixed at launch and written down per (account, workspace), and every
 //! later launch has to agree with it. If the record is missing although this device already
 //! belongs to a Home, nobody guesses: the launch is refused until the role is named.
+//!
+//! The record of a machine that is a Home also names that Home. The name is random, so that two
+//! machines with the same account and workspace are never taken for one another.
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -87,11 +90,15 @@ impl FromStr for DaemonRoleMode {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoleRecord {
     schema_version: u32,
     daemon_role_mode: DaemonRoleMode,
+    /// The Home this machine is, or will be once it is started. Missing in the record of a replica
+    /// and in those from before it was written down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home_id: Option<String>,
 }
 
 /// Which account's workspace a role is for, and where to look for traces of an earlier one.
@@ -130,7 +137,9 @@ impl RoleBinding<'_> {
         state_root.join("roles").join(format!("{}.role.json", self.file_stem()))
     }
 
-    pub fn home_id(&self) -> String {
+    /// What earlier versions called the Home of this binding, on every machine alike. It therefore
+    /// proves nothing by itself.
+    fn legacy_home_id(&self) -> String {
         format!("home-{}", &self.home_key()[..12])
     }
 
@@ -141,12 +150,14 @@ impl RoleBinding<'_> {
         // Somebody else's replica says nothing about this binding. Opening it is refused later.
         let ours =
             origin.owner.is_none_or(|o| o.account_id == self.account && o.workspace_id == self.workspace);
-        let home = self.home_dir(state_root).join("home.db");
+        let dir = self.home_dir(state_root);
+        let home = dir.join("home.db");
         let lineage = home_lineage(&home)
             .map_err(|e| M1Error::new(ErrorCode::Io, format!("{}: {e}", home.display())))?;
         Ok(Traces {
-            local_home: lineage.is_some(),
-            own_ids: lineage.into_iter().flatten().chain([self.home_id()]).collect(),
+            // Its key is as good a proof as its database, and is there before it.
+            local_home: lineage.is_some() || dir.join("pki").join("home.key").try_exists()?,
+            lineage: lineage.unwrap_or_default(),
             replica_of: origin.home_id.filter(|_| ours),
         })
     }
@@ -164,8 +175,8 @@ impl RoleBinding<'_> {
 /// What an earlier daemon left behind for a binding.
 struct Traces {
     local_home: bool,
-    /// The ids under which the Home of this binding is, was or would be known.
-    own_ids: Vec<String>,
+    /// The ids in the database of the local Home, the current one first.
+    lineage: Vec<String>,
     replica_of: Option<String>,
 }
 
@@ -173,14 +184,20 @@ struct Traces {
 #[derive(Debug)]
 pub struct RoleGuard {
     mode: DaemonRoleMode,
-    /// The record, if this claim wrote it and may still fail.
-    written: Option<PathBuf>,
+    home_id: Option<String>,
+    /// The record and what it was before, if this claim wrote it and may still fail.
+    written: Option<(PathBuf, Option<RoleRecord>)>,
     _live: File,
 }
 
 impl RoleGuard {
     pub fn mode(&self) -> DaemonRoleMode {
         self.mode
+    }
+
+    /// The Home this machine is, also before it was ever started. `None` for a replica.
+    pub fn home_id(&self) -> Option<&str> {
+        self.home_id.as_deref()
     }
 
     /// Claims the binding for `wanted`, or for the role it already has if none is named. Runs
@@ -211,7 +228,7 @@ impl RoleGuard {
         match try_lock_briefly(&live) {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                agrees(read_record(&record)?)?;
+                agrees(read_record(&record)?.map(|r| r.daemon_role_mode))?;
                 return Err(M1Error::new(
                     ErrorCode::StateLocked,
                     "another daemon already serves this workspace",
@@ -219,7 +236,8 @@ impl RoleGuard {
             }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        let recorded = read_record(&record)?;
+        let before = read_record(&record)?;
+        let recorded = before.as_ref().map(|r| r.daemon_role_mode);
         agrees(recorded)?;
         let traces = binding.traces(&root)?;
         let mode = match recorded.or(wanted) {
@@ -254,21 +272,36 @@ impl RoleGuard {
                 binding.workspace
             )));
         }
+        let known = before.as_ref().and_then(|r| r.home_id.clone());
+        let home_id = match (mode.may_run_home(), traces.lineage.first(), &known) {
+            (false, ..) => None,
+            (true, Some(id), _) | (true, None, Some(id)) => Some(id.clone()),
+            // A Home from before ids were random, whose database is gone. Its replica goes on, but
+            // only where that Home really was: elsewhere the same id is that of another machine.
+            (true, None, None) => Some(
+                traces
+                    .replica_of
+                    .clone()
+                    .filter(|id| recorded.is_some() && traces.local_home && *id == binding.legacy_home_id())
+                    .map_or_else(new_home_id, Ok)?,
+            ),
+        };
         // Whatever is recorded, and whether or not there is a local Home: data of another Home
         // must not be mixed with that of this one.
         if let Some(home) = &traces.replica_of
-            && mode.may_run_home() != traces.own_ids.contains(home)
+            && mode.may_run_home()
+                != [&home_id, &known].into_iter().flatten().chain(&traces.lineage).any(|id| id == home)
         {
             return Err(conflict(format!(
                 "the replica belongs to Home {home:?} and cannot be opened in mode {mode}; use another --db"
             )));
         }
         let mut written = None;
-        if recorded.is_none() {
-            write_record(&dir, &record, mode)?;
-            written = Some(record);
+        if recorded.is_none() || known.is_none() && home_id.is_some() {
+            write_record(&dir, &record, &RoleRecord::new(mode, home_id.clone()))?;
+            written = Some((record, before));
         }
-        Ok(Self { mode, written, _live: live })
+        Ok(Self { mode, home_id, written, _live: live })
     }
 
     /// Makes the role permanent, once everything of the binding has been opened.
@@ -302,7 +335,6 @@ pub(crate) fn load_remote_identity(path: &Path, workspace: &str) -> Result<Paire
     Ok(id)
 }
 
-/// A launch that failed does not leave a role behind.
 /// A child process holds copies of all locks between its fork and its exec. That is no daemon,
 /// so a lock counts as taken only if it stays so for a moment.
 fn try_lock_briefly(file: &File) -> Result<(), TryLockError> {
@@ -315,11 +347,28 @@ fn try_lock_briefly(file: &File) -> Result<(), TryLockError> {
     file.try_lock()
 }
 
+/// A launch that failed leaves neither a role nor the name of a Home behind.
 impl Drop for RoleGuard {
     fn drop(&mut self) {
-        if let Some(record) = &self.written {
-            let _ = fs::remove_file(record);
-        }
+        let _ = match &self.written {
+            Some((record, None)) => fs::remove_file(record).map_err(M1Error::from),
+            Some((record, Some(before))) => {
+                write_record(record.parent().unwrap_or(Path::new(".")), record, before)
+            }
+            None => Ok(()),
+        };
+    }
+}
+
+fn new_home_id() -> Result<String, M1Error> {
+    let random = wovra_net::pki::random_bytes(16)
+        .map_err(|e| M1Error::new(ErrorCode::Internal, format!("cannot name the Home: {e}")))?;
+    Ok(format!("home-{}", wovra_protocol::hex(&random)))
+}
+
+impl RoleRecord {
+    fn new(mode: DaemonRoleMode, home_id: Option<String>) -> Self {
+        Self { schema_version: 1, daemon_role_mode: mode, home_id }
     }
 }
 
@@ -327,7 +376,7 @@ fn conflict(message: String) -> M1Error {
     M1Error::new(ErrorCode::InvalidArgument, format!("ERR_ROLE_MODE_CONFLICT: {message}"))
 }
 
-fn read_record(path: &Path) -> Result<Option<DaemonRoleMode>, M1Error> {
+fn read_record(path: &Path) -> Result<Option<RoleRecord>, M1Error> {
     let raw = match fs::read(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -335,16 +384,20 @@ fn read_record(path: &Path) -> Result<Option<DaemonRoleMode>, M1Error> {
     };
     // Guessing a role from a damaged record could turn a replica into a Home.
     match serde_json::from_slice::<RoleRecord>(&raw) {
-        Ok(r) if r.schema_version == 1 => Ok(Some(r.daemon_role_mode)),
+        Ok(r) if r.schema_version == 1 => match &r.home_id {
+            Some(id) if id.is_empty() || !r.daemon_role_mode.may_run_home() => {
+                Err(conflict(format!("{} names a Home that cannot be", path.display())))
+            }
+            _ => Ok(Some(r)),
+        },
         Ok(r) => Err(conflict(format!("{} has unknown version {}", path.display(), r.schema_version))),
         Err(e) => Err(conflict(format!("{} is unreadable: {e}", path.display()))),
     }
 }
 
-fn write_record(dir: &Path, path: &Path, mode: DaemonRoleMode) -> Result<(), M1Error> {
-    let record = RoleRecord { schema_version: 1, daemon_role_mode: mode };
+fn write_record(dir: &Path, path: &Path, record: &RoleRecord) -> Result<(), M1Error> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&serde_json::to_vec(&record)?)?;
+    tmp.write_all(&serde_json::to_vec(record)?)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| M1Error::from(e.error))?;
     Ok(())
@@ -407,6 +460,36 @@ mod tests {
             ensure_private_dir(&self.dir).unwrap();
             fs::create_dir_all(&home).unwrap();
             fs::write(home.join("home.db"), "").unwrap();
+        }
+
+        /// What is left of a Home whose database is gone.
+        fn add_home_key(&self) {
+            let pki = self.binding("a", "w").home_dir(&self.dir).join("pki");
+            ensure_private_dir(&self.dir).unwrap();
+            fs::create_dir_all(&pki).unwrap();
+            fs::write(pki.join("home.key"), "key").unwrap();
+        }
+
+        /// The record of a version that did not name the Home yet.
+        fn add_old_record(&self, mode: DaemonRoleMode) -> String {
+            ensure_private_dir(&ensure_private_dir(&self.dir).unwrap().join("roles")).unwrap();
+            let record = format!(r#"{{"schema_version":1,"daemon_role_mode":"{mode}"}}"#);
+            fs::write(self.record(), &record).unwrap();
+            record
+        }
+
+        /// A database of the Home with this identity.
+        fn add_home_of(&self, home_id: &str) {
+            let mut cfg = wovra_net::HomeServerConfig::local(self.binding("a", "w").home_dir(&self.dir), "w");
+            cfg.home_id = home_id.into();
+            ensure_private_dir(&self.dir).unwrap();
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                wovra_net::HomeServer::start(cfg).await.unwrap().stop().await;
+            });
+        }
+
+        fn legacy_id(&self) -> String {
+            self.binding("a", "w").legacy_home_id()
         }
 
         /// A replica that has met the Home with this identity.
@@ -498,12 +581,17 @@ mod tests {
 
         // One that belongs to the Home of this very binding.
         let f = Fixture::new();
-        f.add_replica_of(&f.binding("a", "w").home_id());
+        f.add_home_of("home-here");
+        f.add_replica_of("home-here");
         assert_eq!(code(f.claim(None)), "ERR_ROLE_MODE_AMBIGUOUS");
         assert_eq!(code(f.claim(Some(PairedRemoteReplica))), "ERR_ROLE_MODE_CONFLICT");
         assert_eq!(f.claim(Some(EmbeddedHome)).unwrap().mode(), EmbeddedHome);
 
-        // A local Home.
+        // A local Home, or only its key.
+        let f = Fixture::new();
+        f.add_home_key();
+        assert_eq!(code(f.claim(None)), "ERR_ROLE_MODE_AMBIGUOUS");
+        assert_eq!(code(f.claim(Some(PairedRemoteReplica))), "ERR_ROLE_MODE_CONFLICT");
         let f = Fixture::new();
         f.add_local_home();
         assert_eq!(code(f.claim(None)), "ERR_ROLE_MODE_AMBIGUOUS");
@@ -537,10 +625,83 @@ mod tests {
         assert_eq!(code(f.claim(None)), "ERR_ROLE_MODE_CONFLICT");
         assert_eq!(code(f.claim(Some(EmbeddedHome))), "ERR_ROLE_MODE_CONFLICT");
 
+        // The replica of one new machine in another one of the same name.
+        let (one, two) = (Fixture::new(), Fixture::new());
+        let id = one.claim(None).unwrap().home_id().unwrap().to_owned();
+        two.add_replica_of(&id);
+        assert_eq!(code(two.claim(Some(EmbeddedHome))), "ERR_ROLE_MODE_CONFLICT");
+        assert!(!two.record().exists());
+    }
+
+    #[test]
+    fn every_home_has_a_name_of_its_own_and_keeps_it() {
+        let mut names = std::collections::BTreeSet::new();
+        for role in [EmbeddedHome, StandaloneHomeService, EmbeddedHome] {
+            let f = Fixture::new();
+            // Nothing is left of a launch that failed, so also not its name.
+            let failed = RoleGuard::claim(&f.dir, &f.binding("a", "w"), Some(role)).unwrap();
+            names.insert(failed.home_id().unwrap().to_owned());
+            drop(failed);
+            assert!(!f.record().exists());
+            let id = f.claim(Some(role)).unwrap().home_id().unwrap().to_owned();
+            assert!(id.len() == "home-".len() + 32 && id != f.legacy_id(), "{id}");
+            assert_eq!(f.claim(None).unwrap().home_id(), Some(&*id));
+            // Its database, once there is one, does not change that.
+            f.add_home_of(&id);
+            f.add_replica_of(&id);
+            assert_eq!(f.claim(None).unwrap().home_id(), Some(&*id));
+            names.insert(id);
+        }
+        assert_eq!(names.len(), 6);
+    }
+
+    #[test]
+    fn a_replica_is_no_home_and_goes_on_with_one_of_the_old_common_name() {
         let f = Fixture::new();
-        drop(f.claim(Some(PairedRemoteReplica)).unwrap());
-        f.add_replica_of(&f.binding("a", "w").home_id());
-        assert_eq!(code(f.claim(None)), "ERR_ROLE_MODE_CONFLICT");
+        let first = f.claim(Some(PairedRemoteReplica)).unwrap();
+        assert_eq!(first.home_id(), None);
+        drop(first);
+        assert!(!fs::read_to_string(f.record()).unwrap().contains("home_id"));
+        // The Home elsewhere was named by a version that called all of them the same.
+        f.add_replica_of(&f.legacy_id());
+        for wanted in [None, Some(PairedRemoteReplica)] {
+            assert_eq!(f.claim(wanted).unwrap().mode(), PairedRemoteReplica);
+        }
+        // Also with a record from then, which stays as it is.
+        let old = f.add_old_record(PairedRemoteReplica);
+        assert_eq!(f.claim(None).unwrap().home_id(), None);
+        assert_eq!(fs::read_to_string(f.record()).unwrap(), old);
+    }
+
+    #[test]
+    fn an_update_keeps_the_name_of_a_home_that_exists() {
+        // The database says it, whatever the name is.
+        for id in [Fixture::new().legacy_id(), "home-restored".to_owned()] {
+            let f = Fixture::new();
+            f.add_home_of(&id);
+            f.add_replica_of(&id);
+            let old = f.add_old_record(EmbeddedHome);
+            // A launch that fails leaves the record as it was.
+            drop(RoleGuard::claim(&f.dir, &f.binding("a", "w"), None).unwrap());
+            assert_eq!(read_record(&f.record()).unwrap().unwrap().home_id, None, "{old}");
+            for _ in 0..2 {
+                assert_eq!(f.claim(None).unwrap().home_id(), Some(&*id));
+            }
+            assert_eq!(code(f.claim(Some(PairedRemoteReplica))), "ERR_ROLE_MODE_CONFLICT");
+        }
+        // Never started, it gets a new one.
+        let f = Fixture::new();
+        f.add_old_record(EmbeddedHome);
+        let id = f.claim(None).unwrap().home_id().unwrap().to_owned();
+        assert_ne!(id, f.legacy_id());
+        assert_eq!(f.claim(None).unwrap().home_id(), Some(&*id));
+        // Its database is gone, but its key shows that the replica is its own.
+        let f = Fixture::new();
+        f.add_old_record(EmbeddedHome);
+        f.add_replica_of(&f.legacy_id());
+        assert_eq!(code(f.claim(None)), "ERR_ROLE_MODE_CONFLICT", "it may be that of another machine");
+        f.add_home_key();
+        assert_eq!(f.claim(None).unwrap().home_id(), Some(&*f.legacy_id()));
     }
 
     #[test]
@@ -610,6 +771,9 @@ mod tests {
             "{}",
             r#"{"schema_version":2,"daemon_role_mode":"embedded-home"}"#,
             r#"{"schema_version":1,"daemon_role_mode":"x"}"#,
+            r#"{"schema_version":1,"daemon_role_mode":"embedded-home","home":"home-1"}"#,
+            r#"{"schema_version":1,"daemon_role_mode":"embedded-home","home_id":""}"#,
+            r#"{"schema_version":1,"daemon_role_mode":"paired-remote","home_id":"home-1"}"#,
         ] {
             fs::write(f.record(), damaged).unwrap();
             assert!(f.claim(None).is_err(), "{damaged:?}");
