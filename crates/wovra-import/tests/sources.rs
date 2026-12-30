@@ -17,7 +17,8 @@ const SECRET: &str = "sk-ant-api03-LEAKLEAKLEAKLEAKLEAK";
 
 fn dir() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
-    let path = fs::canonicalize(tmp.path()).unwrap();
+    // As the paths that are read are spelled, on Windows without the verbatim prefix.
+    let path = wovra_m1::util::canonical_path(tmp.path()).unwrap();
     (tmp, path)
 }
 

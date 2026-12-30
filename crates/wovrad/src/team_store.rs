@@ -341,6 +341,15 @@ CREATE TABLE IF NOT EXISTS team_used_ids (
 ) WITHOUT ROWID;
 "#;
 
+/// What a change of a feature was decided on.
+#[derive(Debug, Clone, Copy)]
+pub enum ExpectedTeam {
+    /// Just this version of the team.
+    Version(u64),
+    /// A team that is running under this policy. Others may change it meanwhile, but not pause it.
+    RunningUnder(u64),
+}
+
 pub fn validate_loop_policy(policy: &str) -> Result<(), M1Error> {
     if SUPPORTED_LOOP_POLICIES.contains(&policy) {
         return Ok(());
@@ -3475,8 +3484,9 @@ impl TeamStore {
         let now = now_wall_ms() as i64;
         self.write(|tx| {
             let cur = load_team_in(tx, team_id)?;
+            // Whoever found out about an older policy comes late: it must not come back.
             if cur.status.is_terminal()
-                || cur.policy_version == new_policy_version
+                || cur.policy_version >= new_policy_version
                 || cur.pending_merge.is_some()
             {
                 return Ok(None);
@@ -3614,7 +3624,7 @@ impl TeamStore {
     pub fn update_feature_cas(
         &self,
         team_id: &str,
-        expected_version: Option<u64>,
+        expected: ExpectedTeam,
         feature_id: &str,
         status: TeamFeatureStatus,
         current_round: Option<u32>,
@@ -3636,7 +3646,21 @@ impl TeamStore {
         let scrubbed_err = error.map(scrub);
         self.write(|tx| {
             let cur = load_team_in(tx, team_id)?;
-            require_cas_and_non_terminal(&cur, expected_version, &[])?;
+            match expected {
+                ExpectedTeam::Version(v) => require_cas_and_non_terminal(&cur, Some(v), &[])?,
+                ExpectedTeam::RunningUnder(policy_version) => {
+                    require_cas_and_non_terminal(&cur, None, &[TeamRunStatus::Running])?;
+                    if cur.policy_version != policy_version {
+                        return Err(M1Error::new(
+                            ErrorCode::VersionConflict,
+                            format!(
+                                "ERR_POLICY_CHANGED: team policy_version is {}, expected {policy_version}",
+                                cur.policy_version
+                            ),
+                        ));
+                    }
+                }
+            }
             let n = tx.execute(
                 "UPDATE team_features SET
                    status = ?3,
@@ -8943,6 +8967,11 @@ mod tests {
             .finish_policy_freeze_cas(&team.team_id, st_pol.version, &g_pol, 2, "policy bumped")
             .unwrap()
             .unwrap();
+        // Neither the same policy nor an older one that is noticed late stops it again.
+        for known in [1, 2] {
+            assert!(store.begin_policy_freeze_stop_cas(&team.team_id, known).unwrap().is_none());
+        }
+        assert_eq!(store.get_team(&team.team_id).unwrap().version, paused_pol.version);
         store
             .resume_after_preflight_cas(
                 &team.team_id,

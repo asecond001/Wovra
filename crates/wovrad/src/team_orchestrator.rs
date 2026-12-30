@@ -24,7 +24,7 @@ use crate::{
     provider_auth::{ProviderAuthManager, QuotaStatus},
     redaction::{scrub, scrub_value},
     team_store::{
-        CollaborationTemplate, DEFAULT_MAX_REVIEW_ROUNDS, FeatureAdvance, FeatureCommitRef,
+        CollaborationTemplate, DEFAULT_MAX_REVIEW_ROUNDS, ExpectedTeam, FeatureAdvance, FeatureCommitRef,
         FeatureWorkerSlot, HARD_MAX_REVIEW_ROUNDS, IntegrationProposal, MissingProviderDetail,
         NewExecutionIntentInput, NewTeamFeatureInput, NewTeamRunInput, NewTeamWorkerInput, OwnedBranchRecord,
         PendingInputAction, ProposalSnapshot, ReviewFinding, ReviewReport, ReviewVerdict, RoleRuntimeBinding,
@@ -2737,7 +2737,7 @@ impl TeamOrchestrator {
                 };
                 let t1 = self.team_store.update_feature_cas(
                     team_id,
-                    Some(team.version),
+                    ExpectedTeam::Version(team.version),
                     &target_feature.feature_id,
                     next_feat_status,
                     None,
@@ -2782,7 +2782,7 @@ impl TeamOrchestrator {
                 }
                 let t1 = self.team_store.update_feature_cas(
                     team_id,
-                    Some(team.version),
+                    ExpectedTeam::Version(team.version),
                     &target_feature.feature_id,
                     TeamFeatureStatus::Passed,
                     None,
@@ -4193,14 +4193,7 @@ impl TeamOrchestrator {
                     }
                     match this.run_implement_or_fix(&cur_team, &fresh_proj, &feat) {
                         Ok(p) => Ok(p),
-                        Err(e)
-                            if e.code() == ErrorCode::VersionConflict
-                                && (e.message().contains("ERR_TEAM_STATE_CONFLICT")
-                                    || e.message().contains("ERR_TEAM_STOPPING")
-                                    || e.message().contains("ERR_POLICY_CHANGED")) =>
-                        {
-                            Ok(false)
-                        }
+                        Err(e) if is_team_superseded_error(&e) => Ok(false),
                         Err(e) => Err(e),
                     }
                 }));
@@ -5198,7 +5191,8 @@ impl TeamOrchestrator {
                 status: TeamWorkerStatus::Pending,
             },
         )?;
-        if worker.status == TeamWorkerStatus::Paused || worker.status.is_terminal() {
+        // Not one that is being stopped either: the team is still running then.
+        if !is_dispatchable(&worker) {
             return Ok(false);
         }
         if spawned_now {
@@ -5224,13 +5218,16 @@ impl TeamOrchestrator {
         // #15: Ensure isolated Git worktree keyed by unique `worker_id` with ownership & clean check.
         let (worktree_path, _branch_name, base_sha, expected_head) =
             self.ensure_worker_worktree(&repo_dir, project, team, feature, &worker)?;
+        self.fire_stage_hook("after_worktree_ready");
         let worker = self.team_store.get_worker(&worker.worker_id)?;
 
         let next_feat_status =
             if is_fix { TeamFeatureStatus::Fixing } else { TeamFeatureStatus::Implementing };
-        let team = self.team_store.update_feature_cas(
+        // Git took a while. If the team has been paused or its policy changed, this is over, and
+        // whoever resumes it has it driven again.
+        let team = match self.team_store.update_feature_cas(
             &team.team_id,
-            None,
+            ExpectedTeam::RunningUnder(project.policy_version),
             &feature.feature_id,
             next_feat_status,
             None,
@@ -5244,7 +5241,11 @@ impl TeamOrchestrator {
             None,
             None,
             None,
-        )?;
+        ) {
+            Ok(team) => team,
+            Err(e) if is_team_superseded_error(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        };
         self.emit_team_updated(&team, next_feat_status.as_str());
 
         // #6: Persistent spawn role briefs (`lead_brief`) have no 100-row cap; per-turn
@@ -5490,9 +5491,9 @@ impl TeamOrchestrator {
                 self.emit_team_updated(&suspended, "awaiting_auth");
                 return Ok(false);
             }
-            let updated = self.team_store.update_feature_cas(
+            let updated = match self.team_store.update_feature_cas(
                 &team.team_id,
-                None,
+                ExpectedTeam::RunningUnder(project.policy_version),
                 &feature.feature_id,
                 TeamFeatureStatus::Passed,
                 None,
@@ -5506,7 +5507,11 @@ impl TeamOrchestrator {
                 None,
                 None,
                 None,
-            )?;
+            ) {
+                Ok(updated) => updated,
+                Err(e) if is_team_superseded_error(&e) => return Ok(false),
+                Err(e) => return Err(e),
+            };
             self.emit_team_updated(&updated, "passed");
             return Ok(true);
         };
@@ -5548,7 +5553,7 @@ impl TeamOrchestrator {
                 status: TeamWorkerStatus::Pending,
             },
         )?;
-        if reviewer_worker.status == TeamWorkerStatus::Paused || reviewer_worker.status.is_terminal() {
+        if !is_dispatchable(&reviewer_worker) {
             return Ok(false);
         }
         if spawned_now {
@@ -11086,6 +11091,18 @@ fn format_previous_tool_results(
 
 fn is_steer_cas_conflict(e: &M1Error) -> bool {
     e.code() == ErrorCode::VersionConflict && e.message().contains("ERR_STEER_ARRIVED_DURING_BIND")
+}
+
+/// The team was paused, stopped or put under another policy meanwhile.
+fn is_team_superseded_error(e: &M1Error) -> bool {
+    let codes = ["ERR_TEAM_STATE_CONFLICT", "ERR_TEAM_STOPPING", "ERR_TEAM_TERMINAL", "ERR_POLICY_CHANGED"];
+    e.code() == ErrorCode::VersionConflict && codes.iter().any(|c| e.message().contains(c))
+}
+
+/// Whether a worker may be given something to do.
+fn is_dispatchable(worker: &TeamWorker) -> bool {
+    !worker.status.is_terminal()
+        && !matches!(worker.status, TeamWorkerStatus::Paused | TeamWorkerStatus::Stopping)
 }
 
 fn is_execution_stale_error(e: &M1Error) -> bool {

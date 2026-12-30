@@ -9735,3 +9735,95 @@ async fn an_entry_for_the_branch_of_another_project_does_not_delete_it() {
         all_kept();
     }
 }
+
+/// Whoever drives a team may have been at its worktree while the policy of the project changed
+/// twice. What it writes then is not to reach the team that waits for the user, nor is the older
+/// policy to come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_driver_that_comes_late_does_not_change_a_paused_team() {
+    let w = World::new();
+    let mut d = w.start().await;
+    let (at_work, go_on) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (held, released) = (Arc::clone(&at_work), Arc::clone(&go_on));
+    d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+        if stage == "after_worktree_ready" && !held.swap(true, Ordering::SeqCst) {
+            while !released.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    })));
+    let create = json!({
+        "project_id": "proj-default",
+        "goal": "用 neon 实现 one，用 astra 审查",
+        "features": [{ "feature_id": "one", "title": "One" }]
+    });
+    let team = d.ok("v2.team.create", create).await;
+    let id = team["team"]["team_id"].as_str().unwrap().to_owned();
+    while !at_work.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for change in [
+        json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }),
+        json!({ "project_id": "proj-default", "sensitivity": "standard", "subscription_mode": "smooth_attended" }),
+    ] {
+        d.ok("v2.project.update", change).await;
+    }
+    let paused = d.ok("v2.team.get", json!({ "team_id": id })).await;
+    assert_eq!(paused["team"]["status"], "paused", "{paused}");
+    go_on.store(true, Ordering::SeqCst);
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+        assert_eq!(now["team"], paused["team"]);
+    }
+    d.state.set_team_stage_hook_for_test(None);
+    let resumed = d.ok("v2.team.resume", json!({ "team_id": id })).await;
+    assert_eq!(resumed["preflight_ok"], true, "{resumed}");
+    d.wait_team_status(&id, &["awaiting_integration"]).await;
+    d.stop().await;
+}
+
+/// A worker that is being stopped is not given anything to do, however long that takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_is_being_stopped_is_not_dispatched_again() {
+    let w = World::new();
+    let mut d = w.start().await;
+    for (method, stopping, then) in [
+        ("v2.team.worker.pause", "after_begin_pause_stop", "paused"),
+        ("v2.team.worker.discard", "after_begin_discard_stop", "discarded"),
+    ] {
+        let create = json!({
+            "project_id": "proj-default",
+            "goal": "用 neon 实现 one，用 astra 审查 SLOW_WORKER",
+            "features": [{ "feature_id": "one", "title": "One" }]
+        });
+        let team = d.ok("v2.team.create", create).await;
+        let id = team["team"]["team_id"].as_str().unwrap().to_owned();
+        let worker = loop {
+            let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+            let running = |x: &&Value| x["role"] == "implementer" && x["status"] == "running";
+            if let Some(x) = now["workers"].as_array().unwrap().iter().find(running) {
+                break x["worker_id"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let again = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&again);
+        d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+            if stage == stopping {
+                std::thread::sleep(Duration::from_secs(1));
+            } else if stage == "after_worktree_ready" {
+                seen.store(true, Ordering::SeqCst);
+            }
+        })));
+        d.ok(method, json!({ "worker_id": worker })).await;
+        let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+        let found = now["workers"].as_array().unwrap().iter().find(|x| x["worker_id"] == worker).unwrap();
+        assert_eq!(found["status"], then, "{now}");
+        assert!(!again.load(Ordering::SeqCst), "{method}: {now}");
+        assert_ne!(now["team"]["status"], "failed", "{now}");
+        d.state.set_team_stage_hook_for_test(None);
+        let _ = d.call("v2.team.cancel", json!({ "team_id": id })).await;
+    }
+    d.stop().await;
+}
