@@ -8447,3 +8447,159 @@ async fn round12_unified_role_labels_and_stage2_freeze_online_reconcile() {
 
     d.stop().await;
 }
+
+/// Round-13 regression test covering BOTH remaining NL parser P1s end-to-end via real RPC + Workers:
+/// - P1 #1: English role verbs followed by a sentence-final period (`review.`, `implement.`) MUST
+///   behave identically to the unpunctuated forms for BOTH known and unknown models, while keeping
+///   `review.v2`, paths, and dotted custom aliases protected.
+/// - P1 #2: Symmetric known/unknown slot extraction across bare role assignments
+///   (`编码模型=missing，审查模型=astra`), dotted explicit model slots
+///   (`编码模型=@missing.go，审查模型=@astra`), and `as <Label>` phrases
+///   (`use @missing as implementer, verifier @astra`), verified on `create`, empty `v2.team.resume`,
+///   zero M1 attempts, AND final spawned `workers`!
+#[tokio::test(flavor = "multi_thread")]
+async fn round13_sentence_period_role_verbs_and_symmetric_slot_parsing() {
+    let w = World::new();
+    write_verify_json(&w.alpha, "true");
+    let mut d = w.start().await;
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let m1_db = find_db(&w.dir().join("state"), "m1.db");
+
+    // ------------------------------------------------------------------ P1 #1 & #2: Known pairs (with & without period)
+    for (label, goal, exp_impl_model, exp_rev_model) in [
+        (
+            "to_review_no_dot",
+            "implementer @neon; use @astra to review",
+            "gemini-4-neon-high",
+            Some("gpt-6.3-astra"),
+        ),
+        (
+            "to_review_with_dot",
+            "implementer @neon; use @astra to review.",
+            "gemini-4-neon-high",
+            Some("gpt-6.3-astra"),
+        ),
+        ("to_impl_no_dot", "use @astra to implement", "gpt-6.3-astra", None),
+        ("to_impl_with_dot", "use @astra to implement.", "gpt-6.3-astra", None),
+        (
+            "as_impl_known",
+            "use @astra as implementer, verifier @neon",
+            "gpt-6.3-astra",
+            Some("gemini-4-neon-high"),
+        ),
+        ("zh_eq_known", "编码模型=astra，审查模型=neon", "gpt-6.3-astra", Some("gemini-4-neon-high")),
+    ] {
+        let c = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": goal,
+                    "features": [{ "feature_id": format!("f-r13-{label}"), "title": label }]
+                }),
+            )
+            .await;
+        assert_eq!(c["preflight_ok"], true, "known ({label}): must pass preflight: {c}");
+        assert_eq!(
+            c["team"]["role_bindings"]["implementer"]["model"], exp_impl_model,
+            "known ({label}): implementer binding mismatch: {c}"
+        );
+        if let Some(rm) = exp_rev_model {
+            assert_eq!(
+                c["team"]["role_bindings"]["reviewer"]["model"], rm,
+                "known ({label}): reviewer binding mismatch: {c}"
+            );
+        }
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let done = d.wait_team_status(&tid, &["awaiting_integration"]).await;
+        let workers = done["workers"].as_array().unwrap();
+        assert!(
+            workers.iter().any(|wk| wk["role"] == "implementer" && wk["model"] == exp_impl_model),
+            "known ({label}): actual implementer worker MUST use {exp_impl_model}, got: {workers:?}"
+        );
+        if let Some(rm) = exp_rev_model {
+            assert!(
+                workers.iter().any(|wk| wk["role"] == "reviewer" && wk["model"] == rm),
+                "known ({label}): actual reviewer worker MUST be spawned with {rm}, got: {workers:?}"
+            );
+        }
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    // ------------------------------------------------------------------ P1 #1 & #2: Unknown slots MUST block (create + empty resume, 0 attempts!)
+    let attempts_before: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    for (label, goal, blocked_role, expected_tok) in [
+        ("to_review_missing_no_dot", "implementer @neon; use @missing to review", "reviewer", "@missing"),
+        ("to_review_missing_dot", "implementer @neon; use @missing to review.", "reviewer", "@missing"),
+        ("to_impl_missing_no_dot", "use @missing to implement", "implementer", "@missing"),
+        ("to_impl_missing_dot", "use @missing to implement.", "implementer", "@missing"),
+        ("zh_eq_bare_missing", "编码模型=missing，审查模型=astra", "implementer", "missing"),
+        ("zh_eq_dot_go_missing", "编码模型=@missing.go，审查模型=@astra", "implementer", "@missing.go"),
+        ("as_impl_missing", "use @missing as implementer, verifier @astra", "implementer", "@missing"),
+        ("as_impl_missing_dot", "use @missing as implementer, verifier @astra.", "implementer", "@missing"),
+        ("bare_as_impl_missing", "@missing as implementer, verifier @astra", "implementer", "@missing"),
+    ] {
+        let c = d.ok("v2.team.create", json!({ "project_id": "proj-default", "goal": goal })).await;
+        assert_eq!(c["preflight_ok"], false, "unknown ({label}): create MUST block preflight: {c}");
+        assert_eq!(c["team"]["status"], "awaiting_auth", "unknown ({label}): MUST enter awaiting_auth: {c}");
+        assert!(
+            c["workers"].as_array().is_some_and(|w| w.is_empty()),
+            "unknown ({label}): MUST dispatch ZERO workers: {c}"
+        );
+        assert!(
+            c["team"]["role_bindings"].get(blocked_role).is_none(),
+            "unknown ({label}): MUST NOT silently bind default {blocked_role}: {c}"
+        );
+        assert!(
+            c["team"]["unresolved_roles"].as_array().is_some_and(|u| u.iter().any(|slot| {
+                slot["role"] == blocked_role
+                    && slot["token"].as_str().is_some_and(|t| t.contains(expected_tok))
+            })),
+            "unknown ({label}): unresolved_roles must contain ({blocked_role}, {expected_tok}): {c}"
+        );
+
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let res = d.ok("v2.team.resume", json!({ "team_id": tid })).await;
+        assert_eq!(res["preflight_ok"], false, "unknown ({label}): empty resume MUST stay blocked: {res}");
+        assert_eq!(
+            res["team"]["status"], "awaiting_auth",
+            "unknown ({label}): empty resume MUST stay awaiting_auth: {res}"
+        );
+        let exec_cnt: i64 = {
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            tc.query_row("SELECT COUNT(*) FROM team_executions WHERE team_id = ?1", [&tid], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(exec_cnt, 0, "unknown ({label}): ZERO executions allowed!");
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+    let attempts_after: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(
+        attempts_after, attempts_before,
+        "Round-13 unknown slots MUST cause ZERO M1 engine attempts across create + empty resume!"
+    );
+
+    // Ordinary prose file references (`@src/lib.rs`, `@main.go`) MUST still pass cleanly!
+    let c_files = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用neon实现 @src/lib.rs 和 @main.go，用astra审查",
+                "features": [{ "feature_id": "f-r13-files", "title": "Prose file refs" }]
+            }),
+        )
+        .await;
+    assert_eq!(c_files["preflight_ok"], true, "prose file refs must not trigger unresolved: {c_files}");
+    let tid_files = c_files["team"]["team_id"].as_str().unwrap().to_owned();
+    let _ = d.wait_team_status(&tid_files, &["awaiting_integration"]).await;
+    d.ok("v2.team.cancel", json!({ "team_id": tid_files })).await;
+
+    d.stop().await;
+}

@@ -8488,8 +8488,26 @@ const ROLE_CUES: &[RoleCue] = &[
     RoleCue { text: "主控", role: "lead", kind: RoleCueKind::Verb },
 ];
 
-/// Finds the earliest occurrence of `cue` in `haystack`, enforcing ASCII token boundaries for
-/// ASCII cues so e.g. `review.v2` NEVER matches `review` and `codex` NEVER matches `code`.
+/// Returns `true` when `rest` (immediately following an ASCII role cue like `review` or
+/// `implementer`) is a valid right boundary (Round-13 P1):
+/// - EOS, whitespace, or non-model punctuation (`,`, `;`, `:`, `=`, `)`, `，`, `。`, ...) -> `true`
+/// - A single sentence/clause-final `.` (NOT `..`, followed by `is_sentence_boundary_after`, e.g.
+///   `"use @astra to review."` or `"use @astra to implement."`) -> `true`
+/// - Dot-continued identifiers/paths (`review.v2`, `implement.ts`, `astra..next`) -> `false`
+/// - Any alphanumeric / `_` / `-` / `/` (`codex`, `review_v2`, `review/foo`) -> `false`
+fn is_ascii_role_cue_right_boundary(rest: &str) -> bool {
+    match rest.chars().next() {
+        None => true,
+        Some('.') => {
+            let after_dot = rest[1..].chars().next();
+            after_dot != Some('.') && is_sentence_boundary_after(after_dot)
+        }
+        Some(c) => !is_model_token_char(c),
+    }
+}
+
+/// Finds the earliest occurrence of `cue` in `haystack`, enforcing context-aware ASCII boundaries
+/// so sentence-final `review.` / `implement.` match cleanly while `review.v2` and `codex` NEVER do.
 fn find_earliest_cue_in(haystack: &str, cue: &str) -> Option<usize> {
     if cue.is_ascii() {
         let mut off = 0usize;
@@ -8497,7 +8515,7 @@ fn find_earliest_cue_in(haystack: &str, cue: &str) -> Option<usize> {
             let pos = off + rel;
             let end = pos + cue.len();
             let before_ok = haystack[..pos].chars().next_back().is_none_or(|c| !is_model_token_char(c));
-            let after_ok = haystack[end..].chars().next().is_none_or(|c| !is_model_token_char(c));
+            let after_ok = is_ascii_role_cue_right_boundary(&haystack[end..]);
             if before_ok && after_ok {
                 return Some(pos);
             }
@@ -8509,7 +8527,7 @@ fn find_earliest_cue_in(haystack: &str, cue: &str) -> Option<usize> {
     }
 }
 
-/// Finds the latest occurrence of `cue` in `haystack`, enforcing ASCII token boundaries for ASCII cues.
+/// Finds the latest occurrence of `cue` in `haystack`, enforcing context-aware ASCII boundaries.
 fn find_latest_cue_in(haystack: &str, cue: &str) -> Option<usize> {
     if cue.is_ascii() {
         let mut best = None;
@@ -8518,7 +8536,7 @@ fn find_latest_cue_in(haystack: &str, cue: &str) -> Option<usize> {
             let pos = off + rel;
             let end = pos + cue.len();
             let before_ok = haystack[..pos].chars().next_back().is_none_or(|c| !is_model_token_char(c));
-            let after_ok = haystack[end..].chars().next().is_none_or(|c| !is_model_token_char(c));
+            let after_ok = is_ascii_role_cue_right_boundary(&haystack[end..]);
             if before_ok && after_ok {
                 best = Some(pos);
             }
@@ -8649,16 +8667,26 @@ pub fn parse_nl_roles_strict_with_catalog(
         }
     }
 
-    // 3. Scan EVERY clause for:
-    //    (a) explicit preposition-introduced model tokens (`用 X`, `使用 X`, `with X`, `using X`, `by X`), AND
-    //    (b) preposition-less role-position `@` mentions (driven by the SAME `ROLE_CUES` lexicon!),
-    //        excluding ordinary file references & email addresses!
+    // 3. Scan EVERY clause for ALL explicit model slots symmetrically (Round-13 P1 #2):
+    //    (a) explicit preposition-introduced slots (`用`, `使用`, `with`, `using`, `by`, `use`),
+    //    (b) explicit role-assignment slots (`编码模型=missing`, `编码模型=@missing.go`,
+    //        `implementer: missing`, `verifier @missing`) — accepting BOTH bare and `@` tokens
+    //        WITHOUT premature file-extension stripping, AND
+    //    (c) preposition-less role-position `@` mentions (`@missing实现`, `@missing as implementer`,
+    //        `@astra和@missing审查`), excluding ordinary file references & email addresses!
     for clause in &clauses {
         let mut unknown_spans: Vec<(usize, usize, String, Option<&'static str>)> =
             extract_all_explicit_model_tokens(&lower, clause.start, clause.end, &alias_set, &known_models)
                 .into_iter()
                 .map(|(s, e, t)| (s, e, t, None))
                 .collect();
+        for item in
+            extract_role_assignment_model_tokens(&lower, clause.start, clause.end, &alias_set, &known_models)
+        {
+            if !unknown_spans.iter().any(|&(s, e, _, _)| item.0 < e && item.1 > s) {
+                unknown_spans.push(item);
+            }
+        }
         for item in extract_role_position_at_tokens(
             &lower,
             clause.start,
@@ -8924,15 +8952,16 @@ fn lex_model_tokens<'a>(
 
 fn starts_with_role_verb(s: &str) -> bool {
     let trimmed = s.trim_start();
-    if trimmed.starts_with("then")
-        && trimmed["then".len()..].chars().next().is_none_or(|c| !is_model_token_char(c))
-    {
+    if trimmed.starts_with("then") && is_ascii_role_cue_right_boundary(&trimmed["then".len()..]) {
+        return true;
+    }
+    if trimmed.starts_with("use ") && find_earliest_role_cue(trimmed, None).is_some() {
         return true;
     }
     ROLE_CUES.iter().any(|c| {
         c.text.is_ascii()
             && trimmed.starts_with(c.text)
-            && trimmed[c.text.len()..].chars().next().is_none_or(|ch| !is_model_token_char(ch))
+            && is_ascii_role_cue_right_boundary(&trimmed[c.text.len()..])
     })
 }
 
@@ -8977,29 +9006,12 @@ fn is_comma_model_continuation(before: &str, after: &str) -> bool {
     let last_tok_len: usize =
         before_trim.chars().rev().take_while(|&c| is_model_token_char(c)).map(char::len_utf8).sum();
     let last_tok = &before_trim[before_trim.len() - last_tok_len..];
-    if matches!(
-        last_tok,
-        "this"
-            | "that"
-            | "it"
-            | "each"
-            | "all"
-            | "code"
-            | "tests"
-            | "feature"
-            | "features"
-            | "implement"
-            | "build"
-            | "write"
-            | "develop"
-            | "review"
-            | "audit"
-            | "verify"
-            | "check"
-            | "lead"
-            | "orchestrate"
-            | "coordinate"
-    ) {
+    if ROLE_CUES.iter().any(|c| c.text == last_tok)
+        || matches!(
+            last_tok,
+            "this" | "that" | "it" | "each" | "all" | "code" | "tests" | "feature" | "features"
+        )
+    {
         return false;
     }
     let after_seg_end = HARD_CLAUSE_SEPS
@@ -9035,8 +9047,8 @@ fn is_comma_model_continuation(before: &str, after: &str) -> bool {
         return false;
     }
     let non_model_starts = [
-        "with", "using", "by", "then", "each", "every", "when", "after", "before", "while", "if", "for",
-        "and", "or",
+        "with", "using", "by", "use", "then", "each", "every", "when", "after", "before", "while", "if",
+        "for", "and", "or",
     ];
     let Some((body_start, raw_end, has_at)) = read_explicit_prefixed_token(trimmed) else {
         return false;
@@ -9063,6 +9075,7 @@ fn is_comma_model_continuation(before: &str, after: &str) -> bool {
     !(after_tok.starts_with("with ")
         || after_tok.starts_with("using ")
         || after_tok.starts_with("by ")
+        || after_tok.starts_with("use ")
         || after_tok.starts_with("用")
         || after_tok.starts_with("使用"))
 }
@@ -9122,6 +9135,114 @@ fn split_clauses(s: &str) -> Vec<ClauseSpan<'_>> {
     out
 }
 
+/// Shared coordinated model-list reader starting at byte offset `start_pos` inside `clause`
+/// (Round-13 P1 #2): reads one or more `@`-prefixed or bare model tokens joined by `,`/`，`/`、`/
+/// `和`/`与`/`跟`/`及`/`以及`/`+`/`and`/`or` (including Oxford `, and`) WITHOUT running file-ref
+/// stripping, because the caller has already established an explicit model slot!
+#[allow(clippy::too_many_arguments)]
+fn read_coordinated_model_list(
+    cstart: usize,
+    clause: &str,
+    start_pos: usize,
+    alias_set: &HashSet<String>,
+    known_models: &HashSet<String>,
+    allow_bare: bool,
+    extra_bare_stops: &[&str],
+) -> Vec<(usize, usize, String)> {
+    const BASE_STOP_WORDS: &[&str] = &[
+        "this", "that", "it", "each", "all", "code", "tests", "feature", "features", "and", "or", "then",
+        "as", "to", "for",
+    ];
+    const COORDINATORS: &[&str] = &["以及", "和", "与", "跟", "及", "、", ",", "，", "+", "and", "or"];
+
+    let mut out = Vec::new();
+    let mut pos = start_pos;
+    loop {
+        let rest = &clause[pos..];
+        let ws_len = rest.len() - rest.trim_start().len();
+        let tok_start_rel = pos + ws_len;
+        let after = &clause[tok_start_rel..];
+        let Some((body_off, raw_end, has_at)) = read_explicit_prefixed_token(after) else {
+            break;
+        };
+        if !has_at && !allow_bare {
+            break;
+        }
+        let raw_body = &after[body_off..raw_end];
+        let after_char = after[raw_end..].chars().next();
+        let tok = resolve_token_with_context(raw_body, after_char, alias_set, known_models);
+        let tail_after_tok = &clause[tok_start_rel + raw_end..];
+        let trimmed_after_tok = tail_after_tok.trim_start();
+        if tok.is_empty()
+            || (!has_at
+                && (BASE_STOP_WORDS.contains(&tok)
+                    || extra_bare_stops.contains(&tok)
+                    || ROLE_CUES.iter().any(|c| c.text == tok)
+                    || is_english_article_before_noun(tok, trimmed_after_tok)
+                    || is_count_before_classifier(tok, trimmed_after_tok)))
+        {
+            break;
+        }
+        let abs_start = cstart + tok_start_rel + body_off;
+        let abs_end = abs_start + tok.len();
+        let rendered = if has_at { format!("@{tok}") } else { tok.to_owned() };
+        if !out.iter().any(|&(s, e, _)| abs_start < e && abs_end > s) {
+            out.push((abs_start, abs_end, rendered));
+        }
+        pos = tok_start_rel + raw_end;
+        let tail = &clause[pos..];
+        let tail_ws = tail.len() - tail.trim_start().len();
+        let trimmed_tail = &tail[tail_ws..];
+        // #8: Treat `,` / `，` / `、` optionally followed by a conjunction (`and`/`or`/`和`/...)
+        // as a SINGLE compound coordinator so Oxford-comma lists (`astra, and unknown_model`,
+        // `astra, unknown_model, and other_model`) collect EVERY model token!
+        let matched_coord =
+            if let Some(comma) = [",", "，", "、"].iter().find(|&&c| trimmed_tail.starts_with(c)) {
+                let mut adv = tail_ws + comma.len();
+                let after_c = &tail[adv..];
+                let c_ws = after_c.len() - after_c.trim_start().len();
+                let trimmed_after_c = &after_c[c_ws..];
+                for conj in ["and", "or", "以及", "和", "与", "跟", "及"] {
+                    if let Some(rest) = trimmed_after_c.strip_prefix(conj) {
+                        let after_ok = if conj.bytes().all(|b| b.is_ascii_alphabetic()) {
+                            rest.chars().next().is_some_and(|c| c.is_whitespace())
+                        } else {
+                            true
+                        };
+                        if after_ok {
+                            adv += c_ws + conj.len();
+                            break;
+                        }
+                    }
+                }
+                Some(adv)
+            } else {
+                COORDINATORS.iter().find_map(|&coord| {
+                    if !trimmed_tail.starts_with(coord) {
+                        return None;
+                    }
+                    // For ASCII coordinators ("and", "or"), require word boundaries on both sides!
+                    if coord.bytes().all(|b| b.is_ascii_alphabetic()) {
+                        let before_ok = tail_ws > 0;
+                        let after_ok =
+                            trimmed_tail[coord.len()..].chars().next().is_some_and(|c| c.is_whitespace());
+                        if !before_ok || !after_ok {
+                            return None;
+                        }
+                    }
+                    Some(tail_ws + coord.len())
+                })
+            };
+        match matched_coord {
+            Some(advance) => {
+                pos += advance;
+            }
+            None => break,
+        }
+    }
+    out
+}
+
 fn extract_all_explicit_model_tokens(
     full: &str,
     cstart: usize,
@@ -9129,118 +9250,26 @@ fn extract_all_explicit_model_tokens(
     alias_set: &HashSet<String>,
     known_models: &HashSet<String>,
 ) -> Vec<(usize, usize, String)> {
-    let stop_words = [
-        "this",
-        "that",
-        "it",
-        "each",
-        "all",
-        "code",
-        "tests",
-        "feature",
-        "features",
-        "and",
-        "or",
-        "then",
-        "implement",
-        "build",
-        "write",
-        "develop",
-        "review",
-        "audit",
-        "verify",
-        "check",
-        "lead",
-        "orchestrate",
-        "coordinate",
-    ];
-    // #8, Round-8 #4, Round-9 #2 & Round-10 #2: Shared full-alias-first + real-catalog-hit +
-    // `@`-prefix token extraction across coordinated model lists!
-    let coordinators = ["以及", "和", "与", "跟", "及", "、", ",", "，", "+", "and", "or"];
+    // #8, Round-8 #4, Round-9 #2, Round-10 #2 & Round-13 P1 #2:
+    // Unified explicit model preposition extraction (`用`, `使用`, `with`, `using`, `by`, `use`).
+    // ASCII prepositions enforce a left token boundary so `reuse ` / `nearby ` NEVER false-match!
     let clause = &full[cstart..cend];
     let mut found = Vec::new();
-    for marker in ["用 ", "用", "使用 ", "使用", "with ", "using ", "by "] {
+    for marker in ["用 ", "用", "使用 ", "使用", "with ", "using ", "by ", "use "] {
+        let is_ascii_marker = marker.is_ascii();
         let mut offset = 0usize;
         while let Some(rel) = clause[offset..].find(marker) {
-            let mut pos = offset + rel + marker.len();
-            offset = pos;
-            loop {
-                let rest = &clause[pos..];
-                let ws_len = rest.len() - rest.trim_start().len();
-                let tok_start_rel = pos + ws_len;
-                let after = &clause[tok_start_rel..];
-                let Some((body_off, raw_end, has_at)) = read_explicit_prefixed_token(after) else {
-                    break;
-                };
-                let raw_body = &after[body_off..raw_end];
-                let after_char = after[raw_end..].chars().next();
-                let tok = resolve_token_with_context(raw_body, after_char, alias_set, known_models);
-                let tail_after_tok = &clause[tok_start_rel + raw_end..];
-                let trimmed_after_tok = tail_after_tok.trim_start();
-                if tok.is_empty()
-                    || (!has_at
-                        && (stop_words.contains(&tok)
-                            || is_english_article_before_noun(tok, trimmed_after_tok)
-                            || is_count_before_classifier(tok, trimmed_after_tok)))
-                {
-                    break;
-                }
-                let abs_start = cstart + tok_start_rel + body_off;
-                let abs_end = abs_start + tok.len();
-                let rendered = if has_at { format!("@{tok}") } else { tok.to_owned() };
-                if !found.iter().any(|&(s, e, _)| abs_start < e && abs_end > s) {
-                    found.push((abs_start, abs_end, rendered));
-                }
-                pos = tok_start_rel + raw_end;
-                let tail = &clause[pos..];
-                let tail_ws = tail.len() - tail.trim_start().len();
-                let trimmed_tail = &tail[tail_ws..];
-                // #8: Treat `,` / `，` / `、` optionally followed by a conjunction (`and`/`or`/`和`/...)
-                // as a SINGLE compound coordinator so Oxford-comma lists (`astra, and unknown_model`,
-                // `astra, unknown_model, and other_model`) collect EVERY model token!
-                let matched_coord = if let Some(comma) =
-                    [",", "，", "、"].iter().find(|&&c| trimmed_tail.starts_with(c))
-                {
-                    let mut adv = tail_ws + comma.len();
-                    let after_c = &tail[adv..];
-                    let c_ws = after_c.len() - after_c.trim_start().len();
-                    let trimmed_after_c = &after_c[c_ws..];
-                    for conj in ["and", "or", "以及", "和", "与", "跟", "及"] {
-                        if let Some(rest) = trimmed_after_c.strip_prefix(conj) {
-                            let after_ok = if conj.bytes().all(|b| b.is_ascii_alphabetic()) {
-                                rest.chars().next().is_some_and(|c| c.is_whitespace())
-                            } else {
-                                true
-                            };
-                            if after_ok {
-                                adv += c_ws + conj.len();
-                                break;
-                            }
-                        }
-                    }
-                    Some(adv)
-                } else {
-                    coordinators.iter().find_map(|&coord| {
-                        if !trimmed_tail.starts_with(coord) {
-                            return None;
-                        }
-                        // For ASCII coordinators ("and", "or"), require word boundaries on both sides!
-                        if coord.bytes().all(|b| b.is_ascii_alphabetic()) {
-                            let before_ok = tail_ws > 0;
-                            let after_ok =
-                                trimmed_tail[coord.len()..].chars().next().is_some_and(|c| c.is_whitespace());
-                            if !before_ok || !after_ok {
-                                return None;
-                            }
-                        }
-                        Some(tail_ws + coord.len())
-                    })
-                };
-                match matched_coord {
-                    Some(advance) => {
-                        pos += advance;
-                    }
-                    None => break,
+            let match_pos = offset + rel;
+            let next_pos = match_pos + marker.len();
+            offset = next_pos;
+            if is_ascii_marker && clause[..match_pos].chars().next_back().is_some_and(is_model_token_char) {
+                continue;
+            }
+            for item in
+                read_coordinated_model_list(cstart, clause, next_pos, alias_set, known_models, true, &[])
+            {
+                if !found.iter().any(|&(s, e, _)| item.0 < e && item.1 > s) {
+                    found.push(item);
                 }
             }
         }
@@ -9249,11 +9278,130 @@ fn extract_all_explicit_model_tokens(
     found
 }
 
+/// Extracts explicit role-assignment model slots symmetrically for BOTH bare and `@`-prefixed
+/// tokens (including dotted custom aliases like `@missing.go`, Round-13 P1 #2):
+/// - Punctuated `=` / `＝` after ANY cue in `ROLE_CUES`: accepts BOTH bare and `@` tokens
+///   (`编码模型=missing`, `编码模型=@missing.go`, `impl=missing`, `review=missing`).
+/// - Punctuated `:` / `：` after `RoleCueKind::Label`: accepts BOTH bare and `@` tokens
+///   (`编码模型: missing`, `implementer: missing`, `verifier: @missing`).
+/// - Punctuated `:` / `：` after `RoleCueKind::Verb`: accepts `@` tokens (`审查：@missing`,
+///   `review: @missing`), leaving prose descriptions (`review: check auth`) untouched.
+/// - Space-separated `RoleCueKind::Label` (`实现者 @missing`, `编码模型 missing`, `implementer @missing`,
+///   `verifier @missing`): accepts `@` and non-prose bare model tokens!
+fn extract_role_assignment_model_tokens(
+    full: &str,
+    cstart: usize,
+    cend: usize,
+    alias_set: &HashSet<String>,
+    known_models: &HashSet<String>,
+) -> Vec<(usize, usize, String, Option<&'static str>)> {
+    const LABEL_SPACE_BARE_STOPS: &[&str] = &[
+        "with", "using", "by", "use", "of", "in", "on", "at", "from", "is", "are", "be", "will", "should",
+        "must", "can", "may", "model", "agent", "worker", "role",
+    ];
+    let clause = &full[cstart..cend];
+    let mut found: Vec<(usize, usize, String, Option<&'static str>)> = Vec::new();
+    let mut scan = 0usize;
+    while scan < clause.len() {
+        let rest = &clause[scan..];
+        let matched = ROLE_CUES
+            .iter()
+            .filter_map(|c| {
+                if !rest.starts_with(c.text) {
+                    return None;
+                }
+                if c.text.is_ascii() {
+                    if clause[..scan].chars().next_back().is_some_and(is_model_token_char) {
+                        return None;
+                    }
+                    if !is_ascii_role_cue_right_boundary(&rest[c.text.len()..]) {
+                        return None;
+                    }
+                }
+                Some((c, c.text.len()))
+            })
+            .max_by_key(|&(_, len)| len);
+        let Some((cue, len)) = matched else {
+            let ch = rest.chars().next().unwrap();
+            scan += ch.len_utf8();
+            continue;
+        };
+        let cue_end = scan + len;
+        let after_cue = &clause[cue_end..];
+        let ws1 = after_cue.len() - after_cue.trim_start().len();
+        let after_ws1 = &after_cue[ws1..];
+
+        let is_label = ROLE_CUES.iter().any(|c| c.text == cue.text && c.kind == RoleCueKind::Label);
+        let also_verb = ROLE_CUES.iter().any(|c| c.text == cue.text && c.kind == RoleCueKind::Verb);
+        let assignment = if let Some(after_eq) =
+            after_ws1.strip_prefix('=').or_else(|| after_ws1.strip_prefix('＝'))
+        {
+            let sep_len = after_ws1.len() - after_eq.len();
+            Some((cue_end + ws1 + sep_len, true, &[][..]))
+        } else if let Some(after_col) = after_ws1.strip_prefix(':').or_else(|| after_ws1.strip_prefix('：'))
+        {
+            let sep_len = after_ws1.len() - after_col.len();
+            Some((cue_end + ws1 + sep_len, is_label, &[][..]))
+        } else if is_label && (ws1 > 0 || after_ws1.starts_with('@')) {
+            Some((cue_end + ws1, !also_verb, LABEL_SPACE_BARE_STOPS))
+        } else {
+            None
+        };
+
+        if let Some((val_start, allow_bare, extra_stops)) = assignment {
+            for (s, e, rendered) in read_coordinated_model_list(
+                cstart,
+                clause,
+                val_start,
+                alias_set,
+                known_models,
+                allow_bare,
+                extra_stops,
+            ) {
+                if !found.iter().any(|&(fs, fe, _, _)| s < fe && e > fs) {
+                    found.push((s, e, rendered, Some(cue.role)));
+                }
+            }
+        }
+        scan = cue_end;
+    }
+    found.sort_by_key(|t| t.0);
+    found
+}
+
+/// Resolves an explicit post-positioned role phrase after a token such as `as implementer`,
+/// `for review.`, `作为实现者`, `担任审查者` (Round-13 P1 #2).
+fn resolve_post_as_role(after: &str) -> Option<&'static str> {
+    let trimmed = after.trim_start();
+    for marker in ["as ", "for ", "作为", "担任", "充当"] {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            let r = rest.trim_start();
+            if let Some(role) = ROLE_CUES
+                .iter()
+                .filter_map(|c| {
+                    if !r.starts_with(c.text) {
+                        return None;
+                    }
+                    if c.text.is_ascii() && !is_ascii_role_cue_right_boundary(&r[c.text.len()..]) {
+                        return None;
+                    }
+                    Some((c.role, c.text.len()))
+                })
+                .max_by_key(|&(_, len)| len)
+                .map(|(role, _)| role)
+            {
+                return Some(role);
+            }
+        }
+    }
+    None
+}
+
 /// Scans a clause for preposition-less `@`-prefixed model mentions in explicit role positions
 /// using the SAME [`ROLE_CUES`] lexicon (e.g. `"@missing实现，@astra审查"`,
-/// `"用neon实现，@astra和@missing审查"`, `"编码模型=@missing，审查模型=@astra"`,
-/// `"impl @missing; verifier @astra"`), while excluding email addresses (`dev@example.com`) and
-/// ordinary file references (`@src/lib.rs`, `@Cargo.toml`, `@README.md`, `@Makefile`) (Round-12 P1).
+/// `"@missing as implementer"`, `"用neon实现，@astra和@missing审查"`), while excluding email
+/// addresses (`dev@example.com`) and ordinary un-labelled file references (`@src/lib.rs`,
+/// `@Cargo.toml`, `@README.md`, `@Makefile`) (Round-12 P1, Round-13 P1 #2).
 fn extract_role_position_at_tokens(
     full: &str,
     cstart: usize,
@@ -9288,9 +9436,6 @@ fn extract_role_position_at_tokens(
         if occupied.iter().any(|&(s, e)| abs_start < e && abs_end > s) {
             continue;
         }
-        if is_likely_file_ref(tok) {
-            continue;
-        }
 
         let before_at = &clause[..at_rel];
         let after_at = &clause[at_rel + raw_end..];
@@ -9299,11 +9444,22 @@ fn extract_role_position_at_tokens(
         // (space, `:`, `：`, `=`, `＝` — unified via `resolve_role_prefix_cue`!).
         let prefix_role = resolve_role_prefix_cue(before_at);
 
-        // Qualification (b): Role verb follows in this clause (agent/subject position:
-        // `"@missing实现"`, `"@astra和@missing审查"`, `"@missing review"`).
+        // Qualification (b): Explicit post-positioned `as <Label>` / `for <Role>` phrase
+        // (`"@missing as implementer"`, `"@missing.go as implementer"`).
+        let post_as_role = resolve_post_as_role(after_at);
+
+        // Only apply ordinary file-ref filtering to un-labelled `@` mentions NOT explicitly bound
+        // by a role label or `as <Role>` phrase (so `编码模型=@missing.go` & `@missing.go as implementer`
+        // are NEVER swallowed as Go source files, while `@src/lib.rs` / `@Cargo.toml` in prose still are!).
+        if prefix_role.is_none() && post_as_role.is_none() && is_likely_file_ref(tok) {
+            continue;
+        }
+
+        // Qualification (c): Role verb follows in this clause (agent/subject position:
+        // `"@missing实现"`, `"@astra和@missing审查"`, `"@missing to review."`).
         let after_verb_role = find_earliest_role_cue(after_at, Some(RoleCueKind::Verb)).map(|(r, _)| r);
 
-        // Qualification (c): Coordinated directly after a known model mention or earlier `@` mention
+        // Qualification (d): Coordinated directly after a known model mention or earlier `@` mention
         // (`"review @astra and @missing"`, `"审查 @astra、@missing"`).
         let before_trim = before_at.trim_end();
         let coordinated_after_model = strip_trailing_model_coordinator(before_trim).is_some_and(|head| {
@@ -9312,7 +9468,7 @@ fn extract_role_position_at_tokens(
                 || found.iter().any(|&(_, e, _, _)| e == head_end_abs)
         });
 
-        let explicit_role = prefix_role.or(after_verb_role);
+        let explicit_role = prefix_role.or(post_as_role).or(after_verb_role);
         if (explicit_role.is_some() || coordinated_after_model)
             && !found.iter().any(|&(s, e, _, _)| abs_start < e && abs_end > s)
         {
@@ -10694,6 +10850,61 @@ mod tests {
                 );
             }
         }
+
+        // Round-13 P1 #1 & #2: Sentence-final period on English role verbs + full symmetry across
+        // bare, `@`-prefixed, dotted (`@missing.go`), and `as <Label>` role phrases!
+        for (goal, exp_impl, exp_rev, exp_rev_req) in [
+            ("implementer @neon; use @astra to review", Some("neon"), Some("astra"), true),
+            ("implementer @neon; use @astra to review.", Some("neon"), Some("astra"), true),
+            ("use @astra to implement", Some("astra"), None, false),
+            ("use @astra to implement.", Some("astra"), None, false),
+            ("use @astra as implementer, verifier @neon", Some("astra"), Some("neon"), true),
+            ("use @astra as implementer, verifier @neon.", Some("astra"), Some("neon"), true),
+            ("编码模型=astra，审查模型=neon", Some("astra"), Some("neon"), true),
+        ] {
+            let r = parse_nl_roles_strict(goal, &aliases);
+            assert_eq!(r.bindings.get("implementer").map(String::as_str), exp_impl, "goal={goal:?}");
+            assert_eq!(r.bindings.get("reviewer").map(String::as_str), exp_rev, "goal={goal:?}");
+            assert_eq!(r.review_requested, exp_rev_req, "goal={goal:?}");
+            assert!(r.unresolved.is_empty(), "goal={goal:?}: {:?}", r.unresolved);
+        }
+
+        for (goal, blocked_role, expected_tok, exp_rev_req) in [
+            ("implementer @neon; use @missing to review", "reviewer", "@missing", true),
+            ("implementer @neon; use @missing to review.", "reviewer", "@missing", true),
+            ("use @missing to implement", "implementer", "@missing", false),
+            ("use @missing to implement.", "implementer", "@missing", false),
+            ("编码模型=missing，审查模型=astra", "implementer", "missing", true),
+            ("编码模型=@missing.go，审查模型=@astra", "implementer", "@missing.go", true),
+            ("编码模型=missing.go，审查模型=astra", "implementer", "missing.go", true),
+            ("use @missing as implementer, verifier @astra", "implementer", "@missing", true),
+            ("use @missing as implementer, verifier @astra.", "implementer", "@missing", true),
+            ("@missing as implementer, verifier @astra", "implementer", "@missing", true),
+            ("use @missing.go as implementer, verifier @astra", "implementer", "@missing.go", true),
+            ("use missing as implementer, verifier astra", "implementer", "missing", true),
+            ("implementer @neon; use @missing to verify.", "reviewer", "@missing", true),
+        ] {
+            let r = parse_nl_roles_strict(goal, &aliases);
+            assert!(
+                !r.bindings.contains_key(blocked_role),
+                "goal={goal:?}: {blocked_role} MUST be blocked, got {:?}",
+                r.bindings
+            );
+            assert_eq!(r.review_requested, exp_rev_req, "goal={goal:?}");
+            assert!(
+                r.unresolved.iter().any(|(role, tok, _)| role == blocked_role && tok.contains(expected_tok)),
+                "goal={goal:?}: expected ({blocked_role}, {expected_tok}) in {:?}",
+                r.unresolved
+            );
+        }
+
+        // Protection invariants still intact: `review.v2` is NOT matched as verb `review`, and
+        // ordinary prose file references (`@src/lib.rs`, `@Cargo.toml`, `@main.go`) are NOT models!
+        let r_prose_files =
+            parse_nl_roles_strict("用neon实现 @src/lib.rs 和 @Cargo.toml 与 @main.go，用astra审查", &aliases);
+        assert_eq!(r_prose_files.bindings.get("implementer").map(String::as_str), Some("neon"));
+        assert_eq!(r_prose_files.bindings.get("reviewer").map(String::as_str), Some("astra"));
+        assert!(r_prose_files.unresolved.is_empty(), "{:?}", r_prose_files.unresolved);
     }
 
     #[test]
