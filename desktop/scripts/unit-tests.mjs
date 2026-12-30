@@ -24,7 +24,7 @@ try {
     logLevel: "warning",
   });
   const files = tests.map((f) => path.join(out, f.replace(/\.ts$/, ".cjs")));
-  status = spawnSync(process.execPath, ["--test", ...files], { stdio: "inherit" }).status ?? 1;
+  status = spawnSync(process.execPath, ["--test", ...files], { stdio: "inherit", cwd: root }).status ?? 1;
 } finally {
   rmSync(out, { recursive: true, force: true });
 }
