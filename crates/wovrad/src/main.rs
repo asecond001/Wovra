@@ -1,9 +1,14 @@
 use std::{env, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use wovra_import::{LimitedAllocator, READ_DOCUMENT, serve_document};
 use wovra_m1::CodexConfig;
 use wovrad::{
     DaemonConfig, DaemonRoleMode, DaemonState, LocalListener, default_replica_path, serve_listener,
     windows_default_pipe_name,
 };
+
+/// Without a limit, unless this process only unpacks a document (see `wovra_import`).
+#[global_allocator]
+static MEMORY: LimitedAllocator = LimitedAllocator::new(std::alloc::System, usize::MAX);
 
 const USAGE: &str = "wovrad [--socket PATH] [--db PATH] [--workspace ID] [--workspace-dir DIR]
        [--state-dir DIR] [--account ID] [--rebind-workspace] [--claim-replica]
@@ -188,6 +193,9 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args == [READ_DOCUMENT] {
+        return serve_document(&MEMORY);
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;

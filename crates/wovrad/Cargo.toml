@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 wovra-client.workspace = true
 wovra-core.workspace = true
+wovra-import.workspace = true
 wovra-m1.workspace = true
 wovra-net.workspace = true
 wovra-protocol.workspace = true
@@ -45,6 +46,7 @@ protox = "0.10.0"
 [dev-dependencies]
 wovra-m1 = { workspace = true, features = ["test-fixtures"] }
 tempfile.workspace = true
+loro = "1.21"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 wovra-relay = { path = "../wovra-relay" }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }

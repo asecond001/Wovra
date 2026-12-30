@@ -1,0 +1,23 @@
+[package]
+name = "wovra-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+wovra-m1.workspace = true
+wovra-proxy = { path = "../wovra-proxy" }
+# Limits the memory of the process that unpacks such documents.
+cap = "0.1.2"
+# Lody keeps its conversations as Loro documents; nothing else can read them.
+loro = "1.21"
+regex = "1.11"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

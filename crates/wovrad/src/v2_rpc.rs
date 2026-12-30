@@ -9,6 +9,7 @@
 //! - Smooth attended subscription presence lease (`v2.presence.*`)
 //! - Cross-platform local interactive PTY (`v2.pty.*`)
 //! - First steps, account, devices and the Home with its relay (`v2.onboarding.*`, `v2.home.*`)
+//! - Import of conversations from other tools (`v2.import.*`)
 
 use crate::{
     EventBus,
@@ -16,6 +17,7 @@ use crate::{
     handoff::{
         HandoffContextPacket, Sources, Successor, basis_of, build_packet, memory_project_id, renew_packet,
     },
+    import_rpc,
     model_catalog::{ModelCatalogService, RuntimeTarget},
     onboarding::OnboardingManager,
     presence::{PresenceReport, SessionPresenceLeaseManager},
@@ -34,6 +36,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 use wovra_client::WovraClient;
+use wovra_import::HostEnv;
 use wovra_m1::{
     AuthenticatedSession, ErrorCode, GraphOwner, M1Engine, M1Error, NewTask, TaskGraph, codex::EngineSpec,
 };
@@ -69,6 +72,9 @@ pub fn is_slow(method: &str) -> bool {
                 | "v2.worker.create"
                 | "v2.pty.spawn"
                 | "v2.pty.kill"
+                | "v2.import.scan"
+                | "v2.import.preview"
+                | "v2.import.execute"
         )
 }
 
@@ -1010,6 +1016,28 @@ impl V2Manager {
                 Ok(json!({ "ptys": self.pty.list() }))
             }
 
+            // ---------------------------------------------------------- Import
+            m if m.starts_with("v2.import.") => {
+                let mut grown = vec![];
+                let done = import_rpc::call(
+                    &self.store,
+                    &self.events,
+                    &HostEnv::from_process(),
+                    m,
+                    params,
+                    &mut grown,
+                );
+                // Also after a failure: what was written before it counts.
+                for id in &grown {
+                    // A question about the conversation as it was is asked again.
+                    self.events.emit("approval.changed", json!({ "session_id": id }));
+                    if let Some(t) = &self.turns {
+                        t.pump(id);
+                    }
+                }
+                done
+            }
+
             other => Err(M1Error::new(ErrorCode::NotFound, format!("unknown v2 method {other:?}"))),
         }
     }
@@ -1019,7 +1047,7 @@ fn owner_of(project: &ProjectRecord) -> GraphOwner {
     GraphOwner { project_id: project.project_id.clone(), policy_version: project.policy_version }
 }
 
-fn parse_args<T: DeserializeOwned>(params: &str) -> Result<T, M1Error> {
+pub(crate) fn parse_args<T: DeserializeOwned>(params: &str) -> Result<T, M1Error> {
     let text = if params.trim().is_empty() { "{}" } else { params };
     serde_json::from_str(text)
         .map_err(|e| M1Error::new(ErrorCode::InvalidArgument, format!("parameters: {e}")))

@@ -354,6 +354,9 @@ pub struct ApprovalRecord {
     pub body_chars: u64,
     pub work_dir: String,
     pub allowed_paths: Vec<String>,
+    /// How far the imported part of the conversation went when this was asked. An engine is told
+    /// that part, too, so this is valid for no other.
+    pub import_revision: u64,
 }
 
 /// What an approval is asked for.
@@ -667,7 +670,7 @@ fn adopt_legacy(
     Ok(())
 }
 
-fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, M1Error> {
+pub(crate) fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, M1Error> {
     let n: i64 = tx.query_row(
         "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
         params![table, column],
@@ -769,6 +772,7 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
         )?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
+    crate::import_rpc::ensure_schema(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -1557,13 +1561,15 @@ impl V2Store {
             if let Some(model) = session.model.as_deref().filter(|_| project.is_strict()) {
                 let approved: bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM v2_approvals WHERE turn_id = ?1 AND state = 'approved'
-                       AND policy_version = ?2 AND harness = ?3 AND model = ?4 AND work_dir = ?5)",
+                       AND policy_version = ?2 AND harness = ?3 AND model = ?4 AND work_dir = ?5
+                       AND import_revision = ?6)",
                     params![
                         turn_id,
                         project.policy_version as i64,
                         session.harness,
                         model,
-                        session.work_dir(&project).display().to_string()
+                        session.work_dir(&project).display().to_string(),
+                        crate::import_rpc::revision_in(tx, session_id)? as i64
                     ],
                     |r| r.get(0),
                 )?;
@@ -1733,6 +1739,37 @@ impl V2Store {
         })
     }
 
+    /// Has the user asked again about a turn whose engine has not started, if more of the
+    /// conversation was imported after they approved it. `None` if that is not so.
+    pub fn ask_again_after_import(&self, turn_id: &str) -> Result<Option<TurnRecord>, M1Error> {
+        self.write(|tx| {
+            let n = tx.execute(
+                "UPDATE v2_session_turns SET status = 'queued', handoff_id = NULL
+                 WHERE turn_id = ?1 AND status = 'running' AND graph_id IS NULL AND cancel_requested = 0
+                   AND EXISTS (SELECT 1 FROM v2_approvals a JOIN v2_sessions s ON s.session_id = a.session_id
+                               WHERE a.turn_id = ?1 AND a.state = 'approved'
+                                 AND a.import_revision <> s.import_revision)",
+                [turn_id],
+            )?;
+            if n == 0 {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE v2_approvals SET state = 'invalidated', decided_at_ms = ?2
+                 WHERE turn_id = ?1 AND state IN ('pending', 'approved')",
+                params![turn_id, now_wall_ms() as i64],
+            )?;
+            tx.execute(
+                "UPDATE v2_handoff_packets SET turn_id = NULL, state = 'pending'
+                 WHERE turn_id = ?1 AND state = 'delivering'",
+                [turn_id],
+            )?;
+            let turn = turn_in(tx, turn_id)?;
+            tx.execute("UPDATE v2_sessions SET status = 'idle' WHERE session_id = ?1", [&turn.session_id])?;
+            Ok(Some(turn))
+        })
+    }
+
     /// Notes that the user does not want a turn any more. One that has not started ends here;
     /// one that is starting or running keeps the wish until it has ended, also over a restart.
     /// `None` if it is over already or unknown.
@@ -1884,6 +1921,11 @@ impl V2Store {
             }
             if d.approve && (project.policy_version != a.policy_version || !project.is_strict()) {
                 return gone("the security level of the project was changed");
+            }
+            if let Some(session) = a.session_id.as_deref().filter(|_| d.approve)
+                && crate::import_rpc::revision_in(tx, session)? != a.import_revision
+            {
+                return gone("more of the conversation was imported since");
             }
             let now = now_wall_ms() as i64;
             tx.execute(
@@ -2293,7 +2335,7 @@ const TURN_COLUMNS: &str = "turn_id, session_id, prompt, status, harness, model,
 
 const APPROVAL_COLUMNS: &str = "approval_id, project_id, session_id, turn_id, graph_id, title,
     policy_version, harness, model, effort, budget_usd, state, attempt_id, created_at_ms, decided_at_ms,
-     title <> body, length(body), work_dir, allowed_paths";
+     title <> body, length(body), work_dir, allowed_paths, import_revision";
 
 const HANDOFF_COLUMNS: &str = "handoff_id, packet_json, from_harness, from_model, to_harness, to_model,
     runtime_version, work_dir, memory_revision";
@@ -2340,7 +2382,7 @@ fn invalid(why: impl Into<String>) -> M1Error {
     M1Error::new(ErrorCode::InvalidArgument, why.into())
 }
 
-fn project_in(conn: &Connection, project_id: &str) -> Result<ProjectRecord, M1Error> {
+pub(crate) fn project_in(conn: &Connection, project_id: &str) -> Result<ProjectRecord, M1Error> {
     conn.query_row(
         &format!("SELECT {PROJECT_COLUMNS} FROM v2_projects WHERE project_id = ?1"),
         [project_id],
@@ -2379,36 +2421,36 @@ fn session_id_used(tx: &Transaction<'_>, id: &str) -> Result<bool, M1Error> {
 }
 
 /// Takes a session name for good. Deleting the session does not give it back.
-fn claim_session_id(tx: &Transaction<'_>, id: &str) -> Result<(), M1Error> {
+pub(crate) fn claim_session_id(tx: &Transaction<'_>, id: &str) -> Result<(), M1Error> {
     if tx.execute("INSERT OR IGNORE INTO v2_used_session_ids (session_id) VALUES (?1)", [id])? == 1 {
         return Ok(());
     }
     Err(invalid(format!("ERR_SESSION_ID_USED: session ID {id:?} is or was already in use")))
 }
 
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     let random = wovra_net::pki::random_bytes(8)
         .unwrap_or_else(|_| format!("{:?}", std::time::Instant::now()).into_bytes());
     format!("sess-{}-{}", now_wall_ms(), &sha256_hex(&random)[..16])
 }
 
-fn dir_name(dir: &Path, fallback: &str) -> String {
+pub(crate) fn dir_name(dir: &Path, fallback: &str) -> String {
     dir.file_name().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).unwrap_or(fallback).to_owned()
 }
 
-struct ProjectSeed {
-    project_id: String,
-    name: String,
-    repo_path: String,
-    sensitivity: WorkspaceSensitivity,
-    subscription_mode: SubscriptionMode,
-    harness: String,
-    model: Option<String>,
-    effort: Option<String>,
+pub(crate) struct ProjectSeed {
+    pub project_id: String,
+    pub name: String,
+    pub repo_path: String,
+    pub sensitivity: WorkspaceSensitivity,
+    pub subscription_mode: SubscriptionMode,
+    pub harness: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 /// A project never exists without a conversation, so both are written here.
-fn insert_project(
+pub(crate) fn insert_project(
     tx: &Transaction<'_>,
     p: &ProjectSeed,
     git: &GitWorkspaceSnapshot,
@@ -2524,7 +2566,7 @@ pub fn default_model_for_harness(harness: &str) -> Option<String> {
 }
 
 /// The directory all worktrees of a repository share, if `dir` is in one.
-fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
     let out = Command::new("git")
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .current_dir(dir)
@@ -2686,6 +2728,7 @@ fn map_approval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRecord> {
         body_chars: r.get::<_, i64>(16)?.max(0) as u64,
         work_dir: r.get(17)?,
         allowed_paths: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
+        import_revision: r.get::<_, i64>(19)?.max(0) as u64,
     })
 }
 
@@ -2785,8 +2828,9 @@ fn ask_approval(tx: &Transaction<'_>, a: &Ask<'_>) -> Result<ApprovalRecord, M1E
     tx.execute(
         "INSERT INTO v2_approvals (approval_id, project_id, session_id, turn_id, graph_id, title,
            policy_version, harness, model, effort, budget_usd, state, created_at_ms,
-           body, work_dir, allowed_paths)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?13, ?14, ?15)",
+           body, work_dir, allowed_paths, import_revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?13, ?14, ?15,
+           COALESCE((SELECT import_revision FROM v2_sessions WHERE session_id = ?3), 0))",
         params![
             id,
             a.project.project_id,
@@ -3619,6 +3663,12 @@ mod tests {
                  ALTER TABLE v2_handoff_packets DROP COLUMN runtime_version;
                  ALTER TABLE v2_handoff_packets DROP COLUMN work_dir;
                  ALTER TABLE v2_handoff_packets DROP COLUMN memory_revision;
+                 DROP INDEX idx_v2_sessions_import;
+                 ALTER TABLE v2_sessions DROP COLUMN import_idempotency_key;
+                 ALTER TABLE v2_sessions DROP COLUMN import_revision;
+                 DROP TABLE v2_imported_turns;
+                 DROP TABLE v2_imported_blocks;
+                 DROP TABLE v2_imported_history;
                  DROP TABLE v2_approvals;
                  DROP TABLE v2_model_list_owner;
                  UPDATE v2_session_turns SET harness = NULL, model = NULL, effort = NULL, runtime_version = NULL;
@@ -3632,5 +3682,7 @@ mod tests {
         let l = launch(&s, "main");
         assert_eq!((l.turn.harness.as_deref(), l.turn.runtime_version), (Some("codex"), Some(1)));
         assert_eq!(l.handoff.unwrap().handoff_id, "hf-1");
+        assert_eq!(s.import_revision("main").unwrap(), 0);
+        assert!(crate::handoff::imported_history(&s, "main").unwrap().latest.is_empty());
     }
 }

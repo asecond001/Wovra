@@ -11,6 +11,7 @@
 //! - `BuddyPrivate` memory is never read here, for any project.
 
 use crate::{
+    import_rpc::ImportedReader,
     redaction::{scrub, scrub_value},
     v2_store::{
         GitWorkspaceSnapshot, HandoffBasis, HistorySummary, NewHandoff, PendingHandoff, ProjectRecord,
@@ -307,6 +308,11 @@ fn read_conversation(
         failed("local turns", &e);
         vec![]
     });
+    // From before the session was imported. What was said here comes after that.
+    let imported = imported_history(s.store, session).unwrap_or_else(|e| {
+        failed("imported conversation", &e);
+        ImportedHistory::default()
+    });
     let bubbles = s.client.bubbles(session).unwrap_or_else(|e| {
         failed("unsent messages", &e);
         vec![]
@@ -338,7 +344,7 @@ fn read_conversation(
         }
     }
 
-    let confirmed = stored.blocks + messages.len() as u64;
+    let confirmed = imported.messages + stored.blocks + messages.len() as u64;
     let split = messages.len().saturating_sub(RECENT);
     let mut summary = stored.summary.clone();
     // Keep what leaves the verbatim part for good, so the next packet starts from there.
@@ -361,6 +367,12 @@ fn read_conversation(
             incomplete.push(format!("condensed history: {e}"));
         }
     }
+    // While little was said here, the latest imported messages are still passed on word for word.
+    let room = if stored.blocks == 0 { RECENT - (messages.len() - split) } else { 0 };
+    let (older, latest) = imported.latest.split_at(imported.latest.len().saturating_sub(room));
+    let mut before = imported.condensed;
+    condense(&mut before, older);
+    summary.insert_str(0, &before);
     condense(&mut summary, &messages[durable..split]);
 
     let mut unconfirmed: Vec<UnconfirmedInput> = Vec::new();
@@ -390,11 +402,52 @@ fn read_conversation(
     // Old failures say nothing any more.
     unconfirmed.drain(..unconfirmed.len().saturating_sub(RECENT));
 
-    let recent = messages[split..]
+    let recent = latest
         .iter()
+        .chain(&messages[split..])
         .map(|m| HandoffTurn { text: clip(&m.text, MAX_TURN_CHARS), ..m.clone() })
         .collect();
     Conversation { summary, confirmed, recent, unconfirmed }
+}
+
+/// What was said in a session before it was imported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedHistory {
+    /// All of them.
+    pub messages: u64,
+    /// All but the latest.
+    pub condensed: String,
+    pub latest: Vec<HandoffTurn>,
+}
+
+/// Reads the imported part of a conversation. It is condensed once and kept until more is
+/// imported. The database is not locked in between its pages, so what was read counts only if
+/// nothing was imported meanwhile.
+pub fn imported_history(store: &V2Store, session: &str) -> Result<ImportedHistory, M1Error> {
+    for _ in 0..3 {
+        let revision = store.import_revision(session)?;
+        if revision == 0 {
+            return Ok(ImportedHistory::default());
+        }
+        if let Some(known) = store.condensed_import(session, revision)? {
+            return Ok(known);
+        }
+        let mut out = ImportedHistory::default();
+        let mut reader = ImportedReader::default();
+        while let Some(messages) = store.next_imported(session, &mut reader)? {
+            for m in messages {
+                out.messages += 1;
+                out.latest.push(HandoffTurn { text: clip(&m.text, MAX_TURN_CHARS), ..m });
+            }
+            let older = out.latest.len().saturating_sub(RECENT);
+            condense(&mut out.condensed, &out.latest[..older]);
+            out.latest.drain(..older);
+        }
+        if store.keep_condensed_import(session, revision, &out)? {
+            return Ok(out);
+        }
+    }
+    Err(M1Error::new(wovra_m1::ErrorCode::VersionConflict, "more of it is being imported; try again"))
 }
 
 /// Appends messages to a summary, one line each. Older lines get shorter as it fills up; what

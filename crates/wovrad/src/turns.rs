@@ -455,7 +455,14 @@ impl TurnRunner {
         self.announce(&launch.turn);
         match self.start(launch) {
             Ok(graph) => self.settle(&launch.turn, &graph),
-            Err(e) => self.finish(&launch.turn, "failed", false, &e.to_string()),
+            // Nothing is wrong with a message that has to be approved once more.
+            Err(e) => match self.store.ask_again_after_import(&launch.turn.turn_id) {
+                Ok(Some(turn)) => {
+                    self.announce(&turn);
+                    self.announce_withdrawn(&turn);
+                }
+                _ => self.finish(&launch.turn, "failed", false, &e.to_string()),
+            },
         }
     }
 
@@ -478,16 +485,19 @@ impl TurnRunner {
         self.store.project_for(&l.project.project_id, &dir)?;
         let allowed_paths = allowed_paths(&dir)?;
         if l.project.is_strict() {
-            // What runs is what the user has read, not what became of it since.
+            // What runs is what the user has read, not what became of it since. The prompt is
+            // made by now: if nothing was imported until here, nothing of that is in it.
+            let imported = self.store.import_revision(&s.session_id)?;
             let approved = self.store.approval_of_turn(&l.turn.turn_id)?.is_some_and(|a| {
                 a.state == "approved"
+                    && a.import_revision == imported
                     && a.work_dir == dir.display().to_string()
                     && a.allowed_paths == allowed_paths
             });
             if !approved {
                 return Err(M1Error::new(
                     ErrorCode::VersionConflict,
-                    "ERR_APPROVAL_OUTDATED: the directory or the paths it may change are not those that were approved",
+                    "ERR_APPROVAL_OUTDATED: the directory, the paths it may change or the imported conversation are not those that were approved",
                 ));
             }
         }

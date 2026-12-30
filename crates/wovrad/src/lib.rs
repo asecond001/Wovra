@@ -14,6 +14,7 @@ mod egress;
 mod events;
 mod handoff;
 mod home_relay;
+mod import_rpc;
 mod m1_rpc;
 mod m2_rpc;
 mod m3_rpc;
