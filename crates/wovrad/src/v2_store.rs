@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
@@ -24,7 +25,10 @@ use std::{
 };
 use wovra_m1::{
     ErrorCode, M1Error,
-    util::{canonical_path, ensure_private_dir, normalize_windows_drive_path, sha256_hex, validate_id},
+    util::{
+        canonical_path, ensure_private_dir, is_respelled, normalize_windows_drive_path, path_spellings,
+        sha256_hex, validate_id,
+    },
 };
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
@@ -701,19 +705,95 @@ pub(crate) fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Res
     Ok(n > 0)
 }
 
-/// Creates the schema or brings that of the first builds up to date, in one transaction.
-/// Earlier versions stored directories on Windows as `\\?\C:\…`. They are compared as text with
-/// those of [`canonical_path`], so they are spelled as those are.
-pub(crate) fn drop_verbatim_prefixes(tx: &Transaction<'_>, columns: &[(&str, &str)]) -> Result<(), M1Error> {
-    for (table, column) in columns {
-        tx.execute_batch(&format!(
-            r"UPDATE OR IGNORE {table} SET {column} = substr({column}, 5)
-              WHERE {column} GLOB '\\[?]\[A-Za-z]:\*'"
-        ))?;
+/// A column with a directory. If the directory is part of what a row is found by, `key` says so
+/// and names the rest of that.
+pub(crate) struct DirColumn {
+    pub table: &'static str,
+    pub column: &'static str,
+    pub key: Option<&'static [&'static str]>,
+}
+
+const DIR_COLUMNS: [DirColumn; 5] = [
+    DirColumn { table: "v2_projects", column: "repo_path", key: Some(&[]) },
+    DirColumn { table: "v2_team_worktrees", column: "worktree_path", key: Some(&[]) },
+    DirColumn { table: "v2_sessions", column: "worktree_path", key: None },
+    DirColumn { table: "v2_approvals", column: "work_dir", key: None },
+    DirColumn { table: "v2_handoff_packets", column: "work_dir", key: None },
+];
+
+/// Earlier versions stored directories on Windows as `\\?\C:\…`. Each becomes what
+/// [`canonical_path`] says now, in all `columns` or in none. It stays if `same` cannot prove that
+/// both are one directory, or if there is a row for the other spelling already: which of both
+/// owns the directory is not decided by who is found first. Returns those that stay.
+pub(crate) fn respell_dirs(
+    tx: &Transaction<'_>,
+    columns: &[DirColumn],
+    same: impl Fn(&Path, &Path) -> bool,
+) -> Result<Vec<String>, M1Error> {
+    let mut found = BTreeSet::new();
+    for DirColumn { table, column, .. } in columns {
+        let sql = format!(r"SELECT DISTINCT {column} FROM {table} WHERE {column} GLOB '\\[?]\[A-Za-z]:\*'");
+        for old in tx.prepare(&sql)?.query_map([], |r| r.get::<_, String>(0))? {
+            found.insert(old?);
+        }
+    }
+    let mut left = vec![];
+    for old in found {
+        let now = normalize_windows_drive_path(Path::new(&old));
+        if now == Path::new(&old) {
+            // It has no other spelling.
+            continue;
+        }
+        let both = [now.display().to_string(), old];
+        let mut taken = false;
+        for DirColumn { table, column, key } in columns {
+            let Some(key) = key else { continue };
+            let rest: String = key.iter().map(|k| format!(" AND a.{k} = b.{k}")).collect();
+            let sql = format!(
+                "SELECT EXISTS (SELECT 1 FROM {table} a JOIN {table} b
+                   ON a.{column} = ?1 AND b.{column} = ?2{rest})"
+            );
+            taken |= tx.query_row(&sql, params![both[0], both[1]], |r| r.get::<_, bool>(0))?;
+        }
+        if taken || !same(Path::new(&both[1]), &now) {
+            let [_, old] = both;
+            left.push(old);
+            continue;
+        }
+        for DirColumn { table, column, .. } in columns {
+            tx.execute(
+                &format!("UPDATE {table} SET {column} = ?1 WHERE {column} = ?2"),
+                params![both[0], both[1]],
+            )?;
+        }
+    }
+    Ok(left)
+}
+
+/// What the user approved for a directory of which it is not certain that it is still the one
+/// they were shown. They are asked again.
+fn ask_again_about(tx: &Transaction<'_>, dirs: &[String]) -> Result<(), M1Error> {
+    for dir in dirs {
+        tx.execute(
+            "UPDATE v2_sessions SET status = 'idle' WHERE status = 'waiting_approval' AND session_id IN
+               (SELECT session_id FROM v2_approvals WHERE work_dir = ?1 AND state = 'pending')",
+            [dir],
+        )?;
+        tx.execute(
+            "UPDATE v2_session_turns SET status = 'queued' WHERE status = 'awaiting_approval' AND turn_id IN
+               (SELECT turn_id FROM v2_approvals WHERE work_dir = ?1 AND state = 'pending')",
+            [dir],
+        )?;
+        tx.execute(
+            "UPDATE v2_approvals SET state = 'invalidated', decided_at_ms = ?2
+             WHERE work_dir = ?1 AND state IN ('pending', 'approved')",
+            params![dir, now_wall_ms() as i64],
+        )?;
     }
     Ok(())
 }
 
+/// Creates the schema or brings that of the first builds up to date, in one transaction.
 fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -824,16 +904,8 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
     crate::import_rpc::ensure_schema(&tx)?;
-    drop_verbatim_prefixes(
-        &tx,
-        &[
-            ("v2_projects", "repo_path"),
-            ("v2_sessions", "worktree_path"),
-            ("v2_team_worktrees", "worktree_path"),
-            ("v2_approvals", "work_dir"),
-            ("v2_handoff_packets", "work_dir"),
-        ],
-    )?;
+    let uncertain = respell_dirs(&tx, &DIR_COLUMNS, is_respelled)?;
+    ask_again_about(&tx, &uncertain)?;
     tx.commit()?;
     Ok(())
 }
@@ -1009,12 +1081,7 @@ impl V2Store {
         let default_effort = input.default_effort.or_else(|| Some("high".to_owned()));
         self.write(|tx| {
             // A directory is one project, however often it is added.
-            let existing: Option<String> = tx
-                .query_row("SELECT project_id FROM v2_projects WHERE repo_path = ?1", [&repo_path_str], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if let Some(id) = existing {
+            if let Some(id) = project_id_at(tx, &canon)? {
                 tx.execute(
                     "UPDATE v2_projects SET archived = 0, updated_at_ms = ?2, version = version + 1
                      WHERE project_id = ?1",
@@ -1174,15 +1241,25 @@ impl V2Store {
     /// The projects in use that work in `path`: it is their directory, the worktree of one of
     /// their sessions, or an isolated team worker worktree.
     fn projects_at(&self, path: &Path) -> Result<Vec<ProjectRecord>, M1Error> {
-        let path = normalize_windows_drive_path(path);
         let conn = self.db();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {PROJECT_COLUMNS} FROM v2_projects WHERE archived = 0 AND (repo_path = ?1 OR project_id IN
-               (SELECT project_id FROM v2_sessions WHERE worktree_path = ?1) OR project_id IN
-               (SELECT project_id FROM v2_team_worktrees WHERE worktree_path = ?1))"
+            "SELECT {PROJECT_COLUMNS} FROM v2_projects WHERE archived = 0 AND (repo_path IN (?1, ?2) OR project_id IN
+               (SELECT project_id FROM v2_sessions WHERE worktree_path IN (?1, ?2)) OR project_id IN
+               (SELECT project_id FROM v2_team_worktrees WHERE worktree_path IN (?1, ?2)))"
         ))?;
-        let rows = stmt.query_map([path.display().to_string()], map_project_row)?;
+        let rows = stmt.query_map(path_spellings(path), map_project_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Refuses a directory that is that of several projects, because earlier versions spelled it
+    /// in another way.
+    pub fn check_one_project(&self, dir: &Path) -> Result<(), M1Error> {
+        let n: i64 = self.db().query_row(
+            "SELECT COUNT(*) FROM v2_projects WHERE repo_path IN (?1, ?2)",
+            path_spellings(dir),
+            |r| r.get(0),
+        )?;
+        if n > 1 { Err(shared_directory(dir)) } else { Ok(()) }
     }
 
     /// Registers an isolated git worktree strictly owned by `(project_id, team_id, worker_id)`.
@@ -1199,17 +1276,8 @@ impl V2Store {
         let now = now_wall_ms() as i64;
         self.write(|tx| {
             let _ = project_in(tx, project_id)?;
-            let existing: Option<(String, String, String)> = tx
-                .query_row(
-                    "SELECT project_id, team_id, worker_id FROM v2_team_worktrees WHERE worktree_path = ?1",
-                    [&path_str],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            if let Some((ep, et, ew)) = existing {
-                if ep == project_id && et == team_id && ew == worker_id {
-                    return Ok(());
-                }
+            let owners = worktree_owners(tx, &canon)?;
+            if let Some([ep, et, ew]) = owners.iter().find(|o| **o != [project_id, team_id, worker_id]) {
                 return Err(M1Error::new(
                     ErrorCode::PolicyDenied,
                     format!(
@@ -1217,6 +1285,9 @@ impl V2Store {
                         canon.display()
                     ),
                 ));
+            }
+            if !owners.is_empty() {
+                return Ok(());
             }
             tx.execute(
                 "INSERT INTO v2_team_worktrees (worktree_path, project_id, team_id, worker_id, created_at_ms)
@@ -1227,7 +1298,8 @@ impl V2Store {
         })
     }
 
-    /// Returns true iff `worktree_path` is registered under the exact `(project_id, team_id, worker_id)`.
+    /// Returns true iff `worktree_path` is registered under the exact `(project_id, team_id, worker_id)`,
+    /// and in no other spelling for anybody else.
     pub fn verify_team_worktree_owner(
         &self,
         project_id: &str,
@@ -1236,22 +1308,8 @@ impl V2Store {
         worktree_path: &Path,
     ) -> Result<bool, M1Error> {
         let canon = canonical_path(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
-        let exists: bool = self.db().query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM v2_team_worktrees
-                WHERE (worktree_path = ?1 OR worktree_path = ?2)
-                  AND project_id = ?3 AND team_id = ?4 AND worker_id = ?5
-            )",
-            params![
-                worktree_path.display().to_string(),
-                canon.display().to_string(),
-                project_id,
-                team_id,
-                worker_id,
-            ],
-            |r| r.get(0),
-        )?;
-        Ok(exists)
+        let owners = worktree_owners(&self.db(), &canon)?;
+        Ok(!owners.is_empty() && owners.iter().all(|o| *o == [project_id, team_id, worker_id]))
     }
 
     /// Lists distinct `(project_id, team_id)` pairs that still have rows in `v2_team_worktrees`
@@ -1283,7 +1341,8 @@ impl V2Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(M1Error::from)
     }
 
-    /// Unregisters an isolated team worktree ONLY if it belongs to `(project_id, team_id, worker_id)`.
+    /// Unregisters an isolated team worktree ONLY if it belongs to `(project_id, team_id, worker_id)`
+    /// alone, however its path is spelled.
     pub fn unregister_team_worktree(
         &self,
         project_id: &str,
@@ -1293,18 +1352,12 @@ impl V2Store {
     ) -> Result<bool, M1Error> {
         let canon = canonical_path(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
         self.write(|tx| {
-            let n = tx.execute(
-                "DELETE FROM v2_team_worktrees
-                 WHERE (worktree_path = ?1 OR worktree_path = ?2)
-                   AND project_id = ?3 AND team_id = ?4 AND worker_id = ?5",
-                params![
-                    worktree_path.display().to_string(),
-                    canon.display().to_string(),
-                    project_id,
-                    team_id,
-                    worker_id,
-                ],
-            )?;
+            if worktree_owners(tx, &canon)?.iter().any(|o| *o != [project_id, team_id, worker_id]) {
+                return Ok(false);
+            }
+            let [now, old] = path_spellings(&canon);
+            let n =
+                tx.execute("DELETE FROM v2_team_worktrees WHERE worktree_path IN (?1, ?2)", [now, old])?;
             Ok(n > 0)
         })
     }
@@ -2678,6 +2731,22 @@ fn shared_directory(path: &Path) -> M1Error {
     )
 }
 
+/// The project whose directory `dir` is, however that was spelled when it was stored.
+pub(crate) fn project_id_at(tx: &Transaction<'_>, dir: &Path) -> Result<Option<String>, M1Error> {
+    let mut found = tx.prepare("SELECT project_id FROM v2_projects WHERE repo_path IN (?1, ?2)")?;
+    let mut ids = found.query_map(path_spellings(dir), |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+    if ids.len() > 1 { Err(shared_directory(dir)) } else { Ok(ids.pop()) }
+}
+
+/// Whose a worktree is: `(project, team, worker)`, for each spelling of its path.
+fn worktree_owners(conn: &Connection, path: &Path) -> Result<Vec<[String; 3]>, M1Error> {
+    let mut found = conn.prepare(
+        "SELECT project_id, team_id, worker_id FROM v2_team_worktrees WHERE worktree_path IN (?1, ?2)",
+    )?;
+    let owners = found.query_map(path_spellings(path), |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]))?;
+    Ok(owners.collect::<Result<_, _>>()?)
+}
+
 /// What a project lets agents change: its own policy file, else everything in it.
 pub fn allowed_paths(dir: &Path) -> Result<Vec<String>, M1Error> {
     let file = dir.join(".wovra/m3-policy.json");
@@ -3750,29 +3819,120 @@ mod tests {
         fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     }
 
+    /// Puts what earlier versions stored on Windows in `store`: its project and worktree at `path`.
+    fn stored_as(store: &V2Store, path: &str) {
+        let db = store.db();
+        db.execute("UPDATE v2_projects SET repo_path = ?1", [path]).unwrap();
+        db.execute("UPDATE v2_sessions SET worktree_path = ?1", [path]).unwrap();
+        db.execute("UPDATE v2_approvals SET work_dir = ?1", [path]).unwrap();
+    }
+
+    fn respell(store: &V2Store, same: bool) -> Vec<String> {
+        store.write(|tx| respell_dirs(tx, &DIR_COLUMNS, |_, _| same)).unwrap()
+    }
+
     #[test]
     fn directories_of_earlier_versions_are_spelled_as_those_of_now() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(&tmp.path().join("p"));
         let store = V2Store::open(tmp.path(), Some(&dir)).unwrap();
-        let set = |path: &str| {
-            store.db().execute("UPDATE v2_projects SET repo_path = ?1", [path]).unwrap();
-            store.db().execute("UPDATE v2_sessions SET worktree_path = ?1", [path]).unwrap();
-        };
-        for (old, new) in [
-            (r"\\?\C:\work\repo", r"C:\work\repo"),
-            (r"\\?\UNC\server\share", r"\\?\UNC\server\share"),
-            (r"C:\work\repo", r"C:\work\repo"),
-            ("/work/repo", "/work/repo"),
+        let old = r"\\?\C:\work\repo";
+        for (stored, same, now, left) in [
+            (old, true, r"C:\work\repo", false),
+            // Nobody can say whether that is the same directory.
+            (old, false, old, true),
+            // Windows would take it for `foo`.
+            (r"\\?\C:\work\foo.", true, r"\\?\C:\work\foo.", false),
+            (r"\\?\UNC\server\share", true, r"\\?\UNC\server\share", false),
+            (r"C:\work\repo", true, r"C:\work\repo", false),
+            ("/work/repo", true, "/work/repo", false),
         ] {
-            set(old);
-            drop(V2Store::open(tmp.path(), None).unwrap());
+            stored_as(&store, stored);
+            assert_eq!(respell(&store, same), if left { vec![stored] } else { vec![] });
             let (session, project) = store.session_and_project("main").unwrap();
-            assert_eq!((project.repo_path.as_str(), session.worktree_path.as_deref()), (new, Some(new)));
-            // The engine still says it as the system does.
-            for path in [old, new] {
-                assert_eq!(store.project_at(Path::new(path)).unwrap().unwrap().project_id, "proj-default");
+            assert_eq!((project.repo_path.as_str(), session.worktree_path.as_deref()), (now, Some(now)));
+            // It is found by either, whatever became of it.
+            for path in path_spellings(Path::new(stored)) {
+                assert_eq!(store.project_at(Path::new(&path)).unwrap().unwrap().project_id, "proj-default");
             }
+        }
+    }
+
+    #[test]
+    fn an_approval_is_not_carried_over_to_a_directory_that_may_be_another() {
+        for (same, approve) in [(true, false), (true, true), (false, false), (false, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = repo(&tmp.path().join("p"));
+            let s = V2Store::open(tmp.path(), Some(&dir)).unwrap();
+            let strict = UpdateProjectInput {
+                sensitivity: Some(WorkspaceSensitivity::HighSensitivity),
+                ..Default::default()
+            };
+            s.update_project("proj-default", strict).unwrap();
+            queue(&s, "main", "t1", "do it");
+            let NextTurn::AwaitingApproval(_, a) = s.begin_next_turn("main").unwrap() else { panic!() };
+            if approve {
+                let yes = ApprovalDecision {
+                    approval_id: a.approval_id.clone(),
+                    approve: true,
+                    policy_version: a.policy_version,
+                    model: a.model.clone(),
+                    budget_usd: a.budget_usd,
+                };
+                s.decide_approval(&yes).unwrap();
+            }
+            stored_as(&s, r"\\?\C:\work\repo");
+            let state = |s: &V2Store| s.approval_body(&a.approval_id).unwrap().0;
+            if same {
+                assert_eq!(respell(&s, true), Vec::<String>::new());
+                assert_eq!(state(&s).work_dir, r"C:\work\repo");
+                assert_eq!(state(&s).state, if approve { "approved" } else { "pending" });
+            } else {
+                // No such directory exists here, so a restart cannot prove anything.
+                drop(s);
+                let s = V2Store::open(tmp.path(), None).unwrap();
+                assert_eq!(state(&s).work_dir, r"\\?\C:\work\repo");
+                assert_eq!(state(&s).state, "invalidated");
+                assert_eq!(s.get_session("main").unwrap().status, "idle");
+                let NextTurn::AwaitingApproval(t, b) = s.begin_next_turn("main").unwrap() else { panic!() };
+                assert!(t.turn_id == "t1" && b.approval_id != a.approval_id, "asked again");
+            }
+        }
+    }
+
+    #[test]
+    fn worktrees_stored_in_two_spellings_belong_to_nobody() {
+        let (old, now) = (r"\\?\C:\work\tree", r"C:\work\tree");
+        for paths in [[old, now], [now, old]] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut store = V2Store::open(tmp.path(), Some(&repo(&tmp.path().join("p")))).unwrap();
+            for (path, worker) in paths.iter().zip(["w1", "w2"]) {
+                let sql = "INSERT INTO v2_team_worktrees (worktree_path, project_id, team_id, worker_id, created_at_ms)
+                           VALUES (?1, 'proj-default', 't', ?2, 1)";
+                store.db().execute(sql, [path, worker]).unwrap();
+            }
+            for _ in 0..2 {
+                assert_eq!(respell(&store, true), [old]);
+                for path in [old, now].map(Path::new) {
+                    for worker in ["w1", "w2"] {
+                        let p = "proj-default";
+                        assert!(!store.verify_team_worktree_owner(p, "t", worker, path).unwrap());
+                        assert!(!store.unregister_team_worktree(p, "t", worker, path).unwrap());
+                        let e = store.register_team_worktree(p, "t", worker, path).unwrap_err();
+                        assert!(e.message().contains("ERR_WORKTREE_OWNERSHIP_CONFLICT"), "{e}");
+                    }
+                }
+                assert_eq!(store.list_team_worktrees("proj-default", "t").unwrap().len(), 2);
+                drop(store);
+                store = V2Store::open(tmp.path(), None).unwrap();
+            }
+            // One alone is found by either spelling, and registered once.
+            store.db().execute("DELETE FROM v2_team_worktrees WHERE worktree_path = ?1", [now]).unwrap();
+            let worker = if paths[0] == old { "w1" } else { "w2" };
+            assert!(store.verify_team_worktree_owner("proj-default", "t", worker, Path::new(now)).unwrap());
+            store.register_team_worktree("proj-default", "t", worker, Path::new(now)).unwrap();
+            assert_eq!(store.list_team_worktrees("proj-default", "t").unwrap().len(), 1);
+            assert!(store.unregister_team_worktree("proj-default", "t", worker, Path::new(now)).unwrap());
         }
     }
 

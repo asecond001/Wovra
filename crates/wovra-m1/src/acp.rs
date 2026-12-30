@@ -828,8 +828,10 @@ fn kill_reserve(window: Duration) -> Duration {
 
 /// How long before `stop_deadline` a turn that runs out of time is asked to stop. The time for
 /// ending the processes comes on top of the grace, which would otherwise be used up by it.
-fn cancel_lead(timeout: Duration, window: Duration) -> Duration {
-    MAX_CANCEL_GRACE.min(timeout / 10) + kill_reserve(window)
+///
+/// `window` is what the agent had from its start. The timeout may have begun long before.
+fn cancel_lead(window: Duration) -> Duration {
+    MAX_CANCEL_GRACE.min(window / 10) + kill_reserve(window)
 }
 
 #[derive(Clone)]
@@ -1204,7 +1206,6 @@ impl AgentAdapter for AcpAdapter {
             cancel: ctx.cancel,
             ran: ctx.started,
             on_event: &mut *ctx.on_event,
-            timeout: ctx.timeout,
             started,
             stop_deadline,
             actual_egress_profile,
@@ -1561,7 +1562,6 @@ struct Client<'a> {
     cancel: &'a AtomicBool,
     ran: &'a Cell<bool>,
     on_event: &'a mut dyn FnMut(&StreamEvent),
-    timeout: Duration,
     started: Instant,
     stop_deadline: Instant,
     actual_egress_profile: EgressProfile,
@@ -1810,7 +1810,9 @@ impl Client<'_> {
         // `session/cancel` grace is strictly bounded by `min(2s, remaining_until(stop_deadline))`
         // so it NEVER overruns `stop_deadline` (ADR-002 §2.4).
         let window = self.stop_deadline.saturating_duration_since(self.started);
-        if stop || now + cancel_lead(self.timeout, window) >= self.stop_deadline {
+        // Without a turn there is nobody to ask yet, and no reason to cut the agent off early.
+        let running_out = self.turn.is_some() && now + cancel_lead(window) >= self.stop_deadline;
+        if stop || running_out {
             // P0 #4: Initiate host proxy cutoff asynchronously AT stop initiation!
             self.cutoff_guard.trigger_async();
             match self.cancel_sent {
@@ -3096,13 +3098,22 @@ mod tests {
         assert_eq!(bounded_cancel_grace(now, now), Duration::ZERO);
 
         // A turn that runs out of time leaves the agent its whole grace, and ends in time.
-        for (timeout, grace) in [(1_000, 100), (4_000, 400), (20_000, 2_000), (3_600_000, 2_000)] {
-            let timeout = Duration::from_millis(timeout);
-            let stop_deadline = now + timeout;
-            let asked = stop_deadline - cancel_lead(timeout, timeout);
-            let cap = stop_deadline - kill_reserve(timeout);
-            assert_eq!(bounded_cancel_grace(asked, cap), Duration::from_millis(grace), "{timeout:?}");
-            assert_eq!(stop_deadline - cap, Duration::from_millis(310));
+        // What counts is the time it had, however long the timeout was that began before it.
+        for (window, grace, reserve) in [
+            (100, 10, 50),
+            (600, 60, 300),
+            (1_000, 100, 310),
+            (4_000, 400, 310),
+            (20_000, 2_000, 310),
+            (3_600_000, 2_000, 310),
+        ] {
+            let window = Duration::from_millis(window);
+            let stop_deadline = now + window;
+            let asked = stop_deadline - cancel_lead(window);
+            assert!(asked - now >= window * 2 / 5, "not at once: {window:?}");
+            let cap = stop_deadline - kill_reserve(window);
+            assert_eq!(bounded_cancel_grace(asked, cap), Duration::from_millis(grace), "{window:?}");
+            assert_eq!(stop_deadline - cap, Duration::from_millis(reserve));
         }
     }
 }

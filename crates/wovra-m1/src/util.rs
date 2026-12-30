@@ -203,25 +203,66 @@ pub fn verify_windows_owner_only_acl(report: &str, expected_sid: &str) -> std::r
     Ok(())
 }
 
-/// Strips the Windows verbatim drive prefix `\\?\` ONLY when immediately followed by an ASCII
-/// drive root (`[A-Za-z]:\`), returning `C:\...` so Windows tools (`icacls`, .NET
-/// `Directory::GetAccessControl` / `File::GetAccessControl`) accept paths produced by
-/// `fs::canonicalize`. Leaves UNC paths (`\\?\UNC\...`), relative paths, and Unix paths untouched.
+/// From here on Windows needs the verbatim form for some operations, such as making a directory.
+const LONG_WINDOWS_PATH: usize = 248;
+
+/// `C:\…` for `\\?\C:\…`, if both certainly name the same: Windows takes a verbatim path as it is
+/// and rewrites any other. It drops dots and spaces at the end of a name, resolves `.` and `..`,
+/// takes some names for devices, and may refuse long paths.
+fn without_verbatim_prefix(raw: &str) -> Option<&str> {
+    let path = raw.strip_prefix(r"\\?\")?;
+    let b = path.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || &b[1..3] != br":\" {
+        return None;
+    }
+    let names = &path[3..];
+    let plain = names.is_empty() || names.split('\\').all(is_plain_windows_name);
+    (plain && path.encode_utf16().count() < LONG_WINDOWS_PATH).then_some(path)
+}
+
+fn is_plain_windows_name(name: &str) -> bool {
+    let odd = |c: char| c.is_control() || matches!(c, '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+    // Also with an extension, and with spaces before that.
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ').to_uppercase();
+    let port = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).unwrap_or_default();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || port.chars().count() == 1 && port.contains(|c: char| c.is_ascii_digit() || "¹²³".contains(c));
+    !name.is_empty() && !name.ends_with(['.', ' ']) && !name.contains(odd) && !device
+}
+
+/// Strips the Windows verbatim drive prefix `\\?\` where that certainly changes nothing, returning
+/// `C:\...` so that Windows tools (`icacls`, .NET `Directory::GetAccessControl` /
+/// `File::GetAccessControl`, Git) accept paths produced by `fs::canonicalize`. Leaves everything
+/// else untouched: UNC paths (`\\?\UNC\...`), relative paths, Unix paths, and names that Windows
+/// would take for others.
 pub fn normalize_windows_drive_path(path: &Path) -> PathBuf {
     // A name that is no Unicode stays as it is; it could only be replaced by another one.
-    if let Some(rest) = path.to_str().and_then(|raw| raw.strip_prefix(r"\\?\")) {
-        let b = rest.as_bytes();
-        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
+    path.to_str().and_then(without_verbatim_prefix).map_or_else(|| path.to_path_buf(), PathBuf::from)
 }
 
 /// [`fs::canonicalize`] in the spelling that other programs, Git above all, accept on Windows and
-/// that is stored and compared: without the verbatim prefix of a drive.
-pub fn canonical_path(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
-    Ok(normalize_windows_drive_path(&fs::canonicalize(path)?))
+/// that is stored and compared: without the verbatim prefix of a drive, if that is still the same
+/// directory or file.
+pub fn canonical_path(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+    let real = fs::canonicalize(path)?;
+    let plain = normalize_windows_drive_path(&real);
+    Ok(if is_respelled(&real, &plain) { plain } else { real })
+}
+
+/// Whether `now` is `old`, or what [`normalize_windows_drive_path`] makes of it and in fact the
+/// same directory or file. `false` if that cannot be found out.
+pub fn is_respelled(old: &Path, now: &Path) -> bool {
+    let id = |p: &Path| path_dev_ino(p).ok();
+    old == now || normalize_windows_drive_path(old) == now && id(old).is_some_and(|i| id(now) == Some(i))
+}
+
+/// Both spellings `path` may have been stored in, the one of now first. The same one twice if
+/// there is no other. Only for finding everything that may be meant, never as a proof.
+pub fn path_spellings(path: &Path) -> [String; 2] {
+    let now = normalize_windows_drive_path(path).display().to_string();
+    let verbatim = format!(r"\\?\{now}");
+    let old = if without_verbatim_prefix(&verbatim).is_some() { verbatim } else { now.clone() };
+    [now, old]
 }
 
 /// Built-in .NET BCL PowerShell script that hardens a Windows directory or file DACL exclusively
@@ -697,6 +738,23 @@ mod windows_helper_tests {
         assert!(is_windows_reparse_point_attr(0x0410)); // DIRECTORY | REPARSE_POINT (junction/symlink)
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_is_the_same_in_both_spellings_and_another_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(tmp.path()).unwrap();
+        let plain = canonical_path(tmp.path()).unwrap();
+        assert!(real.to_str().unwrap().starts_with(r"\\?\") && !plain.to_str().unwrap().starts_with(r"\\"));
+        assert!(is_respelled(&real, &plain) && !is_respelled(&plain, &real));
+        // Without its prefix, Windows would take the one for the other.
+        fs::create_dir(real.join("foo")).unwrap();
+        fs::create_dir(real.join("foo.")).unwrap();
+        assert_eq!(canonical_path(real.join("foo.")).unwrap(), real.join("foo."));
+        assert_eq!(canonical_path(real.join("foo")).unwrap(), plain.join("foo"));
+        assert!(!is_respelled(&real.join("foo."), &plain.join("foo")));
+        fs::remove_dir(real.join("foo.")).unwrap();
+    }
+
     #[test]
     fn normalizes_windows_extended_drive_prefix_and_uses_dotnet_acl_without_get_acl_module() {
         assert_eq!(
@@ -717,6 +775,49 @@ mod windows_helper_tests {
                 "path {unchanged:?} must not be altered"
             );
         }
+
+        for changed_by_windows in [
+            r"\\?\C:\foo.",
+            r"\\?\C:\foo ",
+            r"\\?\C:\foo.\sub",
+            r"\\?\C:\a \sub",
+            r"\\?\C:\a\.\b",
+            r"\\?\C:\a\..\b",
+            r"\\?\C:\a\...",
+            r"\\?\C:\a\\b",
+            r"\\?\C:\a\",
+            r"\\?\C:\a/b",
+            r"\\?\C:\a:stream",
+            r"\\?\C:\con",
+            r"\\?\C:\NUL\sub",
+            r"\\?\C:\a\aux.txt",
+            r"\\?\C:\a\Prn .tar.gz",
+            r"\\?\C:\com1",
+            r"\\?\C:\LPT9.log",
+            r"\\?\C:\COM²",
+            r"\\?\C:\CONOUT$",
+        ] {
+            let path = Path::new(changed_by_windows);
+            assert_eq!(normalize_windows_drive_path(path), path);
+            assert_eq!(path_spellings(path), [changed_by_windows, changed_by_windows]);
+        }
+        for harmless in [r"C:\", r"C:\.git", r"C:\a.b\ c", r"C:\console\com\com10\lpt", r"C:\nul1\工作"] {
+            let verbatim = format!(r"\\?\{harmless}");
+            assert_eq!(normalize_windows_drive_path(Path::new(&verbatim)), Path::new(harmless));
+            for path in [harmless, &verbatim] {
+                assert_eq!(path_spellings(Path::new(path)), [harmless, &verbatim]);
+            }
+        }
+        let long = |n: usize| format!(r"\\?\C:\{}", "长".repeat(n));
+        assert_eq!(normalize_windows_drive_path(Path::new(&long(244))).to_str().unwrap(), &long(244)[4..]);
+        assert_eq!(normalize_windows_drive_path(Path::new(&long(245))), Path::new(&long(245)));
+        assert_eq!(path_spellings(Path::new("/tmp/a")), ["/tmp/a", "/tmp/a"]);
+
+        // The spelling alone proves nothing: neither of these exists here.
+        assert!(!is_respelled(Path::new(r"\\?\C:\no\such"), Path::new(r"C:\no\such")));
+        assert!(is_respelled(Path::new(r"\\?\C:\no\such"), Path::new(r"\\?\C:\no\such")));
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!is_respelled(tmp.path(), &tmp.path().join("..")));
 
         // Scripts MUST use built-in .NET Directory/File::{Get,Set}AccessControl, dynamically purge
         // all unrelated explicit ACEs, and NEVER depend on Get-Acl / Set-Acl / Microsoft.PowerShell.Security!

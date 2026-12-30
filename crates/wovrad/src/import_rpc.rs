@@ -21,7 +21,7 @@ use crate::{
     v2_store::{
         GitWorkspaceSnapshot, ProjectSeed, V2Store, VALID_HARNESSES, claim_session_id,
         default_model_for_harness, dir_name, has_column, insert_project, new_session_id, now_wall_ms,
-        project_in,
+        project_id_at, project_in,
     },
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -940,13 +940,7 @@ fn create(tx: &Transaction<'_>, p: &Placed, now: i64) -> Result<(String, String,
             project_in(tx, &project.project_id).map_err(|_| outdated("the project was removed"))?.project_id,
         ),
         // An earlier session of this import may have made it.
-        Owner::New(dir) => tx
-            .query_row(
-                "SELECT project_id FROM v2_projects WHERE repo_path = ?1",
-                [dir.display().to_string()],
-                |r| r.get(0),
-            )
-            .optional()?,
+        Owner::New(dir) => project_id_at(tx, dir)?,
     };
     let is_new = existing.is_none();
     let project_id = match (existing, &to.owner) {
@@ -2415,6 +2409,31 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_stored_in_two_spellings_is_not_chosen_for_the_user() {
+        let (old, now) = (r"\\?\C:\foo", r"C:\foo");
+        for order in [[old, now], [now, old]] {
+            let w = world();
+            w.talk("s1", &w.path("app"), 0..1);
+            let session = &w.scanned()[0].session;
+            for path in order {
+                let sql =
+                    "INSERT INTO v2_projects (project_id, name, repo_path, created_at_ms, updated_at_ms)
+                           VALUES (?1, ?1, ?1, 1, 1)";
+                w.store.db().execute(sql, [path]).unwrap();
+            }
+            let wish = Wish { dir: Some(now.into()), ..Wish::default() };
+            let to =
+                |w: &World| Targets::new(&w.store, &HostEnv::default()).unwrap().of(session, &wish).unwrap();
+            assert_eq!(to(&w).unwrap_err().code, "project_conflict");
+            assert!(w.store.write(|tx| project_id_at(tx, Path::new(now))).is_err());
+            // One alone is found, however it is spelled.
+            w.store.remove_project(now).unwrap();
+            assert_eq!(to(&w).unwrap().project_id(), old);
+            assert_eq!(w.store.write(|tx| project_id_at(tx, Path::new(now))).unwrap().unwrap(), old);
+        }
+    }
+
+    #[test]
     fn a_level_that_changed_since_it_was_looked_at_stops_an_import() {
         let w = world();
         w.talk("s1", &w.path("app"), 0..1);
@@ -3359,39 +3378,60 @@ mod tests {
         let w = world();
         let dir = w.path("data");
         // Every place has a database with fields nobody knows, whose names take six times their
-        // length in an answer. The directories are named as every system allows, and short enough
-        // for the 260 characters of a path on Windows.
+        // length in an answer. So do the directories the sessions were in, for which one answer is
+        // not enough. Those that are made have short names, as Windows allows 260 characters.
         for n in 0..60 {
-            let place = dir.join(format!("Cindy{n:02}{}", "长".repeat(60)));
+            let place = dir.join(format!("Cindy{n:02}"));
             fs::create_dir_all(&place).unwrap();
             let conn = Connection::open(place.join("cindy-x.db")).unwrap();
             let odd: Vec<_> = (0..20).map(|k| format!("\"{n}_{k}{}\" TEXT", "\u{1}".repeat(90))).collect();
             conn.execute_batch(&format!(
                 "CREATE TABLE sessions (id TEXT, title TEXT, cwd TEXT, {});
                  CREATE TABLE messages (id TEXT, session_id TEXT, role TEXT, content TEXT);
-                 INSERT INTO sessions (id, title) VALUES ('s{n}', 't');
+                 INSERT INTO sessions (id, title, cwd) VALUES ('s{n}', 't', '/gone/{n}{gone}');
                  INSERT INTO messages VALUES ('m', 's{n}', 'user', 'q');",
-                odd.join(", ")
+                odd.join(", "),
+                gone = "\u{1}".repeat(900),
             ))
             .unwrap();
         }
         let env = HostEnv { app_data: Some(dir), ..HostEnv::default() };
         let sources = vec![json!({ "source": "cindy" }); 8];
-        let (mut offset, mut snapshot, mut seen) = (json!(0), Value::Null, 0);
-        let mut shortened = false;
+        let (mut offset, mut snapshot, mut pages, mut shortened) = (json!(0), Value::Null, 0, false);
+        let mut seen = vec![vec![]; sources.len()];
         while !offset.is_null() {
             let params = json!({ "sources": sources, "offset": offset, "snapshot": snapshot }).to_string();
             let v = call(&w.store, &w.events, &env, "v2.import.scan", &params, &mut vec![]).unwrap();
             assert!(v.to_string().len() <= MAX_ANSWER);
             assert!(v["sources"][0]["roots"].as_array().unwrap().len() <= 21);
             shortened |= v["sources"][0]["is_shortened"] == true;
-            let all = v["sources"].as_array().unwrap().iter().flat_map(|s| s["projects"].as_array().unwrap());
-            let here: usize = all.map(|p| p["sessions"].as_array().unwrap().len()).sum();
-            assert!(here > 0, "every answer gets further");
-            seen += here;
+            assert_eq!(v["sources"].as_array().unwrap().len(), seen.len());
+            for (seen, source) in seen.iter_mut().zip(v["sources"].as_array().unwrap()) {
+                let sessions = source["projects"].as_array().unwrap().iter().flat_map(|p| {
+                    p["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s["external_id"].as_str().unwrap().to_owned())
+                });
+                seen.extend(sessions);
+            }
+            pages += 1;
+            assert!(snapshot.is_null() || snapshot == v["snapshot"], "all pages are of one state");
+            assert!(v["snapshot"].is_string());
+            // The next one begins behind everything there was until now.
+            let so_far = seen.iter().map(Vec::len).sum::<usize>();
+            let next = v["next_offset"].as_u64();
+            assert!(next.is_none_or(|n| n > offset.as_u64().unwrap() && n == so_far as u64), "{next:?}");
+            assert_eq!(v["has_more"], next.is_some());
             (offset, snapshot) = (v["next_offset"].clone(), v["snapshot"].clone());
         }
-        assert_eq!(seen, 8 * 60);
+        assert!(pages > 1, "one answer was enough");
+        let all: BTreeSet<_> = (0..60).map(|n| format!("s{n}")).collect();
+        for of_source in seen {
+            assert_eq!(of_source.len(), 60, "nothing comes twice");
+            assert_eq!(BTreeSet::from_iter(of_source), all);
+        }
         assert!(shortened, "there was more to say than fits");
     }
 

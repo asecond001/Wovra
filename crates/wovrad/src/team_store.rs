@@ -11,6 +11,7 @@
 use crate::{
     redaction::{scrub, scrub_value},
     role::RoleBinding,
+    v2_store::DirColumn,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,7 @@ use std::{
 };
 use wovra_m1::{
     ErrorCode, M1Error, now_wall_ms,
-    util::{ensure_private_dir, validate_id},
+    util::{ensure_private_dir, is_respelled, path_spellings, validate_id},
 };
 
 const FILE_NAME: &str = "teams_v2.db";
@@ -1207,6 +1208,56 @@ fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, M
     Ok(n > 0)
 }
 
+const DIR_COLUMNS: [DirColumn; 3] = [
+    DirColumn { table: "team_owned_branches", column: "repo_path", key: Some(&["branch_ref"]) },
+    DirColumn { table: "team_workers", column: "worktree_path", key: None },
+    DirColumn { table: "team_workers", column: "worktree_repo_path", key: None },
+];
+
+/// The entries of a branch, one for each spelling the path of its repository was stored in.
+fn owned_branches(
+    conn: &Connection,
+    repo_path: &str,
+    branch_ref: &str,
+) -> Result<Vec<OwnedBranchRecord>, M1Error> {
+    let [now, old] = path_spellings(Path::new(repo_path));
+    let mut found = conn.prepare(
+        "SELECT repo_path, branch_ref, project_id, team_id, worker_id, expected_sha, created_at_ms
+         FROM team_owned_branches WHERE repo_path IN (?1, ?2) AND branch_ref = ?3",
+    )?;
+    let rows = found.query_map([now.as_str(), old.as_str(), branch_ref], |r| {
+        Ok(OwnedBranchRecord {
+            repo_path: r.get(0)?,
+            branch_ref: r.get(1)?,
+            project_id: r.get(2)?,
+            team_id: r.get(3)?,
+            worker_id: r.get(4)?,
+            expected_sha: r.get(5)?,
+            created_at_ms: r.get::<_, i64>(6)?.max(0) as u64,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The entry of a branch. Refused if there is one for each of two spellings: then it is not
+/// certain whose the branch is, nor where it should be.
+fn owned_branch(
+    conn: &Connection,
+    repo_path: &str,
+    branch_ref: &str,
+) -> Result<Option<OwnedBranchRecord>, M1Error> {
+    let mut found = owned_branches(conn, repo_path, branch_ref)?;
+    if found.len() > 1 {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "ERR_BRANCH_OWNERSHIP_CONFLICT: branch {branch_ref:?} of {repo_path} is registered twice, under two spellings of that path"
+            ),
+        ));
+    }
+    Ok(found.pop())
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1510,14 +1561,7 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
     // The intents to publish keep theirs: it is part of what was signed.
-    crate::v2_store::drop_verbatim_prefixes(
-        &tx,
-        &[
-            ("team_workers", "worktree_path"),
-            ("team_workers", "worktree_repo_path"),
-            ("team_owned_branches", "repo_path"),
-        ],
-    )?;
+    crate::v2_store::respell_dirs(&tx, &DIR_COLUMNS, is_respelled)?;
     tx.commit()?;
     Ok(())
 }
@@ -6589,15 +6633,10 @@ impl TeamStore {
     ) -> Result<(), M1Error> {
         let now = now_wall_ms() as i64;
         self.write(|tx| {
-            let existing: Option<(String, Option<String>)> = tx
-                .query_row(
-                    "SELECT team_id, worker_id FROM team_owned_branches
-                     WHERE repo_path = ?1 AND branch_ref = ?2",
-                    params![repo_path, branch_ref],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((etid, ewid)) = existing
+            let existing = owned_branch(tx, repo_path, branch_ref)?;
+            // An entry that is there keeps its spelling.
+            let repo_path = existing.as_ref().map_or(repo_path, |e| &e.repo_path);
+            if let Some(OwnedBranchRecord { team_id: etid, worker_id: ewid, .. }) = &existing
                 && (etid != team_id || ewid.as_deref() != worker_id)
             {
                 return Err(M1Error::new(
@@ -6626,6 +6665,9 @@ impl TeamStore {
         new_sha: &str,
     ) -> Result<(), M1Error> {
         self.write(|tx| {
+            let Some(OwnedBranchRecord { repo_path, .. }) = owned_branch(tx, repo_path, branch_ref)? else {
+                return Ok(());
+            };
             tx.execute(
                 "UPDATE team_owned_branches SET expected_sha = ?4
                  WHERE repo_path = ?1 AND branch_ref = ?2 AND team_id = ?3",
@@ -6640,25 +6682,7 @@ impl TeamStore {
         repo_path: &str,
         branch_ref: &str,
     ) -> Result<Option<OwnedBranchRecord>, M1Error> {
-        let conn = self.db();
-        conn.query_row(
-            "SELECT repo_path, branch_ref, project_id, team_id, worker_id, expected_sha, created_at_ms
-             FROM team_owned_branches WHERE repo_path = ?1 AND branch_ref = ?2",
-            params![repo_path, branch_ref],
-            |r| {
-                Ok(OwnedBranchRecord {
-                    repo_path: r.get(0)?,
-                    branch_ref: r.get(1)?,
-                    project_id: r.get(2)?,
-                    team_id: r.get(3)?,
-                    worker_id: r.get(4)?,
-                    expected_sha: r.get(5)?,
-                    created_at_ms: r.get::<_, i64>(6)?.max(0) as u64,
-                })
-            },
-        )
-        .optional()
-        .map_err(M1Error::from)
+        owned_branch(&self.db(), repo_path, branch_ref)
     }
 
     /// Lists distinct `(project_id, team_id)` pairs that still hold rows in `team_owned_branches`
@@ -6698,6 +6722,9 @@ impl TeamStore {
         team_id: &str,
     ) -> Result<bool, M1Error> {
         self.write(|tx| {
+            let Some(OwnedBranchRecord { repo_path, .. }) = owned_branch(tx, repo_path, branch_ref)? else {
+                return Ok(false);
+            };
             let n = tx.execute(
                 "DELETE FROM team_owned_branches
                  WHERE repo_path = ?1 AND branch_ref = ?2 AND team_id = ?3",
@@ -7353,6 +7380,59 @@ fn map_template_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Collaborat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branch_stored_in_two_spellings_belongs_to_nobody() {
+        const BRANCH: &str = "refs/heads/wovra-team/x";
+        let (old, now) = (r"\\?\C:\work\repo", r"C:\work\repo");
+        for paths in [[old, now], [now, old]] {
+            let tmp = tempfile::tempdir().unwrap();
+            // Neither the teams nor their project matter here.
+            let open = || {
+                let store = TeamStore::open(tmp.path()).unwrap();
+                store.db().execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                store
+            };
+            let mut store = open();
+            for (path, team) in paths.iter().zip(["t1", "t2"]) {
+                let sql = "INSERT INTO team_owned_branches
+                             (repo_path, branch_ref, project_id, team_id, worker_id, expected_sha, created_at_ms)
+                           VALUES (?1, ?2, 'p', ?3, NULL, 'sha', 1)";
+                store.db().execute(sql, [path, BRANCH, team]).unwrap();
+            }
+            let respell = |store: &TeamStore| {
+                store.write(|tx| crate::v2_store::respell_dirs(tx, &DIR_COLUMNS, |_, _| true)).unwrap()
+            };
+            for _ in 0..2 {
+                assert_eq!(respell(&store), [old]);
+                for (path, team) in [(old, "t1"), (old, "t2"), (now, "t1"), (now, "t2")] {
+                    for e in [
+                        store.get_owned_branch(path, BRANCH).unwrap_err(),
+                        store.register_owned_branch(path, BRANCH, "p", team, None, "new").unwrap_err(),
+                        store.update_owned_branch_sha(path, BRANCH, team, "new").unwrap_err(),
+                        store.delete_owned_branch(path, BRANCH, team).unwrap_err(),
+                    ] {
+                        assert!(e.message().contains("ERR_BRANCH_OWNERSHIP_CONFLICT"), "{e}");
+                    }
+                }
+                for team in ["t1", "t2"] {
+                    assert_eq!(store.list_owned_branches_for_team(team).unwrap()[0].expected_sha, "sha");
+                }
+                drop(store);
+                store = open();
+            }
+            // Another branch of that repository is no conflict, and one entry is found by either.
+            store.db().execute("DELETE FROM team_owned_branches WHERE repo_path = ?1", [now]).unwrap();
+            let team = if paths[0] == old { "t1" } else { "t2" };
+            store.register_owned_branch(now, BRANCH, "p", team, None, "new").unwrap();
+            store.register_owned_branch(now, "refs/heads/other", "p", "t3", None, "sha").unwrap();
+            assert_eq!(store.get_owned_branch(old, BRANCH).unwrap().unwrap().expected_sha, "new");
+            assert_eq!(store.list_owned_branches_for_team(team).unwrap().len(), 1);
+            assert_eq!(respell(&store), Vec::<String>::new());
+            assert_eq!(store.get_owned_branch(old, BRANCH).unwrap().unwrap().repo_path, now);
+            assert!(store.delete_owned_branch(old, BRANCH, team).unwrap());
+        }
+    }
 
     #[test]
     fn seeds_three_builtins_and_enforces_cascade_ownership_and_no_id_reuse() {

@@ -17,7 +17,7 @@ use std::{
 use wovra_import::{HostEnv, ImportedSession, redact::scrub_path};
 use wovra_m1::{
     ErrorCode, M1Error,
-    util::{canonical_path, sha256_hex},
+    util::{canonical_path, normalize_windows_drive_path, sha256_hex},
 };
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
@@ -156,6 +156,11 @@ fn conflict<T>(shown: &str, p: &ProjectRecord) -> Result<T, Refusal> {
 }
 
 const CONFLICT: &str = "project_conflict";
+
+/// The directory of a project as directories are spelled now, whatever it is stored as.
+fn place(p: &ProjectRecord) -> PathBuf {
+    normalize_windows_drive_path(Path::new(&p.repo_path))
+}
 
 /// Where `path` is or would be, although its end does not exist.
 fn resolved(path: &Path) -> PathBuf {
@@ -366,9 +371,9 @@ impl<'a> Targets<'a> {
             repository.and_then(|r| canonical_path(r).ok()).filter(|r| self.home.as_ref() != Some(r));
         // It was in a strict project that is nearer than that.
         let gone = resolved(path);
-        let around = self.projects.iter().filter(|p| p.is_strict() && gone.starts_with(&p.repo_path));
+        let around = self.projects.iter().filter(|p| p.is_strict() && gone.starts_with(place(p)));
         if let Some(p) = around.max_by_key(|p| p.repo_path.len())
-            && repository.as_ref().is_none_or(|r| !r.starts_with(&p.repo_path))
+            && repository.as_ref().is_none_or(|r| !r.starts_with(place(p)))
         {
             return conflict(shown, p);
         }
@@ -398,7 +403,7 @@ impl<'a> Targets<'a> {
         let mut same = vec![];
         let mut around = vec![];
         for p in &projects {
-            let place = Path::new(&p.repo_path);
+            let place = &*place(p);
             let contains = dir.starts_with(place);
             // Git is not asked about each project for a directory outside of any repository.
             let of = if repository.is_some() { self.repository(place) } else { None };
@@ -419,7 +424,13 @@ impl<'a> Targets<'a> {
 
         let shown = scrub_path(&dir.display().to_string()).0;
         // The one that is just this directory, or else that of its part of the repository.
-        let own = projects.iter().find(|p| Path::new(&p.repo_path) == dir).map(|p| (p, None));
+        let mut here = projects.iter().filter(|p| place(p) == dir);
+        let own = here.next().map(|p| (p, None));
+        if here.next().is_some() {
+            let why =
+                format!("{shown} is the directory of several projects; say with project_id which is meant");
+            return refuse(CONFLICT, why);
+        }
         let own = own.or_else(|| {
             let (p, _, top, _) = same.iter().find(|(_, covers, ..)| *covers)?;
             let r = repository.as_ref()?;
@@ -436,7 +447,7 @@ impl<'a> Targets<'a> {
         }
         let strict = same.iter().map(|(p, ..)| *p).chain(around.iter().copied()).find(|p| p.is_strict());
         if let Some(p) = strict {
-            if repository.is_none() && dir.starts_with(&p.repo_path) {
+            if repository.is_none() && dir.starts_with(place(p)) {
                 return Ok(self.existing(p.clone(), None, note));
             }
             return conflict(&shown, p);

@@ -59,7 +59,7 @@ use wovra_m1::{
     git_iso::MAX_DIFF_BYTES,
     isolation::ISOLATION_LABEL,
     now_wall_ms,
-    util::{canonical_path, ensure_private_dir, normalize_windows_drive_path, sha256_hex},
+    util::{canonical_path, ensure_private_dir, is_respelled, normalize_windows_drive_path, sha256_hex},
 };
 
 const NODE: &str = "worker-1";
@@ -1025,8 +1025,9 @@ impl TeamOrchestrator {
         });
         if intent.publisher_id != self.publisher_id
             || intent.project_id != fresh.project_id
-            // It is part of what was signed, so one of an earlier version keeps its spelling.
-            || normalize_windows_drive_path(Path::new(&intent.repo_path)) != canon_repo
+            // It is part of what was signed, so one of an earlier version keeps its spelling. It
+            // counts only if that is certainly the same directory.
+            || !is_respelled(Path::new(&intent.repo_path), &canon_repo)
             || intent.policy_version != project.policy_version
             || intent.verification_trust != VERIFICATION_TRUST_LOCAL_SANDBOX
             || intent.expires_at_ms <= intent.recorded_at_ms
@@ -7208,9 +7209,10 @@ impl TeamOrchestrator {
         }
 
         let canon_repo = canonical_path(expected_repo).unwrap_or_else(|_| expected_repo.to_path_buf());
+        self.v2_store.check_one_project(&canon_repo)?;
         let repo_str = canon_repo.display().to_string();
         if let Some(owner_repo) = worker.worktree_repo_path.as_deref()
-            && owner_repo != repo_str
+            && !is_respelled(Path::new(owner_repo), &canon_repo)
         {
             return Err(M1Error::new(
                 ErrorCode::PolicyDenied,
@@ -7568,6 +7570,7 @@ impl TeamOrchestrator {
         fallback_expected_sha: Option<&str>,
     ) -> Result<bool, M1Error> {
         let canon_repo = canonical_path(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+        self.v2_store.check_one_project(&canon_repo)?;
         let repo_str = canon_repo.display().to_string();
         let branch_ref = format!("refs/heads/{branch_name}");
         let expected_sha = match self.team_store.get_owned_branch(&repo_str, &branch_ref)? {
@@ -7710,6 +7713,7 @@ impl TeamOrchestrator {
     ) -> Result<(), M1Error> {
         let canon_root = canonical_path(&self.worktree_root).unwrap_or_else(|_| self.worktree_root.clone());
         let canon_repo = canonical_path(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+        self.v2_store.check_one_project(&canon_repo)?;
         let repo_common = git_common_dir(&canon_repo)?;
 
         let bound_worker_ids: HashSet<String> = self
@@ -7735,6 +7739,9 @@ impl TeamOrchestrator {
             let wt_pb = PathBuf::from(&wt_str);
             let canon_wt = canonical_path(&wt_pb).unwrap_or_else(|_| wt_pb.clone());
             if !canon_wt.starts_with(&canon_root) || canon_wt != expected_wt {
+                continue;
+            }
+            if !self.v2_store.verify_team_worktree_owner(project_id, team_id, &worker_id, &canon_wt)? {
                 continue;
             }
             let expected_branch = format!("wovra-team/{team_id}/{worker_id}");
@@ -7880,6 +7887,7 @@ impl TeamOrchestrator {
                 format!("ERR_PROJECT_ARCHIVED: project {project_id:?} is archived"),
             ));
         }
+        self.v2_store.check_one_project(Path::new(&project.repo_path))?;
         Ok(project)
     }
 

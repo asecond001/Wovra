@@ -25,7 +25,7 @@ use std::{
 };
 use wovra_m1::{
     ErrorCode, M1Error,
-    util::{canonical_path, ensure_private_dir, normalize_windows_drive_path},
+    util::{canonical_path, ensure_private_dir, is_respelled},
 };
 
 fn refuse(message: String) -> M1Error {
@@ -439,15 +439,16 @@ fn adopt_stepwise(
         .query_row("SELECT repo_path FROM v2_projects WHERE project_id = 'proj-default'", [], |r| {
             r.get::<_, String>(0)
         })
-        .optional()?
-        .map(|p| normalize_windows_drive_path(Path::new(&p)));
+        .optional()?;
     let here = workspace_dir.map(|d| canonical_path(d).unwrap_or_else(|_| d.to_path_buf()));
     let here = match project {
-        Some(p) if here.as_ref() == Some(&p) => p,
-        Some(p) => {
-            let p = p.display();
-            return Err(refuse(format!("the sessions belong to {p}; name it with --workspace-dir")));
-        }
+        // Earlier versions spelled it in another way on Windows.
+        Some(p) => match here.filter(|h| is_respelled(Path::new(&p), h)) {
+            Some(here) => here,
+            None => {
+                return Err(refuse(format!("the sessions belong to {p}; name it with --workspace-dir")));
+            }
+        },
         None => return Err(refuse(format!("{} holds no project", shared.display()))),
     };
     let copy = copy(&source, &ensure_private_dir(&root.join("workbench"))?)?;

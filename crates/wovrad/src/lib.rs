@@ -393,7 +393,7 @@ impl DaemonState {
                         format!("{}: {}", dir.display(), e.message()),
                     )
                 })?;
-                Some(wovra_m1::util::normalize_windows_drive_path(guard.root()))
+                Some(wovra_m1::util::canonical_path(guard.root())?)
             }
             None => None,
         };

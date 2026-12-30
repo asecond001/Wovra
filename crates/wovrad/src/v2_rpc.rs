@@ -43,9 +43,8 @@ use std::{path::PathBuf, sync::Arc};
 use wovra_client::WovraClient;
 use wovra_import::HostEnv;
 use wovra_m1::{
-    AuthenticatedSession, ErrorCode, GraphOwner, M1Engine, M1Error, NewTask, TaskGraph,
-    codex::EngineSpec,
-    util::{canonical_path, normalize_windows_drive_path},
+    AuthenticatedSession, ErrorCode, GraphOwner, M1Engine, M1Error, NewTask, TaskGraph, codex::EngineSpec,
+    util::canonical_path,
 };
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
@@ -470,9 +469,8 @@ impl V2Manager {
             graph_id: &graph.id,
             title: &graph.title,
             body: &body,
-            work_dir: &normalize_windows_drive_path(std::path::Path::new(&graph.repo_path))
-                .display()
-                .to_string(),
+            work_dir: &canonical_path(&graph.repo_path)
+                .map_or_else(|_| graph.repo_path.clone(), |dir| dir.display().to_string()),
             allowed_paths: &allowed,
             harness: engine.as_str(),
             model: model.unwrap_or_default(),

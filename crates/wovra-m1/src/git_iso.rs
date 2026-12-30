@@ -1153,7 +1153,7 @@ impl GraphRepo {
         fs::create_dir_all(&dir)?;
         // Two readers may arrive together; each writes its own files and either may win.
         let (raw, text) = (tempname(&dir), tempname(&dir));
-        let output = format!("--output={}", raw.display());
+        let output = format!("--output={}", git_path(&raw));
         let result = (|| {
             let args =
                 ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", &output, from, to];
@@ -1385,6 +1385,37 @@ pub(crate) fn query_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the paths as the system names them, which on Windows are verbatim.
+    #[test]
+    fn git_fetches_from_and_writes_a_diff_to_the_paths_it_is_told() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let (user, graph) = (base.join("user"), base.join("graph"));
+        for dir in [&user, &graph] {
+            fs::create_dir(dir).unwrap();
+        }
+        let git = |args: &[&str]| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let out = Command::new("git").args(who).args(args).current_dir(&user).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let from = git(&["rev-parse", "HEAD"]);
+        fs::write(user.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "two"]);
+        let to = git(&["rev-parse", "HEAD"]);
+
+        let source = SourceRepo::open(&user).unwrap();
+        let repo = GraphRepo::create(&graph, &source, &to).unwrap();
+        // Only the newer commit was fetched.
+        repo.git.bytes(&["fetch", "--quiet", "--no-tags", &git_path(source.root()), &from], None).unwrap();
+        let diff = fs::read_to_string(repo.diff_file(&from, &to).unwrap()).unwrap();
+        assert!(diff.contains("+++ b/a.txt") && diff.contains("+hello"), "{diff}");
+    }
 
     #[test]
     fn a_diff_is_made_readable_without_hiding_any_byte() {

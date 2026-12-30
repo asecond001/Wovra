@@ -818,6 +818,42 @@ mod tests {
         assert!(w.egress.open(&at(&standard, &w.repo)).unwrap().is_some());
     }
 
+    /// What earlier versions stored on Windows and what this one does may name the same directory.
+    #[test]
+    fn a_directory_stored_in_two_spellings_is_nobodys() {
+        let (old, now) = (r"\\?\C:\foo", r"C:\foo");
+        for order in [[old, now], [now, old]] {
+            for strict in [old, now] {
+                let w = world(&[]);
+                for path in order {
+                    let sensitivity = if path == strict { "high_sensitivity" } else { "standard" };
+                    let sql = "INSERT INTO v2_projects
+                                 (project_id, name, repo_path, sensitivity, created_at_ms, updated_at_ms)
+                               VALUES (?1, ?1, ?1, ?2, 1, 1)";
+                    w.store.db().execute(sql, [path, sensitivity]).unwrap();
+                }
+                for _ in 0..2 {
+                    for (p, path) in [(old, old), (old, now), (now, old), (now, now)] {
+                        let project = w.store.get_project(p).unwrap();
+                        let r = EgressLaunchRequest {
+                            repo_path: path.into(),
+                            ..request_of(&project, AgentEngineKind::Codex, "a1")
+                        };
+                        denied(w.egress.open(&r), "ERR_PROJECT_AMBIGUOUS");
+                        let e = w.store.project_at(Path::new(path)).unwrap_err();
+                        assert!(e.message().contains("ERR_PROJECT_AMBIGUOUS"), "{e}");
+                        assert!(w.store.check_one_project(Path::new(path)).is_err());
+                    }
+                    // Neither has become the other by a restart.
+                    drop(V2Store::open(&w._tmp.path().join("db"), None).unwrap());
+                }
+                // Once the user has put one away, the other one is alone.
+                w.store.remove_project(now).unwrap();
+                assert_eq!(w.store.project_at(Path::new(now)).unwrap().unwrap().project_id, old);
+            }
+        }
+    }
+
     /// Makes the project of `w` sensitive the way `v2.project.update` does.
     fn make_sensitive(w: &World) {
         let _closed = w.egress.close_project("proj-default").unwrap();
