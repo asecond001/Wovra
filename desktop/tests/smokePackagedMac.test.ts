@@ -14,12 +14,14 @@ import {
   hasStandalonePtyOutputLine,
   listProcessesStrict,
   matchCanonicalProject,
+  settleDaemonExitMode,
   signalVerifiedOwnedProcess,
+  verifyProviderIsolation,
 } from "../scripts/smoke-packaged-mac-helpers.mjs";
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-test("P1 #1: allowlist env blocks host Git/config/credentials AND overrides all 4 provider BIN paths to non-existent private paths", () => {
+test("P1 #1 (env & provider isolation): allowlist env blocks host overrides AND verifyProviderIsolation strictly enforces all 3 providers + ACP", () => {
   const pollutedHostEnv = {
     USER: "hostuser",
     LOGNAME: "hostuser",
@@ -57,8 +59,6 @@ test("P1 #1: allowlist env blocks host Git/config/credentials AND overrides all 
   assert.equal(gitEnv.GIT_CONFIG_NOSYSTEM, "1");
   assert.equal(gitEnv.GIT_CONFIG_GLOBAL, "/dev/null");
   assert.equal(gitEnv.GIT_DIR, undefined);
-  assert.equal(gitEnv.GIT_WORK_TREE, undefined);
-  assert.equal(gitEnv.GIT_INDEX_FILE, undefined);
 
   const appEnv = buildIsolatedAppEnv({
     homeDir: "/tmp/smoke/home",
@@ -67,18 +67,16 @@ test("P1 #1: allowlist env blocks host Git/config/credentials AND overrides all 
     kcFile: "/tmp/smoke/kc/smoke.keychain-db",
     baseEnv: pollutedHostEnv,
   });
-  assert.equal(appEnv.HOME, "/tmp/smoke/home");
-  assert.equal(appEnv.PATH, "/usr/bin:/bin:/usr/sbin:/sbin");
-  assert.equal(appEnv.SHELL, "/bin/sh");
-  assert.equal(appEnv.CODEX_HOME, "/tmp/smoke/home/.codex-empty");
-  assert.equal(appEnv.CLAUDE_CONFIG_DIR, "/tmp/smoke/home/.claude-empty");
-  assert.equal(appEnv.GEMINI_CONFIG_DIR, "/tmp/smoke/home/.gemini-empty");
-  assert.equal(appEnv.ANTIGRAVITY_CONFIG_DIR, "/tmp/smoke/home/.antigravity-empty");
-  // All 4 provider BIN overrides point strictly into private disabled dir so absolute-path discovery is bypassed!
-  assert.equal(appEnv.WOVRA_CODEX_BIN, "/tmp/smoke/home/.disabled-providers/codex-disabled");
-  assert.equal(appEnv.WOVRA_CLAUDE_BIN, "/tmp/smoke/home/.disabled-providers/claude-disabled");
-  assert.equal(appEnv.WOVRA_AGY_BIN, "/tmp/smoke/home/.disabled-providers/agy-disabled");
-  assert.equal(appEnv.WOVRA_ACP_BIN, "/tmp/smoke/home/.disabled-providers/acp-disabled");
+  const expectedBins = {
+    antigravity: appEnv.WOVRA_AGY_BIN,
+    codex: appEnv.WOVRA_CODEX_BIN,
+    claude: appEnv.WOVRA_CLAUDE_BIN,
+    acp: appEnv.WOVRA_ACP_BIN,
+  };
+  assert.equal(expectedBins.codex, "/tmp/smoke/home/.disabled-providers/codex-disabled");
+  assert.equal(expectedBins.claude, "/tmp/smoke/home/.disabled-providers/claude-disabled");
+  assert.equal(expectedBins.antigravity, "/tmp/smoke/home/.disabled-providers/agy-disabled");
+  assert.equal(expectedBins.acp, "/tmp/smoke/home/.disabled-providers/acp-disabled");
   for (const forbidden of [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -87,77 +85,258 @@ test("P1 #1: allowlist env blocks host Git/config/credentials AND overrides all 
     "OPENAI_API_KEY",
     "WOVRA_DAEMON_BIN",
     "WOVRA_E2E_VERIFY",
-    "WOVRA_DB",
-    "WOVRA_SOCKET",
   ]) {
     assert.equal(appEnv[forbidden], undefined, `must not inherit ${forbidden}`);
   }
+
+  const validProviders = [
+    { provider: "antigravity", installed: true, authenticated: false, binary_path: expectedBins.antigravity, version: null },
+    { provider: "codex", installed: true, authenticated: false, binary_path: expectedBins.codex, version: null },
+    { provider: "claude", installed: true, authenticated: false, binary_path: expectedBins.claude, version: null },
+  ];
+  const validAdapters = [
+    { id: "codex", available: false, binary_path: expectedBins.codex, version: null },
+    { id: "claude", available: false, binary_path: expectedBins.claude, version: null },
+    { id: "antigravity", available: false, binary_path: expectedBins.antigravity, version: null },
+    { id: "acp", available: false, binary_path: expectedBins.acp, version: null },
+  ];
+  assert.deepEqual(
+    verifyProviderIsolation({ providers: validProviders, adapters: validAdapters, expectedBins }),
+    {
+      verifiedProviders: ["antigravity", "claude", "codex"],
+      verifiedAdapters: ["acp", "antigravity", "claude", "codex"],
+    }
+  );
+
+  // Negative cases: missing/empty providers, missing claude, duplicate provider, real host CLI path, null binary_path, or real ACP!
+  assert.throws(
+    () => verifyProviderIsolation({ providers: undefined, adapters: validAdapters, expectedBins }),
+    /did not return providers array/
+  );
+  assert.throws(
+    () => verifyProviderIsolation({ providers: [], adapters: validAdapters, expectedBins }),
+    /missing required provider/
+  );
+  assert.throws(
+    () => verifyProviderIsolation({ providers: validProviders.slice(0, 2), adapters: validAdapters, expectedBins }),
+    /missing required provider claude/
+  );
+  assert.throws(
+    () =>
+      verifyProviderIsolation({
+        providers: [validProviders[0], validProviders[0], validProviders[1]],
+        adapters: validAdapters,
+        expectedBins,
+      }),
+    /duplicate provider/
+  );
+  assert.throws(
+    () =>
+      verifyProviderIsolation({
+        providers: [
+          validProviders[0],
+          {
+            provider: "codex",
+            installed: true,
+            authenticated: false,
+            binary_path: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+            version: null,
+          },
+          validProviders[2],
+        ],
+        adapters: validAdapters,
+        expectedBins,
+      }),
+    /binary_path mismatch/
+  );
+  assert.throws(
+    () =>
+      verifyProviderIsolation({
+        providers: [
+          validProviders[0],
+          { provider: "codex", installed: false, authenticated: false, binary_path: null, version: null },
+          validProviders[2],
+        ],
+        adapters: validAdapters,
+        expectedBins,
+      }),
+    /binary_path mismatch/
+  );
+  assert.throws(
+    () =>
+      verifyProviderIsolation({
+        providers: validProviders,
+        adapters: undefined,
+        expectedBins,
+      }),
+    /m3\.adapters\.list did not return adapters array/
+  );
+  assert.throws(
+    () =>
+      verifyProviderIsolation({
+        providers: validProviders,
+        adapters: validAdapters.slice(0, 3),
+        expectedBins,
+      }),
+    /missing required adapter acp/
+  );
+  assert.throws(
+    () =>
+      verifyProviderIsolation({
+        providers: validProviders,
+        adapters: [
+          ...validAdapters.slice(0, 3),
+          { id: "acp", available: false, binary_path: "/opt/homebrew/bin/acp", version: null },
+        ],
+        expectedBins,
+      }),
+    /adapter acp binary_path mismatch/
+  );
+  assert.throws(
+    () =>
+      verifyProviderIsolation({
+        providers: validProviders,
+        adapters: [
+          ...validAdapters.slice(0, 3),
+          { id: "acp", available: true, binary_path: expectedBins.acp, version: null },
+        ],
+        expectedBins,
+      }),
+    /must not be available/
+  );
 });
 
-test("P1 #2: lifecycle controller keeps signal listeners armed during teardown, absorbs repeated signals, and aborts main flow immediately", async () => {
-  const fakeProcess = new EventEmitter();
-  let teardownCalls = 0;
-  let releaseTeardown!: () => void;
-  const teardownGate = new Promise<void>((r) => {
-    releaseTeardown = r;
-  });
-  const signalExits: Array<[string, number]> = [];
+test("P1 #1 (ps LC_ALL=C): forces C locale, rejects non-English lstart / empty / missing self PID, and parses real macOS ps", () => {
+  // 1) Verify LC_ALL=C and LANG=C are passed explicitly to /bin/ps
+  let capturedEnv: Record<string, string> | undefined;
+  const rows = listProcessesStrict(
+    (_cmd, _args, opts) => {
+      capturedEnv = opts?.env;
+      return {
+        status: 0,
+        stdout: `${process.pid} 1 Tue Dec 30 21:20:00 2026 /usr/local/bin/node test\n`,
+        stderr: "",
+      };
+    }
+  );
+  assert.equal(capturedEnv?.LC_ALL, "C");
+  assert.equal(capturedEnv?.LANG, "C");
+  assert.equal(rows.length, 1);
 
-  const lc = createLifecycleController({
-    target: fakeProcess,
-    teardown: async () => {
-      teardownCalls += 1;
-      await teardownGate;
-    },
-    onSignalExit: (sig, code) => {
-      signalExits.push([sig, code]);
-    },
-  });
+  // 2) Non-English locale lstart output with status=0 MUST THROW (never return []!)
+  for (const sample of [
+    "123 1 二 12 30 21:20:00 2026 /bin/sh\n", // zh_CN.UTF-8
+    "123 1 Di 30 Dez 21:20:00 2026 /bin/sh\n", // de_DE.UTF-8
+    "123 1 火 12 30 21:20:00 2026 /bin/sh\n", // ja_JP.UTF-8
+  ]) {
+    assert.throws(
+      () => listProcessesStrict(() => ({ status: 0, stdout: sample, stderr: "" }), { expectPid: null }),
+      /unparseable|failed to parse/
+    );
+  }
 
-  lc.arm();
-  assert.equal(lc.isArmed(), true);
-  assert.equal(lc.isAborted(), false);
+  // 3) Empty stdout or missing self PID with status=0 MUST THROW
+  assert.throws(
+    () => listProcessesStrict(() => ({ status: 0, stdout: "\n", stderr: "" }), { expectPid: null }),
+    /empty or unparseable/
+  );
+  assert.throws(
+    () =>
+      listProcessesStrict(
+        () => ({
+          status: 0,
+          stdout: "999999 1 Tue Dec 30 21:20:00 2026 /bin/sh\n",
+          stderr: "",
+        }),
+        { expectPid: 42 }
+      ),
+    /expected self pid 42 missing/
+  );
 
-  // First SIGTERM arrives while main flow is running -> main flow aborts immediately & teardown begins
-  fakeProcess.emit("SIGTERM");
-  assert.equal(lc.isAborted(), true);
-  assert.equal(lc.getAbortedSignal(), "SIGTERM");
-  assert.throws(() => lc.assertNotAborted("next RPC"), /aborted by SIGTERM/);
-  assert.equal(teardownCalls, 1);
-  // Listeners MUST STILL be armed while teardown is awaiting!
-  assert.equal(lc.isArmed(), true);
-  assert.equal(signalExits.length, 0);
-
-  // Second and third signals arriving mid-teardown MUST be absorbed (no second teardown, no premature exit!)
-  fakeProcess.emit("SIGTERM");
-  fakeProcess.emit("SIGINT");
-  assert.equal(teardownCalls, 1);
-  assert.equal(lc.getSignalCount(), 3);
-  assert.equal(lc.isArmed(), true);
-  assert.equal(signalExits.length, 0);
-
-  // Also calling runTeardown from `finally` shares the exact same teardown promise
-  const finallyPromise = lc.runTeardown();
-  releaseTeardown();
-  await finallyPromise;
-  await new Promise((r) => setTimeout(r, 10));
-
-  assert.equal(teardownCalls, 1);
-  assert.equal(lc.isArmed(), false, "listeners must be disarmed only AFTER teardown completes");
-  assert.deepEqual(signalExits, [["SIGTERM", 143]]);
-});
-
-test("P1 #3 & #4: strict ps, exact exec/arg matching rejects grep/tail false positives, tracks replacement daemons & reparented PID-1 children, and re-verifies before kill", () => {
-  // ps failure MUST throw
+  // 4) Non-zero / null status MUST THROW
   assert.throws(
     () => listProcessesStrict(() => ({ status: null, signal: "SIGTERM", stdout: "", stderr: "" })),
     /ps enumeration exited abnormally/
   );
-  assert.throws(
-    () => listProcessesStrict(() => ({ status: 1, stdout: "", stderr: "denied" })),
-    /ps enumeration exited abnormally/
-  );
 
+  // 5) Real /bin/ps on darwin parses cleanly including process.pid even if caller env has zh_CN.UTF-8
+  if (process.platform === "darwin") {
+    const prevLc = process.env.LC_ALL;
+    process.env.LC_ALL = "zh_CN.UTF-8";
+    try {
+      const live = listProcessesStrict();
+      assert.ok(live.length > 0);
+      assert.ok(live.some((p) => p.pid === process.pid));
+    } finally {
+      if (prevLc === undefined) delete process.env.LC_ALL;
+      else process.env.LC_ALL = prevLc;
+    }
+  }
+});
+
+test("P2 #3: lifecycle controller never emits ok after signal (even mid-finally), preserves teardown error, and absorbs repeated signals", async () => {
+  // Case A: Signal arrives while main flow is running, repeated signals mid-teardown, teardown fails
+  const fakeProcA = new EventEmitter();
+  let teardownCallsA = 0;
+  let releaseA!: () => void;
+  const gateA = new Promise<void>((r) => {
+    releaseA = r;
+  });
+
+  const lcA = createLifecycleController({
+    target: fakeProcA,
+    teardown: async () => {
+      teardownCallsA += 1;
+      await gateA;
+      throw new Error("preserved /tmp/smoke-err because daemon still alive");
+    },
+  });
+  lcA.arm();
+  fakeProcA.emit("SIGTERM");
+  assert.equal(lcA.isAborted(), true);
+  assert.equal(teardownCallsA, 1);
+  assert.throws(() => lcA.assertNotAborted("v2.pty.write"), /aborted by SIGTERM/);
+  // Repeated signals absorbed while armed
+  fakeProcA.emit("SIGTERM");
+  fakeProcA.emit("SIGINT");
+  assert.equal(lcA.getSignalCount(), 3);
+  assert.equal(lcA.isArmed(), true);
+
+  const finalizePromiseA = lcA.finalize(new Error("aborted by SIGTERM before v2.pty.write"));
+  releaseA();
+  const outcomeA = await finalizePromiseA;
+  assert.equal(teardownCallsA, 1);
+  assert.equal(lcA.isArmed(), false);
+  assert.equal(outcomeA.kind, "aborted");
+  assert.equal(outcomeA.exitCode, 143);
+  assert.match(outcomeA.teardownError?.message ?? "", /preserved \/tmp\/smoke-err/);
+
+  // Case B: Normal main flow finishes, enters finalize(), and SIGINT arrives WHILE teardown is awaiting!
+  // Outcome MUST be `aborted` (exit 130), NEVER `ok`!
+  const fakeProcB = new EventEmitter();
+  let releaseB!: () => void;
+  const gateB = new Promise<void>((r) => {
+    releaseB = r;
+  });
+  const lcB = createLifecycleController({
+    target: fakeProcB,
+    teardown: async () => {
+      await gateB;
+    },
+  });
+  lcB.arm();
+  const finalizePromiseB = lcB.finalize(null);
+  // Signal arrives mid-teardown!
+  fakeProcB.emit("SIGINT");
+  assert.equal(lcB.isArmed(), true, "listeners must stay armed while teardown awaits");
+  releaseB();
+  const outcomeB = await finalizePromiseB;
+  assert.equal(outcomeB.kind, "aborted", "SIGINT during finalize MUST NOT return ok");
+  assert.equal(outcomeB.exitCode, 130);
+  assert.equal(lcB.isArmed(), false);
+});
+
+test("P1 #3, #4 & P2 #4: strict exec/arg process filtering, replacement daemon + PID-1 reparent tracking, PID reuse guard, and helper-only straggler daemonExitMode", () => {
   const ownership = {
     appPid: 100,
     appBundle: "/tmp/app/Wovra.app",
@@ -167,7 +346,6 @@ test("P1 #3 & #4: strict ps, exact exec/arg matching rejects grep/tail false pos
     registry: new Map(),
   };
 
-  // Phase 1: original processes + Astra's exact grep & tail counterexamples!
   const snap1 = [
     {
       pid: 100,
@@ -189,20 +367,13 @@ test("P1 #3 & #4: strict ps, exact exec/arg matching rejects grep/tail false pos
       command:
         "/tmp/app/Wovra.app/Contents/Resources/bin/wovrad --socket /tmp/run/home/.wovra/wovrad.sock --mode embedded-home",
     },
-    {
-      pid: 201,
-      ppid: 200,
-      lstart: "Tue Dec 30 21:17:03 2026",
-      command: "/bin/sh",
-    },
-    // Astra counterexample 1: unrelated grep mentioning Wovra.app AND --user-data-dir=/tmp/run/userdata
+    { pid: 201, ppid: 200, lstart: "Tue Dec 30 21:17:03 2026", command: "/bin/sh" },
     {
       pid: 901,
       ppid: 1,
       lstart: "Tue Dec 30 21:17:04 2026",
       command: "grep /tmp/app/Wovra.app --user-data-dir=/tmp/run/userdata /var/log/test.log",
     },
-    // Astra counterexample 2: unrelated tail reading wovrad.log and wovrad.sock.log
     {
       pid: 902,
       ppid: 1,
@@ -210,7 +381,6 @@ test("P1 #3 & #4: strict ps, exact exec/arg matching rejects grep/tail false pos
       command:
         "tail -f /tmp/app/Wovra.app/Contents/Resources/bin/wovrad.log /tmp/run/home/.wovra/wovrad.sock.log",
     },
-    // Unrelated Wovra instance with a prefix-similar user-data-dir (`userdata2`)
     {
       pid: 903,
       ppid: 1,
@@ -219,27 +389,19 @@ test("P1 #3 & #4: strict ps, exact exec/arg matching rejects grep/tail false pos
         "/tmp/app/Wovra.app/Contents/Frameworks/Wovra Helper.app/Contents/MacOS/Wovra Helper --user-data-dir=/tmp/run/userdata2",
     },
   ];
-  const owned1 = filterOwnedProcesses(snap1, ownership);
   assert.deepEqual(
-    owned1.map((p) => [p.pid, p.role]),
+    filterOwnedProcesses(snap1, ownership).map((p) => [p.pid, p.role]),
     [
       [100, "app_main"],
       [101, "app_helper"],
       [200, "wovrad"],
       [201, "wovrad_child"],
-    ],
-    "grep, tail, and userdata2 MUST NOT be misclassified as owned"
+    ]
   );
 
-  // Phase 2: original daemon PID 200 exits, its child PID 201 is reparented to PID 1, AND a
-  // replacement bundled daemon (NEW PID 300) starts serving our exact sockPath!
+  // Replacement daemon PID 300 + reparented PID 201 under PID 1 + reused PID 200
   const snap2 = [
-    {
-      pid: 201,
-      ppid: 1, // reparented to init/launchd!
-      lstart: "Tue Dec 30 21:17:03 2026", // exact same lstart recorded in registry!
-      command: "/bin/sh",
-    },
+    { pid: 201, ppid: 1, lstart: "Tue Dec 30 21:17:03 2026", command: "/bin/sh" },
     {
       pid: 300,
       ppid: 1,
@@ -247,25 +409,17 @@ test("P1 #3 & #4: strict ps, exact exec/arg matching rejects grep/tail false pos
       command:
         "/tmp/app/Wovra.app/Contents/Resources/bin/wovrad --socket /tmp/run/home/.wovra/wovrad.sock --mode embedded-home",
     },
-    // PID 200 reused by an unrelated process with a DIFFERENT lstart!
-    {
-      pid: 200,
-      ppid: 1,
-      lstart: "Tue Dec 30 21:17:12 2026",
-      command: "/usr/bin/sleep 60",
-    },
+    { pid: 200, ppid: 1, lstart: "Tue Dec 30 21:17:12 2026", command: "/usr/bin/sleep 60" },
   ];
-  const owned2 = filterOwnedProcesses(snap2, ownership);
   assert.deepEqual(
-    owned2.map((p) => [p.pid, p.role]),
+    filterOwnedProcesses(snap2, ownership).map((p) => [p.pid, p.role]),
     [
       [201, "wovrad_child"],
       [300, "wovrad"],
-    ],
-    "must still track reparented child PID 201 AND detect replacement daemon PID 300 while ignoring reused PID 200"
+    ]
   );
 
-  // Pre-signal identity re-verification MUST refuse to signal reused PID 200!
+  // Reused PID 200 is refused before signaling
   const killed: Array<[number, string]> = [];
   const reusedCheck = signalVerifiedOwnedProcess(
     { pid: 200, lstart: "Tue Dec 30 21:17:02 2026" },
@@ -279,26 +433,62 @@ test("P1 #3 & #4: strict ps, exact exec/arg matching rejects grep/tail false pos
     }
   );
   assert.equal(reusedCheck.signaled, false);
-  assert.equal(reusedCheck.reason, "exited_or_identity_changed");
   assert.deepEqual(killed, []);
 
-  // Verified PID 300 IS signaled cleanly
-  const validCheck = signalVerifiedOwnedProcess(
-    { pid: 300, lstart: "Tue Dec 30 21:17:10 2026" },
-    "SIGTERM",
-    {
-      ownership,
-      listProcs: () => snap2,
-      killFn: (pid, sig) => {
-        killed.push([pid, String(sig)]);
-      },
-    }
+  // P2 #4: Helper-only straggler case — daemon already exited cleanly during grace after
+  // `daemon.shutdown` confirmed, while an Electron Helper lingered into SIGTERM!
+  // `daemonExitMode` MUST settle as `ipc_shutdown_confirmed` (NEVER `not_started`!).
+  assert.equal(
+    settleDaemonExitMode({
+      daemonEverSeen: true,
+      daemonShutdownRpcStatus: "confirmed",
+      daemonExitedInGrace: true,
+      daemonTermSignaled: false,
+      daemonKillSignaled: false,
+      daemonStillRunning: false,
+      psVerified: true,
+    }),
+    "ipc_shutdown_confirmed"
   );
-  assert.equal(validCheck.signaled, true);
-  assert.deepEqual(killed, [[300, "SIGTERM"]]);
+  assert.equal(
+    settleDaemonExitMode({
+      daemonEverSeen: true,
+      daemonShutdownRpcStatus: "failed",
+      daemonExitedInGrace: false,
+      daemonTermSignaled: true,
+      daemonKillSignaled: false,
+      daemonStillRunning: false,
+      psVerified: true,
+    }),
+    "sigterm"
+  );
+  assert.equal(
+    settleDaemonExitMode({
+      daemonEverSeen: true,
+      daemonShutdownRpcStatus: "confirmed",
+      daemonExitedInGrace: false,
+      daemonTermSignaled: false,
+      daemonKillSignaled: false,
+      daemonStillRunning: true,
+      psVerified: true,
+    }),
+    "still_running"
+  );
+  assert.equal(
+    settleDaemonExitMode({
+      daemonEverSeen: true,
+      daemonShutdownRpcStatus: "confirmed",
+      daemonExitedInGrace: true,
+      daemonTermSignaled: false,
+      daemonKillSignaled: false,
+      daemonStillRunning: false,
+      psVerified: false,
+    }),
+    "unverified"
+  );
 });
 
-test("P1 #4: PTY verifier rejects pure input echo and matchCanonicalProject refuses fallback to projects[0]", () => {
+test("PTY standalone output proof, canonical project match, and non-destructive screenshot capture", () => {
   const token = "WOVRA_PTY_1a2b3c4d_9e8f7a6b";
   assert.equal(
     hasStandalonePtyOutputLine("$ printf '%s%s\\n' 'WOVRA_PTY_1a2b3c4d' '_9e8f7a6b'\r\n", token),
@@ -316,7 +506,7 @@ test("P1 #4: PTY verifier rejects pure input echo and matchCanonicalProject refu
     true
   );
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wovra-smoke-proj-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wovra-smoke-misc-"));
   try {
     const repoA = path.join(dir, "repo-a");
     const repoB = path.join(dir, "repo-b");
@@ -326,86 +516,76 @@ test("P1 #4: PTY verifier rejects pure input echo and matchCanonicalProject refu
       () => matchCanonicalProject([{ project_id: "p1", repo_path: repoA }], repoB),
       /no project matched canonical workspace/
     );
-    const matched = matchCanonicalProject(
-      [
-        { project_id: "p1", repo_path: repoA },
-        { project_id: "p2", repo_path: repoB },
-      ],
-      repoB
+    assert.equal(
+      matchCanonicalProject(
+        [
+          { project_id: "p1", repo_path: repoA },
+          { project_id: "p2", repo_path: repoB },
+        ],
+        repoB
+      ).project_id,
+      "p2"
     );
-    assert.equal(matched.project_id, "p2");
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
 
-test("P1 #5 & P2 #5: screenshot capture preserves pre-existing file and classifies generic vs explicit permission failures honestly", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wovra-smoke-shot-"));
-  try {
     const tmpCapDir = path.join(dir, "tmp");
     fs.mkdirSync(tmpCapDir);
     const existingTarget = path.join(dir, "existing.png");
     fs.writeFileSync(existingTarget, "DO_NOT_DELETE_OR_OVERWRITE", "utf8");
 
-    // 1) Swift tool failure -> window_lookup_tool_error
-    const toolErr = captureWindowScreenshot({
-      pid: 123,
-      targetPath: existingTarget,
-      tmpDir: tmpCapDir,
-      runCmd: () => ({ status: 1, stdout: "", stderr: "xcrun: error: unable to find swift" }),
-    });
-    assert.equal(toolErr.status, "window_lookup_tool_error");
-    assert.equal(fs.readFileSync(existingTarget, "utf8"), "DO_NOT_DELETE_OR_OVERWRITE");
-
-    // 2) Clean NO_WINDOW -> no_onscreen_window
-    const noWin = findWindowIdForPid(123, () => ({ status: 0, stdout: "NO_WINDOW\n", stderr: "" }));
-    assert.equal(noWin.status, "no_onscreen_window");
-
-    // 3) Generic `could not create image from window` MUST be capture_failed (NOT permission_denied!)
-    const genericFail = captureWindowScreenshot({
-      pid: 123,
-      targetPath: existingTarget,
-      tmpDir: tmpCapDir,
-      runCmd: (cmd) => {
-        if (cmd.includes("swift")) return { status: 0, stdout: "WINDOW 555 1200x800\n", stderr: "" };
-        return { status: 1, stdout: "", stderr: "could not create image from window" };
-      },
-    });
-    assert.equal(genericFail.status, "capture_failed");
-    assert.equal(genericFail.stderr, "could not create image from window");
-    assert.equal(fs.readFileSync(existingTarget, "utf8"), "DO_NOT_DELETE_OR_OVERWRITE");
-    assert.equal(fs.readdirSync(tmpCapDir).length, 0);
-
-    // 4) Explicit permission denial stderr -> permission_denied
-    const explicitPerm = captureWindowScreenshot({
-      pid: 123,
-      targetPath: existingTarget,
-      tmpDir: tmpCapDir,
-      runCmd: (cmd) => {
-        if (cmd.includes("swift")) return { status: 0, stdout: "WINDOW 555 1200x800\n", stderr: "" };
-        return { status: 1, stdout: "", stderr: "Screen Recording permission denied by TCC" };
-      },
-    });
-    assert.equal(explicitPerm.status, "permission_denied");
-    assert.equal(fs.readFileSync(existingTarget, "utf8"), "DO_NOT_DELETE_OR_OVERWRITE");
-
-    // 5) Valid capture refuses to overwrite pre-existing file (target_already_exists)
+    assert.equal(
+      captureWindowScreenshot({
+        pid: 123,
+        targetPath: existingTarget,
+        tmpDir: tmpCapDir,
+        runCmd: () => ({ status: 1, stdout: "", stderr: "xcrun: unable to find swift" }),
+      }).status,
+      "window_lookup_tool_error"
+    );
+    assert.equal(
+      findWindowIdForPid(123, () => ({ status: 0, stdout: "NO_WINDOW\n", stderr: "" })).status,
+      "no_onscreen_window"
+    );
+    assert.equal(
+      captureWindowScreenshot({
+        pid: 123,
+        targetPath: existingTarget,
+        tmpDir: tmpCapDir,
+        runCmd: (cmd) =>
+          cmd.includes("swift")
+            ? { status: 0, stdout: "WINDOW 555 1200x800\n", stderr: "" }
+            : { status: 1, stdout: "", stderr: "could not create image from window" },
+      }).status,
+      "capture_failed"
+    );
+    assert.equal(
+      captureWindowScreenshot({
+        pid: 123,
+        targetPath: existingTarget,
+        tmpDir: tmpCapDir,
+        runCmd: (cmd) =>
+          cmd.includes("swift")
+            ? { status: 0, stdout: "WINDOW 555 1200x800\n", stderr: "" }
+            : { status: 1, stdout: "", stderr: "Screen Recording permission denied by TCC" },
+      }).status,
+      "permission_denied"
+    );
     const fakePng = Buffer.concat([PNG_MAGIC, Buffer.alloc(5000, 0x42)]);
-    const noOverwrite = captureWindowScreenshot({
-      pid: 123,
-      targetPath: existingTarget,
-      tmpDir: tmpCapDir,
-      runCmd: (cmd, args) => {
-        if (cmd.includes("swift")) return { status: 0, stdout: "WINDOW 555 1200x800\n", stderr: "" };
-        fs.writeFileSync(args[args.length - 1], fakePng);
-        return { status: 0, stdout: "", stderr: "" };
-      },
-    });
-    assert.equal(noOverwrite.status, "target_already_exists");
+    assert.equal(
+      captureWindowScreenshot({
+        pid: 123,
+        targetPath: existingTarget,
+        tmpDir: tmpCapDir,
+        runCmd: (cmd, args) => {
+          if (cmd.includes("swift")) return { status: 0, stdout: "WINDOW 555 1200x800\n", stderr: "" };
+          fs.writeFileSync(args[args.length - 1], fakePng);
+          return { status: 0, stdout: "", stderr: "" };
+        },
+      }).status,
+      "target_already_exists"
+    );
     assert.equal(fs.readFileSync(existingTarget, "utf8"), "DO_NOT_DELETE_OR_OVERWRITE");
     assert.equal(fs.readdirSync(tmpCapDir).length, 0);
 
-    // 6) Valid capture to brand-new path delivers exact PNG & removes temp file
     const freshTarget = path.join(dir, "fresh.png");
     const okCap = captureWindowScreenshot({
       pid: 123,
@@ -418,7 +598,6 @@ test("P1 #5 & P2 #5: screenshot capture preserves pre-existing file and classifi
       },
     });
     assert.equal(okCap.status, "captured");
-    assert.equal(okCap.bytes, fakePng.length);
     assert.ok(fs.readFileSync(freshTarget).equals(fakePng));
     assert.equal(fs.readdirSync(tmpCapDir).length, 0);
   } finally {

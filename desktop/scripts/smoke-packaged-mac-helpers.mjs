@@ -1,6 +1,6 @@
 /**
- * Pure, testable isolation, process-ownership, lifecycle/signal, PTY-verification, and screenshot
- * helpers for `desktop/scripts/smoke-packaged-mac.mjs`.
+ * Pure, testable isolation, process-ownership, lifecycle/signal, provider-isolation,
+ * PTY-verification, and screenshot helpers for `desktop/scripts/smoke-packaged-mac.mjs`.
  */
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -9,6 +9,7 @@ import path from "node:path";
 
 const MINIMAL_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const REQUIRED_PROVIDERS = ["antigravity", "codex", "claude"];
 
 /**
  * Builds a strict allowlist environment for isolated scratch Git commands.
@@ -78,10 +79,12 @@ export function readHostKeychainSnapshot(runCmd = spawnSync) {
   const defRes = runCmd("/usr/bin/security", ["default-keychain", "-d", "user"], {
     encoding: "utf8",
     timeout: 10_000,
+    env: { PATH: MINIMAL_SYSTEM_PATH, LC_ALL: "C", LANG: "C" },
   });
   const listRes = runCmd("/usr/bin/security", ["list-keychains", "-d", "user"], {
     encoding: "utf8",
     timeout: 10_000,
+    env: { PATH: MINIMAL_SYSTEM_PATH, LC_ALL: "C", LANG: "C" },
   });
   if (defRes.error || defRes.status !== 0) {
     throw new Error(
@@ -102,15 +105,23 @@ export function readHostKeychainSnapshot(runCmd = spawnSync) {
 }
 
 /**
- * Strictly enumerates running processes via `/bin/ps` including `lstart` (start timestamp) so PID
- * identity can be verified across reparenting and against PID reuse before signaling.
- * NEVER masks `ps` failure (`error`, `status !== 0`, or `status === null`) as an empty list!
+ * Strictly enumerates running processes via `/bin/ps` with `LC_ALL=C` and `LANG=C` so `lstart`
+ * format is always deterministic ASCII regardless of caller locale (`zh_CN.UTF-8`, `de_DE.UTF-8`,
+ * `ja_JP.UTF-8`, etc.).
+ *
+ * Fail-closed guarantees:
+ * - Throws if `ps` fails (`error`, `status !== 0`, or `status === null`).
+ * - Throws if stdout is empty or ANY non-empty line fails to parse (never silently skips rows!).
+ * - Throws if `expectPid` (defaults to `process.pid`, pass `null` to skip in synthetic mocks) is
+ *   not present in the parsed process table!
  */
-export function listProcessesStrict(runCmd = spawnSync) {
+export function listProcessesStrict(runCmd = spawnSync, opts = {}) {
+  const expectPid = opts.expectPid === undefined ? process.pid : opts.expectPid;
   const res = runCmd("/bin/ps", ["-axo", "pid=,ppid=,lstart=,command="], {
     encoding: "utf8",
     timeout: 10_000,
     maxBuffer: 16 * 1024 * 1024,
+    env: { PATH: "/usr/bin:/bin", LC_ALL: "C", LANG: "C" },
   });
   if (res.error) {
     throw new Error(`ps enumeration failed: ${res.error.message}`);
@@ -121,13 +132,39 @@ export function listProcessesStrict(runCmd = spawnSync) {
     );
   }
   const out = [];
+  let nonEmptyLines = 0;
+  let unparsedLines = 0;
+  let firstUnparsed = null;
   for (const line of (res.stdout || "").split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    // macOS `lstart` is always 5 whitespace-delimited fields: e.g. `Tue Dec 30 21:17:00 2026`.
-    const m = /^(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d{4})\s+([\s\S]+)$/.exec(trimmed);
-    if (!m) continue;
+    nonEmptyLines += 1;
+    // Under `LC_ALL=C`, macOS `lstart` is strictly `Day Mon DD HH:MM:SS YYYY` (ASCII).
+    const m =
+      /^(\d+)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+([\s\S]+)$/.exec(
+        trimmed
+      );
+    if (!m) {
+      unparsedLines += 1;
+      if (firstUnparsed === null) firstUnparsed = trimmed.slice(0, 120);
+      continue;
+    }
     out.push({ pid: Number(m[1]), ppid: Number(m[2]), lstart: m[3], command: m[4] });
+  }
+  if (nonEmptyLines === 0 || out.length === 0) {
+    throw new Error(
+      `ps enumeration produced empty or unparseable output (nonEmpty=${nonEmptyLines}, parsed=${out.length}, sample=${JSON.stringify(firstUnparsed)})`
+    );
+  }
+  if (unparsedLines > 0) {
+    throw new Error(
+      `ps enumeration failed to parse ${unparsedLines}/${nonEmptyLines} lines (sample=${JSON.stringify(firstUnparsed)})`
+    );
+  }
+  if (expectPid !== null && !out.some((p) => p.pid === expectPid)) {
+    throw new Error(
+      `ps enumeration sanity check failed: expected self pid ${expectPid} missing from ${out.length} rows`
+    );
   }
   return out;
 }
@@ -137,9 +174,117 @@ function pathVariants(p) {
   try {
     set.add(fs.realpathSync(p));
   } catch {
-    // ignore non-existent path
+    // Also resolve parent dir when leaf file does not exist (e.g. /var -> /private/var on macOS).
+    try {
+      const parentReal = fs.realpathSync(path.dirname(p));
+      set.add(path.join(parentReal, path.basename(p)));
+    } catch {
+      // ignore non-existent parent
+    }
   }
   return [...set];
+}
+
+function pathsMatchCanonical(actual, expected) {
+  if (typeof actual !== "string" || !actual) return false;
+  const expectedSet = new Set(pathVariants(expected));
+  for (const v of pathVariants(actual)) {
+    if (expectedSet.has(v)) return true;
+  }
+  return false;
+}
+
+/**
+ * Strictly verifies provider & ACP isolation using real `v2.provider.status_all` and `m1.overview`
+ * adapter payloads:
+ * - `providers` must contain ALL 3 providers (`antigravity`, `codex`, `claude`) each EXACTLY once.
+ * - Each provider must have `authenticated === false`, `version == null`, and `binary_path`
+ *   strictly equal to its private disabled override path (rejecting missing/empty `binary_path` or
+ *   any host CLI path such as `/Applications/...` or `/opt/homebrew/...`).
+ * - `adapters` must contain the `acp` adapter with `available === false`, `version == null`, and
+ *   `binary_path` strictly equal to `expectedBins.acp`.
+ */
+export function verifyProviderIsolation({ providers, adapters, expectedBins }) {
+  if (!Array.isArray(providers)) {
+    throw new Error(`v2.provider.status_all did not return providers array: ${JSON.stringify(providers)}`);
+  }
+  const seen = new Set();
+  for (const p of providers) {
+    if (!p || typeof p.provider !== "string") {
+      throw new Error(`invalid provider status entry: ${JSON.stringify(p)}`);
+    }
+    if (!REQUIRED_PROVIDERS.includes(p.provider)) {
+      throw new Error(`unexpected provider in status_all: ${p.provider}`);
+    }
+    if (seen.has(p.provider)) {
+      throw new Error(`duplicate provider entry in status_all: ${p.provider}`);
+    }
+    seen.add(p.provider);
+    if (p.authenticated !== false) {
+      throw new Error(`isolated smoke must never authenticate provider ${p.provider}: ${JSON.stringify(p)}`);
+    }
+    if (p.version !== null && p.version !== undefined) {
+      throw new Error(
+        `isolated smoke provider ${p.provider} unexpectedly reported a probed version: ${JSON.stringify(p)}`
+      );
+    }
+    const expectedPath = expectedBins[p.provider];
+    if (!expectedPath || !pathsMatchCanonical(p.binary_path, expectedPath)) {
+      throw new Error(
+        `provider ${p.provider} binary_path mismatch: got=${JSON.stringify(p.binary_path)} expected=${JSON.stringify(expectedPath)}`
+      );
+    }
+  }
+  for (const req of REQUIRED_PROVIDERS) {
+    if (!seen.has(req)) {
+      throw new Error(
+        `v2.provider.status_all missing required provider ${req} (saw: ${JSON.stringify([...seen])})`
+      );
+    }
+  }
+
+  if (!Array.isArray(adapters)) {
+    throw new Error(`m3.adapters.list did not return adapters array: ${JSON.stringify(adapters)}`);
+  }
+  const requiredAdapters = ["antigravity", "codex", "claude", "acp"];
+  const seenAdapters = new Set();
+  for (const a of adapters) {
+    if (!a || typeof a.id !== "string") {
+      continue;
+    }
+    if (!requiredAdapters.includes(a.id)) {
+      continue;
+    }
+    if (seenAdapters.has(a.id)) {
+      throw new Error(`duplicate adapter entry in m3.adapters.list: ${a.id}`);
+    }
+    seenAdapters.add(a.id);
+    if (a.available !== false) {
+      throw new Error(`isolated smoke adapter ${a.id} must not be available: ${JSON.stringify(a)}`);
+    }
+    if (a.version !== null && a.version !== undefined) {
+      throw new Error(
+        `isolated smoke adapter ${a.id} unexpectedly reported version: ${JSON.stringify(a)}`
+      );
+    }
+    const expectedPath = expectedBins[a.id];
+    if (!expectedPath || !pathsMatchCanonical(a.binary_path, expectedPath)) {
+      throw new Error(
+        `adapter ${a.id} binary_path mismatch: got=${JSON.stringify(a.binary_path)} expected=${JSON.stringify(expectedPath)}`
+      );
+    }
+  }
+  for (const req of requiredAdapters) {
+    if (!seenAdapters.has(req)) {
+      throw new Error(
+        `m3.adapters.list missing required adapter ${req} (saw: ${JSON.stringify([...seenAdapters])})`
+      );
+    }
+  }
+  return {
+    verifiedProviders: [...seen].sort(),
+    verifiedAdapters: [...seenAdapters].sort(),
+  };
 }
 
 function commandStartsWithExec(command, execPath) {
@@ -163,7 +308,6 @@ function commandStartsWithPrefix(command, prefix) {
 function commandHasExactFlagValue(command, flag, value) {
   const variants = pathVariants(value);
   for (const v of variants) {
-    // Match `<flag> <value>` (delimited by whitespace or EOL) or `<flag>=<value>` (whitespace or EOL).
     const sepPair = ` ${flag} ${v}`;
     const eqPair = ` ${flag}=${v}`;
     for (const needle of [sepPair, eqPair]) {
@@ -185,10 +329,6 @@ function commandHasExactFlagValue(command, flag, value) {
  * (`Map<number, { pid, lstart, role, command }>`) continuously so reparented children (moved to
  * `ppid=1` after parent exit) remain tracked by their verified `(pid, lstart)` identity AND
  * replacement daemon instances serving our private `sockPath` are always discovered!
- *
- * Strictly rejects unrelated processes (e.g. `grep ... Wovra.app --user-data-dir=...` or
- * `tail -f .../wovrad.log .../wovrad.sock.log`) by checking exact executable prefixes and exact
- * whitespace-delimited CLI arguments rather than loose full-line substring matching.
  */
 export function filterOwnedProcesses(
   allProcs,
@@ -213,8 +353,6 @@ export function filterOwnedProcesses(
     return false;
   };
 
-  // 1) Match ALL bundled `wovrad` processes whose executable IS `bundledWovrad` AND whose exact
-  // `--socket` argument IS `sockPath` (discovers both original and any replacement daemon PID!).
   const ownedWovradPids = new Set();
   for (const p of allProcs) {
     if (
@@ -225,11 +363,6 @@ export function filterOwnedProcesses(
     }
   }
 
-  // 2) Match main `Wovra` process, `Wovra Helper` processes (strictly executable inside
-  // `<appBundle>/Contents/Frameworks/` with exact `--user-data-dir=<userDataDir>` OR descendant of
-  // `appPid`), owned `wovrad` processes, descendants of owned `wovrad`, AND any previously verified
-  // process in `registry` whose `(pid, lstart)` STILL matches (catches reparented children under
-  // PID 1 without ever matching a reused PID!).
   const owned = [];
   for (const p of allProcs) {
     const isAppMain = Boolean(appPid && p.pid === appPid && commandStartsWithExec(p.command, appExec));
@@ -300,9 +433,34 @@ export function signalVerifiedOwnedProcess(
 }
 
 /**
+ * Computes `daemonExitMode` independently of whether unrelated Electron helper processes lingered
+ * into the SIGTERM/SIGKILL phase (fixing helper-only straggler misreporting).
+ */
+export function settleDaemonExitMode({
+  daemonEverSeen,
+  daemonShutdownRpcStatus,
+  daemonExitedInGrace,
+  daemonTermSignaled,
+  daemonKillSignaled,
+  daemonStillRunning,
+  psVerified,
+}) {
+  if (!psVerified) return "unverified";
+  if (!daemonEverSeen) return "not_started";
+  if (daemonStillRunning) return "still_running";
+  if (daemonKillSignaled) return "sigkill";
+  if (daemonTermSignaled) return "sigterm";
+  if (daemonExitedInGrace) {
+    if (daemonShutdownRpcStatus === "confirmed") return "ipc_shutdown_confirmed";
+    if (daemonShutdownRpcStatus === "socket_closed") return "ipc_shutdown_disconnect";
+    return "exited_without_ipc_shutdown";
+  }
+  return "exited_without_ipc_shutdown";
+}
+
+/**
  * Strips ANSI CSI/OSC/control escape sequences while preserving line breaks, then verifies that
- * `expectedToken` appears as a STANDALONE output line (rejecting pure input echoes like
- * `printf '%s%s\n' 'PARTA' 'PARTB'` or `echo TOKEN`).
+ * `expectedToken` appears as a STANDALONE output line (rejecting pure input echoes).
  */
 export function hasStandalonePtyOutputLine(rawOutput, expectedToken) {
   if (!expectedToken || typeof rawOutput !== "string") return false;
@@ -422,9 +580,6 @@ function isPngValid(filePath, minBytes = 4096) {
  * Safely captures a macOS window screenshot into a unique private temporary file first, validates
  * PNG integrity, and delivers to `targetPath` ONLY via non-clobbering `COPYFILE_EXCL`.
  * NEVER deletes or overwrites a pre-existing file at `targetPath` on either failure or success!
- * Classifies as `permission_denied` ONLY when stderr contains explicit permission-denial wording;
- * generic failures such as `could not create image from window` are classified as `capture_failed`
- * with raw `exitCode`/`signal`/`stderr` preserved.
  */
 export function captureWindowScreenshot({
   pid,
@@ -537,33 +692,38 @@ export function captureWindowScreenshot({
 }
 
 /**
- * Manages process-level signal protection across the main flow AND the entire async teardown:
- * - Uses persistent `.on` listeners (NOT `.once`) so repeated SIGINT/SIGTERM/SIGHUP signals during
- *   cleanup are absorbed instead of abruptly killing the process mid-teardown!
- * - Stops the main flow immediately via `isAborted()` / `assertNotAborted()` on first signal.
- * - Keeps signal listeners armed UNTIL teardown has completely finished, only unregistering them
- *   after `runTeardown()` settles!
+ * Manages process-level signal protection and unified exit determination across main flow + teardown:
+ * - Uses persistent `.on` listeners (NOT `.once`) so repeated signals during teardown are absorbed.
+ * - Keeps listeners armed UNTIL teardown settles, and captures any `teardownError` without ever
+ *   swallowing it.
+ * - Single outcome resolver (`resolveExit`) guarantees `ok:true` is NEVER emitted if a signal
+ *   arrived (even while `finally` was already waiting on teardown!) and preserves teardown errors!
  */
 export function createLifecycleController({
   teardown,
-  onSignalExit,
+  onSignalFallbackExit = null,
   target = process,
 }) {
   const signalCodes = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
   let teardownPromise = null;
+  let teardownError = null;
   let abortedSignal = null;
+  let abortedExitCode = null;
   let signalCount = 0;
   let armed = false;
-  let signalExitScheduled = false;
+  let finalized = false;
   const listeners = new Map();
 
   const runTeardown = () => {
     if (!teardownPromise) {
-      try {
-        teardownPromise = Promise.resolve(teardown());
-      } catch (err) {
-        teardownPromise = Promise.reject(err);
-      }
+      teardownPromise = (async () => {
+        try {
+          await teardown();
+        } catch (err) {
+          teardownError = err instanceof Error ? err : new Error(String(err));
+          throw teardownError;
+        }
+      })();
     }
     return teardownPromise;
   };
@@ -583,19 +743,29 @@ export function createLifecycleController({
     for (const [sig, code] of Object.entries(signalCodes)) {
       const handler = () => {
         signalCount += 1;
-        if (!abortedSignal) abortedSignal = sig;
-        if (signalExitScheduled) {
+        if (!abortedSignal) {
+          abortedSignal = sig;
+          abortedExitCode = code;
+        }
+        if (signalCount > 1) {
           // Repeated signal while teardown is already in flight: absorb so cleanup completes!
           return;
         }
-        signalExitScheduled = true;
+        // Kick off teardown immediately on first signal. Keep listeners armed until teardown settles.
         void runTeardown()
           .catch(() => {
-            // Teardown error is still reported by the caller or signal exit handler.
+            // Captured in `teardownError` and surfaced by finalize / fallback exit!
           })
           .finally(() => {
-            disarm();
-            onSignalExit(sig, code);
+            // Give main()'s `finally` one microtask/tick to run unified finalize(); if main() is
+            // still blocked on an uncancellable handle, invoke onSignalFallbackExit with teardownError!
+            setImmediate(() => {
+              if (!finalized) {
+                finalized = true;
+                disarm();
+                onSignalFallbackExit?.(abortedSignal, abortedExitCode, teardownError);
+              }
+            });
           });
       };
       listeners.set(sig, handler);
@@ -603,13 +773,55 @@ export function createLifecycleController({
     }
   };
 
+  /**
+   * Unified single exit resolver called from `main()`'s `finally` block:
+   * awaits teardown, disarms signal listeners ONLY after teardown settles, and returns an
+   * unambiguous exit decision (`ok` | `aborted` | `error`) preserving all errors!
+   */
+  const finalize = async (mainError = null) => {
+    try {
+      await runTeardown();
+    } catch {
+      // Captured in `teardownError`
+    } finally {
+      finalized = true;
+      disarm();
+    }
+
+    if (abortedSignal) {
+      return {
+        kind: "aborted",
+        signal: abortedSignal,
+        exitCode: abortedExitCode,
+        teardownError,
+        mainError,
+      };
+    }
+    if (mainError || teardownError) {
+      return {
+        kind: "error",
+        exitCode: 1,
+        teardownError,
+        mainError,
+      };
+    }
+    return {
+      kind: "ok",
+      exitCode: 0,
+      teardownError: null,
+      mainError: null,
+    };
+  };
+
   return {
     arm,
     disarm,
     runTeardown,
+    finalize,
     isAborted: () => abortedSignal !== null,
     getAbortedSignal: () => abortedSignal,
     getSignalCount: () => signalCount,
+    getTeardownError: () => teardownError,
     isArmed: () => armed,
     assertNotAborted: (step) => {
       if (abortedSignal) {
