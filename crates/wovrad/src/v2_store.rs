@@ -2046,6 +2046,17 @@ impl V2Store {
         Ok(out)
     }
 
+    /// Returns `true` iff `graph_id` has a persisted team-origin approval (`team_id IS NOT NULL`) (#2, #9).
+    pub fn is_team_approval_graph(&self, graph_id: &str) -> Result<bool, M1Error> {
+        let conn = self.db();
+        let owned: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM v2_approvals WHERE graph_id = ?1 AND team_id IS NOT NULL)",
+            [graph_id],
+            |r| r.get(0),
+        )?;
+        Ok(owned)
+    }
+
     /// Invalidates a specific approval by `approval_id` if still `pending` or `approved` (#4).
     pub fn drop_approval_by_id(&self, approval_id: &str) -> Result<bool, M1Error> {
         let n = self.db().execute(

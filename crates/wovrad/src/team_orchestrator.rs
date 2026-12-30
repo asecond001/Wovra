@@ -63,7 +63,6 @@ use wovra_m1::{
 };
 
 const NODE: &str = "worker-1";
-pub(crate) const TEAM_GRAPH_TITLE_PREFIX: &str = "team:";
 const POLL_INTERVAL: Duration = Duration::from_millis(60);
 const READONLY_SENTINEL: &str = ".wovra-readonly-sentinel";
 const MAX_DIFF_IN_PROMPT: usize = 32 * 1024;
@@ -317,9 +316,14 @@ impl TeamOrchestrator {
         }
     }
 
-    /// Returns all graph IDs known to `TeamStore` for startup isolation from generic M1 resume (#2).
+    /// Returns all graph IDs known to `TeamStore` for startup isolation from generic M1 resume (#2, #9).
     pub fn all_known_graph_ids(&self) -> Result<HashSet<String>, M1Error> {
         self.team_store.all_known_graph_ids()
+    }
+
+    /// Returns `true` if `graph_id` is persistently owned by `TeamStore` (#2, #9).
+    pub fn is_team_graph(&self, graph_id: &str) -> Result<bool, M1Error> {
+        self.team_store.is_team_graph(graph_id)
     }
 
     /// Test-only helper returning how many times `TeamOrchestrator` invoked `m1.start_graph` for `graph_id` (#5).
@@ -397,7 +401,9 @@ impl TeamOrchestrator {
                 "ERR_STOP_INTERRUPTED_RECONCILING: worker {:?} was interrupted while stopping (graph={:?}); manual reconciliation required",
                 w.worker_id, w.active_graph_id
             );
-            if let Ok((sw, frozen)) = self.team_store.mark_stop_failed_reconciling(&w.worker_id, &why) {
+            if let Ok((sw, frozen)) =
+                self.team_store.mark_stop_failed_reconciling(&w.worker_id, Some(w.stop_gen), &why)
+            {
                 self.emit_worker_updated(&sw, "stop_reconciling");
                 self.emit_team_updated(&frozen, "awaiting_user_reconcile");
             }
@@ -414,13 +420,17 @@ impl TeamOrchestrator {
         }
 
         // 1a-bis. Reconcile any execution interrupted mid-`starting` (after atomic claim, before
-        //         `mark_execution_running`) (#3)!
+        //         `mark_execution_running`) via the unified `starting`/`running` path (#1, #3)!
         for starting_exec in self.team_store.list_starting_executions()? {
-            if let Err(e) = self.reconcile_starting_execution(&starting_exec) {
-                eprintln!(
-                    "wovrad: starting execution reconciliation failed for {}: {e}",
-                    starting_exec.execution_id
-                );
+            match self.reconcile_claimed_or_running_execution(&starting_exec) {
+                Ok(true) => resumed_graphs.push(starting_exec.graph_id.clone()),
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!(
+                        "wovrad: starting execution reconciliation failed for {}: {e}",
+                        starting_exec.execution_id
+                    );
+                }
             }
         }
 
@@ -472,10 +482,10 @@ impl TeamOrchestrator {
                 continue;
             }
 
-            // 4. Resume genuinely active planning/running teams (#2):
+            // 4. Resume genuinely active planning/running teams (#1, #2):
             //    ONLY here (after ALL stopping/intent/starting/approval reconciliation!) do we resume
-            //    accepted M1 graphs (`started_at_ms.is_some()`, node Pending/Queued) for active workers
-            //    whose project policy still matches!
+            //    accepted M1 graphs (`started_at_ms.is_some()`, node Pending/Queued, 0 attempts) for
+            //    active workers via the unified `reconcile_claimed_or_running_execution` gate!
             if team.status.is_active() {
                 if let Ok(project) = self.open_project(&team.project_id) {
                     if project.policy_version != team.policy_version {
@@ -488,45 +498,14 @@ impl TeamOrchestrator {
                     }
                     if let Ok(running_execs) = self.team_store.list_running_executions(&team.team_id) {
                         for exec in running_execs {
-                            let Ok(w) = self.team_store.get_worker(&exec.worker_id) else {
-                                continue;
-                            };
-                            if w.status.is_terminal()
-                                || matches!(w.status, TeamWorkerStatus::Paused | TeamWorkerStatus::Stopping)
-                            {
-                                continue;
-                            }
-                            if let Ok(g) = self.m1.get_graph(&exec.graph_id)
-                                && g.started_at_ms.is_some()
-                                && g.node(NODE).is_ok_and(|n| {
-                                    matches!(n.status, NodeStatus::Pending | NodeStatus::Queued)
-                                })
-                            {
-                                let strict_ok = !project.is_strict()
-                                    || self
-                                        .v2_store
-                                        .approval_of_graph(&exec.graph_id)
-                                        .ok()
-                                        .flatten()
-                                        .is_some_and(|a| {
-                                            a.state == "used"
-                                                && a.team_id.as_deref() == Some(team.team_id.as_str())
-                                                && a.team_execution_id.as_deref()
-                                                    == Some(exec.execution_id.as_str())
-                                        });
-                                if strict_ok {
-                                    let owner = GraphOwner {
-                                        project_id: project.project_id.clone(),
-                                        policy_version: project.policy_version,
-                                    };
-                                    if self
-                                        .m1
-                                        .set_graph_owner(&exec.graph_id, &owner)
-                                        .and_then(|()| self.m1_start_graph_counted(&exec.graph_id))
-                                        .is_ok()
-                                    {
-                                        resumed_graphs.push(exec.graph_id.clone());
-                                    }
+                            match self.reconcile_claimed_or_running_execution(&exec) {
+                                Ok(true) => resumed_graphs.push(exec.graph_id.clone()),
+                                Ok(false) => {}
+                                Err(e) => {
+                                    eprintln!(
+                                        "wovrad: running execution reconciliation failed for {}: {e}",
+                                        exec.execution_id
+                                    );
                                 }
                             }
                         }
@@ -724,76 +703,168 @@ impl TeamOrchestrator {
         Ok(())
     }
 
-    /// Reconciles an execution interrupted in `starting` (after atomic claim, before `mark_execution_running`) (#3).
-    fn reconcile_starting_execution(&self, exec: &TeamExecutionRecord) -> Result<(), M1Error> {
+    /// Unified startup reconciliation for `starting` and `running` executions (#1):
+    /// - HighSensitivity / approval-bound executions with node `Pending`/`Queued` and ZERO prior
+    ///   attempts resume ONCE **only** when the bound approval is still `approved` (unconsumed) and
+    ///   matches `(team_id, execution_id, graph_id, approval_id)` + current `policy_version`.
+    /// - A `used` approval with an unstarted/pending node is **NEVER** re-launched automatically —
+    ///   it freezes into `reconciling` / `awaiting_user` (`ERR_APPROVAL_ALREADY_USED_RECONCILING`).
+    /// - Nodes with prior attempts (`run_count > 0 || attempt_token > 0 || attempt_id.is_some()`)
+    ///   still in `Pending`/`Queued`, missing graphs, or policy mismatches freeze reconciling.
+    /// - Already-started/terminal nodes advance `starting -> running` so the driver collects results.
+    fn reconcile_claimed_or_running_execution(&self, exec: &TeamExecutionRecord) -> Result<bool, M1Error> {
         let Ok(team) = self.team_store.get_team(&exec.team_id) else {
-            return Ok(());
+            return Ok(false);
         };
         if team.status.is_terminal() || matches!(team.status, TeamRunStatus::Paused | TeamRunStatus::Stopping)
         {
-            return Ok(());
+            return Ok(false);
         }
         let Ok(worker) = self.team_store.get_worker(&exec.worker_id) else {
-            return Ok(());
+            return Ok(false);
         };
         if worker.status.is_terminal()
             || matches!(worker.status, TeamWorkerStatus::Paused | TeamWorkerStatus::Stopping)
         {
-            return Ok(());
+            return Ok(false);
         }
         let project = self.open_project(&team.project_id)?;
-        let node_status =
-            self.m1.get_graph(&exec.graph_id).ok().and_then(|g| g.node(NODE).ok().map(|n| n.status));
-        match node_status {
-            Some(NodeStatus::Pending) => {
-                if project.policy_version != team.policy_version {
-                    let why = "ERR_POLICY_CHANGED: project policy changed while execution was starting";
-                    let frozen = self.team_store.mark_execution_reconciling(&exec.execution_id, why)?;
-                    self.emit_team_updated(&frozen, "awaiting_user_reconcile");
-                    return Ok(());
-                }
-                let owner = GraphOwner {
-                    project_id: project.project_id.clone(),
-                    policy_version: project.policy_version,
-                };
-                if let Err(e) = self
-                    .m1
-                    .set_graph_owner(&exec.graph_id, &owner)
-                    .and_then(|()| self.m1_start_graph_counted(&exec.graph_id))
-                {
-                    let why = format!("ERR_APPROVAL_START_FAILED: {e}");
-                    let _ = self.m1.discard_node(&exec.graph_id, NODE);
-                    if let Some(aid) = exec.approval_id.as_deref() {
-                        self.drop_approval_id(aid);
-                    }
-                    if let Ok((w, awaiting)) = self.team_store.fail_execution_and_advance(
-                        &exec.execution_id,
-                        TeamWorkerStatus::Waiting,
-                        Some(&json!({ "error": scrub(&why) })),
-                        None,
-                        Some((TeamRunStatus::AwaitingUser, Some(&why))),
-                        None,
-                    ) {
-                        self.emit_worker_updated(&w, "approval_start_failed");
-                        self.emit_team_updated(&awaiting, "approval_start_failed");
-                    }
-                    return Ok(());
-                }
+        let Ok(graph) = self.m1.get_graph(&exec.graph_id) else {
+            let why = format!(
+                "ERR_EXECUTION_RECONCILING: {} graph {} missing after restart",
+                exec.status, exec.graph_id
+            );
+            let awaiting = self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
+            self.emit_team_updated(&awaiting, "awaiting_user_reconcile");
+            return Ok(false);
+        };
+        let Ok(node) = graph.node(NODE) else {
+            let why = format!(
+                "ERR_EXECUTION_RECONCILING: {} graph {} missing worker node after restart",
+                exec.status, exec.graph_id
+            );
+            let awaiting = self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
+            self.emit_team_updated(&awaiting, "awaiting_user_reconcile");
+            return Ok(false);
+        };
+
+        let is_unrun_queue = matches!(node.status, NodeStatus::Pending | NodeStatus::Queued);
+        if !is_unrun_queue {
+            if exec.status == "starting" {
                 let _ = self.team_store.mark_execution_running(&exec.execution_id);
             }
-            Some(_) => {
-                let _ = self.team_store.mark_execution_running(&exec.execution_id);
-            }
-            None => {
-                let why = format!(
-                    "ERR_EXECUTION_RECONCILING: starting graph {} missing after restart",
-                    exec.graph_id
-                );
-                let awaiting = self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
-                self.emit_team_updated(&awaiting, "awaiting_user_reconcile");
-            }
+            return Ok(false);
         }
-        Ok(())
+
+        // Node is still Pending/Queued after restart: verify policy, zero prior attempts, and approval state!
+        if project.policy_version != team.policy_version {
+            let why = "ERR_POLICY_CHANGED: project policy changed while execution was starting/running";
+            let frozen = self.team_store.mark_execution_reconciling(&exec.execution_id, why)?;
+            self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+            return Ok(false);
+        }
+
+        let has_attempts = node.run_count > 0 || node.attempt_token > 0 || node.attempt_id.is_some();
+        if has_attempts {
+            let why = format!(
+                "ERR_EXECUTION_ATTEMPT_RECONCILING: graph {} node already recorded prior attempt (run_count={}, attempt_token={}) before restart; refusing automatic re-launch",
+                exec.graph_id, node.run_count, node.attempt_token
+            );
+            let frozen = self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
+            self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+            return Ok(false);
+        }
+
+        // `running` executions in M1 must have been accepted (`started_at_ms.is_some()`); a `running`
+        // row whose graph was never accepted is an anomaly and freezes for reconciliation.
+        if exec.status == "running" && graph.started_at_ms.is_none() {
+            let why = format!(
+                "ERR_EXECUTION_RECONCILING: running execution {} has unaccepted graph {} (started_at_ms=None)",
+                exec.execution_id, exec.graph_id
+            );
+            let frozen = self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
+            self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+            return Ok(false);
+        }
+
+        let requires_strict_approval = project.is_strict() || exec.approval_id.is_some();
+        let bound_approval = if requires_strict_approval {
+            let Some(app) = self.v2_store.approval_of_graph(&exec.graph_id)? else {
+                let why = format!(
+                    "ERR_APPROVAL_RECONCILING: strict execution {} missing approval record for graph {}",
+                    exec.execution_id, exec.graph_id
+                );
+                let frozen = self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
+                self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+                return Ok(false);
+            };
+            let ownership_ok = app.team_id.as_deref() == Some(team.team_id.as_str())
+                && app.team_execution_id.as_deref() == Some(exec.execution_id.as_str())
+                && app.graph_id.as_deref() == Some(exec.graph_id.as_str())
+                && exec.approval_id.as_deref() == Some(app.approval_id.as_str());
+            if !ownership_ok {
+                let why = format!(
+                    "ERR_APPROVAL_BINDING_MISMATCH: approval {} does not match execution {} / graph {}",
+                    app.approval_id, exec.execution_id, exec.graph_id
+                );
+                let frozen = self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
+                self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+                return Ok(false);
+            }
+            match app.state.as_str() {
+                "approved" => Some(app),
+                "used" => {
+                    // #1: NEVER re-launch a `used` approval automatically!
+                    let why = format!(
+                        "ERR_APPROVAL_ALREADY_USED_RECONCILING: approval {} is already `used` while graph {} node is {:?}; refusing automatic re-launch",
+                        app.approval_id, exec.graph_id, node.status
+                    );
+                    let frozen = self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
+                    self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+                    return Ok(false);
+                }
+                other => {
+                    let why = format!(
+                        "ERR_APPROVAL_RECONCILING: approval {} is in state {other:?} during startup recovery",
+                        app.approval_id
+                    );
+                    let frozen = self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
+                    self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+                    return Ok(false);
+                }
+            }
+        } else {
+            None
+        };
+
+        let owner =
+            GraphOwner { project_id: project.project_id.clone(), policy_version: project.policy_version };
+        if let Err(e) = self
+            .m1
+            .set_graph_owner(&exec.graph_id, &owner)
+            .and_then(|()| self.m1_start_graph_counted(&exec.graph_id))
+        {
+            if let Some(app) = bound_approval.as_ref() {
+                self.fail_claimed_approval_start(exec, app, &e.to_string());
+            } else {
+                let why = format!("ERR_APPROVAL_START_FAILED: {e}");
+                let _ = self.m1.discard_node(&exec.graph_id, NODE);
+                if let Ok((w, awaiting)) = self.team_store.fail_execution_and_advance(
+                    &exec.execution_id,
+                    TeamWorkerStatus::Waiting,
+                    Some(&json!({ "error": scrub(&why) })),
+                    None,
+                    Some((TeamRunStatus::AwaitingUser, Some(&why))),
+                    None,
+                ) {
+                    self.emit_worker_updated(&w, "approval_start_failed");
+                    self.emit_team_updated(&awaiting, "approval_start_failed");
+                }
+            }
+            return Ok(false);
+        }
+        let _ = self.team_store.mark_execution_running(&exec.execution_id);
+        Ok(true)
     }
 
     /// Reconciles an interrupted ADR-002 §1.6 single-publisher publish intent on startup OR on
@@ -984,8 +1055,42 @@ impl TeamOrchestrator {
 
         match publish_lookup {
             RefLookup::Exists(pub_sha) if pub_sha == intent.candidate_sha => {
-                // `auth.state == "tx_attempted"` AND our unique `publish_auth_id`-derived `publish_ref`
-                // points to `candidate_sha`: our atomic `git update-ref --stdin` DEFINITELY committed!
+                // #6: `auth.state == "tx_attempted"` ALONE cannot distinguish a crash BEFORE
+                // `git update-ref --stdin` (followed by an external actor creating `publish_ref`)
+                // from our own daemon's atomic transaction! Require matching authorization-bound
+                // reflog proof written atomically by `git update-ref --create-reflog -m <tag>`!
+                let expected_tag = publish_reflog_tag(&auth.publish_auth_id, &auth.binding_digest);
+                match verify_publish_reflog_evidence(
+                    &repo_dir,
+                    &intent.publish_ref,
+                    &intent.candidate_sha,
+                    &expected_tag,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let frozen = self.team_store.freeze_pending_merge_ambiguous(
+                            &fresh.team_id,
+                            &format!(
+                                "ERR_PUBLISH_EVIDENCE_INSUFFICIENT: publish_ref {:?} at {pub_sha} lacks matching daemon reflog proof for auth {} (gen={}); refusing to fabricate PublishReceipt",
+                                intent.publish_ref, auth.publish_auth_id, auth.send_gen
+                            ),
+                        )?;
+                        self.emit_team_updated(&frozen, "merge_reconcile_ambiguous");
+                        return Ok(frozen);
+                    }
+                    Err(e) => {
+                        let frozen = self.team_store.freeze_pending_merge_ambiguous(
+                            &fresh.team_id,
+                            &format!(
+                                "ERR_PUBLISH_EVIDENCE_INSUFFICIENT: failed to verify reflog proof for {:?}: {e}",
+                                intent.publish_ref
+                            ),
+                        )?;
+                        self.emit_team_updated(&frozen, "merge_reconcile_ambiguous");
+                        return Ok(frozen);
+                    }
+                }
+
                 // Verify target ref is either still at `expected_target_sha` OR moved forward cleanly.
                 let target_ok = actual_target == intent.expected_target_sha
                     || actual_target == intent.candidate_sha
@@ -1052,23 +1157,19 @@ impl TeamOrchestrator {
                 Ok(frozen)
             }
             RefLookup::Missing => {
-                // Proven via `for-each-ref` exit 0 + empty stdout that `publish_ref` does NOT exist ->
-                // our atomic transaction NEVER committed!
-                if actual_target == intent.expected_target_sha {
-                    let cleared = self.team_store.clear_pending_merge(&fresh.team_id, None)?;
-                    self.emit_team_updated(&cleared, "pending_merge_cleared");
-                    Ok(cleared)
-                } else {
-                    let cleared = self.team_store.clear_pending_merge(
-                        &fresh.team_id,
-                        Some(&format!(
-                            "ERR_TARGET_BRANCH_DRIFT: branch {:?} moved from {} to {} before publish committed",
-                            intent.target_branch, intent.expected_target_sha, actual_target
-                        )),
-                    )?;
-                    self.emit_team_updated(&cleared, "pending_merge_drift");
-                    Ok(cleared)
-                }
+                // #6: `auth.state == "tx_attempted"` means our daemon ALREADY entered the Git
+                // publish boundary before crashing — `publish_ref` being missing cannot distinguish
+                // "never committed" from "committed and externally deleted/pruned". NEVER clear
+                // `pending_merge` or allow automatic re-publish; freeze for explicit manual audit!
+                let frozen = self.team_store.freeze_pending_merge_ambiguous(
+                    &fresh.team_id,
+                    &format!(
+                        "ERR_PUBLISH_OUTCOME_UNKNOWN: authorization {} (gen={}) reached tx_attempted before restart, but publish_ref {:?} is missing (target={actual_target}); refusing automatic clear or re-publish",
+                        auth.publish_auth_id, auth.send_gen, intent.publish_ref
+                    ),
+                )?;
+                self.emit_team_updated(&frozen, "merge_reconcile_ambiguous");
+                Ok(frozen)
             }
         }
     }
@@ -1153,6 +1254,21 @@ impl TeamOrchestrator {
                 if approval.team_execution_id.as_deref() != Some(exec.execution_id.as_str()) {
                     return Ok(());
                 }
+                // #1: A `used` approval MUST NEVER call `start_graph` again!
+                // If the M1 node is still Pending/Queued (or missing), freeze reconciling instead.
+                let node_status =
+                    self.m1.get_graph(&exec.graph_id).ok().and_then(|g| g.node(NODE).ok().map(|n| n.status));
+                if node_status.is_none()
+                    || matches!(node_status, Some(NodeStatus::Pending | NodeStatus::Queued))
+                {
+                    let why = format!(
+                        "ERR_APPROVAL_ALREADY_USED_RECONCILING: approval {} is already `used` while graph {} node is {:?}; refusing automatic re-launch",
+                        approval.approval_id, exec.graph_id, node_status
+                    );
+                    let frozen = self.team_store.mark_execution_reconciling(&exec.execution_id, &why)?;
+                    self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+                    return Ok(());
+                }
                 let resume_status = if exec.phase == "planning" && !team.planning_completed {
                     TeamRunStatus::Planning
                 } else {
@@ -1169,22 +1285,6 @@ impl TeamOrchestrator {
                         &exec.execution_id,
                         &approval.approval_id,
                     );
-                    // #2: If M1 already accepted this graph before crash (`started_at_ms.is_some()`,
-                    // node still Pending/Queued), resume it now that policy/approval are verified!
-                    if let Ok(g) = self.m1.get_graph(&exec.graph_id)
-                        && g.started_at_ms.is_some()
-                        && g.node(NODE)
-                            .is_ok_and(|n| matches!(n.status, NodeStatus::Pending | NodeStatus::Queued))
-                    {
-                        let owner = GraphOwner {
-                            project_id: project.project_id.clone(),
-                            policy_version: project.policy_version,
-                        };
-                        let _ = self
-                            .m1
-                            .set_graph_owner(&exec.graph_id, &owner)
-                            .and_then(|()| self.m1_start_graph_counted(&exec.graph_id));
-                    }
                     self.emit_team_updated(&updated, "approval_reconciled");
                     self.spawn_driver(&team.team_id);
                 }
@@ -2033,21 +2133,26 @@ impl TeamOrchestrator {
         let (stopping_w, _, graphs_to_stop, approvals_to_drop) =
             self.team_store.begin_stop_worker_cas(worker_id, false)?;
         self.emit_worker_updated(&stopping_w, "stopping");
+        self.fire_stage_hook("after_begin_pause_stop");
         if let Err(e) = self.stop_graphs_confirmed(&graphs_to_stop) {
             let why = format!("ERR_STOP_TIMEOUT_RECONCILING: failed to confirm worker stop: {e}");
-            let (sw, frozen) = self.team_store.mark_stop_failed_reconciling(worker_id, &why)?;
+            let (sw, frozen) =
+                self.team_store.mark_stop_failed_reconciling(worker_id, Some(stopping_w.stop_gen), &why)?;
             self.emit_worker_updated(&sw, "stop_reconciling");
             self.emit_team_updated(&frozen, "awaiting_user_reconcile");
             return Err(e);
         }
+
+        // #3: Enforce `stop_gen` + `stopped_graphs` CAS BEFORE dropping approvals so a delayed
+        // pause superseded by policy freeze + resume NEVER cancels a newer execution!
+        let (updated, next_team) =
+            self.team_store.finish_pause_worker_cas(worker_id, stopping_w.stop_gen, &graphs_to_stop)?;
         for gid in &graphs_to_stop {
             self.drop_graph_approval(gid);
         }
         for aid in &approvals_to_drop {
             self.drop_approval_id(aid);
         }
-
-        let (updated, next_team) = self.team_store.finish_pause_worker_cas(worker_id)?;
         let msg = self.team_store.append_worker_message(
             worker_id,
             &updated.team_id,
@@ -2118,26 +2223,31 @@ impl TeamOrchestrator {
         if let Err(e) = self.stop_graphs_confirmed(&graphs_to_stop) {
             let why =
                 format!("ERR_STOP_TIMEOUT_RECONCILING: failed to confirm worker stop before discard: {e}");
-            let (sw, frozen) = self.team_store.mark_stop_failed_reconciling(worker_id, &why)?;
+            let (sw, frozen) =
+                self.team_store.mark_stop_failed_reconciling(worker_id, Some(stopping_w.stop_gen), &why)?;
             self.emit_worker_updated(&sw, "stop_reconciling");
             self.emit_team_updated(&frozen, "awaiting_user_reconcile");
             return Err(e);
         }
+
+        // Phase 3: single-tx discard settlement enforcing `stop_gen` + `stopped_graphs` CAS (#2, #3, #5).
+        let note = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("Worker discarded by user: {r}"))
+            .unwrap_or_else(|| "Worker discarded by user; isolated worktree cleaned up.".to_owned());
+        let (mut updated, next_team, proposal_invalidated) = self.team_store.finish_discard_worker_cas(
+            worker_id,
+            stopping_w.stop_gen,
+            &graphs_to_stop,
+            &note,
+        )?;
         for gid in &graphs_to_stop {
             self.drop_graph_approval(gid);
         }
         for aid in &approvals_to_drop {
             self.drop_approval_id(aid);
         }
-
-        // Phase 3: single-tx discard settlement (#2, #5).
-        let note = reason
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|r| format!("Worker discarded by user: {r}"))
-            .unwrap_or_else(|| "Worker discarded by user; isolated worktree cleaned up.".to_owned());
-        let (mut updated, next_team, proposal_invalidated) =
-            self.team_store.finish_discard_worker_cas(worker_id, &note)?;
 
         // Phase 4: checked worktree & CAS branch cleanup (#15).
         let mut worktree_removed = false;
@@ -2704,17 +2814,27 @@ impl TeamOrchestrator {
             return Err(M1Error::new(ErrorCode::PolicyDenied, msg));
         }
 
-        // #10: Mark durable authorization `tx_attempted` right before invoking `git update-ref --stdin`!
+        // #6 & #10: Mark durable authorization `tx_attempted` right before invoking `git update-ref --stdin`!
         self.team_store.mark_publish_tx_attempted(team_id, &intent.publish_auth_id, intent.send_gen)?;
 
-        // Single atomic `git update-ref --stdin` transaction strictly per ADR-002 §1.6 (#12):
-        // ONLY `verify` target ref at `expected_target_sha` AND `create` independent `publish_ref`!
+        // Deterministic hook for tests to simulate crash AFTER `tx_attempted` BEFORE Git update-ref (#6)!
+        self.fire_stage_hook("after_mark_publish_tx_attempted");
+
+        // Single atomic `git update-ref --create-reflog -m <tag> --stdin` transaction strictly per
+        // ADR-002 §1.6 (#6, #12): ONLY `verify` target ref at `expected_target_sha` AND `create`
+        // independent `publish_ref` with authorization-bound reflog proof!
+        let reflog_tag = publish_reflog_tag(&intent.publish_auth_id, &intent.binding_digest);
         let tx_stdin = format!(
             "start\nverify {} {}\ncreate {} {}\nprepare\ncommit\n",
             target_ref, expected_target_sha, intent.publish_ref, candidate_sha
         );
-        let upd = run_git(&repo_dir, &["update-ref", "--stdin"], Some(tx_stdin.as_bytes()))?;
+        let upd = run_git(
+            &repo_dir,
+            &["update-ref", "--create-reflog", "-m", &reflog_tag, "--stdin"],
+            Some(tx_stdin.as_bytes()),
+        )?;
         if !upd.success() {
+            let post_lookup = git_lookup_ref_strict(&repo_dir, &intent.publish_ref);
             let actual =
                 git_rev_parse_branch(&repo_dir, &proposal.target_branch).unwrap_or_else(|_| "unknown".into());
             let msg = format!(
@@ -2722,7 +2842,15 @@ impl TeamOrchestrator {
                 proposal.target_branch,
                 upd.stderr.trim()
             );
-            let _ = self.team_store.clear_pending_merge(team_id, Some(&msg));
+            if matches!(post_lookup, Ok(RefLookup::Missing)) {
+                let _ = self.team_store.clear_pending_merge(team_id, Some(&msg));
+                return Err(M1Error::new(ErrorCode::VersionConflict, msg));
+            }
+            let frozen = self.team_store.freeze_pending_merge_ambiguous(
+                team_id,
+                &format!("ERR_PUBLISH_OUTCOME_UNKNOWN: {msg} (publish_ref={post_lookup:?})"),
+            )?;
+            self.emit_team_updated(&frozen, "merge_reconcile_ambiguous");
             return Err(M1Error::new(ErrorCode::VersionConflict, msg));
         }
 
@@ -2730,11 +2858,18 @@ impl TeamOrchestrator {
         self.fire_stage_hook("after_git_cas");
 
         let pub_lookup = git_lookup_ref_strict(&repo_dir, &intent.publish_ref)?;
-        if pub_lookup != RefLookup::Exists(proposal.candidate_sha.clone()) {
+        let reflog_ok = pub_lookup == RefLookup::Exists(proposal.candidate_sha.clone())
+            && verify_publish_reflog_evidence(
+                &repo_dir,
+                &intent.publish_ref,
+                &proposal.candidate_sha,
+                &reflog_tag,
+            )?;
+        if !reflog_ok {
             let frozen = self.team_store.freeze_pending_merge_ambiguous(
                 team_id,
                 &format!(
-                    "ERR_MERGE_RECONCILE_AMBIGUOUS: post-publish check saw publish_ref={pub_lookup:?}, expected {}",
+                    "ERR_MERGE_RECONCILE_AMBIGUOUS: post-publish check saw publish_ref={pub_lookup:?} / reflog_ok=false, expected {}",
                     proposal.candidate_sha
                 ),
             )?;
@@ -5997,8 +6132,8 @@ impl TeamOrchestrator {
             WorkspaceMode::ReadOnlySnapshot => vec![READONLY_SENTINEL.to_owned()],
         };
         // #2: Tag every team graph unmistakably with `TEAM_GRAPH_TITLE_PREFIX` ("team:") so startup
-        // recovery ALWAYS isolates team graphs from generic `M1Engine::resume_accepted_graphs`!
-        let title = format!("{TEAM_GRAPH_TITLE_PREFIX}[{}] {}", worker.role, clip_str(&worker.name, 55));
+        // Persist team graph ownership in `team_graphs` immediately (NO fragile title-prefix filtering, #2/#9)!
+        let title = format!("[{}] {}", worker.role, clip_str(&worker.name, 60));
         let graph = self.m1.create_project_task(
             engine_kind,
             work_dir,
@@ -6018,6 +6153,10 @@ impl TeamOrchestrator {
                 }),
             },
         )?;
+        if let Err(e) = self.team_store.register_team_graph(&graph.id, &team.team_id) {
+            let _ = self.m1.discard_node(&graph.id, NODE);
+            return Err(e);
+        }
 
         // #2, #3 & #4: Phase 1 — persist replayable `intent` in TeamStore BEFORE touching V2Store or
         // starting the graph, enforcing active state + `expected_policy_version` + steer CAS!
@@ -6646,8 +6785,18 @@ impl TeamOrchestrator {
             &worker.worker_id,
             &canon,
         ) {
-            let _ = run_git(repo_dir, &["worktree", "remove", &canon.display().to_string()], None);
-            let _ = run_git(repo_dir, &["update-ref", "-d", &branch_ref, &start_head], None);
+            self.rollback_worker_worktree_creation(
+                repo_dir,
+                &repo_str,
+                &project.project_id,
+                &team.team_id,
+                &worker.worker_id,
+                &canon,
+                &branch_ref,
+                &start_head,
+                false,
+                false,
+            );
             return Err(e);
         }
         // #15: Register worker branch ownership + expected_sha!
@@ -6659,18 +6808,24 @@ impl TeamOrchestrator {
             Some(&worker.worker_id),
             &start_head,
         ) {
-            let _ = run_git(repo_dir, &["worktree", "remove", &canon.display().to_string()], None);
-            let _ = run_git(repo_dir, &["update-ref", "-d", &branch_ref, &start_head], None);
-            let _ = self.v2_store.unregister_team_worktree(
+            self.rollback_worker_worktree_creation(
+                repo_dir,
+                &repo_str,
                 &project.project_id,
                 &team.team_id,
                 &worker.worker_id,
                 &canon,
+                &branch_ref,
+                &start_head,
+                true,
+                false,
             );
             return Err(e);
         }
-        // #3 & #12: Refuse late binding if team is stopping/paused/terminal or policy drifted,
-        // and ALWAYS roll back worktree + branch + registrations on bind error (zero residue)!
+        // Deterministic hook for tests to simulate dirty worktree + bind failure during rollback (#8)!
+        self.fire_stage_hook("before_bind_worker_worktree");
+        // #3, #8 & #12: Refuse late binding if team is stopping/paused/terminal or policy drifted,
+        // and roll back worktree + branch + registrations ONLY after verifying removal succeeded!
         if let Err(e) = self.team_store.bind_worker_worktree(
             &worker.worker_id,
             project.policy_version,
@@ -6682,18 +6837,54 @@ impl TeamOrchestrator {
                 expected_head: &start_head,
             },
         ) {
-            let _ = run_git(repo_dir, &["worktree", "remove", &canon.display().to_string()], None);
-            let _ = run_git(repo_dir, &["update-ref", "-d", &branch_ref, &start_head], None);
-            let _ = self.v2_store.unregister_team_worktree(
+            self.rollback_worker_worktree_creation(
+                repo_dir,
+                &repo_str,
                 &project.project_id,
                 &team.team_id,
                 &worker.worker_id,
                 &canon,
+                &branch_ref,
+                &start_head,
+                true,
+                true,
             );
-            let _ = self.team_store.delete_owned_branch(&repo_str, &branch_ref, &team.team_id);
             return Err(e);
         }
         Ok((canon, branch_name, base_sha, start_head))
+    }
+
+    /// Checked rollback for `ensure_worker_worktree` (#8):
+    /// Attempts non-destructive `git worktree remove` + CAS `git update-ref -d` and ONLY unregisters
+    /// `v2_team_worktrees` / `team_owned_branches` AFTER verifying `!canon_wt.exists()` and
+    /// `git_lookup_ref_strict == RefLookup::Missing`! If either fails (e.g. dirty worktree or moved
+    /// branch), ownership records are preserved for retryable cleanup.
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_worker_worktree_creation(
+        &self,
+        repo_dir: &Path,
+        repo_str: &str,
+        project_id: &str,
+        team_id: &str,
+        worker_id: &str,
+        canon_wt: &Path,
+        branch_ref: &str,
+        start_head: &str,
+        registered_wt: bool,
+        registered_branch: bool,
+    ) {
+        let _ = run_git(repo_dir, &["worktree", "remove", &canon_wt.display().to_string()], None);
+        if !canon_wt.exists() {
+            if registered_wt {
+                let _ = self.v2_store.unregister_team_worktree(project_id, team_id, worker_id, canon_wt);
+            }
+            let _ = run_git(repo_dir, &["update-ref", "-d", branch_ref, start_head], None);
+            if registered_branch
+                && matches!(git_lookup_ref_strict(repo_dir, branch_ref), Ok(RefLookup::Missing))
+            {
+                let _ = self.team_store.delete_owned_branch(repo_str, branch_ref, team_id);
+            }
+        }
     }
 
     /// Removes a worktree ONLY after verifying full `(project_id, team_id, worker_id, git-common-dir,
@@ -7465,12 +7656,19 @@ pub fn parse_nl_roles_strict(goal: &str, aliases: &[crate::v2_store::ModelAliasR
                 || !lower[..start]
                     .chars()
                     .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'));
-            let right_ok = end == lower.len()
-                || !lower[end..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'));
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'));
+            // #5: Treat `.` as a word character when followed by another token char so dotted unknown
+            // aliases like `astra.next` NEVER match prefix `astra`, while sentence-end `astra.` still matches!
+            let right_ok = end == lower.len() || {
+                let mut chars = lower[end..].chars();
+                match chars.next() {
+                    None => true,
+                    Some('.') => !chars
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/')),
+                    Some(c) => !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/')),
+                }
+            };
             let overlaps = occupied.iter().any(|&(s, e)| start < e && end > s);
             if left_ok && right_ok && !overlaps {
                 occupied.push((start, end));
@@ -7671,16 +7869,21 @@ fn is_comma_model_continuation(after: &str) -> bool {
         "with", "using", "by", "then", "each", "every", "when", "after", "before", "while", "if", "for",
         "the", "a", "an", "and", "or",
     ];
-    let tok: String = trimmed
+    let raw_tok: String = trimmed
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
         .collect();
-    if tok.len() < 2 || tok.chars().all(|c| c.is_ascii_digit()) || non_model_starts.contains(&tok.as_str()) {
+    let tok = raw_tok.trim_end_matches('.');
+    if tok.is_empty()
+        || tok.chars().all(|c| c.is_ascii_digit())
+        || !tok.chars().any(|c| c.is_ascii_alphabetic())
+        || non_model_starts.contains(&tok)
+    {
         return false;
     }
     // Check the rest of this token's line/segment before hard punctuation does NOT introduce a new role clause
     // (like `feature-2 with astra` where a marker immediately follows the token).
-    let after_tok = trimmed[tok.len()..].trim_start();
+    let after_tok = trimmed[raw_tok.len()..].trim_start();
     !(after_tok.starts_with("with ")
         || after_tok.starts_with("using ")
         || after_tok.starts_with("by ")
@@ -7786,22 +7989,24 @@ fn extract_all_explicit_model_tokens(full: &str, cstart: usize, cend: usize) -> 
                 let ws_len = rest.len() - rest.trim_start().len();
                 let tok_start_rel = pos + ws_len;
                 let after = &clause[tok_start_rel..];
-                let tok: String = after
+                let raw_tok: String = after
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
                     .collect();
-                if tok.len() < 2
+                let tok = raw_tok.trim_end_matches('.');
+                if tok.is_empty()
                     || tok.chars().all(|c| c.is_ascii_digit())
-                    || stop_words.contains(&tok.as_str())
+                    || !tok.chars().any(|c| c.is_ascii_alphabetic())
+                    || stop_words.contains(&tok)
                 {
                     break;
                 }
                 let abs_start = cstart + tok_start_rel;
                 let abs_end = abs_start + tok.len();
                 if !found.iter().any(|&(s, e, _)| abs_start < e && abs_end > s) {
-                    found.push((abs_start, abs_end, tok.clone()));
+                    found.push((abs_start, abs_end, tok.to_owned()));
                 }
-                pos = tok_start_rel + tok.len();
+                pos = tok_start_rel + raw_tok.len();
                 let tail = &clause[pos..];
                 let tail_ws = tail.len() - tail.trim_start().len();
                 let trimmed_tail = &tail[tail_ws..];
@@ -8352,6 +8557,36 @@ fn git_lookup_ref_strict(dir: &Path, ref_name: &str) -> Result<RefLookup, M1Erro
     Ok(RefLookup::Missing)
 }
 
+/// Deterministic reflog proof tag written atomically inside `git update-ref --create-reflog -m` (#6).
+pub fn publish_reflog_tag(publish_auth_id: &str, binding_digest: &str) -> String {
+    format!("wovra-publish-auth:{publish_auth_id}:{binding_digest}")
+}
+
+/// Verifies that `<publish_ref>` carries an atomic reflog entry matching `(expected_sha, expected_tag)` (#6).
+/// Returns `Ok(true)` ONLY when `git log -g -n 1` exits 0 and both commit SHA and reflog message
+/// match our daemon's persisted `(publish_auth_id, binding_digest)` tag.
+fn verify_publish_reflog_evidence(
+    dir: &Path,
+    publish_ref: &str,
+    expected_sha: &str,
+    expected_tag: &str,
+) -> Result<bool, M1Error> {
+    let out = run_git(dir, &["log", "-g", "-n", "1", "--format=%H%x00%gs", publish_ref], None)?;
+    if !out.success() {
+        return Err(M1Error::new(
+            ErrorCode::Git,
+            format!("git log -g {publish_ref:?} failed: {}", out.stderr.trim()),
+        ));
+    }
+    let Some(line) = out.stdout.lines().next() else {
+        return Ok(false);
+    };
+    let Some((sha, msg)) = line.split_once('\0') else {
+        return Ok(false);
+    };
+    Ok(sha.trim() == expected_sha && msg.trim() == expected_tag)
+}
+
 fn git_is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, M1Error> {
     let out = run_git(dir, &["merge-base", "--is-ancestor", ancestor, descendant], None)?;
     Ok(out.success())
@@ -8847,6 +9082,55 @@ mod tests {
         assert_eq!(r_split.bindings.get("implementer").map(String::as_str), Some("neon"));
         assert_eq!(r_split.bindings.get("reviewer").map(String::as_str), Some("astra"));
         assert!(r_split.unresolved.is_empty(), "{:?}", r_split.unresolved);
+
+        // Round-7 #5: Dotted unknown alias (`astra.next`) MUST NOT match prefix `astra`;
+        // 1-char alphabetic unknown alias (`q`) MUST be caught; sentence-end `astra.` MUST still match!
+        let dotted = "implement with neon, review with astra.next";
+        let r_dot = parse_nl_roles_strict(dotted, &aliases);
+        assert_eq!(r_dot.bindings.get("implementer").map(String::as_str), Some("neon"));
+        assert!(
+            !r_dot.bindings.contains_key("reviewer"),
+            "astra.next must NOT resolve as astra: {:?}",
+            r_dot.bindings
+        );
+        assert!(
+            r_dot.unresolved.iter().any(|(r, tok, _)| r == "reviewer" && tok.contains("astra.next")),
+            "expected astra.next in unresolved: {:?}",
+            r_dot.unresolved
+        );
+
+        let dotted_mixed = "implement with neon, review with astra, and astra.next";
+        let r_dot_mix = parse_nl_roles_strict(dotted_mixed, &aliases);
+        assert!(!r_dot_mix.bindings.contains_key("reviewer"));
+        assert!(
+            r_dot_mix.unresolved.iter().any(|(r, tok, _)| r == "reviewer" && tok.contains("astra.next")),
+            "expected astra.next after Oxford comma: {:?}",
+            r_dot_mix.unresolved
+        );
+
+        let single_char = "implement with neon, review with astra and q";
+        let r_q = parse_nl_roles_strict(single_char, &aliases);
+        assert_eq!(r_q.bindings.get("implementer").map(String::as_str), Some("neon"));
+        assert!(
+            !r_q.bindings.contains_key("reviewer"),
+            "single-char unknown alias q must block reviewer: {:?}",
+            r_q.bindings
+        );
+        assert!(
+            r_q.unresolved.iter().any(|(r, tok, _)| r == "reviewer" && tok.contains('q')),
+            "expected single-char unknown alias q in unresolved: {:?}",
+            r_q.unresolved
+        );
+
+        let sentence_period = "implement with neon, review with astra.";
+        let r_period = parse_nl_roles_strict(sentence_period, &aliases);
+        assert_eq!(r_period.bindings.get("implementer").map(String::as_str), Some("neon"));
+        assert_eq!(r_period.bindings.get("reviewer").map(String::as_str), Some("astra"));
+        assert!(
+            r_period.unresolved.is_empty(),
+            "sentence-ending period must still match astra: {:?}",
+            r_period.unresolved
+        );
     }
 
     #[test]

@@ -174,13 +174,28 @@ impl V2Manager {
     }
 
     /// Returns ALL graph IDs owned by multi-agent teams so startup recovery isolates them from
-    /// generic `M1Engine::resume_accepted_graphs` until team stopping/approval reconciliation finishes (#2).
+    /// generic `M1Engine::resume_accepted_graphs` until team stopping/approval reconciliation finishes (#2, #9).
     pub fn team_graph_ids(&self) -> Result<std::collections::HashSet<String>, M1Error> {
         let mut ids = self.store.list_all_team_approval_graph_ids()?;
         if let Some(t) = &self.teams {
             ids.extend(t.all_known_graph_ids()?);
         }
         Ok(ids)
+    }
+
+    /// Rejects direct `m1.graph.*` write RPCs targeting any persistently team-owned graph (#2).
+    pub fn ensure_not_team_graph_for_direct_write(&self, graph_id: &str) -> Result<(), M1Error> {
+        let team_owned = self.store.is_team_approval_graph(graph_id)?
+            || self.teams.as_ref().is_some_and(|t| t.is_team_graph(graph_id).unwrap_or(false));
+        if team_owned {
+            return Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "ERR_TEAM_GRAPH_MANAGED: graph {graph_id:?} is managed by TeamOrchestrator; use v2.team.* RPCs instead of direct m1.graph.* write methods"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Goes on with messages and multi-agent teams from before a restart, once non-team graphs have resumed.

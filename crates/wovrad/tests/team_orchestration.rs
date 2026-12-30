@@ -538,7 +538,7 @@ fn insert_synthetic_pending_merge(
     policy_version: u64,
     publish_ref_absent_verified: bool,
     ledger_state: &str,
-) -> String {
+) -> (String, String) {
     let conn = rusqlite::Connection::open(teams_db).unwrap();
     let now = now_wall_ms();
     let expires_at_ms = now + 300_000;
@@ -562,6 +562,7 @@ fn insert_synthetic_pending_merge(
         expires_at_ms,
         now,
     );
+    let reflog_tag = format!("wovra-publish-auth:{publish_auth_id}:{binding_digest}");
     let intent = json!({
         "publish_auth_id": publish_auth_id,
         "publisher_id": publisher_id,
@@ -615,7 +616,7 @@ fn insert_synthetic_pending_merge(
         rusqlite::params![team_id, intent],
     )
     .unwrap();
-    publish_ref
+    (publish_ref, reflog_tag)
 }
 
 struct World {
@@ -1112,7 +1113,7 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
     let diff3 = p3["diff_object_sha256"].as_str().unwrap().to_owned();
     let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
     let canon_alpha = fs::canonicalize(&w.alpha).unwrap().display().to_string();
-    let pub_ref3 = insert_synthetic_pending_merge(
+    let (pub_ref3, tag3) = insert_synthetic_pending_merge(
         &teams_db,
         &tid3,
         "pub-crash-reconcile-1",
@@ -1126,7 +1127,7 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
         true,
         "tx_attempted",
     );
-    git(&w.alpha, &["update-ref", &pub_ref3, &cand3]);
+    git(&w.alpha, &["update-ref", "--create-reflog", "-m", &tag3, &pub_ref3, &cand3]);
     // Advance `main` FURTHER forward after our publish (`目标再前移`)!
     fs::write(w.alpha.join("later_commit.txt"), "later\n").unwrap();
     git(&w.alpha, &["add", "later_commit.txt"]);
@@ -1164,7 +1165,7 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
     let exp4 = p4["expected_target_sha"].as_str().unwrap().to_owned();
     let dig4 = p4["test_digest"].as_str().unwrap().to_owned();
     let diff4 = p4["diff_object_sha256"].as_str().unwrap().to_owned();
-    let pub_ref4 = insert_synthetic_pending_merge(
+    let (pub_ref4, tag4) = insert_synthetic_pending_merge(
         &teams_db,
         &tid4,
         "pub-crash-dirty-1",
@@ -1178,7 +1179,7 @@ async fn full_loop_lead_tools_binary_bundle_combo_test_cas_drift_redaction_and_o
         true,
         "tx_attempted",
     );
-    git(&w.alpha, &["update-ref", &pub_ref4, &cand4]);
+    git(&w.alpha, &["update-ref", "--create-reflog", "-m", &tag4, &pub_ref4, &cand4]);
     // Introduce dirty staged change in index before restart!
     fs::write(w.alpha.join("dirty_index.txt"), "staged dirt\n").unwrap();
     git(&w.alpha, &["add", "dirty_index.txt"]);
@@ -2520,7 +2521,7 @@ async fn round3_stop_timeout_cross_pause_discard_wakes_and_used_approval_restart
             "v2.team.create",
             json!({
                 "project_id": "proj-default",
-                "goal": "用 neon 实现 f-xpause，用 astra 审查 SLOW_WORKER",
+                "goal": "用 neon 实现 f-xpause，用 astra 审查 SLOW_REVIEWER",
                 "features": [{ "feature_id": "f-xpause", "title": "Cross Pause" }]
             }),
         )
@@ -3128,7 +3129,7 @@ async fn round3_proposal_cas_concurrent_cancel_policy_and_branch_ownership() {
     let rec_ready = d.wait_team_status(&tid_rec, &["awaiting_integration"]).await;
     let rp = &rec_ready["team"]["integration_proposal"];
     let canon_alpha = fs::canonicalize(&w.alpha).unwrap().display().to_string();
-    let pub_ref_rec = insert_synthetic_pending_merge(
+    let (pub_ref_rec, tag_rec) = insert_synthetic_pending_merge(
         &teams_db,
         &tid_rec,
         "pub-decision-conv-1",
@@ -3142,7 +3143,17 @@ async fn round3_proposal_cas_concurrent_cancel_policy_and_branch_ownership() {
         true,
         "tx_attempted",
     );
-    git(&w.alpha, &["update-ref", &pub_ref_rec, rp["candidate_sha"].as_str().unwrap()]);
+    git(
+        &w.alpha,
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            &tag_rec,
+            &pub_ref_rec,
+            rp["candidate_sha"].as_str().unwrap(),
+        ],
+    );
     fs::write(w.alpha.join("dirty_reconcile.txt"), "dirty\n").unwrap();
     d.stop().await;
 
@@ -3965,7 +3976,7 @@ async fn round4_propose_precondition_publish_binding_project_lock_and_branch_cle
     let blk_ready = d.wait_team_status(&tid_blk, &["awaiting_integration"]).await;
     let bp = &blk_ready["team"]["integration_proposal"];
     // Insert a pending_merge with TAMPERED `repo_path` (#12)!
-    let pub_ref_blk = insert_synthetic_pending_merge(
+    let (pub_ref_blk, tag_blk_bad) = insert_synthetic_pending_merge(
         &teams_db,
         &tid_blk,
         "pub-tampered-repo-1",
@@ -3979,7 +3990,17 @@ async fn round4_propose_precondition_publish_binding_project_lock_and_branch_cle
         true,
         "tx_attempted",
     );
-    git(&w.alpha, &["update-ref", &pub_ref_blk, bp["candidate_sha"].as_str().unwrap()]);
+    git(
+        &w.alpha,
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            &tag_blk_bad,
+            &pub_ref_blk,
+            bp["candidate_sha"].as_str().unwrap(),
+        ],
+    );
     d.stop().await;
 
     // Restart -> `reconcile_pending_merge` MUST freeze with `ERR_PUBLISH_BINDING_MISMATCH` (#12)!
@@ -4002,7 +4023,7 @@ async fn round4_propose_precondition_publish_binding_project_lock_and_branch_cle
 
     // Fix `repo_path` back to canonical repo -> `reconcile_publish` succeeds AND verifies same persisted device publisher_id!
     let canon_alpha = fs::canonicalize(&w.alpha).unwrap().display().to_string();
-    let _ = insert_synthetic_pending_merge(
+    let (pub_ref_blk_ok, tag_blk_ok) = insert_synthetic_pending_merge(
         &teams_db,
         &tid_blk,
         "pub-tampered-repo-1",
@@ -4015,6 +4036,18 @@ async fn round4_propose_precondition_publish_binding_project_lock_and_branch_cle
         blk_ready["team"]["policy_version"].as_u64().unwrap(),
         true,
         "tx_attempted",
+    );
+    git(&w.alpha, &["update-ref", "-d", &pub_ref_blk_ok]);
+    git(
+        &w.alpha,
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            &tag_blk_ok,
+            &pub_ref_blk_ok,
+            bp["candidate_sha"].as_str().unwrap(),
+        ],
     );
     let rec_ok =
         d.ok("v2.team.user_decision", json!({ "team_id": tid_blk, "decision": "reconcile_publish" })).await;
@@ -4577,7 +4610,7 @@ async fn round5_subround_unlock_parallel_strict_compete_and_publish_guards() {
         .await;
     let pub_id = pub6["publisher_id"].as_str().unwrap().to_owned();
     let canon_alpha = fs::canonicalize(&w.alpha).unwrap().display().to_string();
-    let pub_ref10 = insert_synthetic_pending_merge(
+    let (pub_ref10, tag10) = insert_synthetic_pending_merge(
         &teams_db,
         &tid10,
         "pub-r5-unverified-1",
@@ -4591,7 +4624,7 @@ async fn round5_subround_unlock_parallel_strict_compete_and_publish_guards() {
         false,
         "tx_attempted",
     );
-    git(&w.alpha, &["update-ref", &pub_ref10, &cand10]);
+    git(&w.alpha, &["update-ref", "--create-reflog", "-m", &tag10, &pub_ref10, &cand10]);
     fs::write(w.alpha.join("r5_dirty_policy.txt"), "dirty\n").unwrap();
     d.stop().await;
 
@@ -5021,8 +5054,9 @@ async fn round6_stopping_lock_startup_isolation_parallel_freeze_and_claim_single
     };
     d.stop().await;
 
-    // Set BOTH M1 graphs to `started = 1` (status='running', 0 attempts) + `v2_approvals.state = 'used'`:
-    // - `tid_pos` is active (`planning`, `exec='running'`) -> MUST launch on `resume_on_startup()`!
+    // Set BOTH M1 graphs to `started = 1` (status='running', 0 attempts) + REAL unconsumed `state = 'approved'`
+    // (the actual state when `m1.start_graph` accepted the graph before egress consumed the approval, Round-7 #1!):
+    // - `tid_pos` is active (`planning`, `exec='running'`) -> MUST launch ONCE on `resume_on_startup()`!
     // - `tid_neg` is `stopping` (team=`stopping`, worker=`stopping`, `exec='running'`) -> MUST stay 0 attempts!
     {
         let m1c = rusqlite::Connection::open(&m1_db).unwrap();
@@ -5042,7 +5076,7 @@ async fn round6_stopping_lock_startup_isolation_parallel_freeze_and_claim_single
             )
             .unwrap();
             v2c.execute(
-                "UPDATE v2_approvals SET state = 'used', decided_at_ms = ?2 WHERE approval_id = ?1",
+                "UPDATE v2_approvals SET state = 'approved', decided_at_ms = ?2 WHERE approval_id = ?1",
                 rusqlite::params![app, now],
             )
             .unwrap();
@@ -5354,7 +5388,7 @@ async fn round6_double_rebind_parallel_discard_oxford_winner_publish_and_late_bi
     let r10a = d.wait_team_status(&tid10a, &["awaiting_integration"]).await;
     let p10a = &r10a["team"]["integration_proposal"];
     let canon_alpha = fs::canonicalize(&w.alpha).unwrap().display().to_string();
-    let ext_pub_ref = insert_synthetic_pending_merge(
+    let (ext_pub_ref, _) = insert_synthetic_pending_merge(
         &teams_db,
         &tid10a,
         "pub-r6-issued-crash-1",
@@ -5384,7 +5418,7 @@ async fn round6_double_rebind_parallel_discard_oxford_winner_publish_and_late_bi
     let tid10b = c10b["team"]["team_id"].as_str().unwrap().to_owned();
     let r10b = d.wait_team_status(&tid10b, &["awaiting_integration"]).await;
     let p10b = &r10b["team"]["integration_proposal"];
-    let tamper_pub_ref = insert_synthetic_pending_merge(
+    let (tamper_pub_ref, _) = insert_synthetic_pending_merge(
         &teams_db,
         &tid10b,
         "pub-r6-real-auth-1",
@@ -5635,5 +5669,739 @@ async fn round6_double_rebind_parallel_discard_oxford_winner_publish_and_late_bi
         "after discarding Reviewer 1, next approval MUST proceed directly to Reviewer 2 (not duplicate Lead convergence): {next7}"
     );
     let _ = d.ok("v2.team.cancel", json!({ "team_id": tid7 })).await;
+    d.stop().await;
+}
+
+/// Round-7 end-to-end verification covering all 9 Astra Round-7 items:
+/// 1. (#1) Accepted (`started=1`, 0 attempts) HighSensitivity `approved` (unconsumed) approval resumes
+///    on startup, flips `approved -> used`, and completes; `used` approval NEVER re-launches (0 attempts,
+///    freezes `ERR_APPROVAL_ALREADY_USED_RECONCILING`).
+/// 2. (#2) ALL direct `m1.graph.*` write RPCs (`start`, `retry_node`, `discard_node`, `integrate`)
+///    rejected with `ERR_TEAM_GRAPH_MANAGED` on team-owned graphs during `after_claim_before_start_graph`
+///    while read-only `m1.graph.get` still succeeds and premature attempts stay 0.
+/// 3. (#9) Ordinary non-team M1 graph titled `"team: manual user task"` with `started=1` DOES resume
+///    on `resume_on_startup()` (no fragile title-prefix filtering).
+/// 4. (#3) Reverse interleaving: delayed single-worker `discard` (`after_begin_discard_stop`) AND
+///    delayed single-worker `pause` (`after_begin_pause_stop`) superseded by `policy_freeze` + `resume`
+///    are rejected with `ERR_WORKER_STOP_SUPERSEDED` and NEVER cancel the new execution.
+/// 5. (#4) Approval ownership mismatch + `StopTimeout` preserves `active_graph_id` & `stopping`, and
+///    retry `v2.team.cancel` STILL collects and stops the reconciling graph.
+/// 6. (#5) Dotted unknown alias (`astra.next`) and 1-char unknown alias (`q`) block in `awaiting_auth`
+///    and stay blocked across empty `v2.team.resume`.
+/// 7. (#6) ADR-002 §1.6 publish outcome proof:
+///    - Crash right after `mark_publish_tx_attempted` + external ref (no matching daemon reflog tag)
+///      freezes `ERR_PUBLISH_EVIDENCE_INSUFFICIENT` with zero `PublishReceipt`.
+///    - Crash right after `after_git_cas` + deleted `publish_ref` freezes `ERR_PUBLISH_OUTCOME_UNKNOWN`,
+///      preserves `pending_merge`, and blocks re-publish!
+/// 8. (#8) Dirty/unremovable worktree rollback preserves `v2_team_worktrees` and `team_owned_branches`.
+#[tokio::test(flavor = "multi_thread")]
+async fn round7_accepted_approved_m1_write_gate_reverse_stop_reconcile_dotted_and_publish_evidence() {
+    let w = World::new();
+    write_verify_json(&w.alpha, "true");
+    fs::create_dir_all(w.dir().join("logins/api-keys")).unwrap();
+    fs::write(w.dir().join("logins/api-keys/OPENAI_API_KEY"), "sk-proj-r7-0123456789abcdefghij").unwrap();
+    let mut d = w.start_real_egress().await;
+
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let v2_db = find_db(&w.dir().join("state"), "workbench_v2.db");
+    let m1_db = find_db(&w.dir().join("state"), "m1.db");
+
+    // Switch project to HighSensitivity for #1, #2, #4!
+    d.ok("v2.project.update", json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }))
+        .await;
+
+    // ------------------------------------------------------------------ #1: Accepted `approved` vs `used`
+    let c_app = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 astra 实现 r7-app，用 astra 审查 SCENARIO_STRICT_SINGLE"
+            }),
+        )
+        .await;
+    let tid_app = c_app["team"]["team_id"].as_str().unwrap().to_owned();
+    let w_app = d.wait_team_status(&tid_app, &["awaiting_approval"]).await;
+    let app_id_ok = w_app["team"]["approval_id"].as_str().unwrap().to_owned();
+
+    let c_used = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 astra 实现 r7-used，用 astra 审查 SCENARIO_STRICT_SINGLE"
+            }),
+        )
+        .await;
+    let tid_used = c_used["team"]["team_id"].as_str().unwrap().to_owned();
+    let w_used = d.wait_team_status(&tid_used, &["awaiting_approval"]).await;
+    let app_id_used = w_used["team"]["approval_id"].as_str().unwrap().to_owned();
+
+    let (exec_ok, gid_ok): (String, String) = {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        tc.query_row(
+            "SELECT execution_id, graph_id FROM team_executions WHERE approval_id = ?1",
+            [&app_id_ok],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let (exec_used, gid_used): (String, String) = {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        tc.query_row(
+            "SELECT execution_id, graph_id FROM team_executions WHERE approval_id = ?1",
+            [&app_id_used],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    d.stop().await;
+
+    {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        let now = now_wall_ms() as i64;
+        for gid in [&gid_ok, &gid_used] {
+            let raw_body: String =
+                m1c.query_row("SELECT body FROM m1_graph WHERE id = ?1", [gid], |r| r.get(0)).unwrap();
+            let mut body: Value = serde_json::from_str(&raw_body).unwrap();
+            body["started_at_ms"] = json!(now);
+            body["status"] = json!("running");
+            m1c.execute(
+                "UPDATE m1_graph SET status = 'running', started = 1, body = ?2 WHERE id = ?1",
+                rusqlite::params![gid, body.to_string()],
+            )
+            .unwrap();
+        }
+        // `tid_app`: REAL unconsumed `approved` state after M1 accepted `started=1` before egress flipped it!
+        v2c.execute(
+            "UPDATE v2_approvals SET state = 'approved', decided_at_ms = ?2 WHERE approval_id = ?1",
+            rusqlite::params![&app_id_ok, now],
+        )
+        .unwrap();
+        tc.execute("UPDATE team_executions SET status = 'running' WHERE execution_id = ?1", [&exec_ok])
+            .unwrap();
+        tc.execute(
+            "UPDATE team_runs SET status = 'planning', approval_id = NULL WHERE team_id = ?1",
+            [&tid_app],
+        )
+        .unwrap();
+
+        // `tid_used`: ALREADY consumed `used` approval with unstarted node -> MUST NEVER re-launch!
+        v2c.execute(
+            "UPDATE v2_approvals SET state = 'used', decided_at_ms = ?2 WHERE approval_id = ?1",
+            rusqlite::params![&app_id_used, now],
+        )
+        .unwrap();
+        tc.execute("UPDATE team_executions SET status = 'running' WHERE execution_id = ?1", [&exec_used])
+            .unwrap();
+        tc.execute(
+            "UPDATE team_runs SET status = 'planning', approval_id = NULL WHERE team_id = ?1",
+            [&tid_used],
+        )
+        .unwrap();
+    }
+
+    let mut d = w.start_real_egress().await;
+
+    // #1 positive assertion: accepted `approved` HighSensitivity execution MUST launch ONCE, flip to `used`
+    // with non-null `attempt_id`, and complete!
+    let mut ok_exec_done = false;
+    for _ in 0..120 {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let st: String = tc
+            .query_row("SELECT status FROM team_executions WHERE execution_id = ?1", [&exec_ok], |r| r.get(0))
+            .unwrap();
+        if st == "settled" {
+            ok_exec_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !ok_exec_done {
+        let diag_team = d.ok("v2.team.get", json!({ "team_id": tid_app })).await;
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let ex_st: String = tc
+            .query_row("SELECT status FROM team_executions WHERE execution_id = ?1", [&exec_ok], |r| r.get(0))
+            .unwrap();
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let m1_att: i64 = m1c
+            .query_row("SELECT COUNT(*) FROM m1_attempt WHERE graph_id = ?1", [&gid_ok], |r| r.get(0))
+            .unwrap();
+        let m1_body: String =
+            m1c.query_row("SELECT body FROM m1_graph WHERE id = ?1", [&gid_ok], |r| r.get(0)).unwrap();
+        panic!(
+            "#1: accepted `approved` execution MUST resume and complete! exec_st={ex_st}, m1_att={m1_att}, team={diag_team}, m1_body={m1_body}"
+        );
+    }
+    {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let att_cnt: i64 = m1c
+            .query_row("SELECT COUNT(*) FROM m1_attempt WHERE graph_id = ?1", [&gid_ok], |r| r.get(0))
+            .unwrap();
+        assert_eq!(att_cnt, 1, "#1: accepted `approved` execution must run strictly ONCE");
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        let (app_st, att_id): (String, Option<String>) = v2c
+            .query_row(
+                "SELECT state, attempt_id FROM v2_approvals WHERE approval_id = ?1",
+                [&app_id_ok],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(app_st, "used", "#1: resumed `approved` approval must be consumed to `used`");
+        assert!(att_id.is_some(), "#1: consumed `used` approval must bind attempt_id");
+    }
+
+    // #1 negative assertion: `used` approval MUST NOT re-launch (0 attempts, frozen reconciling)!
+    let used_after = d.ok("v2.team.get", json!({ "team_id": tid_used })).await;
+    assert_eq!(used_after["team"]["status"], "awaiting_user", "{used_after}");
+    assert!(
+        used_after["team"]["error"].as_str().unwrap_or("").contains("ERR_APPROVAL_ALREADY_USED_RECONCILING"),
+        "#1: `used` approval must freeze ERR_APPROVAL_ALREADY_USED_RECONCILING: {used_after}"
+    );
+    {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let used_att: i64 = m1c
+            .query_row("SELECT COUNT(*) FROM m1_attempt WHERE graph_id = ?1", [&gid_used], |r| r.get(0))
+            .unwrap();
+        assert_eq!(used_att, 0, "#1: `used` approval MUST NEVER re-launch on startup!");
+    }
+    let _ = d.call("v2.team.cancel", json!({ "team_id": tid_app })).await;
+    let _ = d.call("v2.team.cancel", json!({ "team_id": tid_used })).await;
+
+    // ------------------------------------------------------------------ #2: Direct `m1.graph.*` write gate
+    let c_gate = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 astra 实现 r7-m1gate，用 astra 审查 SCENARIO_STRICT_SINGLE"
+            }),
+        )
+        .await;
+    let tid_gate = c_gate["team"]["team_id"].as_str().unwrap().to_owned();
+    let w_gate = d.wait_team_status(&tid_gate, &["awaiting_approval"]).await;
+    let app_gate_id = w_gate["team"]["approval_id"].as_str().unwrap().to_owned();
+    let gid_gate: String = {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        tc.query_row("SELECT graph_id FROM team_executions WHERE approval_id = ?1", [&app_gate_id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    let app_gate_obj =
+        d.pending_approvals().await.into_iter().find(|a| a["approval_id"] == app_gate_id).unwrap();
+
+    let entered_claim = Arc::new(AtomicBool::new(false));
+    let release_claim = Arc::new(AtomicBool::new(false));
+    let ec2 = Arc::clone(&entered_claim);
+    let rc2 = Arc::clone(&release_claim);
+    d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+        if stage == "after_claim_before_start_graph" {
+            ec2.store(true, Ordering::SeqCst);
+            for _ in 0..300 {
+                if rc2.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    })));
+
+    let sock_path = w.dir().join("d.sock");
+    let app_gate_bg = app_gate_obj.clone();
+    let sp_bg = sock_path.clone();
+    let decide_handle = tokio::spawn(async move {
+        let mut s = UnixStream::connect(&sp_bg).await.unwrap();
+        let res = rpc(
+            &mut s,
+            901,
+            "v2.approval.decide",
+            json!({
+                "approval_id": app_gate_bg["approval_id"],
+                "approve": true,
+                "policy_version": app_gate_bg["policy_version"],
+                "model": app_gate_bg["model"],
+                "budget_usd": app_gate_bg["budget_usd"]
+            }),
+        )
+        .await;
+        assert!(res.is_ok(), "v2.approval.decide failed: {res:?}");
+    });
+    for _ in 0..150 {
+        if entered_claim.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(entered_claim.load(Ordering::SeqCst), "hook must enter after_claim_before_start_graph");
+
+    // ALL four direct `m1.graph.*` write RPCs MUST be rejected with `ERR_TEAM_GRAPH_MANAGED`!
+    for (method, params) in [
+        ("m1.graph.start", json!({ "graph_id": gid_gate })),
+        ("m1.graph.retry_node", json!({ "graph_id": gid_gate, "node_id": "worker-1" })),
+        ("m1.graph.discard_node", json!({ "graph_id": gid_gate, "node_id": "worker-1" })),
+        ("m1.graph.integrate", json!({ "graph_id": gid_gate, "approve_merge": true })),
+    ] {
+        let err = d.call(method, params).await.unwrap_err();
+        assert!(
+            err.contains("ERR_TEAM_GRAPH_MANAGED"),
+            "#2: {method} MUST be rejected on team-owned graph: {err}"
+        );
+    }
+    // Read-only `m1.graph.get` MUST remain allowed!
+    let ro = d.ok("m1.graph.get", json!({ "graph_id": gid_gate })).await;
+    assert_eq!(ro["id"], gid_gate);
+    {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let pre_att: i64 = m1c
+            .query_row("SELECT COUNT(*) FROM m1_attempt WHERE graph_id = ?1", [&gid_gate], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pre_att, 0, "#2: direct m1 writes must leave 0 premature attempts");
+    }
+    release_claim.store(true, Ordering::SeqCst);
+    decide_handle.await.unwrap();
+    d.state.set_team_stage_hook_for_test(None);
+    assert_eq!(d.state.team_start_graph_count_for_test(&gid_gate), 1);
+    let _ = d.call("v2.team.cancel", json!({ "team_id": tid_gate })).await;
+
+    // ------------------------------------------------------------------ #4: Ownership mismatch + StopTimeout
+    let v2_for_own = v2_db.clone();
+    let state_for_own = Arc::clone(&d.state);
+    let injected_own = Arc::new(AtomicBool::new(false));
+    let inj_own2 = Arc::clone(&injected_own);
+    d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+        if stage == "after_finalize_before_reread" && !inj_own2.swap(true, Ordering::SeqCst) {
+            let v2c = rusqlite::Connection::open(&v2_for_own).unwrap();
+            let now = now_wall_ms() as i64;
+            v2c.execute(
+                "UPDATE v2_approvals SET state = 'approved', team_execution_id = 'exec-foreign', decided_at_ms = ?1
+                 WHERE state = 'pending' AND team_id IS NOT NULL",
+                [now],
+            )
+            .unwrap();
+            state_for_own.inject_team_stop_timeout_once_for_test(true);
+        }
+    })));
+    let c_own = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 astra 实现 r7-own，用 astra 审查 SCENARIO_STRICT_SINGLE"
+            }),
+        )
+        .await;
+    let tid_own = c_own["team"]["team_id"].as_str().unwrap().to_owned();
+    let frozen_own = d.wait_team_status(&tid_own, &["awaiting_user"]).await;
+    d.state.set_team_stage_hook_for_test(None);
+    assert!(
+        frozen_own["team"]["error"].as_str().unwrap_or("").contains("ERR_STOP_TIMEOUT_RECONCILING"),
+        "#4: ownership mismatch + StopTimeout must freeze reconciling: {frozen_own}"
+    );
+    let lead_own = frozen_own["workers"].as_array().unwrap().iter().find(|x| x["role"] == "lead").unwrap();
+    assert_eq!(lead_own["status"], "stopping", "#4: worker must stay stopping on reconciling freeze");
+    let gid_own = lead_own["active_graph_id"]
+        .as_str()
+        .expect("#4: active_graph_id MUST be preserved on mark_execution_reconciling!")
+        .to_owned();
+    assert!(!gid_own.is_empty());
+
+    // Retry `v2.team.cancel` with injected StopTimeout -> MUST still include `gid_own` and fail ERR_STOP_TIMEOUT!
+    d.state.inject_team_stop_timeout_once_for_test(true);
+    let retry_cancel_err = d.call("v2.team.cancel", json!({ "team_id": tid_own })).await.unwrap_err();
+    assert!(
+        retry_cancel_err.contains("ERR_STOP_TIMEOUT"),
+        "#4: retry cancel MUST include reconciling graph in stop handles: {retry_cancel_err}"
+    );
+    // Now retry `v2.team.cancel` cleanly -> stops `gid_own` and cancels team + reconciling execution!
+    let cancelled_own = d.ok("v2.team.cancel", json!({ "team_id": tid_own })).await;
+    assert_eq!(cancelled_own["team"]["status"], "cancelled", "{cancelled_own}");
+
+    // Switch back to Standard and restart with standard test harness (`w.start()`) for #5, #3, #8, #6, #9!
+    d.ok(
+        "v2.project.update",
+        json!({ "project_id": "proj-default", "sensitivity": "standard", "subscription_mode": "smooth_attended" }),
+    )
+    .await;
+    d.stop().await;
+    let mut d = w.start().await;
+
+    // ------------------------------------------------------------------ #5: Dotted (`astra.next`) & 1-char (`q`)
+    for (goal_str, expected_tok) in [
+        ("implement with neon, review with astra, and astra.next", "astra.next"),
+        ("implement with neon, review with astra and q", "q"),
+    ] {
+        let cu = d.ok("v2.team.create", json!({ "project_id": "proj-default", "goal": goal_str })).await;
+        assert_eq!(cu["team"]["status"], "awaiting_auth", "{cu}");
+        let unresolved = cu["team"]["unresolved_roles"].as_array().unwrap();
+        assert!(
+            unresolved.iter().any(|u| {
+                u["role"] == "reviewer" && u["token"].as_str().unwrap_or("").contains(expected_tok)
+            }),
+            "#5: expected unresolved token {expected_tok:?} in {unresolved:?}"
+        );
+        let tid_u = cu["team"]["team_id"].as_str().unwrap().to_owned();
+        let res_u = d.ok("v2.team.resume", json!({ "team_id": tid_u })).await;
+        assert_eq!(res_u["preflight_ok"], false, "#5: empty resume must stay blocked for {expected_tok}");
+        assert_eq!(res_u["team"]["status"], "awaiting_auth");
+        let _ = d.ok("v2.team.cancel", json!({ "team_id": tid_u })).await;
+    }
+
+    // ------------------------------------------------------------------ #3: Reverse interleaving (discard & pause)
+    for (mode, hook_name, rpc_method) in [
+        ("discard", "after_begin_discard_stop", "v2.team.worker.discard"),
+        ("pause", "after_begin_pause_stop", "v2.team.worker.pause"),
+    ] {
+        let c_rev = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": format!("用 astra 实现 f-rev-{mode}，用 astra 审查 SLOW_WORKER"),
+                    "features": [{ "feature_id": format!("f-rev-{mode}"), "title": format!("Reverse {mode}") }]
+                }),
+            )
+            .await;
+        let tid_rev = c_rev["team"]["team_id"].as_str().unwrap().to_owned();
+        let (impl_wid, old_gid) = {
+            let mut found = None;
+            for _ in 0..200 {
+                let g = d.ok("v2.team.get", json!({ "team_id": tid_rev })).await;
+                if let Some(wr) = g["workers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["role"] == "implementer" && x["active_graph_id"].is_string())
+                {
+                    found = Some((
+                        wr["worker_id"].as_str().unwrap().to_owned(),
+                        wr["active_graph_id"].as_str().unwrap().to_owned(),
+                    ));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            match found {
+                Some(pair) => pair,
+                None => {
+                    let final_g = d.ok("v2.team.get", json!({ "team_id": tid_rev })).await;
+                    panic!("running implementer for reverse stop test; create={c_rev}; final={final_g}");
+                }
+            }
+        };
+
+        let entered_stop = Arc::new(AtomicBool::new(false));
+        let release_stop = Arc::new(AtomicBool::new(false));
+        let es2 = Arc::clone(&entered_stop);
+        let rs2 = Arc::clone(&release_stop);
+        let target_hook = hook_name.to_owned();
+        d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+            if stage == target_hook {
+                es2.store(true, Ordering::SeqCst);
+                for _ in 0..400 {
+                    if rs2.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        })));
+
+        let sp_bg = sock_path.clone();
+        let wid_bg = impl_wid.clone();
+        let rpc_bg = rpc_method.to_owned();
+        let delayed_handle = tokio::spawn(async move {
+            let mut s = UnixStream::connect(&sp_bg).await.unwrap();
+            rpc(&mut s, 902, &rpc_bg, json!({ "worker_id": wid_bg })).await
+        });
+        for _ in 0..150 {
+            if entered_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(entered_stop.load(Ordering::SeqCst), "#3 ({mode}): hook must enter {hook_name}");
+
+        // Policy freeze supersedes single-worker stop, then policy returns to Standard & resumes,
+        // launching a NEW execution on the same worker!
+        d.ok("v2.project.update", json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }))
+            .await;
+        d.ok(
+            "v2.project.update",
+            json!({ "project_id": "proj-default", "sensitivity": "standard", "subscription_mode": "smooth_attended" }),
+        )
+        .await;
+        let res_rev = d.ok("v2.team.resume", json!({ "team_id": tid_rev })).await;
+        assert_eq!(res_rev["preflight_ok"], true, "{res_rev}");
+
+        let mut new_gid = None;
+        for _ in 0..200 {
+            let g = d.ok("v2.team.get", json!({ "team_id": tid_rev })).await;
+            if let Some(wr) = g["workers"].as_array().unwrap().iter().find(|x| x["worker_id"] == impl_wid)
+                && let Some(gid) = wr["active_graph_id"].as_str()
+                && gid != old_gid
+            {
+                new_gid = Some(gid.to_owned());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(new_gid.is_some(), "#3 ({mode}): resume must launch a NEW execution graph");
+
+        // Now release delayed single-worker stop -> MUST fail ERR_WORKER_STOP_SUPERSEDED!
+        release_stop.store(true, Ordering::SeqCst);
+        let delayed_err = delayed_handle.await.unwrap().unwrap_err();
+        d.state.set_team_stage_hook_for_test(None);
+        assert!(
+            delayed_err.contains("ERR_WORKER_STOP_SUPERSEDED"),
+            "#3 ({mode}): delayed {rpc_method} MUST be rejected with ERR_WORKER_STOP_SUPERSEDED, got: {delayed_err}"
+        );
+        // New execution MUST NOT be cancelled and MUST complete cleanly to `awaiting_integration`!
+        let done_rev = d.wait_team_status(&tid_rev, &["awaiting_integration"]).await;
+        assert_eq!(done_rev["team"]["status"], "awaiting_integration", "{done_rev}");
+        let _ = d.ok("v2.team.cancel", json!({ "team_id": tid_rev })).await;
+    }
+
+    // ------------------------------------------------------------------ #8: Dirty worktree rollback preserves ownership
+    let v2_for_rb = v2_db.clone();
+    let tdb_for_rb = teams_db.clone();
+    let dirty_wt_path: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::new(std::sync::Mutex::new(None));
+    let dirty_wt_cb = Arc::clone(&dirty_wt_path);
+    let rb_fired = Arc::new(AtomicBool::new(false));
+    let rb_fired2 = Arc::clone(&rb_fired);
+    d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+        if stage == "before_bind_worker_worktree" && !rb_fired2.swap(true, Ordering::SeqCst) {
+            // Find the newly registered worktree path, dirty it so non-destructive `git worktree remove`
+            // refuses to remove it, AND bump project policy_version so `bind_worker_worktree` fails!
+            let v2c = rusqlite::Connection::open(&v2_for_rb).unwrap();
+            let wt: String = v2c
+                .query_row(
+                    "SELECT worktree_path FROM v2_team_worktrees ORDER BY created_at_ms DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let wt_pb = PathBuf::from(&wt);
+            fs::write(wt_pb.join("dirty_uncommitted.txt"), "do not lose me\n").unwrap();
+            *dirty_wt_cb.lock().unwrap() = Some(wt_pb);
+            let tc = rusqlite::Connection::open(&tdb_for_rb).unwrap();
+            tc.execute(
+                "UPDATE team_runs SET policy_version = policy_version + 99 WHERE status IN ('planning','running')",
+                [],
+            )
+            .unwrap();
+        }
+    })));
+    let c_rb = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 astra 实现 f-r7rb，用 astra 审查",
+                "features": [{ "feature_id": "f-r7rb", "title": "Rollback Ownership Test" }]
+            }),
+        )
+        .await;
+    let tid_rb = c_rb["team"]["team_id"].as_str().unwrap().to_owned();
+    let _ = d.wait_team_status(&tid_rb, &["awaiting_user", "paused", "failed"]).await;
+    d.state.set_team_stage_hook_for_test(None);
+    let wt_rb = dirty_wt_path.lock().unwrap().clone().expect("#8: hook must have captured dirty worktree");
+    assert!(wt_rb.is_dir(), "#8: dirty worktree MUST NOT be force-destroyed on rollback!");
+    {
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        let wt_cnt: i64 = v2c
+            .query_row(
+                "SELECT COUNT(*) FROM v2_team_worktrees WHERE team_id = ?1 AND worktree_path = ?2",
+                rusqlite::params![&tid_rb, wt_rb.display().to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(wt_cnt, 1, "#8: failed rollback MUST preserve v2_team_worktrees ownership row!");
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let br_cnt: i64 = tc
+            .query_row("SELECT COUNT(*) FROM team_owned_branches WHERE team_id = ?1", [&tid_rb], |r| r.get(0))
+            .unwrap();
+        assert!(br_cnt >= 1, "#8: failed rollback MUST preserve team_owned_branches ownership row!");
+    }
+    // Clean dirty file so subsequent repo operations stay clean
+    let _ = fs::remove_file(wt_rb.join("dirty_uncommitted.txt"));
+    let _ = d.call("v2.team.cancel", json!({ "team_id": tid_rb })).await;
+
+    // ------------------------------------------------------------------ #6: Publish evidence (forward & reverse)
+    // 6a. Reverse: REAL `approve_integration` -> `after_git_cas` hook deletes `publish_ref` right after
+    //     atomic `git update-ref --create-reflog --stdin` committed -> restart MUST freeze
+    //     `ERR_PUBLISH_OUTCOME_UNKNOWN`, preserve `pending_merge`, and BLOCK re-publish!
+    let c_p6b = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 astra 实现 f-r7pubdel，用 astra 审查",
+                "features": [{ "feature_id": "f-r7pubdel", "title": "R7 Deleted Publish Ref" }]
+            }),
+        )
+        .await;
+    let tid_p6b = c_p6b["team"]["team_id"].as_str().unwrap().to_owned();
+    let ready_p6b = d.wait_team_status(&tid_p6b, &["awaiting_integration"]).await;
+    let prop_p6b = &ready_p6b["team"]["integration_proposal"];
+
+    let alpha_del = w.alpha.clone();
+    let tdb_del = teams_db.clone();
+    let tid_del = tid_p6b.clone();
+    d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+        if stage == "after_git_cas" {
+            let tc = rusqlite::Connection::open(&tdb_del).unwrap();
+            let pub_ref: String = tc
+                .query_row(
+                    "SELECT publish_ref FROM team_publish_authorizations WHERE team_id = ?1 AND send_gen = 1",
+                    [&tid_del],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            git(&alpha_del, &["update-ref", "-d", &pub_ref]);
+        }
+    })));
+    let del_err = d
+        .call(
+            "v2.team.approve_integration",
+            json!({
+                "team_id": tid_p6b,
+                "candidate_sha": prop_p6b["candidate_sha"],
+                "expected_target_sha": prop_p6b["expected_target_sha"],
+                "test_digest": prop_p6b["test_digest"],
+                "policy_version": ready_p6b["team"]["policy_version"]
+            }),
+        )
+        .await
+        .unwrap_err();
+    d.state.set_team_stage_hook_for_test(None);
+    assert!(del_err.contains("ambiguous"), "#6b: post-publish missing ref must freeze: {del_err}");
+
+    // 6a. Forward: Crash right after `mark_publish_tx_attempted` BEFORE Git update-ref + external
+    //     `git update-ref <publish_ref> <cand>` (WITHOUT daemon reflog tag) -> restart MUST freeze
+    //     `ERR_PUBLISH_EVIDENCE_INSUFFICIENT`, ZERO `PublishReceipt`!
+    let c_p6a = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 astra 实现 f-r7pubext，用 astra 审查",
+                "features": [{ "feature_id": "f-r7pubext", "title": "R7 External Ref After TxAttempted" }]
+            }),
+        )
+        .await;
+    let tid_p6a = c_p6a["team"]["team_id"].as_str().unwrap().to_owned();
+    let ready_p6a = d.wait_team_status(&tid_p6a, &["awaiting_integration"]).await;
+    let prop_p6a = &ready_p6a["team"]["integration_proposal"];
+    let pub_id_6: String = {
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        tc.query_row(
+            "SELECT publisher_id FROM team_publish_authorizations WHERE team_id = ?1 AND send_gen = 1",
+            [&tid_p6b],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let canon_alpha = fs::canonicalize(&w.alpha).unwrap().display().to_string();
+    let (ext_ref_6a, _) = insert_synthetic_pending_merge(
+        &teams_db,
+        &tid_p6a,
+        "pub-r7-tx-attempted-ext-1",
+        &pub_id_6,
+        &canon_alpha,
+        prop_p6a["expected_target_sha"].as_str().unwrap(),
+        prop_p6a["candidate_sha"].as_str().unwrap(),
+        prop_p6a["test_digest"].as_str().unwrap(),
+        prop_p6a["diff_object_sha256"].as_str().unwrap(),
+        ready_p6a["team"]["policy_version"].as_u64().unwrap(),
+        true,
+        "tx_attempted",
+    );
+    // External actor creates `ext_ref_6a` at `candidate_sha` WITHOUT daemon's authorization-bound reflog tag!
+    git(&w.alpha, &["update-ref", &ext_ref_6a, prop_p6a["candidate_sha"].as_str().unwrap()]);
+
+    // ------------------------------------------------------------------ #9: Ordinary non-team graph titled "team: ..."
+    let ord = d
+        .ok(
+            "m1.graph.create",
+            json!({
+                "title": "team: manual user task",
+                "prompt": "Role: implementer\nFeature ID: f-manual\nRound: 1/3\nAction: implement",
+                "allowed_paths": ["."],
+                "engine": "codex"
+            }),
+        )
+        .await;
+    let ord_gid = ord["id"].as_str().unwrap().to_owned();
+    d.stop().await;
+
+    {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        let now = now_wall_ms() as i64;
+        let raw_body: String =
+            m1c.query_row("SELECT body FROM m1_graph WHERE id = ?1", [&ord_gid], |r| r.get(0)).unwrap();
+        let mut body: Value = serde_json::from_str(&raw_body).unwrap();
+        body["started_at_ms"] = json!(now);
+        body["status"] = json!("running");
+        m1c.execute(
+            "UPDATE m1_graph SET status = 'running', started = 1, body = ?2 WHERE id = ?1",
+            rusqlite::params![&ord_gid, body.to_string()],
+        )
+        .unwrap();
+    }
+
+    // Restart daemon -> verify #9 ordinary "team: ..." graph resumes AND BOTH #6a/#6b freeze!
+    let mut d = w.start().await;
+    let mut ord_att = 0i64;
+    for _ in 0..100 {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        ord_att = m1c
+            .query_row("SELECT COUNT(*) FROM m1_attempt WHERE graph_id = ?1", [&ord_gid], |r| r.get(0))
+            .unwrap();
+        if ord_att >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(ord_att >= 1, "#9: ordinary non-team graph titled 'team: ...' MUST resume on startup!");
+    let g_p6a = d.ok("v2.team.get", json!({ "team_id": tid_p6a })).await;
+    assert_eq!(g_p6a["team"]["status"], "awaiting_user", "{g_p6a}");
+    assert!(
+        g_p6a["team"]["error"].as_str().unwrap_or("").contains("ERR_PUBLISH_EVIDENCE_INSUFFICIENT"),
+        "#6a: external ref without matching reflog proof MUST freeze ERR_PUBLISH_EVIDENCE_INSUFFICIENT: {g_p6a}"
+    );
+    assert!(g_p6a["team"]["publish_receipt"].is_null());
+    assert!(g_p6a["team"]["pending_merge"].is_object());
+
+    let g_p6b = d.ok("v2.team.get", json!({ "team_id": tid_p6b })).await;
+    assert_eq!(g_p6b["team"]["status"], "awaiting_user", "{g_p6b}");
+    assert!(
+        g_p6b["team"]["error"].as_str().unwrap_or("").contains("ERR_PUBLISH_OUTCOME_UNKNOWN"),
+        "#6b: tx_attempted + deleted publish_ref MUST freeze ERR_PUBLISH_OUTCOME_UNKNOWN: {g_p6b}"
+    );
+    assert!(g_p6b["team"]["publish_receipt"].is_null());
+    assert!(g_p6b["team"]["pending_merge"].is_object(), "#6b: pending_merge MUST stay preserved!");
+    // Re-publishing MUST remain blocked!
+    let repub_err = d
+        .call(
+            "v2.team.approve_integration",
+            json!({
+                "team_id": tid_p6b,
+                "candidate_sha": prop_p6b["candidate_sha"],
+                "expected_target_sha": prop_p6b["expected_target_sha"],
+                "test_digest": prop_p6b["test_digest"],
+                "policy_version": ready_p6b["team"]["policy_version"]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        repub_err.contains("ERR_MERGE_IN_PROGRESS")
+            || repub_err.contains("awaiting_user")
+            || repub_err.contains("not awaiting_integration"),
+        "#6b: re-publish after deleted ref MUST remain blocked: {repub_err}"
+    );
     d.stop().await;
 }

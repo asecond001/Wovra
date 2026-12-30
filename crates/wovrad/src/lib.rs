@@ -816,17 +816,16 @@ impl DaemonState {
         self.m2.stop_if_running().await;
     }
 
-    /// Unified daemon startup recovery (#2):
-    /// 1. Resumes ONLY non-team accepted graphs in `M1Engine` (isolating team-owned graphs by both
-    ///    title prefix and `TeamStore`/`V2Store` IDs so `stopping` teams NEVER launch before reconciliation!).
+    /// Unified daemon startup recovery (#2, #9):
+    /// 1. Resumes ONLY non-team accepted graphs in `M1Engine` using PERSISTENT ownership
+    ///    (`TeamStore` + `V2Store` IDs, NEVER title prefix!) so ordinary user graphs titled `team:...`
+    ///    still resume normally while genuine team graphs wait for team reconciliation!
     /// 2. Resumes single-turn runners and reconciles/resumes multi-agent teams via the single team gate.
     pub fn resume_on_startup(&self) -> Result<Vec<String>, M1Error> {
         let mut resumed = Vec::new();
         if let Some(engine) = self.engine() {
             let team_gids = self.v2.team_graph_ids()?;
-            resumed.extend(engine.resume_accepted_graphs_where(|g| {
-                !g.title.starts_with(team_orchestrator::TEAM_GRAPH_TITLE_PREFIX) && !team_gids.contains(&g.id)
-            })?);
+            resumed.extend(engine.resume_accepted_graphs_where(|g| !team_gids.contains(&g.id))?);
         }
         resumed.extend(self.v2.resume_turns_and_teams()?);
         Ok(resumed)
@@ -967,10 +966,15 @@ impl DaemonState {
         };
         let v2 = Arc::clone(&self.v2);
         let done = tokio::task::spawn_blocking(move || {
-            let value =
-                m1_rpc::call(&m1, &session, &method, &params, &|graph| v2.check_start(&m1, graph), &|| {
-                    v2.workspace_owner()
-                });
+            let value = m1_rpc::call(
+                &m1,
+                &session,
+                &method,
+                &params,
+                &|graph| v2.check_start(&m1, graph),
+                &|graph| v2.ensure_not_team_graph_for_direct_write(graph),
+                &|| v2.workspace_owner(),
+            );
             // Also after an error: part of it may have been done.
             if method.starts_with("m1.memory.") {
                 v2.memory_changed(&session);
