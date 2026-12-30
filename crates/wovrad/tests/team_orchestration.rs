@@ -9243,3 +9243,265 @@ async fn round17_use_adverbs_mixed_language_registration_and_prose_guard() {
 
     d.stop().await;
 }
+
+/// On Windows a directory has a second spelling, which earlier versions have stored. These give
+/// one to those here.
+fn two_spellings(path: &Path) -> [String; 2] {
+    let path = path.display().to_string();
+    let now = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    [now.to_owned(), format!(r"\\?\{now}")]
+}
+
+/// Registers `branch_ref` for another team as well, under the other spelling of its repository.
+fn register_twice(teams_db: &Path, branch_ref: &str, other_first: bool) {
+    let conn = rusqlite::Connection::open(teams_db).unwrap();
+    // There is no such team.
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF; CREATE TEMP TABLE own AS SELECT * FROM team_owned_branches",
+    )
+    .unwrap();
+    let other = r"INSERT INTO team_owned_branches
+          (repo_path, branch_ref, project_id, team_id, worker_id, expected_sha, created_at_ms)
+        SELECT '\\?\' || repo_path, branch_ref, project_id, 'team-other', NULL, expected_sha, created_at_ms
+        FROM own WHERE branch_ref = ?1";
+    if other_first {
+        conn.execute("DELETE FROM team_owned_branches WHERE branch_ref = ?1", [branch_ref]).unwrap();
+        assert_eq!(conn.execute(other, [branch_ref]).unwrap(), 1);
+        let own = "INSERT INTO team_owned_branches SELECT * FROM own WHERE branch_ref = ?1";
+        assert_eq!(conn.execute(own, [branch_ref]).unwrap(), 1);
+    } else {
+        assert_eq!(conn.execute(other, [branch_ref]).unwrap(), 1);
+    }
+}
+
+fn registered(teams_db: &Path, branch_ref: &str) -> Vec<String> {
+    let conn = rusqlite::Connection::open(teams_db).unwrap();
+    let mut found =
+        conn.prepare("SELECT expected_sha FROM team_owned_branches WHERE branch_ref = ?1").unwrap();
+    found.query_map([branch_ref], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// The worktree that was made last, and its branch.
+fn last_worktree(state: &Path) -> Option<(PathBuf, String)> {
+    let v2 = rusqlite::Connection::open(find_db(state, "workbench_v2.db")).unwrap();
+    let sql = "SELECT worktree_path, team_id, worker_id FROM v2_team_worktrees ORDER BY rowid DESC LIMIT 1";
+    v2.query_row(sql, [], |r| {
+        let (path, team, worker): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        Ok((path.into(), format!("refs/heads/wovra-team/{team}/{worker}")))
+    })
+    .ok()
+}
+
+/// Nobody can say whose a branch is that is registered for two. Git is not to change anything
+/// about it, and nothing is to be reported as done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_registered_in_two_spellings_is_never_moved_or_removed() {
+    const CONFLICT: &str = "ERR_BRANCH_OWNERSHIP_CONFLICT";
+    let w = World::new();
+    let state = w.dir().join("state");
+    let main = git(&w.alpha, &["rev-parse", "main"]);
+    for other_first in [false, true] {
+        let mut d = w.start().await;
+        d.state.set_team_spellings_for_test(two_spellings);
+        let teams_db = find_db(&state, "teams_v2.db");
+        let create = |id: &str, more: &str| {
+            json!({
+                "project_id": "proj-default",
+                "goal": format!("用 neon 实现 {id}，用 astra 审查 {more}"),
+                "features": [{ "feature_id": id, "title": id }],
+                "combo_test_cmd": "true"
+            })
+        };
+        // At this stage, as soon as there is a new worktree. Says which it was, and its branch.
+        let twice_at = |d: &Running, at: &'static str, pause: bool| {
+            let seen: Arc<std::sync::Mutex<Option<(PathBuf, String)>>> = Arc::default();
+            let (state, teams_db, out) = (state.clone(), teams_db.clone(), Arc::clone(&seen));
+            let before = last_worktree(&state);
+            d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+                let mut out = out.lock().unwrap();
+                if stage == at
+                    && out.is_none()
+                    && let Some(found) = last_worktree(&state).filter(|now| Some(now) != before.as_ref())
+                {
+                    register_twice(&teams_db, &found.1, other_first);
+                    if pause {
+                        let conn = rusqlite::Connection::open(&teams_db).unwrap();
+                        conn.execute("UPDATE team_runs SET status = 'paused' WHERE status = 'running'", [])
+                            .unwrap();
+                    }
+                    *out = Some(found);
+                }
+            })));
+            seen
+        };
+        let unchanged = |(tree, branch): &(PathBuf, String), at: &str| {
+            assert_eq!(git(&w.alpha, &["rev-parse", branch]), at);
+            assert_eq!(git(tree, &["rev-parse", "HEAD"]), at);
+            assert_eq!(git(tree, &["symbolic-ref", "HEAD"]), *branch);
+            assert_eq!(git(tree, &["status", "--porcelain"]), "");
+            assert_eq!(registered(&teams_db, branch), [at, at]);
+        };
+
+        // Before the result of a worker lands in its worktree.
+        let seen = twice_at(&d, "after_model_completed", false);
+        let team = d.ok("v2.team.create", create("land", "")).await;
+        let id = team["team"]["team_id"].as_str().unwrap().to_owned();
+        let failed = d.wait_team_status(&id, &["failed"]).await;
+        assert!(failed["team"]["error"].as_str().unwrap().contains(CONFLICT), "{failed}");
+        assert_eq!(failed["team"]["features"][0]["commit_sha"], Value::Null, "{failed}");
+        unchanged(seen.lock().unwrap().as_ref().unwrap(), &main);
+
+        // Before a worktree is used again, for what the reviewer has found.
+        let seen = twice_at(&d, "after_bundle_landed", false);
+        let team = d.ok("v2.team.create", create("feature-1", "SCENARIO_P1_ON_FEATURE1")).await;
+        let id = team["team"]["team_id"].as_str().unwrap().to_owned();
+        let failed = d.wait_team_status(&id, &["failed"]).await;
+        assert!(failed["team"]["error"].as_str().unwrap().contains(CONFLICT), "{failed}");
+        let first = failed["team"]["features"][0]["commit_sha"].as_str().unwrap();
+        assert_ne!(first, main);
+        unchanged(seen.lock().unwrap().as_ref().unwrap(), first);
+
+        // While a worktree is made: neither undoing that nor the sweep for those without a worker
+        // removes it.
+        let seen = twice_at(&d, "before_bind_worker_worktree", true);
+        let team = d.ok("v2.team.create", create("unbound", "")).await;
+        let id = team["team"]["team_id"].as_str().unwrap().to_owned();
+        d.wait_team_status(&id, &["paused"]).await;
+        // It is paused before the driver is through with it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        d.state.set_team_stage_hook_for_test(None);
+        let unbound = seen.lock().unwrap().clone().unwrap();
+        unchanged(&unbound, &main);
+        d.ok("v2.team.cancel", json!({ "team_id": id })).await;
+        unchanged(&unbound, &main);
+
+        // Before it is all published, or thrown away.
+        let team = d.ok("v2.team.create", create("done", "")).await;
+        let id = team["team"]["team_id"].as_str().unwrap().to_owned();
+        let ready = d.wait_team_status(&id, &["awaiting_integration"]).await;
+        let proposal = &ready["team"]["integration_proposal"];
+        let candidate = format!("refs/heads/{}", proposal["candidate_branch"].as_str().unwrap());
+        register_twice(&teams_db, &candidate, other_first);
+        let done = last_worktree(&state).unwrap();
+        register_twice(&teams_db, &done.1, other_first);
+        let head = ready["team"]["features"][0]["commit_sha"].as_str().unwrap();
+        let approve = json!({
+            "team_id": id,
+            "candidate_sha": proposal["candidate_sha"],
+            "expected_target_sha": proposal["expected_target_sha"],
+            "policy_version": proposal["policy_version"],
+            "test_digest": proposal["test_digest"],
+        });
+        let e = d.call("v2.team.approve_integration", approve).await.unwrap_err();
+        assert!(e.contains(CONFLICT), "{e}");
+        assert_eq!(git(&w.alpha, &["for-each-ref", "refs/heads/wovra/"]), "");
+        let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+        assert_eq!(now["team"]["status"], "awaiting_integration");
+        assert!(now["team"]["pending_merge"].is_null() && now["team"]["publish_receipt"].is_null());
+
+        let implementer = |v: &Value| {
+            v["workers"].as_array().unwrap().iter().find(|x| x["role"] == "implementer").unwrap().clone()
+        };
+        let worker = implementer(&ready)["worker_id"].clone();
+        let e = d.call("v2.team.worker.discard", json!({ "worker_id": worker })).await.unwrap_err();
+        assert!(e.contains(CONFLICT), "{e}");
+        assert_eq!(implementer(&d.ok("v2.team.get", json!({ "team_id": id })).await), implementer(&ready));
+        d.ok("v2.team.cancel", json!({ "team_id": id })).await;
+        unchanged(&done, head);
+        assert_eq!(git(&w.alpha, &["rev-parse", &candidate]), proposal["candidate_sha"].as_str().unwrap());
+        let after = implementer(&d.ok("v2.team.get", json!({ "team_id": id })).await);
+        assert_eq!(after["worktree_path"].as_str().map(PathBuf::from), Some(done.0.clone()));
+
+        // Once it is clear whose they are, they are cleaned up as ever.
+        let conn = rusqlite::Connection::open(&teams_db).unwrap();
+        conn.execute("DELETE FROM team_owned_branches WHERE team_id = 'team-other'", []).unwrap();
+        d.stop().await;
+        let d = w.start().await;
+        assert!(!unbound.0.exists());
+        assert_eq!(registered(&teams_db, &unbound.1), Vec::<String>::new());
+        assert_eq!(registered(&teams_db, &candidate), Vec::<String>::new());
+        d.stop().await;
+    }
+    assert_eq!(git(&w.alpha, &["rev-parse", "main"]), main);
+}
+
+/// That Git can read a repository does not say that it is the one the user has agreed to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_waits_until_its_repository_is_certainly_the_same_directory() {
+    let w = World::new();
+    let mut d = w.start().await;
+    let mut ready = vec![];
+    for feature in ["one", "two"] {
+        let create = json!({
+            "project_id": "proj-default",
+            "goal": format!("用 neon 实现 {feature}，用 astra 审查"),
+            "features": [{ "feature_id": feature, "title": feature }],
+            "combo_test_cmd": "true"
+        });
+        let team = d.ok("v2.team.create", create).await;
+        ready.push(
+            d.wait_team_status(team["team"]["team_id"].as_str().unwrap(), &["awaiting_integration"]).await,
+        );
+    }
+    let approve = |ready: &Value| {
+        let proposal = &ready["team"]["integration_proposal"];
+        json!({
+            "team_id": ready["team"]["team_id"],
+            "candidate_sha": proposal["candidate_sha"],
+            "expected_target_sha": proposal["expected_target_sha"],
+            "policy_version": proposal["policy_version"],
+            "test_digest": proposal["test_digest"],
+        })
+    };
+    let first = d.ok("v2.team.approve_integration", approve(&ready[0])).await;
+    let publisher = first["publisher_id"].as_str().unwrap();
+    let ready = &ready[1];
+    let id = ready["team"]["team_id"].as_str().unwrap().to_owned();
+    let proposal = &ready["team"]["integration_proposal"];
+    let text = |key: &str| proposal[key].as_str().unwrap();
+
+    // Nothing is begun.
+    d.state.fail_team_repo_identity_for_test(true);
+    let e = d.call("v2.team.approve_integration", approve(ready)).await.unwrap_err();
+    assert!(e.contains("ERR_REPOSITORY_IDENTITY_UNPROVEN"), "{e}");
+    assert!(d.ok("v2.team.get", json!({ "team_id": id })).await["team"]["pending_merge"].is_null());
+
+    // One that Git has carried out, but that was not written down before a crash.
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let (published, tag) = insert_synthetic_pending_merge(
+        &teams_db,
+        &id,
+        "pub-identity-1",
+        publisher,
+        &fs::canonicalize(&w.alpha).unwrap().display().to_string(),
+        text("expected_target_sha"),
+        text("candidate_sha"),
+        text("test_digest"),
+        text("diff_object_sha256"),
+        ready["team"]["policy_version"].as_u64().unwrap(),
+        true,
+        "tx_attempted",
+    );
+    git(&w.alpha, &["update-ref", "--create-reflog", "-m", &tag, &published, text("candidate_sha")]);
+    let conn = rusqlite::Connection::open(&teams_db).unwrap();
+    conn.execute("UPDATE team_runs SET status = 'awaiting_user' WHERE team_id = ?1", [&id]).unwrap();
+    let reconcile = json!({ "team_id": id, "decision": "reconcile_publish" });
+    for _ in 0..2 {
+        let _ = d.call("v2.team.user_decision", reconcile.clone()).await;
+        let frozen = d.ok("v2.team.get", json!({ "team_id": id })).await;
+        assert_eq!(frozen["team"]["status"], "awaiting_user", "{frozen}");
+        let why = frozen["team"]["error"].as_str().unwrap();
+        assert!(why.contains("ERR_PUBLISH_BINDING_MISMATCH"), "{why}");
+        assert_eq!(frozen["team"]["pending_merge"]["publish_auth_id"], "pub-identity-1");
+        assert!(frozen["team"]["publish_receipt"].is_null(), "{frozen}");
+        // Git has no trouble at all with it.
+        assert_eq!(git(&w.alpha, &["rev-parse", &published]), text("candidate_sha"));
+    }
+
+    // It is the same one after all.
+    d.state.fail_team_repo_identity_for_test(false);
+    let done = d.ok("v2.team.user_decision", reconcile).await;
+    assert_eq!(done["team"]["status"], "completed", "{done}");
+    assert_eq!(done["team"]["publish_receipt"]["publish_auth_id"], "pub-identity-1");
+    d.stop().await;
+}

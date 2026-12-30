@@ -1195,8 +1195,12 @@ pub struct SaveTemplateInput {
     pub max_review_rounds: u32,
 }
 
+type Spellings = fn(&Path) -> [String; 2];
+
 pub struct TeamStore {
     conn: Mutex<Connection>,
+    /// [`path_spellings`], but for tests.
+    spellings: Mutex<Spellings>,
 }
 
 fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, M1Error> {
@@ -1217,10 +1221,9 @@ const DIR_COLUMNS: [DirColumn; 3] = [
 /// The entries of a branch, one for each spelling the path of its repository was stored in.
 fn owned_branches(
     conn: &Connection,
-    repo_path: &str,
+    [now, old]: &[String; 2],
     branch_ref: &str,
 ) -> Result<Vec<OwnedBranchRecord>, M1Error> {
-    let [now, old] = path_spellings(Path::new(repo_path));
     let mut found = conn.prepare(
         "SELECT repo_path, branch_ref, project_id, team_id, worker_id, expected_sha, created_at_ms
          FROM team_owned_branches WHERE repo_path IN (?1, ?2) AND branch_ref = ?3",
@@ -1243,7 +1246,7 @@ fn owned_branches(
 /// certain whose the branch is, nor where it should be.
 fn owned_branch(
     conn: &Connection,
-    repo_path: &str,
+    repo_path: &[String; 2],
     branch_ref: &str,
 ) -> Result<Option<OwnedBranchRecord>, M1Error> {
     let mut found = owned_branches(conn, repo_path, branch_ref)?;
@@ -1251,7 +1254,8 @@ fn owned_branch(
         return Err(M1Error::new(
             ErrorCode::PolicyDenied,
             format!(
-                "ERR_BRANCH_OWNERSHIP_CONFLICT: branch {branch_ref:?} of {repo_path} is registered twice, under two spellings of that path"
+                "ERR_BRANCH_OWNERSHIP_CONFLICT: branch {branch_ref:?} of {} is registered twice, under two spellings of that path",
+                repo_path[0]
             ),
         ));
     }
@@ -1592,7 +1596,7 @@ impl TeamStore {
              PRAGMA foreign_keys = ON;",
         )?;
         migrate(&mut conn)?;
-        let store = Self { conn: Mutex::new(conn) };
+        let store = Self { conn: Mutex::new(conn), spellings: Mutex::new(path_spellings) };
         store.seed_builtin_templates()?;
         Ok(store)
     }
@@ -6632,12 +6636,13 @@ impl TeamStore {
         expected_sha: &str,
     ) -> Result<(), M1Error> {
         let now = now_wall_ms() as i64;
+        let paths = self.spellings(repo_path);
         self.write(|tx| {
-            let existing = owned_branch(tx, repo_path, branch_ref)?;
+            let existing = owned_branch(tx, &paths, branch_ref)?;
             // An entry that is there keeps its spelling.
             let repo_path = existing.as_ref().map_or(repo_path, |e| &e.repo_path);
-            if let Some(OwnedBranchRecord { team_id: etid, worker_id: ewid, .. }) = &existing
-                && (etid != team_id || ewid.as_deref() != worker_id)
+            if let Some(OwnedBranchRecord { project_id: epid, team_id: etid, worker_id: ewid, .. }) = &existing
+                && (epid != project_id || etid != team_id || ewid.as_deref() != worker_id)
             {
                 return Err(M1Error::new(
                     ErrorCode::PolicyDenied,
@@ -6657,6 +6662,17 @@ impl TeamStore {
         })
     }
 
+    fn spellings(&self, path: &str) -> [String; 2] {
+        let spellings = *self.spellings.lock().unwrap_or_else(|e| e.into_inner());
+        spellings(Path::new(path))
+    }
+
+    /// Test-only: on other systems than Windows a directory has no second spelling.
+    pub fn set_spellings_for_test(&self, spellings: fn(&Path) -> [String; 2]) {
+        *self.spellings.lock().unwrap_or_else(|e| e.into_inner()) = spellings;
+    }
+
+    /// Fails if the branch is not one of this team.
     pub fn update_owned_branch_sha(
         &self,
         repo_path: &str,
@@ -6664,9 +6680,16 @@ impl TeamStore {
         team_id: &str,
         new_sha: &str,
     ) -> Result<(), M1Error> {
+        let paths = self.spellings(repo_path);
         self.write(|tx| {
-            let Some(OwnedBranchRecord { repo_path, .. }) = owned_branch(tx, repo_path, branch_ref)? else {
-                return Ok(());
+            let owned = owned_branch(tx, &paths, branch_ref)?.filter(|o| o.team_id == team_id);
+            let Some(OwnedBranchRecord { repo_path, .. }) = owned else {
+                return Err(M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "ERR_BRANCH_OWNERSHIP_CONFLICT: branch {branch_ref:?} is not one of team {team_id:?}"
+                    ),
+                ));
             };
             tx.execute(
                 "UPDATE team_owned_branches SET expected_sha = ?4
@@ -6682,7 +6705,7 @@ impl TeamStore {
         repo_path: &str,
         branch_ref: &str,
     ) -> Result<Option<OwnedBranchRecord>, M1Error> {
-        owned_branch(&self.db(), repo_path, branch_ref)
+        owned_branch(&self.db(), &self.spellings(repo_path), branch_ref)
     }
 
     /// Lists distinct `(project_id, team_id)` pairs that still hold rows in `team_owned_branches`
@@ -6721,8 +6744,9 @@ impl TeamStore {
         branch_ref: &str,
         team_id: &str,
     ) -> Result<bool, M1Error> {
+        let paths = self.spellings(repo_path);
         self.write(|tx| {
-            let Some(OwnedBranchRecord { repo_path, .. }) = owned_branch(tx, repo_path, branch_ref)? else {
+            let Some(OwnedBranchRecord { repo_path, .. }) = owned_branch(tx, &paths, branch_ref)? else {
                 return Ok(false);
             };
             let n = tx.execute(

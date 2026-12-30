@@ -277,6 +277,18 @@ impl V2Manager {
         }
     }
 
+    pub fn fail_team_repo_identity_for_test(&self, enabled: bool) {
+        if let Some(t) = &self.teams {
+            t.fail_repo_identity_for_test(enabled);
+        }
+    }
+
+    pub fn set_team_spellings_for_test(&self, spellings: fn(&std::path::Path) -> [String; 2]) {
+        if let Some(t) = &self.teams {
+            t.set_spellings_for_test(spellings);
+        }
+    }
+
     pub fn enable_team_start_graph_tracking_for_test(&self, enabled: bool) {
         if let Some(t) = &self.teams {
             t.enable_start_graph_tracking_for_test(enabled);

@@ -2433,6 +2433,92 @@ mod tests {
         }
     }
 
+    /// A strict project and what is in it need not be spelled alike: a long name keeps its prefix.
+    #[test]
+    fn a_strict_project_is_found_around_a_directory_in_any_spelling() {
+        let w = world();
+        w.talk("s1", &w.path("app"), 0..1);
+        let session = &w.scanned()[0].session;
+        let (long, edge) = ("x".repeat(260), "x".repeat(239));
+        assert_eq!(r"C:\vault\".len() + edge.len(), 248);
+        for vault in [r"C:\vault", r"\\?\C:\vault"] {
+            w.store.db().execute("DELETE FROM v2_projects WHERE project_id = 'vault'", []).unwrap();
+            let sql = "INSERT INTO v2_projects
+                         (project_id, name, repo_path, sensitivity, created_at_ms, updated_at_ms)
+                       VALUES ('vault', 'vault', ?1, 'high_sensitivity', 1, 1)";
+            w.store.db().execute(sql, [vault]).unwrap();
+            for (dir, inside) in [
+                (r"C:\vault".to_owned(), true),
+                (r"C:\vault\sub".into(), true),
+                (format!(r"C:\vault\{}", &edge[1..]), true),
+                (format!(r"\\?\C:\vault\{edge}"), true),
+                (format!(r"\\?\C:\vault\{long}\sub"), true),
+                (r"\\?\C:\vault\sub.".into(), true),
+                (r"\\?\C:\vault\sub \a".into(), true),
+                (r"\\?\C:\vault.".into(), false),
+                (format!(r"\\?\C:\vault{long}"), false),
+            ] {
+                let wish = Wish { dir: Some(dir.clone().into()), ..Wish::default() };
+                let mut targets = Targets::new(&w.store, &HostEnv::default()).unwrap();
+                let to = targets.of(session, &wish).unwrap().unwrap();
+                assert_eq!(to.project_id() == "vault", inside, "{dir} in {vault}");
+                assert_eq!(matches!(to.owner, Owner::New(_)), !inside, "{dir} in {vault}");
+            }
+        }
+    }
+
+    /// The same with real directories, from the preview to what is written.
+    #[cfg(windows)]
+    #[test]
+    fn long_and_odd_names_do_not_lead_out_of_a_strict_project() {
+        let w = world();
+        let vault = w.path("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let vault = fs::canonicalize(&vault).unwrap();
+        let id = w.add(&vault, true);
+        let width = vault.to_str().unwrap().encode_utf16().count() - 4;
+        let fill = |to: usize| {
+            let mut dir = vault.clone();
+            let mut left = to - width;
+            while left > 0 {
+                let n = if left > 200 { 100 } else { left - 1 };
+                dir.push("x".repeat(n));
+                left -= n + 1;
+            }
+            dir
+        };
+        let dirs = [fill(247), fill(248), fill(259), fill(400), vault.join("sub."), vault.join("sub ")];
+        for (n, dir) in dirs.iter().enumerate() {
+            fs::create_dir_all(dir).unwrap();
+            let session = format!("there{n}");
+            w.talk(&session, dir, 0..1);
+            assert_eq!(w.place(&session, json!({})).unwrap().0, id, "{}", dir.display());
+        }
+        for (n, dir) in dirs.iter().enumerate().rev() {
+            fs::remove_dir_all(dir).unwrap();
+            let session = format!("gone{n}");
+            w.talk(&session, dir, 0..1);
+            assert_eq!(w.place(&session, json!({})).unwrap_err(), "project_conflict", "{}", dir.display());
+        }
+        assert_eq!(w.store.list_projects(true).unwrap().iter().filter(|p| !p.is_strict()).count(), 1);
+    }
+
+    #[test]
+    fn a_repository_git_cannot_read_is_not_taken_for_none() {
+        let w = world();
+        let (app, vault) = (w.path("app"), w.path("vault"));
+        for dir in [&app, &vault] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        // It might be a worktree of the strict one.
+        fs::write(app.join(".git"), "gitdir: /no/such/place\n").unwrap();
+        w.talk("s1", &app, 0..1);
+        w.add(&vault, true);
+        assert_eq!(w.place("s1", json!({})).unwrap_err(), "project_conflict");
+        let open = w.add(&app, false);
+        assert_eq!(w.place("s1", json!({ "project_id": open })).unwrap().0, open);
+    }
+
     #[test]
     fn a_level_that_changed_since_it_was_looked_at_stops_an_import() {
         let w = world();

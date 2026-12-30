@@ -26,7 +26,7 @@ use crate::{
     team_store::{
         CollaborationTemplate, DEFAULT_MAX_REVIEW_ROUNDS, FeatureAdvance, FeatureCommitRef,
         FeatureWorkerSlot, HARD_MAX_REVIEW_ROUNDS, IntegrationProposal, MissingProviderDetail,
-        NewExecutionIntentInput, NewTeamFeatureInput, NewTeamRunInput, NewTeamWorkerInput,
+        NewExecutionIntentInput, NewTeamFeatureInput, NewTeamRunInput, NewTeamWorkerInput, OwnedBranchRecord,
         PendingInputAction, ProposalSnapshot, ReviewFinding, ReviewReport, ReviewVerdict, RoleRuntimeBinding,
         SCRUB_KEEP_KEYS, SaveTemplateInput, TeamExecutionRecord, TeamFeature, TeamFeatureStatus, TeamRun,
         TeamRunStatus, TeamStore, TeamWorker, TeamWorkerMessage, TeamWorkerStatus, UnresolvedRoleSlot,
@@ -290,6 +290,8 @@ pub struct TeamOrchestrator {
     fail_stop_once: AtomicBool,
     /// Test-only fault injection flag to simulate abnormal signal exit (`code=None`) on Git publish tx (Round-8 #5).
     fail_publish_git_signal_once: AtomicBool,
+    /// Test-only: as if nobody could say which directory the repository is.
+    fail_repo_identity: AtomicBool,
     /// Opt-in per-graph `m1.start_graph` observer for tests (`None` in production — zero memory growth, Round-9 #4).
     start_graph_calls: Mutex<Option<HashMap<String, u64>>>,
 }
@@ -315,6 +317,7 @@ impl TeamOrchestrator {
             stage_hook: Mutex::default(),
             fail_stop_once: AtomicBool::new(false),
             fail_publish_git_signal_once: AtomicBool::new(false),
+            fail_repo_identity: AtomicBool::new(false),
             start_graph_calls: Mutex::new(None),
         }
     }
@@ -367,6 +370,16 @@ impl TeamOrchestrator {
     /// Test-only fault injector: simulates signal exit (`code=None`) on `git update-ref --stdin` (Round-8 #5).
     pub fn inject_publish_git_signal_once_for_test(&self, enabled: bool) {
         self.fail_publish_git_signal_once.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Test-only: makes every check fail that a repository is the directory it was.
+    pub fn fail_repo_identity_for_test(&self, enabled: bool) {
+        self.fail_repo_identity.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Test-only: see [`TeamStore::set_spellings_for_test`].
+    pub fn set_spellings_for_test(&self, spellings: fn(&Path) -> [String; 2]) {
+        self.team_store.set_spellings_for_test(spellings);
     }
 
     fn fire_stage_hook(&self, stage: &str) {
@@ -961,7 +974,7 @@ impl TeamOrchestrator {
         };
         let project = self.open_project(&fresh.project_id)?;
         let repo_dir = PathBuf::from(&project.repo_path);
-        let canon_repo = canonical_path(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
+        let canon_repo = self.proven_repo(&repo_dir).ok();
         let rlock = self.repo_lock(&project.repo_path);
         let _rguard = rlock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1026,8 +1039,8 @@ impl TeamOrchestrator {
         if intent.publisher_id != self.publisher_id
             || intent.project_id != fresh.project_id
             // It is part of what was signed, so one of an earlier version keeps its spelling. It
-            // counts only if that is certainly the same directory.
-            || !is_respelled(Path::new(&intent.repo_path), &canon_repo)
+            // counts only if that is certainly the same directory, whatever Git can still read.
+            || !canon_repo.is_some_and(|now| is_respelled(Path::new(&intent.repo_path), &now))
             || intent.policy_version != project.policy_version
             || intent.verification_trust != VERIFICATION_TRUST_LOCAL_SANDBOX
             || intent.expires_at_ms <= intent.recorded_at_ms
@@ -2512,9 +2525,10 @@ impl TeamOrchestrator {
         {
             let _ = self.delete_owned_branch_cas(
                 Path::new(&proj.repo_path),
+                &team_before.project_id,
                 &team_before.team_id,
+                None,
                 &prop.candidate_branch,
-                Some(&prop.candidate_sha),
             );
         }
 
@@ -2961,7 +2975,18 @@ impl TeamOrchestrator {
         }
 
         let target_ref = format!("refs/heads/{}", proposal.target_branch);
-        let canon_repo = canonical_path(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
+        let canon_repo = self.proven_repo(&repo_dir)?;
+        let candidate_ref = format!("refs/heads/{}", proposal.candidate_branch);
+        let candidate = self.owned_branch(&canon_repo, &team.project_id, team_id, None, &candidate_ref)?;
+        if candidate.expected_sha != candidate_sha {
+            return Err(M1Error::new(
+                ErrorCode::VersionConflict,
+                format!(
+                    "ERR_BRANCH_OWNERSHIP_CONFLICT: branch {:?} is registered at {}, not at the approved {candidate_sha}",
+                    proposal.candidate_branch, candidate.expected_sha
+                ),
+            ));
+        }
         let checked_out_in = find_worktree_for_branch(&repo_dir, &target_ref)?;
         let checked_out_in_main = match checked_out_in {
             Some(wt) if wt == canon_repo => true,
@@ -3233,7 +3258,7 @@ impl TeamOrchestrator {
                         Path::new(wt),
                         worker.branch_name.as_deref(),
                     )
-                    .unwrap_or(false)
+                    .unwrap_or_else(|e| self.report_kept_worktree(&worker, &e))
                 {
                     let _ = self.team_store.clear_worker_worktree_metadata(&worker.worker_id);
                 }
@@ -3246,14 +3271,15 @@ impl TeamOrchestrator {
             if let Some(prop) = &team_before.integration_proposal {
                 let _ = self.delete_owned_branch_cas(
                     dir,
+                    &team_before.project_id,
                     team_id,
+                    None,
                     &prop.candidate_branch,
-                    Some(&prop.candidate_sha),
                 );
             }
             // Round-8 #7: Reclaim any persistently registered unbound worktrees/branches left after a
             // failed `bind_worker_worktree` rollback!
-            let _ = self.cleanup_unbound_team_resources(dir, &team_before.project_id, team_id);
+            self.reclaim_unbound(dir, &team_before.project_id, team_id);
         }
 
         self.emit_team_updated(&updated, "cancelled");
@@ -5321,7 +5347,8 @@ impl TeamOrchestrator {
             .as_deref()
             .ok_or_else(|| M1Error::new(ErrorCode::Internal, "implementer worker missing branch_name"))?;
         let (commit_sha, tree_sha) = self.land_node_bundle_into_worktree(
-            &team.team_id,
+            &project.project_id,
+            &worker,
             &repo_dir,
             &exec.graph_id,
             &worktree_path,
@@ -5892,7 +5919,7 @@ impl TeamOrchestrator {
         exec_seq: Option<(&str, i64)>,
     ) -> Result<IntegrationProposal, M1Error> {
         let repo_dir = PathBuf::from(&project.repo_path);
-        let canon_repo = canonical_path(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
+        let canon_repo = self.proven_repo(&repo_dir)?;
         let repo_str = canon_repo.display().to_string();
         let lock = self.repo_lock(&project.repo_path);
         let _serial = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -6005,28 +6032,34 @@ impl TeamOrchestrator {
 
         // #15: NEVER blindly `git branch -D` a pre-existing candidate branch!
         // Only conditionally delete if registered as owned by THIS team with matching expected_sha.
+        let owned = self.owned_branch_if_any(
+            &canon_repo,
+            &snap_team.project_id,
+            &snap_team.team_id,
+            None,
+            &candidate_ref,
+        )?;
         match git_lookup_ref_strict(&repo_dir, &candidate_ref)? {
             RefLookup::Missing => {}
-            RefLookup::Exists(actual_sha) => {
-                match self.team_store.get_owned_branch(&repo_str, &candidate_ref)? {
-                    Some(rec) if rec.team_id == snap_team.team_id && rec.expected_sha == actual_sha => {
-                        self.delete_owned_branch_cas(
-                            &repo_dir,
-                            &snap_team.team_id,
-                            &candidate_branch,
-                            Some(&actual_sha),
-                        )?;
-                    }
-                    _ => {
-                        return Err(M1Error::new(
-                            ErrorCode::PolicyDenied,
-                            format!(
-                                "ERR_BRANCH_OWNERSHIP_CONFLICT: candidate branch {candidate_branch:?} already exists (sha={actual_sha}) without matching team ownership; preserving branch"
-                            ),
-                        ));
-                    }
+            RefLookup::Exists(actual_sha) => match owned {
+                Some(rec) if rec.expected_sha == actual_sha => {
+                    self.delete_owned_branch_cas(
+                        &repo_dir,
+                        &snap_team.project_id,
+                        &snap_team.team_id,
+                        None,
+                        &candidate_branch,
+                    )?;
                 }
-            }
+                _ => {
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "ERR_BRANCH_OWNERSHIP_CONFLICT: candidate branch {candidate_branch:?} already exists (sha={actual_sha}) without matching team ownership; preserving branch"
+                        ),
+                    ));
+                }
+            },
         }
 
         let add = run_git(
@@ -6058,10 +6091,17 @@ impl TeamOrchestrator {
             None,
             &expected_target_sha,
         ) {
-            let _ =
-                run_git(&repo_dir, &["worktree", "remove", "--force", &temp_wt.display().to_string()], None);
-            let _ = fs::remove_dir_all(&temp_wt);
-            let _ = run_git(&repo_dir, &["update-ref", "-d", &candidate_ref, &expected_target_sha], None);
+            let owner = (&snap_team.project_id, &snap_team.team_id);
+            // Unless it has become somebody else's.
+            if self.owned_branch_if_any(&canon_repo, owner.0, owner.1, None, &candidate_ref).is_ok() {
+                let _ = run_git(
+                    &repo_dir,
+                    &["worktree", "remove", "--force", &temp_wt.display().to_string()],
+                    None,
+                );
+                let _ = fs::remove_dir_all(&temp_wt);
+                let _ = run_git(&repo_dir, &["update-ref", "-d", &candidate_ref, &expected_target_sha], None);
+            }
             return Err(e);
         }
 
@@ -6089,14 +6129,12 @@ impl TeamOrchestrator {
                             ),
                         ));
                     }
-                    if let Ok(cur_head) = git_rev_parse_head(&temp_wt) {
-                        let _ = self.team_store.update_owned_branch_sha(
-                            &repo_str,
-                            &candidate_ref,
-                            &snap_team.team_id,
-                            &cur_head,
-                        );
-                    }
+                    self.team_store.update_owned_branch_sha(
+                        &repo_str,
+                        &candidate_ref,
+                        &snap_team.team_id,
+                        &git_rev_parse_head(&temp_wt)?,
+                    )?;
                 }
                 feature_commits.push(FeatureCommitRef {
                     feature_id: feat.feature_id.clone(),
@@ -6153,6 +6191,7 @@ impl TeamOrchestrator {
             ))
         });
 
+        self.owned_branch(&canon_repo, &snap_team.project_id, &snap_team.team_id, None, &candidate_ref)?;
         let _ = run_git(&repo_dir, &["worktree", "remove", "--force", &temp_wt.display().to_string()], None);
         let _ = fs::remove_dir_all(&temp_wt);
 
@@ -6173,12 +6212,13 @@ impl TeamOrchestrator {
                 // subsequent retries NEVER hit `ERR_BRANCH_OWNERSHIP_CONFLICT`; if `git_lookup_ref_strict`
                 // itself errors, preserve ownership record so we never drop tracking blindly!
                 match git_lookup_ref_strict(&repo_dir, &candidate_ref) {
-                    Ok(RefLookup::Exists(cur_sha)) => {
+                    Ok(RefLookup::Exists(_)) => {
                         let _ = self.delete_owned_branch_cas(
                             &repo_dir,
+                            &snap_team.project_id,
                             &snap_team.team_id,
+                            None,
                             &candidate_branch,
-                            Some(&cur_sha),
                         );
                     }
                     Ok(RefLookup::Missing) => {
@@ -6212,9 +6252,10 @@ impl TeamOrchestrator {
         if fresh_policy != snapshot.policy_version {
             let _ = self.delete_owned_branch_cas(
                 &repo_dir,
+                &snap_team.project_id,
                 &snap_team.team_id,
+                None,
                 &candidate_branch,
-                Some(&candidate_sha),
             );
             return Err(M1Error::new(
                 ErrorCode::VersionConflict,
@@ -6230,9 +6271,10 @@ impl TeamOrchestrator {
         if still_target != expected_target_sha {
             let _ = self.delete_owned_branch_cas(
                 &repo_dir,
+                &snap_team.project_id,
                 &snap_team.team_id,
+                None,
                 &candidate_branch,
-                Some(&candidate_sha),
             );
             return Err(M1Error::new(
                 ErrorCode::VersionConflict,
@@ -6296,9 +6338,10 @@ impl TeamOrchestrator {
             Err(e) => {
                 let _ = self.delete_owned_branch_cas(
                     &repo_dir,
+                    &snap_team.project_id,
                     &snap_team.team_id,
+                    None,
                     &candidate_branch,
-                    Some(&candidate_sha),
                 );
                 return Err(e);
             }
@@ -7056,15 +7099,38 @@ impl TeamOrchestrator {
     /// onto `branch_name` inside `worktree_path` without `git apply` or `git add -A`.
     /// Idempotent across crash-restart: if `HEAD` is already at `candidate_sha` with matching
     /// `tree_sha`, returns immediately without failing!
+    #[allow(clippy::too_many_arguments)]
     fn land_node_bundle_into_worktree(
         &self,
-        team_id: &str,
+        project_id: &str,
+        worker: &TeamWorker,
         repo_dir: &Path,
         graph_id: &str,
         worktree_path: &Path,
         expected_head: &str,
         branch_name: &str,
     ) -> Result<(String, String), M1Error> {
+        let canon_repo = self.proven_repo(repo_dir)?;
+        let branch_ref = format!("refs/heads/{branch_name}");
+        // Whose the branch is, and that it is registered at the commit it is at.
+        let check_owner = |at: &str| {
+            let (team, worker) = (&worker.team_id, Some(worker.worker_id.as_str()));
+            let owned = self.owned_branch(&canon_repo, project_id, team, worker, &branch_ref)?;
+            if owned.expected_sha != at {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!(
+                        "ERR_WORKTREE_OWNERSHIP_MISMATCH: branch {branch_ref:?} is registered at {}, expected {at}",
+                        owned.expected_sha
+                    ),
+                ));
+            }
+            Ok(())
+        };
+        let register = |sha: &str| {
+            let repo = canon_repo.display().to_string();
+            self.team_store.update_owned_branch_sha(&repo, &branch_ref, &worker.team_id, sha)
+        };
         let bundle_dir = tempfile::Builder::new().prefix("wovra-team-bundle").tempdir()?;
         let bundle_path = bundle_dir.path().join("node.bundle");
         let Some((baseline, candidate, expected_tree)) =
@@ -7072,6 +7138,7 @@ impl TeamOrchestrator {
         else {
             // Node produced no file changes; verify worktree is still clean at expected_head.
             let head = git_rev_parse_head(worktree_path)?;
+            check_owner(&head)?;
             let tree = git_rev_parse_tree(worktree_path, &head)?;
             return Ok((head, tree));
         };
@@ -7088,8 +7155,12 @@ impl TeamOrchestrator {
                     ),
                 ));
             }
+            // It may have crashed before that was registered.
+            check_owner(expected_head).or_else(|_| check_owner(&candidate))?;
+            register(&candidate)?;
             return Ok((candidate, actual_tree));
         }
+        check_owner(&current_head)?;
 
         // Verify clean worktree at exact expected_head == baseline before landing (#15).
         let st = run_git(worktree_path, &["status", "--porcelain"], None)?;
@@ -7139,7 +7210,7 @@ impl TeamOrchestrator {
         }
 
         // Atomically advance the feature worktree branch ref and sync the clean tree!
-        let branch_ref = format!("refs/heads/{branch_name}");
+        check_owner(&current_head)?;
         let upd = run_git(worktree_path, &["update-ref", &branch_ref, &candidate, &current_head], None)?;
         if !upd.success() {
             return Err(M1Error::new(
@@ -7156,13 +7227,8 @@ impl TeamOrchestrator {
             ));
         }
         // #15: Keep `team_owned_branches.expected_sha` synced with the landed worker commit!
-        let canon_repo = canonical_path(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
-        let _ = self.team_store.update_owned_branch_sha(
-            &canon_repo.display().to_string(),
-            &branch_ref,
-            team_id,
-            &candidate,
-        );
+        // Without that nothing is settled; the next attempt finds the commit and registers it.
+        register(&candidate)?;
         Ok((candidate, fetched_tree))
     }
 
@@ -7208,7 +7274,7 @@ impl TeamOrchestrator {
             ));
         }
 
-        let canon_repo = canonical_path(expected_repo).unwrap_or_else(|_| expected_repo.to_path_buf());
+        let canon_repo = self.proven_repo(expected_repo)?;
         self.v2_store.check_one_project(&canon_repo)?;
         let repo_str = canon_repo.display().to_string();
         if let Some(owner_repo) = worker.worktree_repo_path.as_deref()
@@ -7251,9 +7317,22 @@ impl TeamOrchestrator {
         }
 
         let head = git_rev_parse_head(&canon_wt)?;
-        if let Some(expected) =
-            worker.worktree_expected_head.as_deref().or(worker.worktree_base_sha.as_deref())
-        {
+        let expected = worker.worktree_expected_head.as_deref().or(worker.worktree_base_sha.as_deref());
+        let branch_ref = format!("refs/heads/{expected_branch}");
+        let owned =
+            self.owned_branch(&canon_repo, project_id, team_id, Some(&worker.worker_id), &branch_ref)?;
+        // It is registered after it was moved, and there may have been a crash between. What was
+        // expected before is left then, and what it was moved to is checked below.
+        if owned.expected_sha != head && Some(owned.expected_sha.as_str()) != expected {
+            return Err(M1Error::new(
+                ErrorCode::VersionConflict,
+                format!(
+                    "ERR_WORKTREE_OWNERSHIP_MISMATCH: worktree HEAD is {head}, but {branch_ref:?} is registered at {}",
+                    owned.expected_sha
+                ),
+            ));
+        }
+        if let Some(expected) = expected {
             let active_matches = allow_active_candidate_head
                 && self
                     .team_store
@@ -7281,7 +7360,7 @@ impl TeamOrchestrator {
         feature: &TeamFeature,
         worker: &TeamWorker,
     ) -> Result<(PathBuf, String, String, String), M1Error> {
-        let canon_repo = canonical_path(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+        let canon_repo = self.proven_repo(repo_dir)?;
         let repo_str = canon_repo.display().to_string();
 
         if let (Some(wt), Some(br)) = (worker.worktree_path.as_deref(), worker.branch_name.as_deref()) {
@@ -7355,6 +7434,13 @@ impl TeamOrchestrator {
             ));
         }
         let branch_ref = format!("refs/heads/{branch_name}");
+        self.owned_branch_if_any(
+            &canon_repo,
+            &project.project_id,
+            &team.team_id,
+            Some(&worker.worker_id),
+            &branch_ref,
+        )?;
         if git_lookup_ref_strict(repo_dir, &branch_ref)? != RefLookup::Missing {
             return Err(M1Error::new(
                 ErrorCode::PolicyDenied,
@@ -7474,6 +7560,20 @@ impl TeamOrchestrator {
         if git_rev_parse_head(canon_wt).ok().as_deref() != Some(start_head) {
             return;
         }
+        // Nor one that is, or whose branch is, also registered for somebody else.
+        let is_ours = |repo: PathBuf| {
+            let owned = self.owned_branch_if_any(&repo, project_id, team_id, Some(worker_id), branch_ref)?;
+            let is_registered =
+                self.v2_store.verify_team_worktree_owner(project_id, team_id, worker_id, canon_wt)?;
+            Ok::<_, M1Error>(
+                (is_registered || !registered_wt)
+                    && owned.map_or(!registered_branch, |o| o.expected_sha == start_head),
+            )
+        };
+        if !self.proven_repo(repo_dir).and_then(is_ours).unwrap_or(false) {
+            eprintln!("wovrad: kept worktree {}: it is not certain whose it is", canon_wt.display());
+            return;
+        }
         let _ = run_git(repo_dir, &["worktree", "remove", &canon_wt.display().to_string()], None);
         if matches!(canon_wt.try_exists(), Ok(false)) {
             if registered_wt {
@@ -7530,6 +7630,10 @@ impl TeamOrchestrator {
             })?;
             let verified_head =
                 self.verify_worktree_ownership(repo, project_id, team_id, worker, &canon_wt, br, true)?;
+            // Its branch goes with it, from where it is now.
+            let canon_repo = self.proven_repo(repo)?.display().to_string();
+            let branch_ref = format!("refs/heads/{br}");
+            self.team_store.update_owned_branch_sha(&canon_repo, &branch_ref, team_id, &verified_head)?;
             let out = run_git(repo, &["worktree", "remove", &canon_wt.display().to_string()], None)?;
             if !out.success() {
                 return Err(M1Error::new(
@@ -7543,7 +7647,7 @@ impl TeamOrchestrator {
             }
             let _ = run_git(repo, &["worktree", "prune"], None);
             if br.starts_with("wovra-team/") {
-                self.delete_owned_branch_cas(repo, team_id, br, Some(&verified_head))?;
+                self.delete_owned_branch_cas(repo, project_id, team_id, Some(&worker.worker_id), br)?;
             }
         }
         let still_exists = canon_wt.try_exists().map_err(|e| {
@@ -7555,9 +7659,69 @@ impl TeamOrchestrator {
         if still_exists {
             return Ok(false);
         }
-        let _ = self.v2_store.unregister_team_worktree(project_id, team_id, &worker.worker_id, &canon_wt);
+        self.v2_store.unregister_team_worktree(project_id, team_id, &worker.worker_id, &canon_wt)?;
         let _ = self.m1.forget_project(&canon_wt);
         Ok(true)
+    }
+
+    /// The directory of a repository as it is spelled now. Refused if it cannot be found out that
+    /// this is still the same directory: then nothing that is stored about it may be relied on.
+    fn proven_repo(&self, repo_dir: &Path) -> Result<PathBuf, M1Error> {
+        let now = canonical_path(repo_dir).ok().filter(|now| is_respelled(now, now));
+        now.filter(|_| !self.fail_repo_identity.load(Ordering::SeqCst)).ok_or_else(|| {
+            M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "ERR_REPOSITORY_IDENTITY_UNPROVEN: cannot verify which directory {} is",
+                    repo_dir.display()
+                ),
+            )
+        })
+    }
+
+    /// The entry of a branch, if there is one. Refused if it is not that of just this project,
+    /// team and worker, or if there is more than one. To be asked before Git changes anything.
+    fn owned_branch_if_any(
+        &self,
+        canon_repo: &Path,
+        project_id: &str,
+        team_id: &str,
+        worker_id: Option<&str>,
+        branch_ref: &str,
+    ) -> Result<Option<OwnedBranchRecord>, M1Error> {
+        self.v2_store.check_one_project(canon_repo)?;
+        let owned = self.team_store.get_owned_branch(&canon_repo.display().to_string(), branch_ref)?;
+        if let Some(o) = &owned
+            && (o.project_id != project_id || o.team_id != team_id || o.worker_id.as_deref() != worker_id)
+        {
+            return Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "ERR_BRANCH_OWNERSHIP_CONFLICT: branch {branch_ref:?} belongs to ({}, {}, {:?}), not to ({project_id}, {team_id}, {worker_id:?})",
+                    o.project_id, o.team_id, o.worker_id
+                ),
+            ));
+        }
+        Ok(owned)
+    }
+
+    /// [`Self::owned_branch_if_any`], but there has to be one.
+    fn owned_branch(
+        &self,
+        canon_repo: &Path,
+        project_id: &str,
+        team_id: &str,
+        worker_id: Option<&str>,
+        branch_ref: &str,
+    ) -> Result<OwnedBranchRecord, M1Error> {
+        self.owned_branch_if_any(canon_repo, project_id, team_id, worker_id, branch_ref)?.ok_or_else(|| {
+            M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "ERR_BRANCH_OWNERSHIP_CONFLICT: branch {branch_ref:?} is not registered as owned by team {team_id:?}"
+                ),
+            )
+        })
     }
 
     /// Conditionally deletes a team-owned branch using `git update-ref -d <ref> <expected_sha>` (#15):
@@ -7565,43 +7729,19 @@ impl TeamOrchestrator {
     fn delete_owned_branch_cas(
         &self,
         repo_dir: &Path,
+        project_id: &str,
         team_id: &str,
+        worker_id: Option<&str>,
         branch_name: &str,
-        fallback_expected_sha: Option<&str>,
     ) -> Result<bool, M1Error> {
-        let canon_repo = canonical_path(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
-        self.v2_store.check_one_project(&canon_repo)?;
-        let repo_str = canon_repo.display().to_string();
+        let canon_repo = self.proven_repo(repo_dir)?;
         let branch_ref = format!("refs/heads/{branch_name}");
-        let expected_sha = match self.team_store.get_owned_branch(&repo_str, &branch_ref)? {
-            Some(rec) => {
-                if rec.team_id != team_id {
-                    return Err(M1Error::new(
-                        ErrorCode::PolicyDenied,
-                        format!(
-                            "ERR_BRANCH_OWNERSHIP_CONFLICT: branch {branch_name:?} belongs to team {:?}, not {team_id:?}",
-                            rec.team_id
-                        ),
-                    ));
-                }
-                rec.expected_sha
-            }
-            None => match fallback_expected_sha {
-                Some(sha) if branch_name.starts_with(&format!("wovra-team/{team_id}/")) => sha.to_owned(),
-                _ => {
-                    return Err(M1Error::new(
-                        ErrorCode::PolicyDenied,
-                        format!(
-                            "ERR_BRANCH_OWNERSHIP_CONFLICT: branch {branch_name:?} is not registered as owned by team {team_id:?}"
-                        ),
-                    ));
-                }
-            },
-        };
+        let OwnedBranchRecord { expected_sha, repo_path: repo_str, .. } =
+            self.owned_branch(&canon_repo, project_id, team_id, worker_id, &branch_ref)?;
 
         match git_lookup_ref_strict(&canon_repo, &branch_ref)? {
             RefLookup::Missing => {
-                let _ = self.team_store.delete_owned_branch(&repo_str, &branch_ref, team_id);
+                self.team_store.delete_owned_branch(&repo_str, &branch_ref, team_id)?;
                 return Ok(false);
             }
             RefLookup::Exists(actual_sha) if actual_sha != expected_sha => {
@@ -7638,8 +7778,26 @@ impl TeamOrchestrator {
                 ),
             ));
         }
-        let _ = self.team_store.delete_owned_branch(&repo_str, &branch_ref, team_id);
+        self.team_store.delete_owned_branch(&repo_str, &branch_ref, team_id)?;
         Ok(true)
+    }
+
+    /// Tells why a worktree is still there. Returns that it was not removed.
+    fn report_kept_worktree(&self, worker: &TeamWorker, e: &M1Error) -> bool {
+        eprintln!("wovrad: kept the worktree of {}: {e}", worker.worker_id);
+        let (id, team) = (&worker.worker_id, &worker.team_id);
+        let note = format!("The worktree was kept: {e}");
+        if let Ok(msg) = self.team_store.append_worker_message(id, team, "system", "user", &note, true) {
+            self.emit_worker_message(&msg);
+        }
+        false
+    }
+
+    /// [`Self::cleanup_unbound_team_resources`] where nobody waits for the result.
+    fn reclaim_unbound(&self, repo_dir: &Path, project_id: &str, team_id: &str) {
+        if let Err(e) = self.cleanup_unbound_team_resources(repo_dir, project_id, team_id) {
+            eprintln!("wovrad: kept worktrees or branches of {team_id}: {e}");
+        }
     }
 
     fn cleanup_team_worktrees(
@@ -7661,7 +7819,7 @@ impl TeamOrchestrator {
                             Path::new(wt),
                             w.branch_name.as_deref(),
                         )
-                        .unwrap_or(false)
+                        .unwrap_or_else(|e| self.report_kept_worktree(&w, &e))
                 {
                     let _ = self.team_store.clear_worker_worktree_metadata(&w.worker_id);
                     let _ = self.team_store.update_worker(
@@ -7684,11 +7842,11 @@ impl TeamOrchestrator {
         if let Some(br) = candidate_branch
             && br.starts_with("wovra-team/")
         {
-            let _ = self.delete_owned_branch_cas(repo_dir, team_id, br, None);
+            let _ = self.delete_owned_branch_cas(repo_dir, project_id, team_id, None, br);
         }
         // Round-8 #7: Reclaim any unbound persistent worktrees & owned branches (e.g. left after
         // a failed `bind_worker_worktree` dirty rollback once the user cleans the dirty file)!
-        let _ = self.cleanup_unbound_team_resources(repo_dir, project_id, team_id);
+        self.reclaim_unbound(repo_dir, project_id, team_id);
         let team_dir = self.worktree_root.join(team_id);
         if team_dir.starts_with(&self.worktree_root) {
             // Only remove empty team directory so any preserved dirty worktree stays intact!
@@ -7705,6 +7863,7 @@ impl TeamOrchestrator {
     /// - Verifies strict path confinement, common-dir, checked-out branch, clean tree/index, AND exact
     ///   registered `expected_sha` HEAD match before calling non-destructive `git worktree remove`.
     /// - NEVER deletes a branch that still has a bound/registered worktree OR is checked out by ANY worktree!
+    /// - Keeps what is not certainly this team's, goes on with the rest, and returns the first such error.
     fn cleanup_unbound_team_resources(
         &self,
         repo_dir: &Path,
@@ -7712,7 +7871,7 @@ impl TeamOrchestrator {
         team_id: &str,
     ) -> Result<(), M1Error> {
         let canon_root = canonical_path(&self.worktree_root).unwrap_or_else(|_| self.worktree_root.clone());
-        let canon_repo = canonical_path(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+        let canon_repo = self.proven_repo(repo_dir)?;
         self.v2_store.check_one_project(&canon_repo)?;
         let repo_common = git_common_dir(&canon_repo)?;
 
@@ -7723,12 +7882,7 @@ impl TeamOrchestrator {
             .filter(|w| w.worktree_path.is_some())
             .map(|w| w.worker_id)
             .collect();
-        let owned_branch_map: HashMap<String, String> = self
-            .team_store
-            .list_owned_branches_for_team(team_id)?
-            .into_iter()
-            .map(|r| (r.branch_ref, r.expected_sha))
-            .collect();
+        let mut kept: Option<M1Error> = None;
 
         // 1. Reclaim ONLY unbound `v2_team_worktrees` entries (confinement + clean + common-dir + branch + expected HEAD).
         for (worker_id, wt_str) in self.v2_store.list_team_worktrees(project_id, team_id)? {
@@ -7748,13 +7902,25 @@ impl TeamOrchestrator {
             let expected_branch_ref = format!("refs/heads/{expected_branch}");
             match canon_wt.try_exists() {
                 Ok(true) => {
+                    let owned = self.owned_branch(
+                        &canon_repo,
+                        project_id,
+                        team_id,
+                        Some(&worker_id),
+                        &expected_branch_ref,
+                    );
+                    let owned = match owned {
+                        Ok(owned) => owned,
+                        Err(e) => {
+                            kept.get_or_insert(e);
+                            continue;
+                        }
+                    };
                     let common_ok = git_common_dir(&canon_wt).ok().is_some_and(|c| c == repo_common);
                     let branch_ok = git_current_branch(&canon_wt).ok().flatten().as_deref()
                         == Some(expected_branch.as_str());
                     let clean_ok = is_git_worktree_clean(&canon_wt).unwrap_or(false);
-                    let head_ok = owned_branch_map.get(&expected_branch_ref).is_some_and(|exp_sha| {
-                        git_rev_parse_head(&canon_wt).ok().as_deref() == Some(exp_sha.as_str())
-                    });
+                    let head_ok = git_rev_parse_head(&canon_wt).is_ok_and(|head| head == owned.expected_sha);
                     if common_ok && branch_ok && clean_ok && head_ok {
                         let out = run_git(
                             &canon_repo,
@@ -7797,14 +7963,19 @@ impl TeamOrchestrator {
             let Some(branch_name) = rec.branch_ref.strip_prefix("refs/heads/") else {
                 continue;
             };
-            let _ = self.delete_owned_branch_cas(&rec_repo, team_id, branch_name, Some(&rec.expected_sha));
+            let worker_id = rec.worker_id.as_deref();
+            if let Err(e) =
+                self.delete_owned_branch_cas(&rec_repo, &rec.project_id, team_id, worker_id, branch_name)
+            {
+                kept.get_or_insert(e);
+            }
         }
 
         let team_dir = self.worktree_root.join(team_id);
         if team_dir.starts_with(&self.worktree_root) {
             let _ = fs::remove_dir(&team_dir);
         }
-        Ok(())
+        kept.map_or(Ok(()), Err)
     }
 
     /// Startup sweep reclaiming cleaned unbound worktrees/branches belonging to terminal teams (Round-8 #7).
@@ -7826,7 +7997,7 @@ impl TeamOrchestrator {
             let Ok(project) = self.v2_store.get_project(&project_id) else {
                 continue;
             };
-            let _ = self.cleanup_unbound_team_resources(Path::new(&project.repo_path), &project_id, &team_id);
+            self.reclaim_unbound(Path::new(&project.repo_path), &project_id, &team_id);
         }
     }
 

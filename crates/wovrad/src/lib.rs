@@ -585,6 +585,16 @@ impl DaemonState {
         self.v2.inject_team_publish_git_signal_once_for_test(enabled);
     }
 
+    /// Test-only: as if the directory of a team's repository could not be verified any more.
+    pub fn fail_team_repo_identity_for_test(&self, enabled: bool) {
+        self.v2.fail_team_repo_identity_for_test(enabled);
+    }
+
+    /// Test-only: gives directories a second spelling, as on Windows.
+    pub fn set_team_spellings_for_test(&self, spellings: fn(&std::path::Path) -> [String; 2]) {
+        self.v2.set_team_spellings_for_test(spellings);
+    }
+
     fn next_conn_id(&self) -> u64 {
         self.conn_seq.fetch_add(1, Ordering::Relaxed)
     }

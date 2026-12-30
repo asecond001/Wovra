@@ -5,6 +5,7 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::{
     env,
+    ffi::OsString,
     fs::{self, File, TryLockError},
     io,
     path::{Path, PathBuf},
@@ -240,6 +241,29 @@ pub fn normalize_windows_drive_path(path: &Path) -> PathBuf {
     path.to_str().and_then(without_verbatim_prefix).map_or_else(|| path.to_path_buf(), PathBuf::from)
 }
 
+/// The names of `path` below `dir`: none if both are the same, `None` if it is not in there.
+/// Paths with a drive are compared as what they are without rewriting, so that it makes no
+/// difference whether one of them has to keep its verbatim prefix. Both must be canonical.
+pub fn names_below(path: &Path, dir: &Path) -> Option<Vec<OsString>> {
+    fn on_drive(path: &Path) -> Option<Vec<&str>> {
+        let raw = path.to_str()?;
+        let path = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        let b = path.as_bytes();
+        let is_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && &b[1..3] == br":\";
+        // In a verbatim path only this one separates.
+        is_drive.then(|| path.split('\\').filter(|n| !n.is_empty()).collect())
+    }
+    match (on_drive(path), on_drive(dir)) {
+        (Some(path), Some(dir)) => {
+            let is_in = path.len() >= dir.len()
+                && path[0].eq_ignore_ascii_case(dir[0])
+                && path[1..dir.len()] == dir[1..];
+            is_in.then(|| path[dir.len()..].iter().map(OsString::from).collect())
+        }
+        _ => Some(path.strip_prefix(dir).ok()?.iter().map(OsString::from).collect()),
+    }
+}
+
 /// [`fs::canonicalize`] in the spelling that other programs, Git above all, accept on Windows and
 /// that is stored and compared: without the verbatim prefix of a drive, if that is still the same
 /// directory or file.
@@ -249,11 +273,13 @@ pub fn canonical_path(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     Ok(if is_respelled(&real, &plain) { plain } else { real })
 }
 
-/// Whether `now` is `old`, or what [`normalize_windows_drive_path`] makes of it and in fact the
-/// same directory or file. `false` if that cannot be found out.
+/// Whether `now` is the present spelling of `old`: the same if there is no other, or else what
+/// [`normalize_windows_drive_path`] makes of it and in fact the same directory or file. `false`
+/// if that cannot be found out. So it is for a path that [`canonical_path`] had to leave as it
+/// is for that reason, even if both are alike.
 pub fn is_respelled(old: &Path, now: &Path) -> bool {
     let id = |p: &Path| path_dev_ino(p).ok();
-    old == now || normalize_windows_drive_path(old) == now && id(old).is_some_and(|i| id(now) == Some(i))
+    normalize_windows_drive_path(old) == now && (old == now || id(old).is_some_and(|i| id(now) == Some(i)))
 }
 
 /// Both spellings `path` may have been stored in, the one of now first. The same one twice if
@@ -756,6 +782,34 @@ mod windows_helper_tests {
     }
 
     #[test]
+    fn what_is_in_a_directory_does_not_depend_on_the_prefix() {
+        let long = "x".repeat(260);
+        let below = |path: &str, dir: &str| {
+            let names = names_below(Path::new(path), Path::new(dir))?;
+            Some(names.iter().map(|n| n.to_str().unwrap()).collect::<Vec<_>>().join("|"))
+        };
+        for dir in [r"C:\vault", r"\\?\C:\vault", r"c:\vault"] {
+            for (path, names) in [
+                (format!(r"\\?\C:\vault\{long}"), Some(long.as_str())),
+                (r"\\?\C:\vault\sub.\a".into(), Some("sub.|a")),
+                (r"C:\vault\sub".into(), Some("sub")),
+                (r"\\?\C:\vault".into(), Some("")),
+                // These are others, whatever Windows would make of them without the prefix.
+                (r"\\?\C:\vault.\sub".into(), None),
+                (r"\\?\C:\vault2\sub".into(), None),
+                (r"\\?\D:\vault\sub".into(), None),
+                (r"C:\".into(), None),
+                (r"\\?\UNC\C:\vault\sub".into(), None),
+            ] {
+                assert_eq!(below(&path, dir).as_deref(), names, "{path} in {dir}");
+            }
+        }
+        assert_eq!(below(r"\\?\C:\a.\b", r"C:\").as_deref(), Some("a.|b"));
+        assert_eq!(below("/a/b/c", "/a").as_deref(), Some("b|c"));
+        assert_eq!(below("/ab", "/a"), None);
+    }
+
+    #[test]
     fn normalizes_windows_extended_drive_prefix_and_uses_dotnet_acl_without_get_acl_module() {
         assert_eq!(
             normalize_windows_drive_path(Path::new(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\state")),
@@ -815,7 +869,11 @@ mod windows_helper_tests {
 
         // The spelling alone proves nothing: neither of these exists here.
         assert!(!is_respelled(Path::new(r"\\?\C:\no\such"), Path::new(r"C:\no\such")));
-        assert!(is_respelled(Path::new(r"\\?\C:\no\such"), Path::new(r"\\?\C:\no\such")));
+        // It could be spelled in another way. That it is not means that this was not proven.
+        assert!(!is_respelled(Path::new(r"\\?\C:\no\such"), Path::new(r"\\?\C:\no\such")));
+        for only in [r"C:\no\such", r"\\?\C:\no\such.", r"\\?\UNC\server\share", "/no/such"] {
+            assert!(is_respelled(Path::new(only), Path::new(only)), "{only}");
+        }
         let tmp = tempfile::tempdir().unwrap();
         assert!(!is_respelled(tmp.path(), &tmp.path().join("..")));
 

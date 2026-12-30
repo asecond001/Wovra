@@ -17,7 +17,7 @@ use std::{
 use wovra_import::{HostEnv, ImportedSession, redact::scrub_path};
 use wovra_m1::{
     ErrorCode, M1Error,
-    util::{canonical_path, normalize_windows_drive_path, sha256_hex},
+    util::{canonical_path, names_below, normalize_windows_drive_path, sha256_hex},
 };
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
@@ -165,7 +165,11 @@ fn place(p: &ProjectRecord) -> PathBuf {
 /// Where `path` is or would be, although its end does not exist.
 fn resolved(path: &Path) -> PathBuf {
     let there = path.ancestors().find_map(|a| Some((a, canonical_path(a).ok()?)));
-    there.and_then(|(a, real)| Some(real.join(path.strip_prefix(a).ok()?))).unwrap_or_else(|| path.to_owned())
+    let whole = |(a, mut real): (&Path, PathBuf)| {
+        real.extend(path.strip_prefix(a).ok()?);
+        Some(real)
+    };
+    there.and_then(whole).unwrap_or_else(|| path.to_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,10 +182,18 @@ struct Repository {
 
 impl Repository {
     /// The worktree it began with.
-    fn main(&self) -> &Path {
+    fn main(&self) -> PathBuf {
         let main = self.common.parent().filter(|p| self.common.ends_with(".git") && p.is_dir());
-        main.unwrap_or(&self.top)
+        // On its own it may be short enough for another spelling.
+        main.and_then(|p| canonical_path(p).ok()).unwrap_or_else(|| self.top.clone())
     }
+}
+
+/// The nearest strict project `dir` is in.
+fn strict_around<'p>(projects: &'p [ProjectRecord], dir: &Path) -> Option<&'p ProjectRecord> {
+    let below = |p: &ProjectRecord| names_below(dir, &place(p)).map(|names| names.len());
+    let around = projects.iter().filter(|p| p.is_strict()).filter_map(|p| Some((below(p)?, p)));
+    around.min_by_key(|(n, _)| *n).map(|(_, p)| p)
 }
 
 fn repository_of(dir: &Path) -> Option<Repository> {
@@ -371,9 +383,8 @@ impl<'a> Targets<'a> {
             repository.and_then(|r| canonical_path(r).ok()).filter(|r| self.home.as_ref() != Some(r));
         // It was in a strict project that is nearer than that.
         let gone = resolved(path);
-        let around = self.projects.iter().filter(|p| p.is_strict() && gone.starts_with(place(p)));
-        if let Some(p) = around.max_by_key(|p| p.repo_path.len())
-            && repository.as_ref().is_none_or(|r| !r.starts_with(place(p)))
+        if let Some(p) = strict_around(&self.projects, &gone)
+            && repository.as_ref().is_none_or(|r| names_below(r, &place(p)).is_none())
         {
             return conflict(shown, p);
         }
@@ -404,27 +415,28 @@ impl<'a> Targets<'a> {
         let mut around = vec![];
         for p in &projects {
             let place = &*place(p);
-            let contains = dir.starts_with(place);
+            let below = names_below(dir, place).map(|names| names.len());
             // Git is not asked about each project for a directory outside of any repository.
             let of = if repository.is_some() { self.repository(place) } else { None };
             if let (Some(a), Some(b)) = (&repository, &of)
                 && a.common == b.common
             {
                 // The same part of the repository in another worktree is the same part of it.
-                let part = place.strip_prefix(&b.top).unwrap_or(Path::new(""));
-                let covers = dir.strip_prefix(&a.top).is_ok_and(|d| d.starts_with(part));
-                let order = (Reverse(part.components().count()), !contains, place != a.main());
+                let part = names_below(place, &b.top).unwrap_or_default();
+                let covers = names_below(dir, &a.top).is_some_and(|d| d.starts_with(&part));
+                let order = (Reverse(part.len()), below.is_none(), place != a.main());
                 same.push((p, covers, b.top.clone(), order));
-            } else if contains {
-                around.push(p);
+            } else if let Some(below) = below {
+                around.push((below, p));
             }
         }
         same.sort_by_key(|(.., order)| *order);
-        around.sort_by_key(|p| Reverse(p.repo_path.len()));
+        around.sort_by_key(|(below, _)| *below);
+        let around: Vec<_> = around.into_iter().map(|(_, p)| p).collect();
 
         let shown = scrub_path(&dir.display().to_string()).0;
         // The one that is just this directory, or else that of its part of the repository.
-        let mut here = projects.iter().filter(|p| place(p) == dir);
+        let mut here = projects.iter().filter(|p| names_below(dir, &place(p)).is_some_and(|n| n.is_empty()));
         let own = here.next().map(|p| (p, None));
         if here.next().is_some() {
             let why =
@@ -447,13 +459,25 @@ impl<'a> Targets<'a> {
         }
         let strict = same.iter().map(|(p, ..)| *p).chain(around.iter().copied()).find(|p| p.is_strict());
         if let Some(p) = strict {
-            if repository.is_none() && dir.starts_with(place(p)) {
+            if repository.is_none() && names_below(dir, &place(p)).is_some() {
                 return Ok(self.existing(p.clone(), None, note));
             }
             return conflict(&shown, p);
         }
+        // Git may refuse to say what it is part of, or not start in a directory with a long name.
+        if repository.is_none()
+            && projects.iter().any(|p| p.is_strict())
+            && repository_of(dir).is_none()
+            && dir.ancestors().any(|a| a.join(".git").exists())
+        {
+            let why = format!(
+                "Git does not say which repository {shown} is part of, and it may be that of a project with a \
+                 stricter security level; say with project_id which project it belongs to"
+            );
+            return refuse(CONFLICT, why);
+        }
         let (dir, worktree) = match &repository {
-            Some(r) => (r.main().to_owned(), (r.main() != r.top).then(|| r.top.clone())),
+            Some(r) => (r.main(), (r.main() != r.top).then(|| r.top.clone())),
             None => (dir.to_owned(), None),
         };
         let dir = self.safe(dir)?;
