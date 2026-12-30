@@ -2,105 +2,50 @@
 /**
  * Isolated end-to-end smoke test for the packaged macOS `Wovra.app` bundle.
  *
- * Strictly isolated:
- * - Creates a private temp HOME, Git workspace, Electron user-data-dir, and standalone macOS
- *   Keychain file (`WOVRA_KEYCHAIN_FILE`). Never touches `~/.wovra` or mutates host macOS
- *   default-keychain / search list.
+ * Isolation & verification scope:
+ * - Uses a strict minimal environment allowlist from the very first Git/CLI/App subprocess:
+ *   private temp HOME, TMPDIR, fixed `/bin/sh`, minimal system PATH (`/usr/bin:/bin:/usr/sbin:/sbin`
+ *   so host provider CLIs are not discovered), disabled host Git config/hooks (`GIT_CONFIG_NOSYSTEM=1`,
+ *   `GIT_CONFIG_GLOBAL=/dev/null`, `core.hooksPath=/dev/null`, zero `GIT_DIR`/`GIT_WORK_TREE`/
+ *   `GIT_INDEX_FILE`), empty private `CODEX_HOME`/`CLAUDE_CONFIG_DIR`/`GEMINI_CONFIG_DIR`/`XDG_*`,
+ *   and a standalone ephemeral Keychain file (`WOVRA_KEYCHAIN_FILE`) that scopes Wovra's own
+ *   credential backend and verifies host `default-keychain` / `list-keychains` invariance
+ *   (note: absolute OS-wide zero-keychain-write isolation requires a separate macOS user account).
  * - Launches the real packaged `Wovra.app/Contents/MacOS/Wovra` without `WOVRA_DAEMON_BIN` so the
  *   app MUST discover and spawn its own bundled `Contents/Resources/bin/wovrad`.
- * - Verifies all 6 Electron Fuses, 0 `WOVRA_TEST_FAKE` strings in bundled `wovrad`, live Renderer
- *   process, bundled `wovrad` executable path, `ping` version 0.3.0, onboarding/project RPCs,
- *   real local PTY round-trip, optional window screenshot capture, clean shutdown with 0 leftover
- *   processes, and host macOS keychain invariance.
+ * - Verifies all 6 Electron Fuses, 0 `WOVRA_TEST_FAKE` strings in bundled `wovrad`, 0 `.node`
+ *   native addons, `Info.plist` `CFBundleShortVersionString` & bundled `wovra --version` == expected
+ *   version, live sandboxed Renderer process, bundled `wovrad` executable path, `ping` PID/account/
+ *   workspace/role-mode + `daemon.update.preflight` `daemon_pid`/`daemon_instance_id`, onboarding &
+ *   project RPCs, canonical repo_path/PTY cwd match + split-token standalone PTY output verification,
+ *   safe non-destructive optional window screenshot capture, unified idempotent shutdown/signal
+ *   cleanup with strict `ps` ownership verification and 0 leftover owned processes.
  */
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import {
+  buildIsolatedAppEnv,
+  buildIsolatedGitEnv,
+  captureWindowScreenshot,
+  createCleanupController,
+  filterOwnedProcesses,
+  hasStandalonePtyOutputLine,
+  listProcessesStrict,
+  matchCanonicalProject,
+  readHostKeychainSnapshot,
+} from "./smoke-packaged-mac-helpers.mjs";
 
 const require = createRequire(import.meta.url);
 const fuses = require("./fuses.cjs");
 
-if (process.platform !== "darwin") {
-  console.error("smoke-packaged-mac: macOS only");
-  process.exit(1);
-}
-
-const desktopRoot = fileURLToPath(new URL("..", import.meta.url));
-const appBundle = path.resolve(
-  process.env.WOVRA_PACKAGED_APP || path.join(desktopRoot, "dist", "mac-arm64", "Wovra.app")
-);
-const screenshotOut = process.env.WOVRA_SMOKE_SCREENSHOT
-  ? path.resolve(process.env.WOVRA_SMOKE_SCREENSHOT)
-  : null;
-const expectedVersion = JSON.parse(
-  fs.readFileSync(path.join(desktopRoot, "package.json"), "utf8")
-).version;
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function readHostKeychainSnapshot() {
-  const def = execFileSync("/usr/bin/security", ["default-keychain", "-d", "user"], {
-    encoding: "utf8",
-  }).trim();
-  const list = execFileSync("/usr/bin/security", ["list-keychains", "-d", "user"], {
-    encoding: "utf8",
-  }).trim();
-  if (!def || !list) {
-    throw new Error("failed to snapshot host macOS keychain settings");
-  }
-  return { def, list };
-}
-
-function listProcessesMatching(needle) {
-  const res = spawnSync("/bin/ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" });
-  if (res.status !== 0) return [];
-  const out = [];
-  for (const line of res.stdout.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || !trimmed.includes(needle)) continue;
-    const m = /^(\d+)\s+(\d+)\s+([\s\S]+)$/.exec(trimmed);
-    if (!m) continue;
-    out.push({ pid: Number(m[1]), ppid: Number(m[2]), command: m[3] });
-  }
-  return out;
-}
-
-function findWindowIdForPid(pid) {
-  // Use macOS Quartz via python3/swift if available; fall back cleanly without failing smoke.
-  const swiftCode = `
-import CoreGraphics
-import Foundation
-let pid = Int32(${pid})
-if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-  for w in list {
-    let ownerPid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1
-    let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
-    let bounds = w[kCGWindowBounds as String] as? [String: Any]
-    let width = (bounds?["Width"] as? NSNumber)?.doubleValue ?? 0
-    let height = (bounds?["Height"] as? NSNumber)?.doubleValue ?? 0
-    if ownerPid == pid && layer == 0 && width >= 200 && height >= 200 {
-      if let wid = (w[kCGWindowNumber as String] as? NSNumber)?.intValue {
-        print("\\(wid) \\(Int(width))x\\(Int(height))")
-        exit(0)
-      }
-    }
-  }
-}
-`;
-  const res = spawnSync("/usr/bin/swift", ["-e", swiftCode], {
-    encoding: "utf8",
-    timeout: 15_000,
-  });
-  if (res.status !== 0) return null;
-  const line = res.stdout.trim();
-  const m = /^(\d+)\s+(\d+x\d+)$/.exec(line);
-  return m ? { windowId: Number(m[1]), size: m[2] } : null;
 }
 
 function countStringsMatches(filePath, needle) {
@@ -108,8 +53,8 @@ function countStringsMatches(filePath, needle) {
     encoding: "utf8",
     maxBuffer: 128 * 1024 * 1024,
   });
-  if (res.status !== 0) {
-    throw new Error(`strings failed for ${filePath}: ${res.stderr}`);
+  if (res.error || res.status !== 0) {
+    throw new Error(`strings failed for ${filePath}: ${res.error?.message || res.stderr}`);
   }
   let count = 0;
   let idx = 0;
@@ -133,6 +78,22 @@ function findFilesBySuffix(rootDir, suffix, out = []) {
 }
 
 async function main() {
+  if (process.platform !== "darwin") {
+    console.error("smoke-packaged-mac: macOS only");
+    process.exit(1);
+  }
+
+  const desktopRoot = fileURLToPath(new URL("..", import.meta.url));
+  const appBundle = path.resolve(
+    process.env.WOVRA_PACKAGED_APP || path.join(desktopRoot, "dist", "mac-arm64", "Wovra.app")
+  );
+  const screenshotOut = process.env.WOVRA_SMOKE_SCREENSHOT
+    ? path.resolve(process.env.WOVRA_SMOKE_SCREENSHOT)
+    : null;
+  const expectedVersion = JSON.parse(
+    fs.readFileSync(path.join(desktopRoot, "package.json"), "utf8")
+  ).version;
+
   const appExec = path.join(appBundle, "Contents", "MacOS", "Wovra");
   const bundledWovrad = path.join(appBundle, "Contents", "Resources", "bin", "wovrad");
   const bundledWovra = path.join(appBundle, "Contents", "Resources", "bin", "wovra");
@@ -170,7 +131,7 @@ async function main() {
     `unexpected native .node addons in bundle: ${nativeNodeAddons.join(", ")}`
   );
 
-  // Verify bundle Info.plist version and bundled wovra CLI version == 0.3.0.
+  // 3. Verify bundle Info.plist version == expectedVersion.
   const bundleVersion = execFileSync(
     "/usr/bin/plutil",
     ["-extract", "CFBundleShortVersionString", "raw", path.join(appBundle, "Contents", "Info.plist")],
@@ -178,50 +139,263 @@ async function main() {
   ).trim();
   assert.equal(bundleVersion, expectedVersion, `Info.plist version mismatch: ${bundleVersion}`);
 
-  const cliVersionRes = spawnSync(bundledWovra, ["--version"], {
-    encoding: "utf8",
-    timeout: 10_000,
-  });
-  assert.equal(cliVersionRes.status, 0, `bundled wovra --version failed: ${cliVersionRes.stderr}`);
-  const cliVersionJson = JSON.parse(cliVersionRes.stdout.trim());
-  assert.equal(
-    cliVersionJson.version,
-    expectedVersion,
-    `bundled wovra version mismatch: ${JSON.stringify(cliVersionJson)}`
-  );
-
   const keychainBefore = readHostKeychainSnapshot();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wovra-packaged-smoke-"));
   const homeDir = path.join(tmpDir, "home");
+  const privateTmpDir = path.join(tmpDir, "tmp");
   const workspaceDir = path.join(tmpDir, "workspace");
   const userDataDir = path.join(tmpDir, "userdata");
   const kcDir = path.join(tmpDir, "keychain");
   const kcFile = path.join(kcDir, "smoke.keychain-db");
   const logPath = path.join(tmpDir, "app.log");
+  const sockPath = path.join(homeDir, ".wovra", "wovrad.sock");
 
   let appProc = null;
+  let appExited = null;
+  let appSpawnError = null;
   let ipcClient = null;
   let wovradPid = null;
+  let daemonInstanceId = null;
+  let activePty = null;
+  let appLogText = "";
 
+  const teardownState = {
+    appExitMode: "not_started",
+    daemonExitMode: "not_started",
+    forceKilledPids: [],
+    remainingOwnedProcesses: 0,
+    keychainDefaultUnchanged: false,
+    keychainListUnchanged: false,
+  };
+
+  const cleanupCtrl = createCleanupController(async () => {
+    const errors = [];
+
+    if (ipcClient && activePty) {
+      try {
+        await ipcClient.m1Call("v2.pty.kill", activePty, 3_000);
+      } catch {
+        // best-effort PTY teardown
+      }
+      activePty = null;
+    }
+
+    let ipcShutdownRequested = false;
+    if (ipcClient && daemonInstanceId) {
+      try {
+        await ipcClient.m1Call("daemon.shutdown", { daemon_instance_id: daemonInstanceId }, 5_000);
+        ipcShutdownRequested = true;
+      } catch {
+        ipcShutdownRequested = true;
+      }
+    }
+    if (ipcClient) {
+      try {
+        ipcClient.close();
+      } catch {}
+      ipcClient = null;
+    }
+
+    if (appProc) {
+      if (appExited !== null || appSpawnError !== null) {
+        teardownState.appExitMode = "already_exited";
+      } else {
+        try {
+          appProc.kill("SIGTERM");
+        } catch {}
+        const stopDeadline = Date.now() + 8_000;
+        while (Date.now() < stopDeadline && appExited === null) {
+          await sleep(100);
+        }
+        if (appExited !== null) {
+          teardownState.appExitMode = "graceful";
+        } else {
+          teardownState.appExitMode = "force_killed";
+          if (appProc.pid) teardownState.forceKilledPids.push(appProc.pid);
+          try {
+            appProc.kill("SIGKILL");
+          } catch {}
+          const killDeadline = Date.now() + 3_000;
+          while (Date.now() < killDeadline && appExited === null) {
+            await sleep(100);
+          }
+        }
+      }
+    }
+
+    const ownedFilter = () =>
+      filterOwnedProcesses(listProcessesStrict(), {
+        appPid: appProc?.pid ?? null,
+        appBundle,
+        userDataDir,
+        bundledWovrad,
+        sockPath,
+        wovradPid,
+      });
+
+    try {
+      const graceDeadline = Date.now() + 5_000;
+      let remaining = ownedFilter();
+      while (remaining.length > 0 && Date.now() < graceDeadline) {
+        await sleep(150);
+        remaining = ownedFilter();
+      }
+      if (remaining.length === 0) {
+        if (wovradPid) {
+          teardownState.daemonExitMode = ipcShutdownRequested ? "ipc_shutdown" : "graceful";
+        }
+      } else {
+        let sentTermToDaemon = false;
+        for (const p of remaining) {
+          if (p.role === "wovrad") sentTermToDaemon = true;
+          try {
+            process.kill(p.pid, "SIGTERM");
+          } catch {}
+        }
+        const termDeadline = Date.now() + 4_000;
+        while (remaining.length > 0 && Date.now() < termDeadline) {
+          await sleep(150);
+          remaining = ownedFilter();
+        }
+        if (remaining.length === 0 && wovradPid && sentTermToDaemon) {
+          teardownState.daemonExitMode = "sigterm";
+        } else if (remaining.length > 0) {
+          for (const p of remaining) {
+            if (p.role === "wovrad") teardownState.daemonExitMode = "sigkill";
+            teardownState.forceKilledPids.push(p.pid);
+            try {
+              process.kill(p.pid, "SIGKILL");
+            } catch {}
+          }
+          const killDeadline = Date.now() + 2_000;
+          while (remaining.length > 0 && Date.now() < killDeadline) {
+            await sleep(100);
+            remaining = ownedFilter();
+          }
+        }
+      }
+      const finalOwned = ownedFilter();
+      teardownState.remainingOwnedProcesses = finalOwned.length;
+      if (finalOwned.length > 0) {
+        errors.push(`owned processes still alive after cleanup: ${JSON.stringify(finalOwned)}`);
+      }
+    } catch (psErr) {
+      errors.push(`process verification during cleanup failed: ${psErr.message}`);
+    }
+
+    try {
+      if (fs.existsSync(logPath)) {
+        appLogText = fs.readFileSync(logPath, "utf8").trim();
+      }
+    } catch {}
+
+    if (fs.existsSync(kcFile)) {
+      const del = spawnSync("/usr/bin/security", ["delete-keychain", kcFile], { encoding: "utf8" });
+      if (del.error || del.status !== 0) {
+        errors.push(
+          `failed to delete ephemeral keychain: status=${String(del.status)} ${del.stderr || ""}`
+        );
+      }
+    }
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch (rmErr) {
+      errors.push(`failed to remove temp dir ${tmpDir}: ${rmErr.message}`);
+    }
+
+    try {
+      const keychainAfter = readHostKeychainSnapshot();
+      teardownState.keychainDefaultUnchanged = keychainAfter.def === keychainBefore.def;
+      teardownState.keychainListUnchanged = keychainAfter.list === keychainBefore.list;
+      if (!teardownState.keychainDefaultUnchanged) {
+        errors.push("host default-keychain changed during packaged smoke test!");
+      }
+      if (!teardownState.keychainListUnchanged) {
+        errors.push("host list-keychains changed during packaged smoke test!");
+      }
+    } catch (kcErr) {
+      errors.push(`host keychain invariance check failed: ${kcErr.message}`);
+    }
+
+    if (errors.length > 0) {
+      throw new Error(errors.join("; "));
+    }
+  });
+
+  const onSignal = (sig, exitCode) => {
+    void cleanupCtrl
+      .run()
+      .catch((err) => {
+        console.error(`smoke-packaged-mac: cleanup error on ${sig}: ${err.message}`);
+      })
+      .finally(() => {
+        process.exit(exitCode);
+      });
+  };
+  const onSigInt = () => onSignal("SIGINT", 130);
+  const onSigTerm = () => onSignal("SIGTERM", 143);
+  const onSigHup = () => onSignal("SIGHUP", 129);
+  process.once("SIGINT", onSigInt);
+  process.once("SIGTERM", onSigTerm);
+  process.once("SIGHUP", onSigHup);
+
+  let mainErr = null;
+  let summary = null;
   try {
     fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(privateTmpDir, { recursive: true });
     fs.mkdirSync(workspaceDir, { recursive: true });
     fs.mkdirSync(userDataDir, { recursive: true });
     fs.mkdirSync(kcDir, { recursive: true, mode: 0o700 });
+    for (const sub of [".config", ".local/share", ".cache", ".codex-empty", ".claude-empty", ".gemini-empty"]) {
+      fs.mkdirSync(path.join(homeDir, sub), { recursive: true });
+    }
 
-    execFileSync("/usr/bin/security", ["create-keychain", "-p", "wovra-smoke", kcFile]);
-    execFileSync("/usr/bin/security", ["set-keychain-settings", kcFile]);
+    const gitEnv = buildIsolatedGitEnv({ homeDir, tmpDir: privateTmpDir });
+    const appEnv = buildIsolatedAppEnv({
+      homeDir,
+      tmpDir: privateTmpDir,
+      workspaceDir,
+      kcFile,
+      account: "packaged-smoke",
+      workspace: "smoke-w1",
+    });
+
+    // Verify bundled wovra CLI version under the same minimal allowlist env.
+    const cliVersionRes = spawnSync(bundledWovra, ["--version"], {
+      env: appEnv,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    assert.equal(cliVersionRes.status, 0, `bundled wovra --version failed: ${cliVersionRes.stderr}`);
+    const cliVersionJson = JSON.parse(cliVersionRes.stdout.trim());
+    assert.equal(
+      cliVersionJson.version,
+      expectedVersion,
+      `bundled wovra version mismatch: ${JSON.stringify(cliVersionJson)}`
+    );
+
+    execFileSync("/usr/bin/security", ["create-keychain", "-p", "wovra-smoke", kcFile], { env: gitEnv });
+    execFileSync("/usr/bin/security", ["set-keychain-settings", kcFile], { env: gitEnv });
     const keychainAfterCreate = readHostKeychainSnapshot();
     assert.equal(keychainAfterCreate.def, keychainBefore.def, "create-keychain mutated default keychain");
     assert.equal(keychainAfterCreate.list, keychainBefore.list, "create-keychain mutated keychain list");
 
-    // Initialize an isolated scratch Git repo.
-    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: workspaceDir });
+    // Initialize an isolated scratch Git repo using minimal env & core.hooksPath=/dev/null.
+    execFileSync("git", ["-c", "core.hooksPath=/dev/null", "init", "-q", "-b", "main"], {
+      cwd: workspaceDir,
+      env: gitEnv,
+    });
     fs.writeFileSync(path.join(workspaceDir, "hello.txt"), "packaged smoke v1\n", "utf8");
-    execFileSync("git", ["add", "hello.txt"], { cwd: workspaceDir });
+    execFileSync("git", ["-c", "core.hooksPath=/dev/null", "add", "hello.txt"], {
+      cwd: workspaceDir,
+      env: gitEnv,
+    });
     execFileSync(
       "git",
       [
+        "-c",
+        "core.hooksPath=/dev/null",
         "-c",
         "user.name=wovra-smoke",
         "-c",
@@ -233,50 +407,31 @@ async function main() {
         "-m",
         "initial commit",
       ],
-      { cwd: workspaceDir }
+      { cwd: workspaceDir, env: gitEnv }
     );
-
-    const childEnv = { ...process.env };
-    for (const k of [
-      "WOVRA_E2E_VERIFY",
-      "WOVRA_DAEMON_BIN",
-      "WOVRA_CLI_BIN",
-      "WOVRA_EXTERNAL_DAEMON",
-      "WOVRA_SOCKET",
-      "WOVRA_SOCKET_PATH",
-      "WOVRA_DB",
-      "WOVRA_DAEMON_MODE",
-      "WOVRA_REMOTE_HOME_IDENTITY",
-      "XDG_CONFIG_HOME",
-    ]) {
-      delete childEnv[k];
-    }
-    childEnv.HOME = homeDir;
-    childEnv.WOVRA_KEYCHAIN_FILE = kcFile;
-    childEnv.WOVRA_WORKSPACE_DIR = workspaceDir;
-    childEnv.WOVRA_ACCOUNT = "packaged-smoke";
-    childEnv.WOVRA_WORKSPACE = "smoke-w1";
 
     const logFd = fs.openSync(logPath, "w");
     appProc = spawn(appExec, [`--user-data-dir=${userDataDir}`], {
-      env: childEnv,
+      env: appEnv,
       stdio: ["ignore", logFd, logFd],
     });
     fs.closeSync(logFd);
-
-    const sockPath = path.join(homeDir, ".wovra", "wovrad.sock");
-    const readyPath = `${sockPath}.ready`;
-    let exitedEarly = null;
+    appProc.once("error", (err) => {
+      appSpawnError = err;
+    });
     appProc.once("exit", (code, sig) => {
-      exitedEarly = { code, sig };
+      appExited = { code, sig };
     });
 
-    // Wait up to 20s for packaged Wovra.app to boot its bundled wovrad & socket.
+    const readyPath = `${sockPath}.ready`;
     const deadline = Date.now() + 20_000;
     while (Date.now() < deadline) {
-      if (exitedEarly) {
+      if (appSpawnError) {
+        throw new Error(`failed to spawn Wovra.app: ${appSpawnError.message}`);
+      }
+      if (appExited) {
         throw new Error(
-          `Wovra.app exited prematurely: ${JSON.stringify(exitedEarly)}\n${fs.readFileSync(logPath, "utf8")}`
+          `Wovra.app exited prematurely: ${JSON.stringify(appExited)}\n${fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : ""}`
         );
       }
       if (fs.existsSync(sockPath) && fs.existsSync(readyPath)) break;
@@ -285,31 +440,34 @@ async function main() {
     assert.ok(fs.existsSync(sockPath), `wovrad.sock not created within 20s at ${sockPath}`);
     assert.ok(fs.existsSync(readyPath), `wovrad.sock.ready not created at ${readyPath}`);
 
-    // Give Renderer a moment to finish initial wovra://app/ render & onboarding/home queries.
     await sleep(2500);
-    assert.equal(exitedEarly, null, `Wovra.app crashed after startup: ${JSON.stringify(exitedEarly)}`);
+    assert.equal(appSpawnError, null, `Wovra.app spawn error: ${appSpawnError?.message}`);
+    assert.equal(appExited, null, `Wovra.app crashed after startup: ${JSON.stringify(appExited)}`);
 
-    // Verify running processes: packaged Main, sandboxed Renderer, and bundled wovrad.
-    const procs = listProcessesMatching(tmpDir);
-    const appProcs = listProcessesMatching(appBundle);
-    const rendererProcs = appProcs.filter(
-      (p) => p.command.includes("Wovra Helper (Renderer)") && p.command.includes(userDataDir)
+    const allProcs = listProcessesStrict();
+    const ownedProcs = filterOwnedProcesses(allProcs, {
+      appPid: appProc.pid,
+      appBundle,
+      userDataDir,
+      bundledWovrad,
+      sockPath,
+      wovradPid: null,
+    });
+    const rendererProcs = ownedProcs.filter(
+      (p) => p.role === "app_helper" && p.command.includes("Wovra Helper (Renderer)")
     );
-    const bundledWovradProcs = procs.filter(
-      (p) => p.command.includes(bundledWovrad) && p.command.includes(sockPath)
-    );
+    const bundledWovradProcs = ownedProcs.filter((p) => p.role === "wovrad");
     assert.ok(
       rendererProcs.length >= 1,
-      `expected live sandboxed Wovra Helper (Renderer) process, got: ${JSON.stringify(appProcs)}`
+      `expected live sandboxed Wovra Helper (Renderer) process, got: ${JSON.stringify(ownedProcs)}`
     );
     assert.equal(
       bundledWovradProcs.length,
       1,
-      `expected exactly 1 bundled wovrad process at ${bundledWovrad}, got: ${JSON.stringify(procs)}`
+      `expected exactly 1 bundled wovrad process at ${bundledWovrad}, got: ${JSON.stringify(ownedProcs)}`
     );
     wovradPid = bundledWovradProcs[0].pid;
 
-    // Connect directly to the bundled wovrad over its local IPC socket using bundled local.proto!
     const { LocalIpcClient } = require(path.join(desktopRoot, "out", "main", "main", "localIpc.js"));
     ipcClient = new LocalIpcClient(sockPath, bundledProto);
     await ipcClient.connect();
@@ -334,6 +492,7 @@ async function main() {
       typeof preflight.daemon_instance_id === "string" && preflight.daemon_instance_id.length > 0,
       `missing daemon_instance_id: ${JSON.stringify(preflight)}`
     );
+    daemonInstanceId = preflight.daemon_instance_id;
 
     const onboarding = await ipcClient.m1Call("v2.onboarding.status", { include_probes: false }, 5000);
     assert.equal(onboarding.completed, false, "fresh isolated HOME should start with completed=false");
@@ -344,28 +503,45 @@ async function main() {
     const projects = await ipcClient.m1Call("v2.project.list", {}, 5000);
     assert.ok(Array.isArray(projects.projects), "v2.project.list must return array");
 
-    // Verify real local PTY works through the bundled wovrad!
-    const targetProject =
-      projects.projects.find((p) => p.repo_path === workspaceDir) || projects.projects[0];
-    assert.ok(targetProject, "expected at least one seeded/active project in v2.project.list");
+    const targetProject = matchCanonicalProject(projects.projects, workspaceDir);
+    const expectedRepoReal = fs.realpathSync(workspaceDir);
+
     const ptyStarted = await ipcClient.m1Call(
       "v2.pty.spawn",
       { project_id: targetProject.project_id, cols: 80, rows: 24 },
       5000
     );
-    const ptyId = ptyStarted.pty?.pty_id || ptyStarted.pty_id;
+    const ptyInfo = ptyStarted.pty || ptyStarted;
+    const ptyId = ptyInfo.pty_id;
     assert.ok(ptyId, `v2.pty.spawn failed: ${JSON.stringify(ptyStarted)}`);
+    activePty = { pty_id: ptyId, project_id: targetProject.project_id };
+
+    assert.ok(
+      typeof ptyInfo.cwd === "string" && ptyInfo.cwd.length > 0,
+      `v2.pty.spawn must report cwd: ${JSON.stringify(ptyStarted)}`
+    );
+    assert.equal(
+      fs.realpathSync(ptyInfo.cwd),
+      expectedRepoReal,
+      `PTY cwd ${ptyInfo.cwd} does not match canonical workspace ${expectedRepoReal}`
+    );
+
+    const tokenA = `WOVRA_PTY_${crypto.randomBytes(4).toString("hex")}`;
+    const tokenB = `_${crypto.randomBytes(4).toString("hex")}`;
+    const expectedToken = `${tokenA}${tokenB}`;
+    const ptyCmd = `printf '%s%s\\n' '${tokenA}' '${tokenB}'\n`;
     await ipcClient.m1Call(
       "v2.pty.write",
       {
         pty_id: ptyId,
         project_id: targetProject.project_id,
-        data_b64: Buffer.from("printf 'WOVRA_PACKAGED_PTY_OK\\n'\n", "utf8").toString("base64"),
+        data_b64: Buffer.from(ptyCmd, "utf8").toString("base64"),
       },
       5000
     );
     let ptyOutput = "";
-    for (let i = 0; i < 25; i++) {
+    let ptyExecuted = false;
+    for (let i = 0; i < 30; i++) {
       await sleep(150);
       const attached = await ipcClient.m1Call(
         "v2.pty.attach",
@@ -373,124 +549,33 @@ async function main() {
         5000
       );
       ptyOutput = Buffer.from(attached.scrollback_b64 || "", "base64").toString("utf8");
-      if (ptyOutput.includes("WOVRA_PACKAGED_PTY_OK")) break;
+      if (hasStandalonePtyOutputLine(ptyOutput, expectedToken)) {
+        ptyExecuted = true;
+        break;
+      }
     }
     assert.ok(
-      ptyOutput.includes("WOVRA_PACKAGED_PTY_OK"),
-      `bundled wovrad PTY did not echo marker; got: ${JSON.stringify(ptyOutput.slice(-300))}`
+      ptyExecuted,
+      `bundled wovrad PTY did not execute split printf for ${expectedToken}; tail: ${JSON.stringify(ptyOutput.slice(-300))}`
     );
     await ipcClient.m1Call(
       "v2.pty.kill",
       { pty_id: ptyId, project_id: targetProject.project_id },
       5000
     );
+    activePty = null;
 
-    // Optional real window screenshot capture (strictly real, never fabricated).
-    let screenshotResult = { attempted: false, status: "not_requested" };
-    if (screenshotOut) {
-      screenshotResult = { attempted: true, status: "pending", path: screenshotOut };
-      const winInfo = findWindowIdForPid(appProc.pid);
-      if (!winInfo) {
-        screenshotResult = {
-          attempted: true,
-          status: "no_onscreen_window_found",
-          detail: "CGWindowListCopyWindowInfo found no visible layer-0 window >=200x200",
-        };
-      } else {
-        fs.mkdirSync(path.dirname(screenshotOut), { recursive: true });
-        const cap = spawnSync(
-          "/usr/sbin/screencapture",
-          ["-x", "-o", "-l", String(winInfo.windowId), screenshotOut],
-          { encoding: "utf8", timeout: 10_000 }
-        );
-        if (cap.status === 0 && fs.existsSync(screenshotOut) && fs.statSync(screenshotOut).size > 4096) {
-          screenshotResult = {
-            attempted: true,
-            status: "captured",
-            path: screenshotOut,
-            windowId: winInfo.windowId,
-            windowSize: winInfo.size,
-            bytes: fs.statSync(screenshotOut).size,
-          };
-        } else {
-          if (fs.existsSync(screenshotOut)) fs.unlinkSync(screenshotOut);
-          screenshotResult = {
-            attempted: true,
-            status: "blocked_by_macos_permission",
-            windowId: winInfo.windowId,
-            windowSize: winInfo.size,
-            exitCode: cap.status,
-            stderr: (cap.stderr || "").trim(),
-          };
-        }
-      }
-    }
+    const screenshotResult = screenshotOut
+      ? captureWindowScreenshot({
+          pid: appProc.pid,
+          targetPath: screenshotOut,
+          tmpDir: privateTmpDir,
+        })
+      : { attempted: false, status: "not_requested" };
 
-    // Confirm Wovra.app is STILL healthy & crash-free after all checks.
-    assert.equal(exitedEarly, null, `Wovra.app crashed during checks: ${JSON.stringify(exitedEarly)}`);
+    assert.equal(appExited, null, `Wovra.app crashed during checks: ${JSON.stringify(appExited)}`);
 
-    // Cleanly shut down bundled wovrad via IPC and quit Wovra.app!
-    try {
-      await ipcClient.m1Call(
-        "daemon.shutdown",
-        { daemon_instance_id: preflight.daemon_instance_id },
-        5000
-      );
-    } catch {
-      // daemon may close socket immediately upon shutdown
-    }
-    ipcClient.close();
-    ipcClient = null;
-
-    appProc.kill("SIGTERM");
-    const stopDeadline = Date.now() + 8_000;
-    while (Date.now() < stopDeadline && exitedEarly === null) {
-      await sleep(100);
-    }
-    if (exitedEarly === null) {
-      appProc.kill("SIGKILL");
-      await sleep(300);
-    }
-
-    // Wait up to 5s for bundled wovrad to exit cleanly; if still alive, terminate.
-    const daemonStopDeadline = Date.now() + 5_000;
-    while (Date.now() < daemonStopDeadline) {
-      if (listProcessesMatching(tmpDir).length === 0) break;
-      await sleep(150);
-    }
-    for (const p of listProcessesMatching(tmpDir)) {
-      try {
-        process.kill(p.pid, "SIGTERM");
-      } catch {}
-    }
-    await sleep(500);
-    for (const p of listProcessesMatching(tmpDir)) {
-      try {
-        process.kill(p.pid, "SIGKILL");
-      } catch {}
-    }
-    await sleep(200);
-
-    const remainingProcs = listProcessesMatching(tmpDir);
-    assert.equal(
-      remainingProcs.length,
-      0,
-      `expected 0 remaining processes after shutdown, found: ${JSON.stringify(remainingProcs)}`
-    );
-
-    const appLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8").trim() : "";
-
-    // Clean up ephemeral keychain & tmpDir before checking host keychain invariance.
-    execFileSync("/usr/bin/security", ["delete-keychain", kcFile]);
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-
-    const keychainAfter = readHostKeychainSnapshot();
-    const keychainDefaultUnchanged = keychainAfter.def === keychainBefore.def;
-    const keychainListUnchanged = keychainAfter.list === keychainBefore.list;
-    assert.ok(keychainDefaultUnchanged, "host default-keychain changed!");
-    assert.ok(keychainListUnchanged, "host list-keychains changed!");
-
-    const summary = {
+    summary = {
       ok: true,
       appBundle,
       expectedVersion,
@@ -502,42 +587,50 @@ async function main() {
       bundleVersion,
       cliVersion: cliVersionJson.version,
       daemonRoleMode: ping.daemonRoleMode,
-      daemonInstanceId: preflight.daemon_instance_id,
+      daemonInstanceId,
       rendererProcessCount: rendererProcs.length,
       onboardingCompleted: onboarding.completed,
-      ptyEchoVerified: true,
-      remainingProcessesAfterExit: remainingProcs.length,
-      keychainDefaultUnchanged,
-      keychainListUnchanged,
+      ptyCwdVerified: true,
+      ptySplitExecVerified: true,
       screenshot: screenshotResult,
-      appLogLines: appLog ? appLog.split(/\r?\n/).slice(0, 10) : [],
     };
-    console.log(`WOVRA_PACKAGED_SMOKE=${JSON.stringify(summary)}`);
   } catch (err) {
-    if (ipcClient) {
-      try {
-        ipcClient.close();
-      } catch {}
+    mainErr = err;
+  } finally {
+    process.removeListener("SIGINT", onSigInt);
+    process.removeListener("SIGTERM", onSigTerm);
+    process.removeListener("SIGHUP", onSigHup);
+    let cleanupErr = null;
+    try {
+      await cleanupCtrl.run();
+    } catch (err) {
+      cleanupErr = err;
     }
-    if (appProc && appProc.exitCode === null) {
-      try {
-        appProc.kill("SIGKILL");
-      } catch {}
+    if (mainErr) {
+      if (cleanupErr) {
+        mainErr.message = `${mainErr.message} (cleanup error: ${cleanupErr.message})`;
+      }
+      throw mainErr;
     }
-    for (const p of listProcessesMatching(tmpDir)) {
-      try {
-        process.kill(p.pid, "SIGKILL");
-      } catch {}
+    if (cleanupErr) {
+      throw cleanupErr;
     }
-    if (fs.existsSync(kcFile)) {
-      spawnSync("/usr/bin/security", ["delete-keychain", kcFile]);
-    }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    throw err;
   }
+
+  summary.appExitMode = teardownState.appExitMode;
+  summary.daemonExitMode = teardownState.daemonExitMode;
+  summary.forceKilledPids = teardownState.forceKilledPids;
+  summary.remainingProcessesAfterExit = teardownState.remainingOwnedProcesses;
+  summary.keychainDefaultUnchanged = teardownState.keychainDefaultUnchanged;
+  summary.keychainListUnchanged = teardownState.keychainListUnchanged;
+  summary.appLogLines = appLogText ? appLogText.split(/\r?\n/).slice(0, 10) : [];
+
+  console.log(`WOVRA_PACKAGED_SMOKE=${JSON.stringify(summary)}`);
 }
 
 main().catch((err) => {
-  console.error(`smoke-packaged-mac: FAILED: ${err instanceof Error ? err.stack || err.message : String(err)}`);
+  console.error(
+    `smoke-packaged-mac: FAILED: ${err instanceof Error ? err.stack || err.message : String(err)}`
+  );
   process.exit(1);
 });
