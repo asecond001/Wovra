@@ -589,20 +589,14 @@ export function App() {
         return;
       }
       const hasMore = Boolean(res.has_more ?? res.teams.length >= res.effectiveLimit);
-      const updatedNextCursor = hasMore
-        ? (res.next_cursor ??
-            (res.teams.length > 0
-              ? {
-                  created_at_ms: res.teams[res.teams.length - 1].created_at_ms,
-                  team_id: res.teams[res.teams.length - 1].team_id,
-                }
-              : null))
-        : null;
+      // Only adopt keyset cursor when explicitly returned by the daemon; older offset-only daemons
+      // must continue via `next_offset` / returned count without sending `cursor`.
+      const updatedNextCursor = hasMore && res.next_cursor ? res.next_cursor : null;
       const updatedNextOffset =
         res.next_offset !== undefined
           ? res.next_offset
-          : hasMore && nextOffset !== null
-            ? nextOffset + res.teams.length
+          : hasMore
+            ? (nextOffset ?? 0) + res.teams.length
             : null;
       dispatchTeamStore({
         type: "TEAMS_APPEND_PAGE",

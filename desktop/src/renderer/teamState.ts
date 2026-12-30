@@ -730,10 +730,6 @@ function isResponseTooLargeError(err: unknown): boolean {
   return errorText(err).includes("ERR_RESPONSE_TOO_LARGE");
 }
 
-function cursorFromTeam(t: V2TeamRun): V2TeamListCursor {
-  return { created_at_ms: t.created_at_ms, team_id: t.team_id };
-}
-
 function cursorsEqual(a: V2TeamListCursor | null, b: V2TeamListCursor | null): boolean {
   return Boolean(a && b && a.created_at_ms === b.created_at_ms && a.team_id === b.team_id);
 }
@@ -786,9 +782,10 @@ export async function fetchProjectTeamsWithSupplement(opts: {
     limit: pageSize,
   });
   const hasMore = Boolean(page0.has_more ?? page0.teams.length >= page0.effectiveLimit);
-  const nextCursor: V2TeamListCursor | null = hasMore
-    ? (page0.next_cursor ?? (page0.teams.length > 0 ? cursorFromTeam(page0.teams[page0.teams.length - 1]) : null))
-    : null;
+  // Only adopt keyset cursor when explicitly returned by the daemon; older offset-only daemons
+  // reject unknown `cursor` fields with `deny_unknown_fields`.
+  const nextCursor: V2TeamListCursor | null =
+    hasMore && page0.next_cursor ? page0.next_cursor : null;
   const nextOffset =
     page0.next_offset !== undefined
       ? page0.next_offset
@@ -838,12 +835,13 @@ export async function fetchProjectTeamsWithSupplement(opts: {
           const more = Boolean(res.has_more ?? res.teams.length >= res.effectiveLimit);
           if (!more || res.teams.length === 0) return;
 
-          const derivedCursor: V2TeamListCursor | null =
-            res.next_cursor ?? cursorFromTeam(res.teams[res.teams.length - 1]);
-          if (derivedCursor && !cursorsEqual(derivedCursor, cursor)) {
-            cursor = derivedCursor;
+          // Only use keyset `cursor` if the server explicitly emitted `next_cursor`; otherwise
+          // continue strictly via `next_offset` / returned row count for offset-only daemons!
+          if (res.next_cursor && !cursorsEqual(res.next_cursor, cursor)) {
+            cursor = res.next_cursor;
             continue;
           }
+          cursor = null;
           const nextOff = res.next_offset ?? fallbackOffset + res.teams.length;
           if (nextOff <= fallbackOffset) return;
           fallbackOffset = nextOff;

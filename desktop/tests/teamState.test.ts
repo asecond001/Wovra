@@ -1045,6 +1045,93 @@ test("Round 5 P1 #2 & P2: keyset cursor survives shrinking non-terminal set AND 
     cursor = p.has_more ? (p.next_cursor ?? null) : null;
   }
   assert.equal(walked.size, 61, "manual keyset paging with frame fallback reaches all 61 large teams");
+
+  // 3) Round 6 P2: Offset-only parent daemon (like 2cb1e4e with `deny_unknown_fields` rejecting
+  // `cursor`, returning ONLY `has_more` + `next_offset` and NO `next_cursor`) MUST continue via
+  // `next_offset` without EVER sending `cursor` — both during cold-start status supplement AND
+  // manual history paging!
+  const legacyDb: V2TeamRun[] = [
+    mockTeam({
+      team_id: "team-legacy-201-awaiting",
+      project_id: "proj-legacy",
+      session_id: "sess-legacy",
+      status: "awaiting_integration",
+      created_at_ms: 1000,
+    }),
+  ];
+  for (let i = 1; i <= 200; i++) {
+    legacyDb.push(
+      mockTeam({
+        team_id: `team-legacy-${String(i).padStart(3, "0")}`,
+        project_id: "proj-legacy",
+        session_id: "sess-legacy",
+        status: "running",
+        created_at_ms: 2000 + i * 10,
+      })
+    );
+  }
+  const legacyOffsetOnlyDaemon = async (args: {
+    project_id?: string;
+    session_id?: string;
+    statuses?: V2TeamRun["status"][];
+    offset?: number;
+    cursor?: { created_at_ms: number; team_id: string };
+    limit?: number;
+  }) => {
+    if ("cursor" in args && args.cursor !== undefined) {
+      throw new Error("ERR_INVALID_ARGUMENT: unknown field `cursor`, expected one of `project_id`, `session_id`, `statuses`, `offset`, `limit`");
+    }
+    const sorted = [...legacyDb].sort(
+      (a, b) => b.created_at_ms - a.created_at_ms || a.team_id.localeCompare(b.team_id)
+    );
+    const filtered = sorted.filter((t) => {
+      if (args.project_id && t.project_id !== args.project_id) return false;
+      if (args.session_id && t.session_id !== args.session_id) return false;
+      if (args.statuses && !args.statuses.includes(t.status)) return false;
+      return true;
+    });
+    const offset = args.offset ?? 0;
+    const limit = Math.min(200, Math.max(1, args.limit ?? 50));
+    const slice = filtered.slice(offset, offset + limit);
+    const has_more = offset + slice.length < filtered.length;
+    // Note: NO `next_cursor` returned by offset-only parent daemon!
+    return {
+      teams: slice,
+      has_more,
+      next_offset: has_more ? offset + slice.length : null,
+    };
+  };
+
+  const legacyFetched = await fetchProjectTeamsWithSupplement({
+    projectId: "proj-legacy",
+    activeSessionId: "sess-legacy",
+    pendingApprovalTeamIds: [],
+    listTeams: legacyOffsetOnlyDaemon,
+    getTeam: async () => {
+      throw new Error("unused");
+    },
+    pageSize: 200,
+  });
+  assert.equal(legacyFetched.supplementFailures.length, 0);
+  assert.equal(legacyFetched.hasMore, true);
+  assert.equal(legacyFetched.nextCursor, null, "must NOT fabricate cursor for offset-only daemon");
+  assert.equal(legacyFetched.nextOffset, 200);
+  assert.ok(
+    legacyFetched.teams.some((t) => t.team_id === "team-legacy-201-awaiting"),
+    "offset-only daemon MUST still reach 201st awaiting_integration team via next_offset without sending cursor"
+  );
+
+  // Manual history paging on offset-only daemon also works via nextOffset (zero cursor sent)
+  const legacyPage2 = await listTeamsWithFrameFallback(legacyOffsetOnlyDaemon, {
+    project_id: "proj-legacy",
+    offset: legacyFetched.nextOffset!,
+    limit: 200,
+  });
+  assert.deepEqual(
+    legacyPage2.teams.map((t) => t.team_id),
+    ["team-legacy-201-awaiting"]
+  );
+  assert.equal(legacyPage2.has_more, false);
 });
 
 test("P1 #7 & P1 #8: preserves manual old-team selection and isolates worker steer drafts & messages", () => {

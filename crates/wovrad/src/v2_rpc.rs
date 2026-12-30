@@ -1368,12 +1368,7 @@ impl V2Manager {
                     offset,
                     limit,
                 )?;
-                Ok(json!({
-                    "teams": page.teams,
-                    "has_more": page.has_more,
-                    "next_offset": page.next_offset,
-                    "next_cursor": page.next_cursor,
-                }))
+                Ok(serde_json::to_value(page)?)
             }
             "v2.team.worker.messages" => {
                 let a: TeamWorkerMessagesArgs = parse_args(params)?;

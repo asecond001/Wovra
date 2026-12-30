@@ -2076,6 +2076,7 @@ export interface V2TeamRun {
   created_at_ms: number;
   updated_at_ms: number;
   finished_at_ms: number | null;
+  list_summary_truncated?: boolean;
 }
 
 export interface V2TeamWorker {
