@@ -290,8 +290,8 @@ pub struct TeamOrchestrator {
     fail_stop_once: AtomicBool,
     /// Test-only fault injection flag to simulate abnormal signal exit (`code=None`) on Git publish tx (Round-8 #5).
     fail_publish_git_signal_once: AtomicBool,
-    /// Per-graph `m1.start_graph` invocation counter for deterministic single-launch assertions (#5).
-    start_graph_calls: Mutex<HashMap<String, u64>>,
+    /// Opt-in per-graph `m1.start_graph` observer for tests (`None` in production — zero memory growth, Round-9 #4).
+    start_graph_calls: Mutex<Option<HashMap<String, u64>>>,
 }
 
 impl TeamOrchestrator {
@@ -315,7 +315,7 @@ impl TeamOrchestrator {
             stage_hook: Mutex::default(),
             fail_stop_once: AtomicBool::new(false),
             fail_publish_git_signal_once: AtomicBool::new(false),
-            start_graph_calls: Mutex::default(),
+            start_graph_calls: Mutex::new(None),
         }
     }
 
@@ -329,18 +329,27 @@ impl TeamOrchestrator {
         self.team_store.is_team_graph(graph_id)
     }
 
+    /// Test-only opt-in switch to observe `m1.start_graph` invocations without retaining per-graph
+    /// entries in production (Round-9 #4).
+    pub fn enable_start_graph_tracking_for_test(&self, enabled: bool) {
+        let mut guard = self.start_graph_calls.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = enabled.then(HashMap::new);
+    }
+
     /// Test-only helper returning how many times `TeamOrchestrator` invoked `m1.start_graph` for `graph_id` (#5).
     pub fn start_graph_call_count_for_test(&self, graph_id: &str) -> u64 {
-        self.start_graph_calls.lock().unwrap_or_else(|e| e.into_inner()).get(graph_id).copied().unwrap_or(0)
+        self.start_graph_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(graph_id).copied())
+            .unwrap_or(0)
     }
 
     fn m1_start_graph_counted(&self, graph_id: &str) -> Result<wovra_m1::StartReceipt, M1Error> {
-        *self
-            .start_graph_calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(graph_id.to_owned())
-            .or_insert(0) += 1;
+        if let Some(map) = self.start_graph_calls.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            *map.entry(graph_id.to_owned()).or_insert(0) += 1;
+        }
         self.m1.start_graph(graph_id)
     }
 
@@ -1315,8 +1324,12 @@ impl TeamOrchestrator {
         match approval.state.as_str() {
             "pending" => {
                 if !ownership_ok {
+                    // Round-9 #1: Invalidate the mismatched `pending` approval (keeping the row in
+                    // `v2_approvals` as `invalidated` for audit) so it can NEVER remain listable or
+                    // decidable through the ordinary non-team graph path, AND freeze team reconciling!
+                    self.drop_approval_id(&approval.approval_id);
                     let why = format!(
-                        "ERR_APPROVAL_BINDING_MISMATCH: pending approval {} ownership mismatch (team={:?}, exec={:?}, graph={:?}, project={}, policy_v={})",
+                        "ERR_APPROVAL_BINDING_MISMATCH: pending approval {} ownership mismatch (team={:?}, exec={:?}, graph={:?}, project={}, policy_v={}); invalidated pending approval and froze team",
                         approval.approval_id,
                         approval.team_id,
                         approval.team_execution_id,
@@ -3274,6 +3287,123 @@ impl TeamOrchestrator {
         Ok(())
     }
 
+    /// Cross-checks M1 graph owner, `TeamStore` execution/team binding, and `v2_approvals` metadata
+    /// BEFORE `v2.approval.decide` commits any decision (Round-9 #1):
+    /// - Already-decided/invalidated approvals (`state != "pending"`) pass through so `decide_approval`
+    ///   returns the standard staleness error without touching team or M1.
+    /// - Any `pending` team-related approval whose `(team_id, team_execution_id, graph_id,
+    ///   m1_owner.team_id, project_id, policy_version)` is missing, tampered, or bound to a non-waiting
+    ///   / frozen execution is hard-rejected with `ERR_APPROVAL_BINDING_MISMATCH` BEFORE `v2_approvals`
+    ///   is mutated or M1 is touched!
+    fn freeze_mismatched_pending_approval(&self, approval: &ApprovalRecord, why: &str) {
+        // Invalidate the mismatched pending approval (preserving the audit row as `invalidated`,
+        // NEVER flipping to `approved`/`used`, and NEVER starting or discarding the M1 graph!).
+        self.drop_approval_id(&approval.approval_id);
+        if let Ok(Some(team)) = self.team_store.find_team_by_approval(&approval.approval_id)
+            && let Ok(open) = self.team_store.list_open_executions(&team.team_id)
+            && let Some(exec) =
+                open.into_iter().find(|e| e.approval_id.as_deref() == Some(approval.approval_id.as_str()))
+            && let Ok(frozen) = self.team_store.mark_execution_reconciling(&exec.execution_id, why)
+        {
+            self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+        }
+    }
+
+    pub fn validate_team_approval_before_decide(&self, approval: &ApprovalRecord) -> Result<(), M1Error> {
+        if approval.state != "pending" {
+            return Ok(());
+        }
+        let mismatch = |detail: String| {
+            let msg = format!("ERR_APPROVAL_BINDING_MISMATCH: {detail}");
+            self.freeze_mismatched_pending_approval(approval, &msg);
+            M1Error::new(ErrorCode::PolicyDenied, msg)
+        };
+        let Some(tid) = approval.team_id.as_deref() else {
+            return Err(mismatch(format!(
+                "approval {} is team-related (exec={:?}, graph={:?}) but missing team_id",
+                approval.approval_id, approval.team_execution_id, approval.graph_id
+            )));
+        };
+        let Some(eid) = approval.team_execution_id.as_deref() else {
+            return Err(mismatch(format!(
+                "approval {} for team {tid:?} is missing team_execution_id",
+                approval.approval_id
+            )));
+        };
+        let Some(gid) = approval.graph_id.as_deref() else {
+            return Err(mismatch(format!(
+                "approval {} for team {tid:?} is missing graph_id",
+                approval.approval_id
+            )));
+        };
+        let graph = self.m1.get_graph(gid).map_err(|e| {
+            mismatch(format!("graph {gid:?} for approval {} could not be loaded: {e}", approval.approval_id))
+        })?;
+        if let Some(m1_tid) = graph.owner.as_ref().and_then(|o| o.team_id.as_deref())
+            && m1_tid != tid
+        {
+            return Err(mismatch(format!(
+                "approval {} team_id {tid:?} contradicts M1 graph owner team_id {m1_tid:?}",
+                approval.approval_id
+            )));
+        }
+        let Some(exec) = self.team_store.find_execution_by_graph_id(gid)? else {
+            return Err(mismatch(format!(
+                "approval {} graph {gid:?} has no execution record in TeamStore",
+                approval.approval_id
+            )));
+        };
+        if exec.team_id != tid || exec.execution_id != eid {
+            return Err(mismatch(format!(
+                "approval {} binding ({tid:?}, {eid:?}) contradicts TeamStore execution ({:?}, {:?})",
+                approval.approval_id, exec.team_id, exec.execution_id
+            )));
+        }
+        let team = self
+            .team_store
+            .get_team(tid)
+            .map_err(|_| mismatch(format!("team {tid:?} for approval {} not found", approval.approval_id)))?;
+        if team.project_id != approval.project_id || team.policy_version != approval.policy_version {
+            return Err(mismatch(format!(
+                "approval {} project/policy ({:?}, v{}) contradicts team ({:?}, v{})",
+                approval.approval_id,
+                approval.project_id,
+                approval.policy_version,
+                team.project_id,
+                team.policy_version
+            )));
+        }
+        match exec.status.as_str() {
+            "pending_approval" => {
+                if exec.approval_id.as_deref() != Some(approval.approval_id.as_str())
+                    || team.status != TeamRunStatus::AwaitingApproval
+                    || team.approval_id.as_deref() != Some(approval.approval_id.as_str())
+                {
+                    return Err(mismatch(format!(
+                        "approval {} is not the active bound approval for team {tid:?} (status={:?}, team.approval_id={:?}, exec.approval_id={:?})",
+                        approval.approval_id, team.status, team.approval_id, exec.approval_id
+                    )));
+                }
+            }
+            "intent" => {
+                // Valid pre-bind window (`after_approval_created_before_bind`) ONLY while team is active!
+                if !team.status.is_active() {
+                    return Err(mismatch(format!(
+                        "intent execution {eid:?} for approval {} belongs to non-active team {tid:?} ({:?})",
+                        approval.approval_id, team.status
+                    )));
+                }
+            }
+            other => {
+                return Err(mismatch(format!(
+                    "execution {eid:?} for approval {} is in non-decidable status {other:?}",
+                    approval.approval_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Called by `V2Manager` after `v2.approval.decide` records a decision on a team-stamped
     /// approval (`approval.team_id.is_some()`, #2):
     /// - Coordinates graph launch ONLY after verifying the execution is already bound
@@ -3310,7 +3440,13 @@ impl TeamOrchestrator {
                 && approval.team_execution_id.as_deref() == Some(e.execution_id.as_str())
         });
         let Some(exec) = open_exec else {
-            return Ok(());
+            return Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "ERR_APPROVAL_BINDING_MISMATCH: approval {} failed execution ownership match for team {:?}",
+                    approval.approval_id, team.team_id
+                ),
+            ));
         };
         if approval.graph_id.as_deref() != Some(exec.graph_id.as_str()) {
             let msg = format!(
@@ -5880,18 +6016,8 @@ impl TeamOrchestrator {
             }
         };
 
-        if tests_run && !tests_passed {
-            let _ = self.team_store.transition_team_status_cas(
-                &snap_team.team_id,
-                Some(updated.version),
-                &[TeamRunStatus::AwaitingUser],
-                TeamRunStatus::AwaitingUser,
-                Some("ERR_COMBO_TEST_FAILED: candidate combo test failed; cannot approve integration"),
-            );
-        }
-        let latest = self.team_store.get_team(&snap_team.team_id)?;
         self.emit_team_updated(
-            &latest,
+            &updated,
             if tests_run && !tests_passed { "combo_test_failed" } else { "awaiting_integration" },
         );
         Ok(proposal)
@@ -7054,6 +7180,11 @@ impl TeamOrchestrator {
         registered_wt: bool,
         registered_branch: bool,
     ) {
+        // Round-9 #3: NEVER remove a worktree whose HEAD has drifted away from `start_head`
+        // (e.g. an external user commit landed before bind rollback ran)!
+        if git_rev_parse_head(canon_wt).ok().as_deref() != Some(start_head) {
+            return;
+        }
         let _ = run_git(repo_dir, &["worktree", "remove", &canon_wt.display().to_string()], None);
         if matches!(canon_wt.try_exists(), Ok(false)) {
             if registered_wt {
@@ -7194,6 +7325,19 @@ impl TeamOrchestrator {
             RefLookup::Exists(_) => {}
         }
 
+        // Round-9 #3: NEVER delete a branch currently checked out by ANY Git worktree (dirty,
+        // HEAD-drifted, bound, or otherwise) — deleting a checked-out ref via `update-ref -d`
+        // would leave that worktree with an unborn/broken HEAD!
+        if let Some(checked_out_wt) = find_worktree_for_branch(&canon_repo, &branch_ref)? {
+            return Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "ERR_BRANCH_CHECKED_OUT_IN_WORKTREE: refusing to delete branch {branch_name:?} while still checked out at {}; preserving branch and registration",
+                    checked_out_wt.display()
+                ),
+            ));
+        }
+
         let del = run_git(&canon_repo, &["update-ref", "-d", &branch_ref, &expected_sha], None)?;
         if !del.success() {
             return Err(M1Error::new(
@@ -7263,8 +7407,14 @@ impl TeamOrchestrator {
     }
 
     /// Scans persistent `v2_team_worktrees` and `team_owned_branches` records for `team_id` so
-    /// worktrees/branches whose `bind_worker_worktree` failed (leaving `worker.worktree_path = None`)
-    /// are safely verified and reclaimed during cancel/completion cleanup (Round-8 #7).
+    /// STRICTLY UNBOUND worktrees/branches whose `bind_worker_worktree` failed (leaving
+    /// `worker.worktree_path = None`) are safely verified and reclaimed during cancel/completion/startup
+    /// cleanup (Round-8 #7, Round-9 #3):
+    /// - NEVER touches any bound worker's worktree (`worker.worktree_path.is_some()` — handled strictly
+    ///   by `cleanup_worktree_checked` with full `verify_worktree_ownership`).
+    /// - Verifies strict path confinement, common-dir, checked-out branch, clean tree/index, AND exact
+    ///   registered `expected_sha` HEAD match before calling non-destructive `git worktree remove`.
+    /// - NEVER deletes a branch that still has a bound/registered worktree OR is checked out by ANY worktree!
     fn cleanup_unbound_team_resources(
         &self,
         repo_dir: &Path,
@@ -7275,22 +7425,43 @@ impl TeamOrchestrator {
         let canon_repo = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
         let repo_common = git_common_dir(&canon_repo)?;
 
-        // 1. Reclaim persistent `v2_team_worktrees` entries (strict confinement + clean + common-dir + branch check).
+        let bound_worker_ids: HashSet<String> = self
+            .team_store
+            .list_workers(team_id)?
+            .into_iter()
+            .filter(|w| w.worktree_path.is_some())
+            .map(|w| w.worker_id)
+            .collect();
+        let owned_branch_map: HashMap<String, String> = self
+            .team_store
+            .list_owned_branches_for_team(team_id)?
+            .into_iter()
+            .map(|r| (r.branch_ref, r.expected_sha))
+            .collect();
+
+        // 1. Reclaim ONLY unbound `v2_team_worktrees` entries (confinement + clean + common-dir + branch + expected HEAD).
         for (worker_id, wt_str) in self.v2_store.list_team_worktrees(project_id, team_id)? {
+            if bound_worker_ids.contains(&worker_id) {
+                continue;
+            }
             let expected_wt = canon_root.join(team_id).join(&worker_id);
             let wt_pb = PathBuf::from(&wt_str);
             let canon_wt = fs::canonicalize(&wt_pb).unwrap_or_else(|_| wt_pb.clone());
             if !canon_wt.starts_with(&canon_root) || canon_wt != expected_wt {
                 continue;
             }
+            let expected_branch = format!("wovra-team/{team_id}/{worker_id}");
+            let expected_branch_ref = format!("refs/heads/{expected_branch}");
             match canon_wt.try_exists() {
                 Ok(true) => {
-                    let expected_branch = format!("wovra-team/{team_id}/{worker_id}");
                     let common_ok = git_common_dir(&canon_wt).ok().is_some_and(|c| c == repo_common);
                     let branch_ok = git_current_branch(&canon_wt).ok().flatten().as_deref()
                         == Some(expected_branch.as_str());
                     let clean_ok = is_git_worktree_clean(&canon_wt).unwrap_or(false);
-                    if common_ok && branch_ok && clean_ok {
+                    let head_ok = owned_branch_map.get(&expected_branch_ref).is_some_and(|exp_sha| {
+                        git_rev_parse_head(&canon_wt).ok().as_deref() == Some(exp_sha.as_str())
+                    });
+                    if common_ok && branch_ok && clean_ok && head_ok {
                         let out = run_git(
                             &canon_repo,
                             &["worktree", "remove", &canon_wt.display().to_string()],
@@ -7318,8 +7489,16 @@ impl TeamOrchestrator {
             }
         }
 
-        // 2. Reclaim persistent `team_owned_branches` entries strictly via CAS `update-ref -d`.
+        // 2. Reclaim ONLY unbound `team_owned_branches` whose worktree is NO LONGER registered AND
+        //    NO LONGER checked out (verified again inside `delete_owned_branch_cas`)!
+        let remaining_wt_workers: HashSet<String> =
+            self.v2_store.list_team_worktrees(project_id, team_id)?.into_iter().map(|(wid, _)| wid).collect();
         for rec in self.team_store.list_owned_branches_for_team(team_id)? {
+            if let Some(wid) = rec.worker_id.as_deref()
+                && (bound_worker_ids.contains(wid) || remaining_wt_workers.contains(wid))
+            {
+                continue;
+            }
             let rec_repo = PathBuf::from(&rec.repo_path);
             let Some(branch_name) = rec.branch_ref.strip_prefix("refs/heads/") else {
                 continue;
@@ -7912,17 +8091,14 @@ pub fn parse_nl_roles_strict(goal: &str, aliases: &[crate::v2_store::ModelAliasR
     let mut mentions: Vec<(usize, usize, String)> = Vec::new();
     let mut occupied: Vec<(usize, usize)> = Vec::new();
 
-    // Round-8 #4: Lex FULL alias/spec tokens (`[a-z0-9\-_./]+`, stripping only a single sentence-end `.`
-    // when NOT ending in `..`) FIRST, then match exact `harness/model` specs and exact registered
-    // aliases against full tokens — NEVER substring-match prefixes (so `astra.next`, `astra..next`,
-    // `review.v2` can NEVER match `astra` or `review`)!
+    // Round-8 #4 & Round-9 #2: Lex FULL alias/spec tokens (`[a-z0-9\-_./]+`) FIRST with shared
+    // full-alias-first resolution: if the raw token (e.g. `astra.`) matches a registered alias or
+    // explicit `harness/model`, keep it intact; ONLY strip a single trailing `.` when there is NO
+    // full match AND the token is followed by a real sentence/clause boundary (EOS, whitespace, or
+    // punctuation — NEVER before Chinese words like `和`/`审查`)!
     let alias_set: HashSet<String> = aliases.iter().map(|a| a.alias.to_ascii_lowercase()).collect();
-    for (start, end, tok) in lex_model_tokens(&lower) {
-        if let Some((harness, model)) = tok.split_once('/')
-            && crate::v2_store::VALID_HARNESSES.contains(&harness)
-            && !model.is_empty()
-            && !model.contains('/')
-        {
+    for (start, end, tok) in lex_model_tokens(&lower, &alias_set) {
+        if is_explicit_harness_model_spec(tok) {
             occupied.push((start, end));
             mentions.push((start, end, goal[start..end].to_owned()));
         } else if alias_set.contains(tok) {
@@ -7971,7 +8147,9 @@ pub fn parse_nl_roles_strict(goal: &str, aliases: &[crate::v2_store::ModelAliasR
     // 3. Scan EVERY clause for explicit unknown model tokens (`用 X`, `使用 X`, `with X`, `using X`, `by X`)
     //    whose span does NOT overlap any known mention — EVEN when the clause or role also has a known model (#9)!
     for clause in &clauses {
-        for (abs_start, abs_end, tok) in extract_all_explicit_model_tokens(&lower, clause.start, clause.end) {
+        for (abs_start, abs_end, tok) in
+            extract_all_explicit_model_tokens(&lower, clause.start, clause.end, &alias_set)
+        {
             let overlaps_known = occupied.iter().any(|&(s, e)| abs_start < e && abs_end > s);
             if overlaps_known {
                 continue;
@@ -8089,14 +8267,58 @@ fn is_model_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')
 }
 
-/// Strips a single sentence-ending period ONLY when `raw` does NOT end with `..` (so `astra.` -> `astra`
-/// while `astra..` or `astra..next` retains its full alias syntax, Round-8 #4).
-fn strip_sentence_dot(raw: &str) -> &str {
-    if raw.ends_with('.') && !raw.ends_with("..") { &raw[..raw.len() - 1] } else { raw }
+fn is_explicit_harness_model_spec(tok: &str) -> bool {
+    tok.split_once('/').is_some_and(|(harness, model)| {
+        crate::v2_store::VALID_HARNESSES.contains(&harness) && !model.is_empty() && !model.contains('/')
+    })
 }
 
-/// Lexes maximal contiguous alias/spec spans `[a-z0-9\-_./]+` from `lower` before exact alias lookup!
-fn lex_model_tokens(lower: &str) -> Vec<(usize, usize, &str)> {
+/// Returns `true` ONLY when the character immediately following a token is an actual sentence or
+/// clause boundary (EOS, ASCII whitespace, or closing/separating punctuation — NEVER a Chinese
+/// character such as `和` or `审查`, Round-9 #2).
+fn is_sentence_boundary_after(after_char: Option<char>) -> bool {
+    match after_char {
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(c, ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '，' | '。' | '；')
+        }
+    }
+}
+
+/// Shared full-alias-first token resolver (Round-9 #2):
+/// 1. If `raw` itself matches a registered alias (e.g. `astra.`) or explicit `harness/model`, preserve it verbatim!
+/// 2. ONLY if `raw` is NOT a full match, ends with a single `.` (not `..`), AND is followed by a real
+///    sentence boundary (`after_char`), strip that single trailing sentence period!
+fn resolve_token_with_context<'a>(
+    raw: &'a str,
+    after_char: Option<char>,
+    alias_set: &HashSet<String>,
+) -> &'a str {
+    if alias_set.contains(raw) || is_explicit_harness_model_spec(raw) {
+        return raw;
+    }
+    if raw.ends_with('.') && !raw.ends_with("..") && is_sentence_boundary_after(after_char) {
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    }
+}
+
+/// Reads an explicit model token starting at `s`, optionally prefixed by `@` (e.g. `@missing`, `@astra`)
+/// (Round-9 #2). Returns `(body_start_offset, raw_consumed_end, has_at_prefix)`.
+fn read_explicit_prefixed_token(s: &str) -> Option<(usize, usize, bool)> {
+    let (body_start, has_at) = if s.starts_with('@') { (1usize, true) } else { (0usize, false) };
+    let rest = &s[body_start..];
+    let body_len: usize = rest.chars().take_while(|&c| is_model_token_char(c)).map(char::len_utf8).sum();
+    if body_len == 0 {
+        return None;
+    }
+    Some((body_start, body_start + body_len, has_at))
+}
+
+/// Lexes maximal contiguous alias/spec spans `[a-z0-9\-_./]+` from `lower` using full-alias-first resolution!
+fn lex_model_tokens<'a>(lower: &'a str, alias_set: &HashSet<String>) -> Vec<(usize, usize, &'a str)> {
     let mut out = Vec::new();
     let bytes = lower.as_bytes();
     let mut i = 0usize;
@@ -8116,7 +8338,8 @@ fn lex_model_tokens(lower: &str) -> Vec<(usize, usize, &str)> {
             }
         }
         let raw = &lower[start..i];
-        let tok = strip_sentence_dot(raw);
+        let after_char = lower[i..].chars().next();
+        let tok = resolve_token_with_context(raw, after_char, alias_set);
         if !tok.is_empty() {
             out.push((start, start + tok.len(), tok));
         }
@@ -8161,8 +8384,8 @@ fn is_comma_model_continuation(after: &str) -> bool {
     if trimmed.is_empty() || starts_with_role_verb(trimmed) {
         return false;
     }
-    // #8 & Round-8 #4: Strip optional conjunction after comma (e.g. Oxford comma `, and unknown_model`,
-    // `, and astra..next`, `, and review.v2`, `, and a`, `, and 77`, `, and _1`) BEFORE checking tokens!
+    // #8, Round-8 #4 & Round-9 #2: Strip optional conjunction after comma (e.g. `, and unknown_model`,
+    // `, and astra..next`, `, and review.v2`, `, and a`, `, and 77`, `, and _1`, `, and @missing`)!
     for conj in ["and", "or", "以及", "和", "与", "跟", "及"] {
         if let Some(rest) = trimmed.strip_prefix(conj) {
             let boundary_ok = if conj.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -8183,13 +8406,23 @@ fn is_comma_model_continuation(after: &str) -> bool {
         "with", "using", "by", "then", "each", "every", "when", "after", "before", "while", "if", "for",
         "and", "or",
     ];
-    let raw_tok: String = trimmed.chars().take_while(|&c| is_model_token_char(c)).collect();
-    let tok = strip_sentence_dot(&raw_tok);
-    let after_tok = trimmed[raw_tok.len()..].trim_start();
+    let Some((body_start, raw_end, has_at)) = read_explicit_prefixed_token(trimmed) else {
+        return false;
+    };
+    let raw_body = &trimmed[body_start..raw_end];
+    let after_char = trimmed[raw_end..].chars().next();
+    let tok =
+        if raw_body.ends_with('.') && !raw_body.ends_with("..") && is_sentence_boundary_after(after_char) {
+            &raw_body[..raw_body.len() - 1]
+        } else {
+            raw_body
+        };
+    let after_tok = trimmed[raw_end..].trim_start();
     if tok.is_empty()
-        || non_model_starts.contains(&tok)
-        || is_english_article_before_noun(tok, after_tok)
-        || is_count_before_classifier(tok, after_tok)
+        || (!has_at
+            && (non_model_starts.contains(&tok)
+                || is_english_article_before_noun(tok, after_tok)
+                || is_count_before_classifier(tok, after_tok)))
     {
         return false;
     }
@@ -8256,7 +8489,12 @@ fn split_clauses(s: &str) -> Vec<ClauseSpan<'_>> {
     out
 }
 
-fn extract_all_explicit_model_tokens(full: &str, cstart: usize, cend: usize) -> Vec<(usize, usize, String)> {
+fn extract_all_explicit_model_tokens(
+    full: &str,
+    cstart: usize,
+    cend: usize,
+    alias_set: &HashSet<String>,
+) -> Vec<(usize, usize, String)> {
     let stop_words = [
         "this",
         "that",
@@ -8282,9 +8520,8 @@ fn extract_all_explicit_model_tokens(full: &str, cstart: usize, cend: usize) -> 
         "orchestrate",
         "coordinate",
     ];
-    // #8 & Round-8 #4: Collect EVERY explicit alias-syntax token in coordinated model lists
-    // (`review with astra, and astra..next` / `review.v2` / `a` / `77` / `_1` / `q`) without
-    // swallowing valid alias tokens via digit/punctuation/article filters!
+    // #8, Round-8 #4 & Round-9 #2: Shared full-alias-first + `@`-prefix token extraction across
+    // coordinated model lists (`review with astra, and @missing` / `astra..next` / `review.v2` / `a` / `77` / `_1`)!
     let coordinators = ["以及", "和", "与", "跟", "及", "、", ",", "，", "+", "and", "or"];
     let clause = &full[cstart..cend];
     let mut found = Vec::new();
@@ -8298,23 +8535,29 @@ fn extract_all_explicit_model_tokens(full: &str, cstart: usize, cend: usize) -> 
                 let ws_len = rest.len() - rest.trim_start().len();
                 let tok_start_rel = pos + ws_len;
                 let after = &clause[tok_start_rel..];
-                let raw_tok: String = after.chars().take_while(|&c| is_model_token_char(c)).collect();
-                let tok = strip_sentence_dot(&raw_tok);
-                let tail_after_tok = &clause[tok_start_rel + raw_tok.len()..];
+                let Some((body_off, raw_end, has_at)) = read_explicit_prefixed_token(after) else {
+                    break;
+                };
+                let raw_body = &after[body_off..raw_end];
+                let after_char = after[raw_end..].chars().next();
+                let tok = resolve_token_with_context(raw_body, after_char, alias_set);
+                let tail_after_tok = &clause[tok_start_rel + raw_end..];
                 let trimmed_after_tok = tail_after_tok.trim_start();
                 if tok.is_empty()
-                    || stop_words.contains(&tok)
-                    || is_english_article_before_noun(tok, trimmed_after_tok)
-                    || is_count_before_classifier(tok, trimmed_after_tok)
+                    || (!has_at
+                        && (stop_words.contains(&tok)
+                            || is_english_article_before_noun(tok, trimmed_after_tok)
+                            || is_count_before_classifier(tok, trimmed_after_tok)))
                 {
                     break;
                 }
-                let abs_start = cstart + tok_start_rel;
+                let abs_start = cstart + tok_start_rel + body_off;
                 let abs_end = abs_start + tok.len();
+                let rendered = if has_at { format!("@{tok}") } else { tok.to_owned() };
                 if !found.iter().any(|&(s, e, _)| abs_start < e && abs_end > s) {
-                    found.push((abs_start, abs_end, tok.to_owned()));
+                    found.push((abs_start, abs_end, rendered));
                 }
-                pos = tok_start_rel + raw_tok.len();
+                pos = tok_start_rel + raw_end;
                 let tail = &clause[pos..];
                 let tail_ws = tail.len() - tail.trim_start().len();
                 let trimmed_tail = &tail[tail_ws..];
@@ -9457,6 +9700,53 @@ mod tests {
                 r.unresolved
             );
         }
+
+        // Round-9 #2:
+        // 1. Registered trailing-dot alias `astra.` MUST stay distinct from `astra` before Chinese
+        //    conjunctions (`用neon实现，用astra.和astra审查` -> ambiguous, NOT silently merged into `astra`)!
+        let mut aliases_with_dot = aliases.clone();
+        let mut astra_dot = aliases[1].clone();
+        astra_dot.alias = "astra.".into();
+        aliases_with_dot.push(astra_dot);
+        let zh_dot_ambig = "用neon实现，用astra.和astra审查";
+        let r_dot_ambig = parse_nl_roles_strict(zh_dot_ambig, &aliases_with_dot);
+        assert_eq!(r_dot_ambig.bindings.get("implementer").map(String::as_str), Some("neon"));
+        assert!(
+            !r_dot_ambig.bindings.contains_key("reviewer"),
+            "registered `astra.` and `astra` MUST NOT merge into a single reviewer: {:?}",
+            r_dot_ambig.bindings
+        );
+        assert!(
+            r_dot_ambig.unresolved.iter().any(|(role, tok, reason)| {
+                role == "reviewer" && tok.contains("astra.") && reason.contains("ERR_AMBIGUOUS_ROLE_BINDING")
+            }),
+            "expected ERR_AMBIGUOUS_ROLE_BINDING for astra. vs astra: {:?}",
+            r_dot_ambig.unresolved
+        );
+
+        // 2. When `astra.` is NOT registered, a dot immediately before Chinese `和` is NOT a sentence
+        //    boundary and MUST block as unresolved `astra.`!
+        let r_dot_unreg = parse_nl_roles_strict(zh_dot_ambig, &aliases);
+        assert!(!r_dot_unreg.bindings.contains_key("reviewer"));
+        assert!(
+            r_dot_unreg.unresolved.iter().any(|(role, tok, reason)| {
+                role == "reviewer" && tok.contains("astra.") && reason.contains("ERR_UNRESOLVED_ROLE_BINDING")
+            }),
+            "unregistered `astra.` before Chinese `和` MUST block as unresolved: {:?}",
+            r_dot_unreg.unresolved
+        );
+
+        // 3. `@`-prefixed unknown model in coordinated tail (`implement with neon, review with astra, and @missing`)
+        //    MUST block as unresolved instead of silently choosing `astra`!
+        let at_missing = "implement with neon, review with astra, and @missing";
+        let r_at = parse_nl_roles_strict(at_missing, &aliases);
+        assert_eq!(r_at.bindings.get("implementer").map(String::as_str), Some("neon"));
+        assert!(!r_at.bindings.contains_key("reviewer"), "@missing MUST block reviewer: {:?}", r_at.bindings);
+        assert!(
+            r_at.unresolved.iter().any(|(role, tok, _)| role == "reviewer" && tok.contains("@missing")),
+            "expected @missing in unresolved: {:?}",
+            r_at.unresolved
+        );
     }
 
     #[test]

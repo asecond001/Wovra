@@ -844,6 +844,10 @@ impl DaemonState {
         self.v2.resume_turns()
     }
 
+    pub fn enable_team_start_graph_tracking_for_test(&self, enabled: bool) {
+        self.v2.enable_team_start_graph_tracking_for_test(enabled);
+    }
+
     pub fn team_start_graph_count_for_test(&self, graph_id: &str) -> u64 {
         self.v2.team_start_graph_count_for_test(graph_id)
     }

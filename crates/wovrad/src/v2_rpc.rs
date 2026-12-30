@@ -255,6 +255,12 @@ impl V2Manager {
         }
     }
 
+    pub fn enable_team_start_graph_tracking_for_test(&self, enabled: bool) {
+        if let Some(t) = &self.teams {
+            t.enable_start_graph_tracking_for_test(enabled);
+        }
+    }
+
     pub fn team_start_graph_count_for_test(&self, graph_id: &str) -> u64 {
         self.teams.as_ref().map_or(0, |t| t.start_graph_call_count_for_test(graph_id))
     }
@@ -945,15 +951,49 @@ impl V2Manager {
             // Only a person at this computer gets here: `call` has checked for a user session.
             "v2.approval.decide" => {
                 let d: ApprovalDecision = parse_args(params)?;
-                self.engine(method)?;
+                let engine = self.engine(method)?;
                 let turns =
                     self.turns.as_ref().ok_or_else(|| M1Error::new(ErrorCode::Internal, "no engine"))?;
+
+                // Round-9 #1: Cross-check M1 graph owner, TeamStore registration, and approval
+                // execution binding BEFORE mutating `v2_approvals` or touching M1! Any mismatched
+                // team approval (including tampered `team_id = NULL`, wrong `team_id`, or wrong
+                // `team_execution_id`) is hard-rejected BEFORE `decide_approval` and can NEVER fall
+                // through into ordinary non-team `start_graph`/`discard_node`!
+                let (existing_approval, _) = self.store.approval_body(&d.approval_id)?;
+                let graph_team_owned = if let Some(gid) = existing_approval.graph_id.as_deref() {
+                    let m1_team = match engine.get_graph(gid) {
+                        Ok(g) => g.owner.as_ref().and_then(|o| o.team_id.as_deref()).is_some(),
+                        Err(e) if e.code() == ErrorCode::NotFound => false,
+                        Err(e) => return Err(e),
+                    };
+                    let store_team = match &self.teams {
+                        Some(t) => t.is_team_graph(gid)?,
+                        None => false,
+                    };
+                    m1_team || store_team
+                } else {
+                    false
+                };
+                let is_team_related = existing_approval.team_id.is_some()
+                    || existing_approval.team_execution_id.is_some()
+                    || graph_team_owned;
+                if is_team_related {
+                    let teams = self.teams.as_ref().ok_or_else(|| {
+                        M1Error::new(
+                            ErrorCode::PolicyDenied,
+                            "ERR_APPROVAL_BINDING_MISMATCH: team orchestrator unavailable for team approval",
+                        )
+                    })?;
+                    teams.validate_team_approval_before_decide(&existing_approval)?;
+                }
+
                 // #2 & #4: Pre-decision validation/staleness errors return `Err` without touching
                 // any team; team-originated approvals hand off coordinated graph launch to
                 // `TeamOrchestrator::on_approval_decided` so unbound `intent` graphs NEVER start early!
                 match turns.decide_detailed(&d)? {
                     DecideOutcome::Decided(approval) => {
-                        if approval.team_id.is_some()
+                        if (is_team_related || approval.team_id.is_some())
                             && let Some(teams) = &self.teams
                         {
                             teams.on_approval_decided(&approval, d.approve)?;

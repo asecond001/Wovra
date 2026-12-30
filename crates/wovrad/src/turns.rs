@@ -413,7 +413,7 @@ impl TurnRunner {
     pub fn decide_detailed(self: &Arc<Self>, d: &ApprovalDecision) -> Result<DecideOutcome, M1Error> {
         let approval = self.store.decide_approval(d)?;
         self.announce_approval(&approval);
-        if approval.team_id.is_some() {
+        if approval.team_id.is_some() || approval.team_execution_id.is_some() {
             return Ok(DecideOutcome::Decided(approval));
         }
         if let Some(id) = &approval.turn_id {
@@ -422,6 +422,22 @@ impl TurnRunner {
                 self.pump(&turn.session_id);
             }
         } else if let Some(graph) = &approval.graph_id {
+            // Round-9 #1: Defense-in-depth — NEVER route a team-owned M1 graph through the ordinary
+            // non-team `start_graph`/`discard_node` path even if `v2_approvals.team_id` was cleared!
+            match self.m1.get_graph(graph) {
+                Ok(g) if g.owner.as_ref().and_then(|o| o.team_id.as_deref()).is_some() => {
+                    return Err(M1Error::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "ERR_APPROVAL_BINDING_MISMATCH: approval {} targets team-owned graph {graph:?} without valid team binding",
+                            approval.approval_id
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.code() == ErrorCode::NotFound => {}
+                Err(e) => return Err(e),
+            }
             if d.approve {
                 // Approved under this policy. If it changes before the start, that is refused.
                 let owner = GraphOwner {

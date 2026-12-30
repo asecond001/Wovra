@@ -2506,14 +2506,16 @@ impl TeamStore {
                     "ERR_PROPOSAL_STALE: feature statuses or commit SHAs changed during combo test",
                 ));
             }
+            let err_opt: Option<&str> = (clean.tests_run && !clean.tests_passed)
+                .then_some("ERR_COMBO_TEST_FAILED: candidate combo test failed; cannot approve integration");
             tx.execute(
                 "UPDATE team_runs
-                 SET integration_proposal_json = ?2, status = ?3, error = NULL,
+                 SET integration_proposal_json = ?2, status = ?3, error = ?4,
                      lead_step_pending = 0, lead_trigger = NULL, needs_resume = 0,
-                     version = version + 1, updated_at_ms = ?4,
-                     finished_at_ms = COALESCE(?5, finished_at_ms)
+                     version = version + 1, updated_at_ms = ?5,
+                     finished_at_ms = COALESCE(?6, finished_at_ms)
                  WHERE team_id = ?1",
-                params![team_id, json_str, status.as_str(), now, finished],
+                params![team_id, json_str, status.as_str(), err_opt, now, finished],
             )?;
             if check_cached_tool_call_in(tx, team_id, exec_seq)?.is_none() {
                 insert_tool_call_in(
