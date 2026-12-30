@@ -8,6 +8,7 @@
 //! - Dynamic `Harness × Model × Effort` catalog & strict alias registry (`v2.catalog.*`, `v2.aliases.*`)
 //! - Smooth attended subscription presence lease (`v2.presence.*`)
 //! - Cross-platform local interactive PTY (`v2.pty.*`)
+//! - First steps, account, devices and the Home with its relay (`v2.onboarding.*`, `v2.home.*`)
 
 use crate::{
     EventBus,
@@ -16,6 +17,7 @@ use crate::{
         HandoffContextPacket, Sources, Successor, basis_of, build_packet, memory_project_id, renew_packet,
     },
     model_catalog::{ModelCatalogService, RuntimeTarget},
+    onboarding::OnboardingManager,
     presence::{PresenceReport, SessionPresenceLeaseManager},
     provider_auth::ProviderAuthManager,
     pty_manager::PtyManager,
@@ -37,32 +39,37 @@ use wovra_m1::{
 };
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
+fn is_onboarding(method: &str) -> bool {
+    method.starts_with("v2.onboarding.") || method.starts_with("v2.home.")
+}
+
 pub fn is_slow(method: &str) -> bool {
-    matches!(
-        method,
-        "v2.provider.status_all"
-            | "v2.provider.refresh_quota"
-            | "v2.provider.logout"
-            | "v2.catalog.list"
-            | "v2.catalog.refresh"
-            | "v2.project.add"
-            | "v2.project.git_status"
-            | "v2.project.remove"
-            | "v2.project.update"
-            | "v2.session.create"
-            | "v2.session.delete"
-            | "v2.session.update"
-            | "v2.session.switch_runtime"
-            | "v2.turn.cancel"
-            | "v2.approval.decide"
-            | "v2.provider.login_start"
-            | "v2.provider.login_cancel"
-            | "v2.aliases.resolve"
-            | "v2.terminal.exec"
-            | "v2.worker.create"
-            | "v2.pty.spawn"
-            | "v2.pty.kill"
-    )
+    is_onboarding(method)
+        || matches!(
+            method,
+            "v2.provider.status_all"
+                | "v2.provider.refresh_quota"
+                | "v2.provider.logout"
+                | "v2.catalog.list"
+                | "v2.catalog.refresh"
+                | "v2.project.add"
+                | "v2.project.git_status"
+                | "v2.project.remove"
+                | "v2.project.update"
+                | "v2.session.create"
+                | "v2.session.delete"
+                | "v2.session.update"
+                | "v2.session.switch_runtime"
+                | "v2.turn.cancel"
+                | "v2.approval.decide"
+                | "v2.provider.login_start"
+                | "v2.provider.login_cancel"
+                | "v2.aliases.resolve"
+                | "v2.terminal.exec"
+                | "v2.worker.create"
+                | "v2.pty.spawn"
+                | "v2.pty.kill"
+        )
 }
 
 /// How often a switch is prepared again when another change comes first.
@@ -80,9 +87,11 @@ pub struct Parts {
     pub role_mode: DaemonRoleMode,
     pub account: String,
     pub workspace_dir: Option<PathBuf>,
+    pub onboarding: Arc<OnboardingManager>,
 }
 
 pub struct V2Manager {
+    onboarding: Arc<OnboardingManager>,
     store: Arc<V2Store>,
     providers: Arc<ProviderAuthManager>,
     catalog: Arc<ModelCatalogService>,
@@ -118,6 +127,7 @@ impl V2Manager {
             }))
         });
         Self {
+            onboarding: p.onboarding,
             pty: Arc::new(PtyManager::new(Arc::clone(&p.events))),
             store: p.store,
             providers: p.providers,
@@ -134,12 +144,19 @@ impl V2Manager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn onboarding(&self) -> &Arc<OnboardingManager> {
+        &self.onboarding
+    }
+
     /// Goes on with messages from before a restart, once the engine has done the same.
     pub fn resume_turns(&self) -> Result<(), M1Error> {
+        self.onboarding.start();
         self.turns.as_ref().map_or(Ok(()), TurnRunner::resume)
     }
 
     pub fn shutdown(&self) {
+        self.onboarding.shutdown();
         if let Some(t) = &self.turns {
             t.close();
         }
@@ -506,6 +523,9 @@ impl V2Manager {
         params: &str,
     ) -> Result<Value, M1Error> {
         session.require_user()?;
+        if is_onboarding(method) {
+            return self.onboarding.call(session, method, params).await;
+        }
         let this = Arc::clone(self);
         let user_session = session.clone();
         let method = method.to_owned();

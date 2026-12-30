@@ -347,6 +347,17 @@ impl RelayHomeClient {
         self.mux.send_control(msg)
     }
 
+    /// Asks the relay for a sign of life. The answer shows in [`RelayHomeClient::silent_for`]
+    /// and keeps an otherwise quiet registration from running into the idle timeout.
+    pub fn heartbeat(&self) -> Result<()> {
+        self.mux.send_control(ControlMessage::Ping { nonce: now_wall_ms() })
+    }
+
+    /// How long ago the relay was last heard from.
+    pub fn silent_for(&self) -> Duration {
+        self.mux.silent_for()
+    }
+
     /// Accept the next incoming ciphertext stream forwarded by the blind relay.
     pub async fn accept_stream(&mut self) -> Option<IncomingRelayStream> {
         self.incoming_rx.recv().await

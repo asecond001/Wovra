@@ -611,7 +611,8 @@ impl HomeDb {
             && let Some(mut ws) = state.workspace.clone()
         {
             ws.policy_generation += 1;
-            changes.push(Change::Workspace(ws));
+            // First, so that the devices are recorded as revoked with this generation.
+            changes.insert(0, Change::Workspace(ws));
         }
         for c in &changes {
             persist(&tx, c, now)?;

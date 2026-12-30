@@ -3106,3 +3106,31 @@ async fn r4_p1_2_replacement_registration_staged_and_serialized_against_old_home
         home2.close();
     }
 }
+
+/// A Home without devices sends nothing for hours. Its heartbeats keep it registered, and tell
+/// it when the relay is no longer there.
+#[tokio::test]
+async fn heartbeats_keep_a_quiet_home_registered_and_notice_a_silent_relay() {
+    let mut mux = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+    mux.idle_timeout = Duration::from_millis(600);
+    let server = RelayServer::bind(loopback(), RelayServerConfig { mux, ..RelayServerConfig::default() })
+        .await
+        .unwrap();
+    let key = HomeRegistrationKey::generate().unwrap();
+    let mux = fast_mux_cfg(16 * 1024, 4096, Duration::from_secs(10));
+    let mut home =
+        RelayHomeClient::connect_tcp(server.local_addr(), "home-quiet", 1, &key, mux).await.unwrap();
+    home.sync_revocations(1, vec![], vec![]).await.unwrap();
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        home.heartbeat().unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(server.home_state("home-quiet"), RelayState::Active);
+    assert!(home.silent_for() < Duration::from_millis(400), "{:?}", home.silent_for());
+
+    // Without them the relay gives the registration up.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_ne!(server.home_state("home-quiet"), RelayState::Active);
+    assert!(home.silent_for() >= Duration::from_millis(400));
+}

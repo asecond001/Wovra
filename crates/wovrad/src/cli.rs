@@ -48,7 +48,7 @@ pub fn kill_group(child: &mut Child) {
 }
 
 /// Reads a stream to its end on its own thread and hands over the first [`KEPT`] bytes.
-fn drain(mut from: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+pub fn drain(mut from: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = [0u8; 16 * 1024];
@@ -65,7 +65,7 @@ fn drain(mut from: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
     rx
 }
 
-fn collect(rx: &mpsc::Receiver<Vec<u8>>, until: Instant) -> String {
+pub fn collect(rx: &mpsc::Receiver<Vec<u8>>, until: Instant) -> String {
     let mut out = Vec::new();
     while let Ok(part) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
         out.extend(part);

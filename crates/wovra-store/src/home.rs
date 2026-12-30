@@ -20,15 +20,9 @@ use wovra_protocol::{
     },
 };
 
-pub(crate) const M2_EXTRA_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS external_effect_origin (
-    task_id TEXT NOT NULL,
-    origin_call_id TEXT NOT NULL,
-    durable_call_seq INTEGER NOT NULL,
-    effect_id TEXT NOT NULL UNIQUE REFERENCES effect_v2(effect_id),
-    attempt_id TEXT NOT NULL,
-    PRIMARY KEY (task_id, origin_call_id, durable_call_seq)
-) WITHOUT ROWID;
+/// Tables that came without a version of their own. A database of the current version may have been
+/// written before them, so `ensure_device_history` looks after them whenever one is opened.
+const DEVICE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS home_relay_state (
     home_id TEXT PRIMARY KEY,
     sync_seq INTEGER NOT NULL DEFAULT 0
@@ -39,6 +33,39 @@ CREATE TABLE IF NOT EXISTS home_relay_ticket (
     device_id TEXT,
     body TEXT NOT NULL,
     PRIMARY KEY (home_id, ticket_id)
+) WITHOUT ROWID;
+-- Every relay that was ever told to let a ticket through, and the policy generation with which it
+-- confirmed that the ticket is revoked. Only that relay can confirm it, whichever is used now.
+-- An empty relay_url stands for one nobody wrote down, from before this table existed.
+CREATE TABLE IF NOT EXISTS home_ticket_relay (
+    home_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    relay_url TEXT NOT NULL,
+    confirmed_generation INTEGER,
+    PRIMARY KEY (home_id, ticket_id, relay_url)
+) WITHOUT ROWID;
+-- What a device said about itself when it was paired. Pairing sessions are deleted soon after.
+CREATE TABLE IF NOT EXISTS home_device_detail (
+    device_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    ed25519_pubkey TEXT NOT NULL
+) WITHOUT ROWID;
+-- With which policy generation a device was revoked first. Later changes of the policy, also for
+-- other devices, do not change it.
+CREATE TABLE IF NOT EXISTS home_device_revocation (
+    device_id TEXT PRIMARY KEY,
+    policy_generation INTEGER NOT NULL
+) WITHOUT ROWID;
+";
+
+pub(crate) const M2_EXTRA_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS external_effect_origin (
+    task_id TEXT NOT NULL,
+    origin_call_id TEXT NOT NULL,
+    durable_call_seq INTEGER NOT NULL,
+    effect_id TEXT NOT NULL UNIQUE REFERENCES effect_v2(effect_id),
+    attempt_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, origin_call_id, durable_call_seq)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pairing_invite (
     invite_id TEXT PRIMARY KEY,
@@ -451,6 +478,154 @@ pub(crate) fn ensure_m2_migrations(conn: &Connection) -> Result<()> {
         conn.execute("ALTER TABLE m3_verify_receipt ADD COLUMN assignment_id TEXT NOT NULL DEFAULT ''", [])?;
     }
     Ok(())
+}
+
+/// Creates what an earlier build of the same version did not have, and writes down what is not known
+/// about its devices: a ticket without a relay on record was handed out for one that nobody can
+/// name any more. That is not the same as a ticket no relay ever heard of.
+pub(crate) fn ensure_device_history(conn: &Connection) -> Result<()> {
+    const TICKETS: &str = "SELECT t.home_id, t.ticket_id, '', NULL FROM home_relay_ticket t
+        WHERE t.device_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM home_ticket_relay r
+            WHERE r.home_id = t.home_id AND r.ticket_id = t.ticket_id)";
+    // The sessions a device lost with its revocation were recorded with the same generation. If
+    // even that is missing, the current one is certainly not too early.
+    const REVOKED: &str = "SELECT d.id, coalesce(
+            (SELECT max(s.last_revoked_gen) FROM device_session_revocation s WHERE s.device_id = d.id),
+            (SELECT json_extract(w.body, '$.policy_generation') FROM workspace w), 0)
+        FROM device d WHERE json_extract(d.body, '$.revoked')
+            AND NOT EXISTS (SELECT 1 FROM home_device_revocation r WHERE r.device_id = d.id)";
+    let known: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN
+             ('home_relay_state', 'home_relay_ticket', 'home_ticket_relay', 'home_device_detail', 'home_device_revocation')",
+        [],
+        |r| r.get(0),
+    )?;
+    let missing = |rows: &str| -> Result<bool> {
+        Ok(conn.query_row(&format!("SELECT EXISTS ({rows})"), [], |r| r.get(0))?)
+    };
+    if known == 5 && !missing(TICKETS)? && !missing(REVOKED)? {
+        return Ok(());
+    }
+    let tx = crate::util::immediate(conn)?;
+    tx.execute_batch(DEVICE_SCHEMA)?;
+    tx.execute(&format!("INSERT OR IGNORE INTO home_ticket_relay {TICKETS}"), [])?;
+    tx.execute(&format!("INSERT OR IGNORE INTO home_device_revocation {REVOKED}"), [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// One device as its Home has it on record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeDeviceRecord {
+    pub device_id: String,
+    pub revoked: bool,
+    /// Policy generation with which it was revoked first.
+    pub revoked_generation: Option<u64>,
+    /// Missing if it was paired before this was recorded.
+    pub name: Option<String>,
+    /// Base64url without padding.
+    pub ed25519_pubkey: Option<String>,
+    pub relay_ticket_id: Option<String>,
+    /// The relays that let its ticket through, unless they confirmed that it is revoked.
+    pub relays: Vec<TicketRelay>,
+}
+
+/// A relay that was told about the ticket of a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketRelay {
+    /// `None` if it was told before that was recorded. Nobody can confirm in its place.
+    pub relay_url: Option<String>,
+    /// Policy generation of the snapshot with which it confirmed the revocation.
+    pub confirmed_generation: Option<u64>,
+}
+
+fn read_device_records(conn: &Connection) -> Result<Vec<HomeDeviceRecord>> {
+    let has = |table: &str| -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)";
+        Ok(conn.query_row(sql, [table], |r| r.get(0))?)
+    };
+    if !has("device")? {
+        return Ok(vec![]);
+    }
+    let mut out = vec![];
+    let mut devices = conn.prepare("SELECT body FROM device ORDER BY id")?;
+    for body in devices.query_map([], |r| r.get::<_, String>(0))? {
+        let d: Device = serde_json::from_str(&body?)?;
+        out.push(HomeDeviceRecord {
+            device_id: d.id,
+            revoked: d.revoked,
+            revoked_generation: None,
+            name: None,
+            ed25519_pubkey: None,
+            relay_ticket_id: None,
+            relays: vec![],
+        });
+    }
+    if has("home_device_detail")? {
+        let mut q =
+            conn.prepare("SELECT name, ed25519_pubkey FROM home_device_detail WHERE device_id = ?1")?;
+        for d in &mut out {
+            if let Some((name, key)) =
+                q.query_row([&d.device_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?
+            {
+                (d.name, d.ed25519_pubkey) = (Some(name), Some(key));
+            }
+        }
+    }
+    if has("home_relay_ticket")? {
+        let mut q = conn.prepare("SELECT ticket_id FROM home_relay_ticket WHERE device_id = ?1")?;
+        for d in &mut out {
+            d.relay_ticket_id = q.query_row([&d.device_id], |r| r.get(0)).optional()?;
+        }
+    }
+    if has("home_ticket_relay")? {
+        let mut q = conn.prepare(
+            "SELECT relay_url, confirmed_generation FROM home_ticket_relay WHERE ticket_id = ?1 ORDER BY relay_url",
+        )?;
+        for d in &mut out {
+            let rows = q.query_map([&d.relay_ticket_id], |r| {
+                let confirmed: Option<i64> = r.get(1)?;
+                let url = Some(r.get(0)?).filter(|url: &String| !url.is_empty());
+                Ok(TicketRelay { relay_url: url, confirmed_generation: confirmed.map(|g| g as u64) })
+            })?;
+            d.relays = rows.collect::<rusqlite::Result<_>>()?;
+        }
+    }
+    if has("home_device_revocation")? {
+        let mut q =
+            conn.prepare("SELECT policy_generation FROM home_device_revocation WHERE device_id = ?1")?;
+        for d in &mut out {
+            let generation: Option<i64> = q.query_row([&d.device_id], |r| r.get(0)).optional()?;
+            d.revoked_generation = generation.map(|g| g as u64);
+        }
+    }
+    // A stopped Home that nobody has opened since is read as `ensure_device_history` would leave it.
+    for d in out.iter_mut().filter(|d| d.relay_ticket_id.is_some() && d.relays.is_empty()) {
+        d.relays.push(TicketRelay { relay_url: None, confirmed_generation: None });
+    }
+    Ok(out)
+}
+
+/// The route ticket handed to a device when it is paired.
+#[derive(Debug, Clone, Copy)]
+pub struct RelayTicketRecord<'a> {
+    pub ticket_id: &'a str,
+    pub body: &'a str,
+    /// The relay it was issued for.
+    pub relay_url: &'a str,
+}
+
+/// The devices of the Home in `dir` while it is stopped. Changes nothing there, and in particular
+/// does not take the Home over. `None` if there is no Home.
+pub fn home_device_records(dir: &Path) -> Result<Option<Vec<HomeDeviceRecord>>> {
+    let file = dir.join("home.db");
+    if !file.try_exists()? {
+        return Ok(None);
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(file, flags)?;
+    conn.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)?;
+    read_device_records(&conn).map(Some)
 }
 
 impl HomeDb {
@@ -2060,7 +2235,7 @@ impl HomeDb {
             &[(String, String)],
         ) -> std::result::Result<(String, Device, Vec<(String, String)>, R), StoreError>,
     ) -> Result<R> {
-        self.approve_pairing_with_relay_tx(pairing_id, now, None, plan)
+        self.approve_pairing_with_relay_tx(pairing_id, now, None, None, plan)
     }
 
     #[allow(clippy::type_complexity)]
@@ -2068,7 +2243,8 @@ impl HomeDb {
         &mut self,
         pairing_id: &str,
         now: Now,
-        relay_record: Option<(&str, &str)>,
+        relay_record: Option<RelayTicketRecord<'_>>,
+        detail: Option<(&str, &str)>,
         plan: impl FnOnce(
             &str,
             &[(String, String)],
@@ -2112,10 +2288,21 @@ impl HomeDb {
                 params![pid, body],
             )?;
         }
-        if let Some((ticket, body)) = relay_record {
+        if let Some((name, ed25519_pubkey)) = detail {
+            tx.execute(
+                "INSERT OR REPLACE INTO home_device_detail VALUES (?1, ?2, ?3)",
+                params![device.id, name, ed25519_pubkey],
+            )?;
+        }
+        if let Some(r) = relay_record {
+            let home = &self.state.ws().home_id;
             tx.execute(
                 "INSERT INTO home_relay_ticket VALUES (?1, ?2, ?3, ?4)",
-                params![self.state.ws().home_id, ticket, device.id, body],
+                params![home, r.ticket_id, device.id, r.body],
+            )?;
+            tx.execute(
+                "INSERT INTO home_ticket_relay VALUES (?1, ?2, ?3, NULL)",
+                params![home, r.ticket_id, r.relay_url],
             )?;
         }
         tx.commit()?;
@@ -2162,6 +2349,59 @@ impl HomeDb {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Writes down that `relay_url` is about to be told of all tickets that are not revoked.
+    pub fn offer_tickets_to_relay(&mut self, relay_url: &str) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        let home = &self.state.ws().home_id;
+        let tickets: Vec<(String, String)> = tx
+            .prepare_cached(
+                "SELECT ticket_id, device_id FROM home_relay_ticket WHERE home_id = ?1 AND device_id IS NOT NULL",
+            )?
+            .query_map([home], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (ticket, device) in tickets {
+            if self.state.devices.get(&device).is_some_and(|d| !d.revoked) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO home_ticket_relay VALUES (?1, ?2, ?3, NULL)",
+                    params![home, ticket, relay_url],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes down that `relay_url` applied the snapshot of `generation`, in which `revoked` were
+    /// revoked. Says nothing about any other relay.
+    pub fn relay_confirmed_revoked(
+        &mut self,
+        relay_url: &str,
+        revoked: &[String],
+        generation: u64,
+    ) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_run_gen(&tx, self.run_gen)?;
+        for ticket in revoked {
+            tx.execute(
+                "UPDATE home_ticket_relay SET confirmed_generation = ?4
+                 WHERE home_id = ?1 AND ticket_id = ?2 AND relay_url = ?3
+                   AND (confirmed_generation IS NULL OR confirmed_generation <
+                        (SELECT r.policy_generation FROM home_device_revocation r
+                         JOIN home_relay_ticket t ON t.device_id = r.device_id
+                         WHERE t.home_id = ?1 AND t.ticket_id = ?2))",
+                params![self.state.ws().home_id, ticket, relay_url, generation as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Everything recorded about the devices of this Home.
+    pub fn device_records(&self) -> Result<Vec<HomeDeviceRecord>> {
+        read_device_records(&self.conn)
     }
 
     pub fn relay_ticket_snapshot(&self) -> Result<(Vec<String>, Vec<String>)> {
@@ -2662,6 +2902,14 @@ pub(crate) fn persist(tx: &Transaction<'_>, c: &Change, now: Now) -> Result<()> 
         Change::Device(d) => {
             tx.prepare_cached("INSERT OR REPLACE INTO device (id, body) VALUES (?1, ?2)")?
                 .execute(params![d.id, json(d)?])?;
+            if d.revoked {
+                // The workspace comes before the devices of a decision, so this is its generation.
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO home_device_revocation (device_id, policy_generation)
+                     SELECT ?1, json_extract(body, '$.policy_generation') FROM workspace WHERE id = 1",
+                )?
+                .execute([&d.id])?;
+            }
         }
         Change::Task(t) => {
             // Jobs and graphs refer to the row, so it is updated in place.

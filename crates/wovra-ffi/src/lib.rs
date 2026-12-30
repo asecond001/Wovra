@@ -23,6 +23,9 @@ use wovra_net::{
 
 uniffi::setup_scaffolding!();
 
+mod discovery;
+pub use discovery::*;
+
 fn ffi_runtime() -> Result<&'static tokio::runtime::Runtime, FfiError> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     match RT.get_or_init(|| {
@@ -586,10 +589,8 @@ impl From<RelayCredential> for FfiRelayCredential {
 
 impl From<FfiRelayCredential> for RelayCredential {
     fn from(value: FfiRelayCredential) -> Self {
-        Self {
-            route: RelayRoute { relay_url: value.relay_url, home_route_id: value.home_route_id },
-            ticket: value.ticket,
-        }
+        let route = RelayRoute { relay_url: value.relay_url, home_route_id: value.home_route_id };
+        Self::new(route, value.ticket)
     }
 }
 

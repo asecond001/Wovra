@@ -793,6 +793,22 @@ async fn windows_named_pipe_requires_token_and_blocks_second_instance() {
     assert!(!tok_path.exists(), "ipc.token must be removed on listener drop");
 }
 
+/// A new relay needs the Home to start again. While something runs on it, nothing changes, neither
+/// in the settings nor for the tasks that come next.
+#[cfg(unix)]
+async fn relay_change_is_refused(stream: &mut UnixStream, seq: &mut u64) {
+    let before = call_m1_raw(stream, seq, "v2.home.status", serde_json::json!({})).await.unwrap();
+    let paused = call_m1_raw(stream, seq, "daemon.update.preflight", serde_json::json!({})).await.unwrap();
+    let relay = serde_json::json!({ "relay_url": "wss://relay.example" });
+    let e = call_m1_raw(stream, seq, "v2.home.configure_relay", relay).await.unwrap_err();
+    assert!(e.contains("ERR_ACTIVE_TASKS_RUNNING"), "got: {e}");
+    let after = call_m1_raw(stream, seq, "v2.home.status", serde_json::json!({})).await.unwrap();
+    assert_eq!((&after["relay"], &after["autostart"]), (&before["relay"], &before["autostart"]));
+    assert_eq!(after["home"]["sync_addr"], before["home"]["sync_addr"], "the Home was started again");
+    let still = call_m1_raw(stream, seq, "daemon.update.preflight", serde_json::json!({})).await.unwrap();
+    assert_eq!(still["paused_new_tasks"], paused["paused_new_tasks"], "new tasks stayed refused");
+}
+
 #[cfg(unix)]
 async fn call_m1_raw(
     stream: &mut UnixStream,
@@ -1664,6 +1680,7 @@ async fn m3_pause_requested_blocks_preflight_and_shutdown_until_paused_confirmed
     .await
     .unwrap_err();
     assert!(shut_err.contains("ERR_ACTIVE_TASKS_RUNNING"), "got: {shut_err}");
+    relay_change_is_refused(&mut client, &mut seq).await;
 
     // Release runner stop confirmation -> task transitions to `paused` -> preflight unblocks!
     release.notify_waiters();
@@ -2651,6 +2668,7 @@ async fn in_flight_m1_compose_merge_intent_and_m3_cas_publish_block_non_forced_s
     .await
     .unwrap_err();
     assert!(shut_m3_merge.contains("ERR_ACTIVE_TASKS_RUNNING"), "got: {shut_m3_merge}");
+    relay_change_is_refused(&mut ctrl, &mut seq).await;
 
     m3_gate.release();
     state.set_m3_merge_stage_hook_for_test(None);

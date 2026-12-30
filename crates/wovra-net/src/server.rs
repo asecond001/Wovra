@@ -94,6 +94,7 @@ const LEGACY_RESTORE_DISABLED: &str = "ConfirmIsolation is gone. Record isolatio
 mod home_relay;
 
 use home_relay::ConfiguredHomeRelay;
+pub use home_relay::{RelayLinkState, RelayLinkStatus};
 
 /// Explicit session access scope (empty `Only` NEVER escalates to `All`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,7 +672,8 @@ impl HomeRuntime {
         Ok(invite)
     }
 
-    async fn create_configured_invite(&self, ttl_secs: Option<u64>) -> Result<CreatedInvite> {
+    /// A v2 invite that also leads through the configured relay, once that knows the ticket.
+    pub async fn create_configured_invite(&self, ttl_secs: Option<u64>) -> Result<CreatedInvite> {
         let Some(relay) = self.configured_relay.as_ref() else {
             return self.create_invite_v2(ttl_secs, None);
         };
@@ -742,7 +744,7 @@ impl HomeRuntime {
         }
 
         // Pre-validate CSR and issue certificate before acquiring DB lock (re-verified inside tx!).
-        let (csr_pem_preview, supports_pickup) = {
+        let (csr_pem_preview, supports_pickup, device_name, device_key) = {
             let db = self.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             let rows = db.load_pairing_sessions()?;
             let raw = rows
@@ -759,7 +761,8 @@ impl HomeRuntime {
                     "short code mismatch — possible MITM or mistyped code".into(),
                 ));
             }
-            (rec.csr_pem, rec.receipt_ack)
+            let key = URL_SAFE_NO_PAD.encode(&rec.client_pubkey_raw);
+            (rec.csr_pem, rec.receipt_ack, rec.device_name, key)
         };
         let configured_ticket =
             if self.configured_relay.is_some() && supports_pickup && device_route_ticket.is_none() {
@@ -779,10 +782,14 @@ impl HomeRuntime {
             device_route_ticket.or(configured_ticket.as_ref().map(|(ticket, _)| ticket));
         let configured_record =
             configured_ticket.as_ref().map(|(_, record)| serde_json::to_string(record)).transpose()?;
-        let relay_record = configured_ticket
-            .as_ref()
-            .zip(configured_record.as_deref())
-            .map(|((_, record), body)| (record.ticket_id.as_str(), body));
+        let relay_record = match (&configured_ticket, &configured_record, &self.configured_relay) {
+            (Some((_, record)), Some(body), Some(relay)) => Some(wovra_store::RelayTicketRecord {
+                ticket_id: &record.ticket_id,
+                body,
+                relay_url: &relay.route.relay_url,
+            }),
+            _ => None,
+        };
         let client_cert_pem = self.pki.issue_client_cert_from_csr(&csr_pem_preview, &device_id)?;
         let home_cert_pem = self.pki.home_cert_pem().to_owned();
         let sync_addr = self.sync_addr.clone();
@@ -798,8 +805,12 @@ impl HomeRuntime {
             let now = self.now();
             let now_ms = now.wall_ms;
             let device_for_tx = device.clone();
-            let res =
-                db.approve_pairing_with_relay_tx(pairing_id, now, relay_record, |target_raw, all_rows| {
+            let res = db.approve_pairing_with_relay_tx(
+                pairing_id,
+                now,
+                relay_record,
+                Some((&device_name, &device_key)),
+                |target_raw, all_rows| {
                     let target: PairingRecord = serde_json::from_str(target_raw)?;
                     if !matches!(target.outcome, PairingOutcome::Pending) {
                         return Err(wovra_store::StoreError::Corrupt(
@@ -852,7 +863,8 @@ impl HomeRuntime {
                         }
                     }
                     Ok((invite_id, device_for_tx, updates, records))
-                });
+                },
+            );
             res.map_err(|e| match e {
                 wovra_store::StoreError::StaleWriter { .. } => NetError::Store(e),
                 other => NetError::PairingFailed(other.to_string()),

@@ -499,7 +499,7 @@ impl Drop for EgressManager {
 }
 
 /// TLS towards the official API hosts, trusting what the operating system trusts.
-fn tls_config() -> Result<Arc<rustls::ClientConfig>, M1Error> {
+pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, M1Error> {
     let mut roots = rustls::RootCertStore::empty();
     let found = rustls_native_certs::load_native_certs();
     roots.add_parsable_certificates(found.certs);

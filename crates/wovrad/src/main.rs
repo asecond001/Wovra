@@ -10,7 +10,8 @@ const USAGE: &str = "wovrad [--socket PATH] [--db PATH] [--workspace ID] [--work
        [--mode standalone-home|embedded-home|paired-remote]
 
 Environment: WOVRA_SOCKET, WOVRA_DB, WOVRA_WORKSPACE, WOVRA_WORKSPACE_DIR, WOVRA_CODEX_BIN,
-WOVRA_DAEMON_MODE, WOVRA_REMOTE_HOME_IDENTITY
+WOVRA_DAEMON_MODE, WOVRA_REMOTE_HOME_IDENTITY, WOVRA_ACCOUNT_API_URL or WOVRA_ACCOUNT_DIRECTORY
+(the account service to offer; Wovra also works without an account)
 Tasks and the terminal need a workspace directory; there is no default.
 
 A workspace stays bound to the directory and repository it was first opened with. Pass

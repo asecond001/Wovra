@@ -37,10 +37,10 @@ use wovra_store::{
     PrivateMemoryRefusal, PrivateProposalInput, PrivateProposalPayload, REPLICA_SCHEMA_VERSION,
     RUNNER_SCHEMA_VERSION, ReleaseEvidence, ReleaseOutcome, ReplicaDb, Resolution, RestoreReconcile,
     RestoreRefusal, RestoreResolution, RestoreStage, RunnerDb, SNAPSHOT_MAX_PAGE_BYTES, SnapshotRefusal,
-    StageDiscard, StageOutcome, StoreError, VerificationJobKind, VerificationJobState, VerificationTrust,
-    VerifierFacts, collect_recursive_object_closure, compute_test_digest, create_encrypted_backup,
-    host_fingerprint, job_result_digest, migrate_m1_db_scope_first, migrate_m1_db_scope_first_with_fault,
-    restore_encrypted_backup, serve, verify_encrypted_backup,
+    StageDiscard, StageOutcome, StoreError, TicketRelay, VerificationJobKind, VerificationJobState,
+    VerificationTrust, VerifierFacts, collect_recursive_object_closure, compute_test_digest,
+    create_encrypted_backup, host_fingerprint, job_result_digest, migrate_m1_db_scope_first,
+    migrate_m1_db_scope_first_with_fault, restore_encrypted_backup, serve, verify_encrypted_backup,
 };
 
 fn run_git(dir: &Path, empty_cfg: &Path, args: &[&str]) -> String {
@@ -472,6 +472,63 @@ fn split_schema_versions_and_v1_migration_quarantines_unprovable_rows() {
         StoreError::NewerSchema { found, supported }
             if found == HOME_SCHEMA_VERSION + 1 && supported == HOME_SCHEMA_VERSION
     ));
+}
+
+/// When a device was revoked is on record for good, also if an earlier build of the same schema
+/// version revoked it, and whatever that build did not know about its relay ticket stays unknown.
+#[test]
+fn a_first_revocation_keeps_its_generation_across_other_revocations_and_an_upgrade() {
+    let tmp = TempDir::new().unwrap();
+    let devices = ["mgr", "phone", "tablet", "watch"].map(|id| device(id, &[Role::Read, Role::Manage]));
+    let mut db = init_home(tmp.path(), "ws", "home", devices.to_vec());
+    let revoke = |db: &mut HomeDb, id: &str| {
+        let kind = CmdKind::RevokeDevice(v1::RevokeDevice { device: id.into() });
+        db.handle(&make_cmd("ws", "mgr", &format!("revoke-{id}"), kind), now(20)).unwrap();
+        db.state().ws().policy_generation
+    };
+    let phone = revoke(&mut db, "phone");
+    let tablet = revoke(&mut db, "tablet");
+    assert!(tablet > phone);
+    let expected = |db: &HomeDb| {
+        let all = db.device_records().unwrap();
+        let of = |id: &str| all.iter().find(|d| d.device_id == id).unwrap().clone();
+        let generations = ["mgr", "phone", "tablet", "watch"].map(|id| of(id).revoked_generation);
+        assert_eq!(generations, [None, Some(phone), Some(tablet), None]);
+        of("phone").relays
+    };
+    assert!(expected(&db).is_empty());
+
+    // As an earlier build left it: a ticket, and nothing about relays or generations.
+    db.connection()
+        .execute_batch(
+            "INSERT INTO home_relay_ticket VALUES ('home', 'ticket', 'phone', '{}'), ('home', 'offer', NULL, '{}');
+             DROP TABLE home_ticket_relay; DROP TABLE home_device_revocation;",
+        )
+        .unwrap();
+    drop(db);
+    let unknown = vec![TicketRelay { relay_url: None, confirmed_generation: None }];
+    let read = wovra_store::home_device_records(tmp.path()).unwrap().unwrap();
+    assert_eq!(read.iter().find(|d| d.device_id == "phone").unwrap().relays, unknown);
+    for _ in 0..2 {
+        let mut db = HomeDb::open(tmp.path(), Durability::Off).unwrap();
+        assert_eq!(expected(&db), unknown);
+        // Nobody can confirm in the place of a relay that is not known.
+        db.relay_confirmed_revoked("wss://other", &["ticket".into()], tablet).unwrap();
+        assert_eq!(expected(&db), unknown);
+        let markers: i64 =
+            db.connection().query_row("SELECT count(*) FROM home_ticket_relay", [], |r| r.get(0)).unwrap();
+        assert_eq!(markers, 1, "an offer nobody took is no ticket of a device");
+    }
+
+    // What a relay confirmed before the revocation is replaced, what it confirmed since is kept.
+    let mut db = HomeDb::open(tmp.path(), Durability::Off).unwrap();
+    db.connection()
+        .execute("INSERT INTO home_ticket_relay VALUES ('home', 'ticket', 'wss://a', ?1)", [phone as i64 - 1])
+        .unwrap();
+    for generation in [phone, tablet] {
+        db.relay_confirmed_revoked("wss://a", &["ticket".into()], generation).unwrap();
+        assert_eq!(expected(&db)[1].confirmed_generation, Some(phone));
+    }
 }
 
 #[test]

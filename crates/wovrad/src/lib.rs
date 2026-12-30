@@ -13,21 +13,26 @@ mod cli;
 mod egress;
 mod events;
 mod handoff;
+mod home_relay;
 mod m1_rpc;
 mod m2_rpc;
 mod m3_rpc;
 mod model_catalog;
+mod onboarding;
 mod presence;
 mod provider_auth;
 mod pty_manager;
 mod redaction;
 mod role;
+mod task_gate;
 mod transport;
 mod turns;
 mod v2_rpc;
 mod v2_store;
 
 pub use events::EventBus;
+pub use home_relay::{CloudHomeConnector, CloudTrustBoundary, UnconfiguredCloudHome};
+pub use onboarding::{AccountServiceConfig, OnboardingHost, SecretStore};
 pub use role::{DaemonRoleMode, RoleBinding, RoleGuard};
 pub use transport::{
     LocalConnection, LocalListener, constant_time_token_eq, is_valid_windows_pipe_name,
@@ -54,7 +59,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Mutex as AsyncMutex, Semaphore, broadcast, mpsc, oneshot},
+    sync::{Semaphore, broadcast, mpsc, oneshot},
 };
 use wovra_client::{
     BlockAuthor as CAuthor, BlockChangeKind as CChangeKind, BubbleState as CBubbleState,
@@ -164,6 +169,8 @@ pub struct DaemonConfig {
     pub limits: RunLimits,
     /// The other agents and the provider programs. Default: what this computer has.
     pub agents: Option<AgentHost>,
+    /// Account service, secure storage and cloud connector. Default: what this computer has.
+    pub onboarding: Option<OnboardingHost>,
 }
 
 /// Agents and logins that are named instead of looked for, e.g. in tests.
@@ -199,6 +206,7 @@ impl DaemonConfig {
             codex: CodexConfig::default(),
             limits: RunLimits::default(),
             agents: None,
+            onboarding: None,
         }
     }
 }
@@ -256,10 +264,9 @@ pub struct DaemonState {
     socket_path: PathBuf,
     state_root: PathBuf,
     daemon_instance_id: String,
-    draining_for_update: Arc<AtomicBool>,
+    gate: Arc<task_gate::TaskGate>,
     drain_state: StdMutex<DrainState>,
     conn_seq: AtomicU64,
-    preflight_lock: AsyncMutex<()>,
     shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
     slow_calls: Arc<Semaphore>,
     /// Keeps the role claimed for as long as this daemon runs.
@@ -343,13 +350,6 @@ impl DaemonState {
             Arc::clone(&draining_for_update),
             mode,
         ));
-        let m3 = Arc::new(m3_rpc::M3Manager::new(
-            Arc::clone(&m2),
-            &state_root,
-            config.workspace_dir.clone(),
-            Arc::clone(&draining_for_update),
-            config.remote_home_identity,
-        ));
         // Also without an engine, a daemon does not serve a directory that is none.
         let workspace_dir = match &config.workspace_dir {
             Some(dir) => Some(
@@ -368,6 +368,20 @@ impl DaemonState {
         let events = Arc::new(EventBus::with_instance(daemon_instance_id.clone()));
         let v2_store =
             Arc::new(v2_store::V2Store::open_bound(&state_root, &binding, workspace_dir.as_deref())?);
+        let private_dir = binding.workbench_dir(&state_root);
+        let remote_home = Arc::new(home_relay::RemoteHome::new(
+            Arc::clone(&v2_store),
+            config.remote_home_identity,
+            config.workspace.clone(),
+        ));
+        let m3 = Arc::new(m3_rpc::M3Manager::new(
+            Arc::clone(&m2),
+            &state_root,
+            config.workspace_dir.clone(),
+            Arc::clone(&draining_for_update),
+            Arc::clone(&remote_home),
+        ));
+        let gate = Arc::new(task_gate::TaskGate::new(Arc::clone(&m2), Arc::clone(&m3), draining_for_update));
         let presence = Arc::new(presence::SessionPresenceLeaseManager::new(Arc::clone(&events)));
         let (mut settings, credentials, providers) = match config.agents {
             Some(host) => {
@@ -411,6 +425,26 @@ impl DaemonState {
         } else {
             (None, None)
         };
+        let host = config.onboarding.unwrap_or_else(OnboardingHost::of_user);
+        let home = home_relay::HomeRelayManager::new(home_relay::Parts {
+            store: Arc::clone(&v2_store),
+            events: Arc::clone(&events),
+            m2: Arc::clone(&m2),
+            client: Arc::clone(&client),
+            remote: remote_home,
+            gate: Arc::clone(&gate),
+            staging: private_dir.join("remote-sync-staging"),
+            cloud: Arc::clone(&host.cloud),
+        })?;
+        let onboarding = Arc::new(onboarding::OnboardingManager::new(onboarding::Parts {
+            store: Arc::clone(&v2_store),
+            events: Arc::clone(&events),
+            providers: Arc::clone(&providers),
+            home: Arc::new(home),
+            host,
+            secret_key: onboarding::secret_key(&private_dir),
+            default_directory: private_dir.join("account-directory"),
+        }));
         let v2 = Arc::new(v2_rpc::V2Manager::new(v2_rpc::Parts {
             store: v2_store,
             events: Arc::clone(&events),
@@ -420,6 +454,7 @@ impl DaemonState {
             presence,
             egress,
             role_mode: mode,
+            onboarding,
             account: config.account.clone(),
             workspace_dir: workspace_dir.clone(),
         }));
@@ -436,10 +471,9 @@ impl DaemonState {
             socket_path: config.socket_path,
             state_root,
             daemon_instance_id,
-            draining_for_update,
+            gate,
             drain_state: StdMutex::new(DrainState::default()),
             conn_seq: AtomicU64::new(1),
-            preflight_lock: AsyncMutex::new(()),
             shutdown_tx: StdMutex::new(None),
             slow_calls: Arc::new(Semaphore::new(MAX_SLOW_CALLS)),
             role,
@@ -496,15 +530,14 @@ impl DaemonState {
     }
 
     fn set_draining_flags(&self, draining: bool) {
-        self.draining_for_update.store(draining, Ordering::SeqCst);
         if let Some(m1) = &self.m1 {
             m1.set_draining_for_update(draining);
         }
-        self.m3.set_draining_for_update(draining);
+        self.gate.set_closed(draining);
     }
 
     fn is_draining(&self) -> bool {
-        self.draining_for_update.load(Ordering::SeqCst)
+        self.gate.is_closed()
     }
 
     /// Waits for any in-flight M1/M3/Home submission or dispatch critical sections to settle after
@@ -513,26 +546,17 @@ impl DaemonState {
         if let Some(m1) = self.m1.clone() {
             let _ = tokio::task::spawn_blocking(move || m1.sync_draining_critical_section()).await;
         }
-        self.m3.sync_draining_critical_section();
-        if let Some(rt) = self.m2.running_runtime().await {
-            let _ = tokio::task::spawn_blocking(move || rt.sync_draining_critical_section()).await;
-        }
+        self.gate.settle().await;
     }
 
     /// Kicks local Home dispatch after releasing `draining_for_update` so previously queued
     /// tasks immediately receive leases on online runners.
     async fn resume_home_dispatch_if_running(&self) {
-        if let Some(rt) = self.m2.running_runtime().await {
-            let _ = tokio::task::spawn_blocking(move || {
-                rt.sync_draining_critical_section();
-                let _ = rt.tick();
-            })
-            .await;
-        }
+        self.gate.resume_dispatch().await;
     }
 
     /// Clears `draining_for_update` if an active pause lease has expired (never if shutting down).
-    /// Must be called while holding `self.preflight_lock`.
+    /// Must be called while holding `self.gate.lock`.
     async fn expire_drain_if_due_locked(&self) {
         let expired = {
             let mut ds = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -554,7 +578,7 @@ impl DaemonState {
     }
 
     async fn expire_drain_for_seq(&self, expected_seq: u64) {
-        let _guard = self.preflight_lock.lock().await;
+        let _guard = self.gate.lock.lock().await;
         let expired = {
             let mut ds = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
             if !ds.shutting_down
@@ -577,7 +601,7 @@ impl DaemonState {
     /// Auto-releases `draining_for_update` when the IPC client connection that enabled the pause
     /// disconnects without completing `daemon.shutdown` (P0-2).
     async fn release_drain_for_connection(&self, conn_id: u64) {
-        let _guard = self.preflight_lock.lock().await;
+        let _guard = self.gate.lock.lock().await;
         let released = {
             let mut ds = self.drain_state.lock().unwrap_or_else(|e| e.into_inner());
             if !ds.shutting_down && ds.owner_conn_id == Some(conn_id) {
@@ -627,7 +651,7 @@ impl DaemonState {
         let raw = if params.trim().is_empty() { "{}" } else { params };
         let req: UpdatePreflightParams = serde_json::from_str(raw)
             .map_err(|e| M1Error::new(ErrorCode::InvalidArgument, format!("parameters: {e}")))?;
-        let _guard = self.preflight_lock.lock().await;
+        let _guard = self.gate.lock.lock().await;
         self.expire_drain_if_due_locked().await;
 
         let active_tasks = match req.pause_new_tasks {
@@ -740,7 +764,7 @@ impl DaemonState {
                 "ERR_DAEMON_INSTANCE_MISMATCH: daemon_instance_id does not match this wovrad instance",
             ));
         }
-        let _guard = self.preflight_lock.lock().await;
+        let _guard = self.gate.lock.lock().await;
         self.expire_drain_if_due_locked().await;
 
         // P0-2: Set draining BEFORE syncing in-flight critical sections and re-scanning active tasks!
@@ -792,6 +816,7 @@ impl DaemonState {
     }
 
     pub async fn stop_m2_home(&self) {
+        let _lifecycle = self.m2.lifecycle().await;
         self.m2.stop_if_running().await;
     }
 
