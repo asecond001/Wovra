@@ -451,7 +451,8 @@ fn lody_documents_are_read_with_their_later_changes() {
     );
     assert_eq!(shown(s, 1), ["user: Thanks"]);
     // Its worktree says where it worked, while there is one.
-    let worktree = root.join("repos/github---me---notes/worktrees/abc");
+    // Joined one by one, as it is compared as text: Windows would keep a `/`.
+    let worktree = root.join("repos").join("github---me---notes").join("worktrees").join("abc");
     fs::create_dir_all(&worktree).unwrap();
     assert_eq!(all_of(SourceApp::Lody, &root).0[0].project_path, Some(worktree.display().to_string()));
 }
@@ -991,7 +992,8 @@ fn the_id_of_a_lody_session_cannot_lead_anywhere_else() {
     }
     let (all, report) = all_of(SourceApp::Lody, &root);
     assert_eq!(all.len(), 1, "{:?}", report.warnings);
-    assert_eq!(all[0].project_path, Some(root.join("repos/r1/worktrees/ok").display().to_string()));
+    let worktree = root.join("repos").join("r1").join("worktrees").join("ok");
+    assert_eq!(all[0].project_path, Some(worktree.display().to_string()));
     // One name in two repositories says nothing, and a link is not followed.
     fs::create_dir_all(root.join("repos/r2/worktrees/ok")).unwrap();
     assert_eq!(all_of(SourceApp::Lody, &root).0[0].project_path, None);
