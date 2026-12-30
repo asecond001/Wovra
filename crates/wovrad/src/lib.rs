@@ -260,6 +260,7 @@ pub struct DaemonState {
     m2: Arc<m2_rpc::M2HomeManager>,
     m3: Arc<m3_rpc::M3Manager>,
     v2: Arc<v2_rpc::V2Manager>,
+    v2_store: Arc<v2_store::V2Store>,
     events: Arc<EventBus>,
     socket_path: PathBuf,
     state_root: PathBuf,
@@ -455,7 +456,7 @@ impl DaemonState {
             default_directory: private_dir.join("account-directory"),
         }));
         let v2 = Arc::new(v2_rpc::V2Manager::new(v2_rpc::Parts {
-            store: v2_store,
+            store: Arc::clone(&v2_store),
             events: Arc::clone(&events),
             client: Arc::clone(&client),
             m1: m1.clone(),
@@ -475,6 +476,7 @@ impl DaemonState {
             m2,
             m3,
             v2,
+            v2_store,
             events,
             socket_path: config.socket_path,
             state_root,
@@ -514,9 +516,11 @@ impl DaemonState {
         self.mode
     }
 
-    /// Writes the role of this daemon down, and the name of its Home. See `open_launching`.
+    /// Writes the role of this daemon down, and the name of its Home, and makes final what it took
+    /// over from an earlier version. See `open_launching`.
     pub fn keep_role(&self) -> Result<(), M1Error> {
-        self.role.lock().unwrap_or_else(|e| e.into_inner()).keep()
+        self.role.lock().unwrap_or_else(|e| e.into_inner()).keep()?;
+        self.v2_store.keep_adopted()
     }
 
     pub fn state_root(&self) -> &Path {

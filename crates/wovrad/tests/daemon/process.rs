@@ -109,6 +109,62 @@ fn a_launch_that_cannot_listen_does_not_decide_what_the_machine_is() {
     assert_eq!(fs::read_to_string(&record).unwrap(), named);
 }
 
+/// The database all accounts shared at first, with a conversation in it.
+#[test]
+fn the_shared_database_waits_for_a_launch_that_succeeds() {
+    let env = Env::new();
+    let state = env.db.parent().unwrap().join("wovra-state");
+    let as_account = |account: &str| {
+        let mut c = env.in_mode("embedded-home");
+        c.args(["--account", account, "--db", env.dir.join(format!("data/{account}.db")).to_str().unwrap()]);
+        c
+    };
+    let workbench = |except: &[std::path::PathBuf]| {
+        let all = fs::read_dir(state.join("workbench")).unwrap().flatten();
+        let mut all: Vec<_> = all.map(|e| e.path().join("workbench_v2.db")).collect();
+        all.retain(|p| !except.contains(p));
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.remove(0)
+    };
+    let has_it = |db: &std::path::Path| {
+        let db = rusqlite::Connection::open(db).unwrap();
+        db.query_row("SELECT EXISTS (SELECT 1 FROM v2_sessions WHERE title = 'of alice')", [], |r| {
+            r.get::<_, bool>(0)
+        })
+        .unwrap()
+    };
+    // Alice was here before, and her conversations were still in the shared database.
+    Daemon::spawn(as_account("alice")).stop();
+    let of_alice = workbench(&[]);
+    let role = env.roles().remove(0);
+    let record = fs::read(&role).unwrap();
+    let shared = state.join("workbench_v2.db");
+    let db = rusqlite::Connection::open(&of_alice).unwrap();
+    db.execute("UPDATE v2_sessions SET title = 'of alice'", []).unwrap();
+    db.execute("VACUUM INTO ?1", [shared.to_str().unwrap()]).unwrap();
+    drop(db);
+    fs::remove_dir_all(state.join("workbench")).unwrap();
+    let untouched = fs::read(&shared).unwrap();
+
+    // Without a role from then, Bob in the same directory gets nothing, whether he starts or not.
+    fs::remove_file(&role).unwrap();
+    fs::write(&env.sock, "notes").unwrap();
+    assert!(refused(as_account("bob")).contains("ERR_SOCKET_PATH_TAKEN"));
+    let of_bob = workbench(&[]);
+    assert!(!has_it(&of_bob) && fs::read(&shared).unwrap() == untouched);
+
+    // Alice has hers. A launch that fails leaves everything where it was.
+    fs::write(&role, &record).unwrap();
+    assert!(refused(as_account("alice")).contains("ERR_SOCKET_PATH_TAKEN"));
+    assert_eq!(fs::read(&shared).unwrap(), untouched);
+    fs::remove_file(&env.sock).unwrap();
+    Daemon::spawn(as_account("alice")).stop();
+    assert!(has_it(&workbench(std::slice::from_ref(&of_bob))));
+    assert!(!shared.exists() && state.join("workbench_v2.db.migrated").exists());
+    Daemon::spawn(as_account("bob")).stop();
+    assert!(!has_it(&of_bob));
+}
+
 #[test]
 fn a_replica_that_never_met_its_home_does_not_become_one() {
     let env = Env::new();

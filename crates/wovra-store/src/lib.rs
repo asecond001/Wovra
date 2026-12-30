@@ -51,7 +51,7 @@ pub use private::{
 };
 pub use queue::WriteQueue;
 pub use replica::{
-    CachedApproval, CachedApprovalV2, CachedObject, DeviceState, OfflineGrant, Owner, Page,
+    CachedApproval, CachedApprovalV2, CachedObject, DeviceState, HomeLineage, OfflineGrant, Owner, Page,
     REPLICA_SCHEMA_VERSION, ReplicaBinding, ReplicaDb, ReplicaOrigin, SessionPolicyRow, SessionStats, SqlTx,
     TaskProjection, home_lineage, replica_origin,
 };

@@ -728,10 +728,17 @@ pub struct SqlTx<'a> {
     tx: Transaction<'a>,
 }
 
-/// Every Home id a Home database has gone by: its own and, if it was restored from a backup,
-/// the one before. Reads without changing anything. `None` if there is no such file, and empty if
-/// no Home was ever set up in it.
-pub fn home_lineage(path: &Path) -> Result<Option<Vec<String>>> {
+/// Whose a Home database is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HomeLineage {
+    /// The workspace it was set up for. A restored Home keeps it. `None` if there is no Home in it.
+    pub workspace_id: Option<String>,
+    /// Every Home id it has gone by: its own and, if it was restored from a backup, the one before.
+    pub home_ids: Vec<String>,
+}
+
+/// Reads whose Home a database is, without changing anything. `None` if there is no such file.
+pub fn home_lineage(path: &Path) -> Result<Option<HomeLineage>> {
     if !path.try_exists()? {
         return Ok(None);
     }
@@ -742,20 +749,21 @@ pub fn home_lineage(path: &Path) -> Result<Option<Vec<String>>> {
         let sql = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)";
         Ok(conn.query_row(sql, [table], |r| r.get(0))?)
     };
-    let mut ids = vec![];
+    let mut out = HomeLineage::default();
     if has("workspace")? {
         let body: Option<String> =
             conn.query_row("SELECT body FROM workspace", [], |r| r.get(0)).optional()?;
         if let Some(body) = body {
-            ids.push(serde_json::from_str::<wovra_core::home::Workspace>(&body)?.home_id);
+            let ws: wovra_core::home::Workspace = serde_json::from_str(&body)?;
+            (out.workspace_id, out.home_ids) = (Some(ws.id), vec![ws.home_id]);
         }
     }
-    if !ids.is_empty() && has("home_restore_origin")? {
+    if out.workspace_id.is_some() && has("home_restore_origin")? {
         let old: Option<String> =
             conn.query_row("SELECT old_home_id FROM home_restore_origin", [], |r| r.get(0)).optional()?;
-        ids.extend(old);
+        out.home_ids.extend(old);
     }
-    Ok(Some(ids))
+    Ok(Some(out))
 }
 
 fn read_owner(conn: &Connection) -> Result<Option<Owner>> {

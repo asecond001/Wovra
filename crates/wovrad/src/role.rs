@@ -21,7 +21,8 @@ use wovra_m1::{
     util::{ensure_private_dir, sha256_hex},
 };
 use wovra_net::PairedIdentity;
-use wovra_store::{home_lineage, replica_origin};
+use wovra_protocol::is_home_id;
+use wovra_store::{HomeLineage, home_lineage, replica_origin};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -106,11 +107,6 @@ fn written_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, 
     String::deserialize(d).map(Some)
 }
 
-/// Whether a Home can be called that. Names given when a backup is restored are free text.
-fn is_home_id(id: &str) -> bool {
-    !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
-}
-
 /// Which account's workspace a role is for, and where to look for traces of an earlier one.
 #[derive(Debug, Clone, Copy)]
 pub struct RoleBinding<'a> {
@@ -145,6 +141,11 @@ impl RoleBinding<'_> {
     /// Where the role of this binding is recorded.
     pub(crate) fn role_record(&self, state_root: &Path) -> PathBuf {
         state_root.join("roles").join(format!("{}.role.json", self.file_stem()))
+    }
+
+    /// What earlier versions called the Home of this binding, on every machine alike.
+    fn shared_home_id(&self) -> String {
+        format!("home-{}", &self.home_key()[..12])
     }
 
     fn traces(&self, state_root: &Path) -> Result<Traces, M1Error> {
@@ -184,9 +185,9 @@ impl RoleBinding<'_> {
 struct Traces {
     /// Files of a Home. Enough to refuse to be a replica, but they do not say which Home it was.
     local_home: bool,
-    /// The ids in the database of the local Home, the current one first. Only these prove what
-    /// belongs to it. Empty if there is none or it was never set up.
-    lineage: Vec<String>,
+    /// What the database of the local Home says, the current id first. Only that proves what belongs
+    /// to it. Empty if there is none or it was never set up.
+    lineage: HomeLineage,
     replica_of: Option<String>,
     /// Whether any daemon ever ran for this binding.
     used: bool,
@@ -287,11 +288,18 @@ impl RoleGuard {
                 binding.workspace
             )));
         }
+        let HomeLineage { workspace_id, home_ids } = &traces.lineage;
+        if let Some(other) = workspace_id.as_deref().filter(|w| *w != binding.workspace) {
+            return Err(conflict(format!(
+                "the local Home is one of workspace {other:?} and cannot be opened for {:?}; restore it for the workspace it belongs to",
+                binding.workspace
+            )));
+        }
         let known = before.as_ref().and_then(|r| r.home_id.clone());
-        let home_id = match traces.lineage.first() {
+        let home_id = match home_ids.first() {
             _ if !mode.may_run_home() => None,
             Some(id) => {
-                if let Some(other) = known.as_ref().filter(|k| !traces.lineage.contains(k)) {
+                if let Some(other) = known.as_ref().filter(|k| !home_ids.contains(k)) {
                     return Err(conflict(format!(
                         "the role record names Home {other:?}, but the local Home is {id:?} and was not restored from it; bring back the right Home, or move {} away and name the role once with --mode",
                         record.display()
@@ -299,15 +307,26 @@ impl RoleGuard {
                 }
                 Some(id.clone())
             }
+            // It was copied from a database that is gone. The name alone proves nothing, as every
+            // machine had it.
+            None if known.as_ref().is_some_and(|id| *id == binding.shared_home_id()) => {
+                return Err(conflict(format!(
+                    "the database of the local Home {:?} is missing or empty; bring back its home.db, or, to start with a new Home, move {} away, name the role once with --mode and use another --db",
+                    binding.shared_home_id(),
+                    record.display()
+                )));
+            }
             None => Some(known.map_or_else(new_home_id, Ok)?),
         };
-        if let Some(id) = home_id.as_ref().filter(|id| !is_home_id(id)) {
+        if let Some(id) =
+            home_id.as_ref().filter(|id| id.trim().is_empty() || id.chars().any(char::is_control))
+        {
             return Err(conflict(format!("{id:?} is no name for a Home")));
         }
         // Whatever is recorded, and whether or not there is a local Home: data of another Home
         // must not be mixed with that of this one. The name all Homes once had in common proves
         // nothing: without a database that says so, it may be that of another machine.
-        let own = |id: &String| traces.lineage.contains(id) || home_id.as_ref() == Some(id);
+        let own = |id: &String| home_ids.contains(id) || home_id.as_ref() == Some(id);
         if let Some(home) = &traces.replica_of
             && mode.may_run_home() != own(home)
         {
@@ -315,7 +334,10 @@ impl RoleGuard {
                 "the replica belongs to Home {home:?} and cannot be opened in mode {mode}; use another --db, or bring back the home.db of that Home if it was this machine's"
             )));
         }
-        let now = RoleRecord { schema_version: 1, daemon_role_mode: mode, home_id: home_id.clone() };
+        // An earlier version may have restored a Home under a name no device accepts. It still starts,
+        // so that a backup of it can be restored under another one, and only its database says so.
+        let on_record = home_id.clone().filter(|id| is_home_id(id));
+        let now = RoleRecord { schema_version: 1, daemon_role_mode: mode, home_id: on_record };
         let unwritten = (before.as_ref() != Some(&now)).then_some((record, now));
         Ok(Self { mode, home_id, unwritten, _live: live })
     }
@@ -358,7 +380,7 @@ pub(crate) fn load_remote_identity(path: &Path, workspace: &str) -> Result<Paire
 /// A child process holds copies of all locks between its fork and its exec. That is no daemon,
 /// so a lock counts as taken only if it stays so. On a busy machine the first start of a program
 /// was seen to take 600 ms.
-fn try_lock_briefly(file: &File) -> Result<(), TryLockError> {
+pub(crate) fn try_lock_briefly(file: &File) -> Result<(), TryLockError> {
     for _ in 0..100 {
         match file.try_lock() {
             Err(TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(15)),
@@ -492,7 +514,7 @@ mod tests {
         }
 
         fn legacy_id(&self) -> String {
-            format!("home-{}", &self.binding("a", "w").home_key()[..12])
+            self.binding("a", "w").shared_home_id()
         }
 
         /// A replica that has met the Home with this identity.
@@ -722,6 +744,82 @@ mod tests {
         fs::remove_dir_all(&home).unwrap();
         f.add_home_of(&f.legacy_id());
         assert_eq!(f.claim(None).unwrap().home_id(), Some(&*f.legacy_id()));
+
+        // The record has the name now. That is a copy, and no better without the database.
+        let named = fs::read_to_string(f.record()).unwrap();
+        assert!(named.contains(&f.legacy_id()));
+        let db = home.join("home.db");
+        for lost in ["missing", "empty", "never set up"] {
+            fs::remove_file(&db).unwrap();
+            match lost {
+                "empty" => fs::write(&db, "").unwrap(),
+                "never set up" => {
+                    drop(wovra_store::HomeDb::open(&home, wovra_store::Durability::Off).unwrap())
+                }
+                _ => {}
+            }
+            for wanted in [None, Some(EmbeddedHome), None] {
+                assert_eq!(code(f.claim(wanted)), "ERR_ROLE_MODE_CONFLICT", "{lost}");
+            }
+            assert_eq!(fs::read_to_string(f.record()).unwrap(), named, "{lost}");
+            if lost == "missing" {
+                fs::write(&db, "").unwrap();
+            }
+        }
+        // Also if its replica is gone: nobody may be called that again.
+        fs::remove_file(&f.replica).unwrap();
+        assert_eq!(code(f.claim(None)), "ERR_ROLE_MODE_CONFLICT");
+        // Said explicitly, it is a new Home with a name of its own.
+        fs::remove_file(f.record()).unwrap();
+        assert_ne!(f.claim(Some(EmbeddedHome)).unwrap().home_id(), Some(&*f.legacy_id()));
+    }
+
+    #[test]
+    fn a_home_of_another_workspace_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = tmp.path().join("home.wovrabk");
+        let mut cfg = wovra_net::HomeServerConfig::local(tmp.path().join("old"), "w2");
+        cfg.home_id = "home-a".into();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let srv = wovra_net::HomeServer::start(cfg).await.unwrap();
+            srv.runtime().create_encrypted_backup(&backup, "a passphrase").unwrap();
+            srv.stop().await;
+        });
+        for (workspace, fits) in [("w", false), ("w2", true)] {
+            for recorded in [false, true] {
+                let f = Fixture::new();
+                let binding = f.binding("a", workspace);
+                if recorded {
+                    drop(claim(&f.dir, &binding, Some(EmbeddedHome)).unwrap());
+                    let old = r#"{"schema_version":1,"daemon_role_mode":"embedded-home"}"#;
+                    fs::write(binding.role_record(&f.dir), old).unwrap();
+                }
+                let before = fs::read(binding.role_record(&f.dir)).ok();
+                let home = binding.home_dir(&f.dir);
+                ensure_private_dir(&f.dir).unwrap();
+                fs::create_dir_all(home.parent().unwrap()).unwrap();
+                let now = wovra_core::Now { mono_ms: 0, wall_ms: 1 };
+                wovra_store::restore_encrypted_backup(&backup, "a passphrase", &home, "home-b", now).unwrap();
+                match claim(&f.dir, &binding, Some(EmbeddedHome)) {
+                    Ok(role) => assert!(fits && role.home_id() == Some("home-b"), "{workspace}"),
+                    e => {
+                        assert!(!fits && code(e) == "ERR_ROLE_MODE_CONFLICT", "{workspace}");
+                        assert_eq!(fs::read(binding.role_record(&f.dir)).ok(), before);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_home_restored_under_an_odd_name_by_an_earlier_version_still_starts() {
+        for name in ["h".repeat(300), "家".to_owned(), "Zuhause 2".to_owned()] {
+            let f = Fixture::new();
+            f.add_home_of(&name);
+            for wanted in [Some(EmbeddedHome), None, None] {
+                assert_eq!(f.claim(wanted).unwrap().home_id(), Some(&*name));
+            }
+        }
     }
 
     #[test]
@@ -870,7 +968,7 @@ mod tests {
             r#"{"schema_version":2,"daemon_role_mode":"embedded-home","home_id":"home-1"}"#,
             &format!(
                 r#"{{"schema_version":1,"daemon_role_mode":"embedded-home","home_id":"{}"}}"#,
-                "h".repeat(257)
+                "h".repeat(65)
             ),
             r#"{"schema_version":1,"daemon_role_mode":"paired-remote","home_id":"home-1"}"#,
         ] {
@@ -878,8 +976,8 @@ mod tests {
             assert!(f.claim(None).is_err(), "{damaged:?}");
             assert!(f.claim(Some(EmbeddedHome)).is_err(), "{damaged:?}");
         }
-        // Whoever restores a Home may call it anything readable.
-        for id in ["restored", "Zuhause 2", "家"] {
+        // Whoever restores a Home chooses its name.
+        for id in ["restored", "Zuhause_2"] {
             fs::write(
                 f.record(),
                 format!(r#"{{"schema_version":1,"daemon_role_mode":"embedded-home","home_id":"{id}"}}"#),

@@ -8,12 +8,12 @@
 //! Every change reads what it depends on inside its own `IMMEDIATE` transaction. Projects and
 //! sessions carry versions; a decision made on an older version is refused as a conflict.
 
-use crate::role::RoleBinding;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::role::{RoleBinding, try_lock_briefly};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{
-    fs,
+    fs::{self, File},
     path::{Path, PathBuf},
     process::Command,
     sync::{Mutex, MutexGuard},
@@ -587,6 +587,34 @@ pub struct UpdateSessionInput {
 
 pub struct V2Store {
     conn: Mutex<Connection>,
+    /// The shared database this one was copied from, until the launch has succeeded.
+    adoption: Mutex<Option<Adoption>>,
+}
+
+/// The takeover of the database the first builds shared. Until `commit` that one stays as it is, and
+/// the mark tells the next launch to throw the copy away.
+struct Adoption {
+    shared: PathBuf,
+    mark: PathBuf,
+    /// Nobody else takes it over meanwhile.
+    _lock: File,
+}
+
+impl Adoption {
+    fn commit(&self) -> Result<(), M1Error> {
+        fs::rename(&self.shared, with_suffix(&self.shared, ".migrated"))?;
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(with_suffix(&self.shared, suffix));
+        }
+        fs::remove_file(&self.mark)?;
+        Ok(())
+    }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
 }
 
 /// Another change came first. The caller may read again and repeat its own.
@@ -603,8 +631,9 @@ fn conflict(what: impl std::fmt::Display) -> M1Error {
     )
 }
 
-/// Whether the shared database of the first builds belongs to `binding`, whose role is claimed, for
-/// certain: no other binding ever had a role under this state root, and its default project is this workspace.
+/// Whether the shared database of the first builds belongs to `binding` for certain: it had a role
+/// here before this launch, which writes its own down only at the end, no other binding ever had one
+/// under this state root, and its default project is this workspace.
 fn legacy_is_ours(
     state_root: &Path,
     binding: &RoleBinding<'_>,
@@ -612,6 +641,9 @@ fn legacy_is_ours(
     workspace_dir: Option<&Path>,
 ) -> Result<bool, M1Error> {
     let own_record = binding.role_record(state_root);
+    if !own_record.is_file() {
+        return Ok(false);
+    }
     for entry in fs::read_dir(state_root.join("roles"))? {
         let path = entry?.path();
         if path.to_string_lossy().ends_with(".role.json") && path.file_name() != own_record.file_name() {
@@ -625,42 +657,63 @@ fn legacy_is_ours(
     Ok(path.is_some() && path.map(PathBuf::from) == here)
 }
 
-/// Moves the shared database into `target` if it is this binding's. Otherwise it stays where it
-/// is and nothing of it is used.
+/// Copies the shared database to `target` if it is this binding's. Otherwise nothing of it is used.
+/// Either way it stays where it is, until the launch has succeeded.
 fn adopt_legacy(
     state_root: &Path,
     binding: &RoleBinding<'_>,
     workspace_dir: Option<&Path>,
     target: &Path,
-) -> Result<(), M1Error> {
+) -> Result<Option<Adoption>, M1Error> {
     let shared = state_root.join(FILE_NAME);
-    if target.exists() || !shared.is_file() {
-        return Ok(());
+    let mark = with_suffix(target, ".adopting");
+    if mark.exists() {
+        if shared.is_file() {
+            // The launch that made this copy did not succeed.
+            for suffix in ["", "-wal", "-shm"] {
+                match fs::remove_file(with_suffix(target, suffix)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+            }
+        }
+        fs::remove_file(&mark)?;
     }
-    let legacy = Connection::open(&shared)?;
+    if target.exists() || !shared.is_file() {
+        return Ok(None);
+    }
+    // Never creates it, should another binding take it over at this moment.
+    let legacy = Connection::open_with_flags(&shared, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     legacy.busy_timeout(Duration::from_secs(5))?;
     if !legacy_is_ours(state_root, binding, &legacy, workspace_dir)? {
         eprintln!(
-            "wovrad: {} was shared by several workspaces and cannot be assigned to one; it is left untouched and not used",
-            shared.display()
+            "wovrad: {} was shared by all workspaces, and nothing proves that it belongs to workspace {:?} of account {:?}; it is left untouched and not used. If it does, stop wovrad and move it to {}",
+            shared.display(),
+            binding.workspace,
+            binding.account,
+            target.display()
         );
-        return Ok(());
+        return Ok(None);
+    }
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state_root.join("roles").join("shared-database.lock"))?;
+    try_lock_briefly(&lock).map_err(|_| {
+        M1Error::new(ErrorCode::StateLocked, "another daemon is taking over the shared session database")
+    })?;
+    if !shared.is_file() || !legacy_is_ours(state_root, binding, &legacy, workspace_dir)? {
+        return Ok(None);
     }
     // A complete copy first, then its final name: an interruption leaves the original.
     let copy = target.with_extension("db.migrating");
     let _ = fs::remove_file(&copy);
     legacy.execute("VACUUM INTO ?1", [copy.display().to_string()])?;
     drop(legacy);
+    File::create(&mark)?.sync_all()?;
     fs::rename(&copy, target)?;
-    for suffix in ["", "-wal", "-shm"] {
-        let old = state_root.join(format!("{FILE_NAME}{suffix}"));
-        if suffix.is_empty() {
-            fs::rename(&old, state_root.join(format!("{FILE_NAME}.migrated")))?;
-        } else {
-            let _ = fs::remove_file(&old);
-        }
-    }
-    Ok(())
+    Ok(Some(Adoption { shared, mark, _lock: lock }))
 }
 
 fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, M1Error> {
@@ -779,8 +832,20 @@ impl V2Store {
         let root = ensure_private_dir(state_root)?;
         ensure_private_dir(&root.join("workbench"))?;
         let dir = ensure_private_dir(&binding.workbench_dir(&root))?;
-        adopt_legacy(&root, binding, workspace_dir, &dir.join(FILE_NAME))?;
-        Self::open(&dir, workspace_dir)
+        let adoption = adopt_legacy(&root, binding, workspace_dir, &dir.join(FILE_NAME))?;
+        let store = Self::open(&dir, workspace_dir)?;
+        *store.adoption.lock().unwrap_or_else(|e| e.into_inner()) = adoption;
+        Ok(store)
+    }
+
+    /// Makes a takeover of the shared database final, once the launch has succeeded.
+    pub(crate) fn keep_adopted(&self) -> Result<(), M1Error> {
+        let mut adoption = self.adoption.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = &*adoption {
+            a.commit()?;
+            *adoption = None;
+        }
+        Ok(())
     }
 
     /// Opens the database in `dir`, which belongs to one binding alone.
@@ -804,7 +869,7 @@ impl V2Store {
         migrate(&mut conn)?;
         conn.execute_batch(crate::onboarding::SCHEMA_SQL)?;
 
-        let store = Self { conn: Mutex::new(conn) };
+        let store = Self { conn: Mutex::new(conn), adoption: Mutex::default() };
         store.seed_default_aliases()?;
         if let Some(ws_dir) = default_workspace_dir {
             store.ensure_default_project_and_session(ws_dir)?;
@@ -3082,7 +3147,18 @@ mod tests {
         private(&root);
         legacy(&root, &dir);
         claim(&root, "alice");
+        // A launch that fails takes nothing away, however often.
+        let shared = fs::read(root.join(FILE_NAME)).unwrap();
+        for _ in 0..2 {
+            let s = V2Store::open_bound(&root, &bind("alice"), Some(&dir)).unwrap();
+            assert_eq!(s.get_project("proj-default").unwrap().name, "P");
+            s.create_session(new_session("proj-default", Some("sess-lost"))).unwrap();
+            drop(s);
+            assert_eq!(fs::read(root.join(FILE_NAME)).unwrap(), shared);
+        }
         let s = V2Store::open_bound(&root, &bind("alice"), Some(&dir)).unwrap();
+        assert!(s.get_session("sess-lost").is_err(), "the copy is made anew");
+        s.keep_adopted().unwrap();
         assert_eq!(s.get_project("proj-default").unwrap().name, "P");
         assert_eq!(s.get_session("main").unwrap().runtime_version, 2, "an engine had been chosen");
         assert_eq!(s.handoff_state("hf-1").unwrap(), Some(HandoffState::Superseded));
@@ -3091,6 +3167,35 @@ mod tests {
         let e = s.create_session(new_session("proj-default", Some("sess-gone"))).unwrap_err();
         assert!(e.message().contains("ERR_SESSION_ID_USED"));
         assert!(!root.join(FILE_NAME).exists() && root.join(format!("{FILE_NAME}.migrated")).exists());
+        s.create_session(new_session("proj-default", Some("sess-kept"))).unwrap();
+        drop(s);
+        let s = V2Store::open_bound(&root, &bind("alice"), Some(&dir)).unwrap();
+        assert!(s.get_session("sess-kept").is_ok(), "it was taken over once");
+
+        // Nobody had a role here before. The same directory says nothing about whose it is.
+        let root = tmp.path().join("none");
+        private(&root);
+        private(&root.join("roles"));
+        legacy(&root, &dir);
+        for account in ["bob", "alice", "bob"] {
+            let s = V2Store::open_bound(&root, &bind(account), Some(&dir)).unwrap();
+            assert_ne!(s.get_project("proj-default").unwrap().name, "P", "{account}");
+            s.keep_adopted().unwrap();
+            claim(&root, account);
+        }
+        assert!(root.join(FILE_NAME).exists());
+
+        // Only one can take it over at a time.
+        let root = tmp.path().join("busy");
+        private(&root);
+        legacy(&root, &dir);
+        claim(&root, "alice");
+        let lock = File::create(root.join("roles/shared-database.lock")).unwrap();
+        lock.lock().unwrap();
+        let e = V2Store::open_bound(&root, &bind("alice"), Some(&dir)).err().unwrap();
+        assert_eq!(e.code(), ErrorCode::StateLocked);
+        drop(lock);
+        assert!(root.join(FILE_NAME).exists());
 
         // A second binding has been here, or the workspace is another one: nobody gets it.
         for (name, accounts, workspace) in
