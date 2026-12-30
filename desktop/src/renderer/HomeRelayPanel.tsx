@@ -4,6 +4,7 @@ import type {
   V2HomePairingPayload,
   V2HomeRevokeDeviceResult,
   V2HomeStatus,
+  V2LegacyPendingRevocation,
   V2OnboardingStatus,
   V2RevokeTargetSource,
 } from "../shared/types";
@@ -14,10 +15,12 @@ import {
   checkDevicesPageEpoch,
   classifyDeviceRevocationBadge,
   deriveAccountScopeKey,
+  describeLegacyPendingItem,
   describeOnboardingError,
   type DirectoryDeviceRow,
   formatRevocationBreakdown,
   isPairingPayloadUsable,
+  mergeLegacyPendingRows,
   shouldUpdateRevocationReport,
 } from "./onboardingState";
 import { encodeQr } from "./qr";
@@ -58,6 +61,7 @@ interface PendingRevokeConfirm {
   loginEpoch: string | null | undefined;
   deviceKey: string | null;
   targetSource: V2RevokeTargetSource;
+  fromLegacy?: boolean;
 }
 
 export function HomeRelayPanel({
@@ -105,6 +109,10 @@ export function HomeRelayPanel({
   const [thisDeviceId, setThisDeviceId] = useState("");
   const [totalDevices, setTotalDevices] = useState(0);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
+  const [legacyPendingRows, setLegacyPendingRows] = useState<V2LegacyPendingRevocation[]>([]);
+  const [legacyTotal, setLegacyTotal] = useState(0);
+  const [legacyNextOffset, setLegacyNextOffset] = useState<number | null>(null);
+  const [loadingLegacyMore, setLoadingLegacyMore] = useState(false);
   const [devicesAccountErr, setDevicesAccountErr] = useState<string | null>(null);
   const [directoryStale, setDirectoryStale] = useState(false);
   const [loadingDevices, setLoadingDevices] = useState(false);
@@ -123,6 +131,9 @@ export function HomeRelayPanel({
   onboardingRef.current = onboarding;
   const directoryRowsRef = useRef(directoryRows);
   directoryRowsRef.current = directoryRows;
+  const legacyPendingRowsRef = useRef(legacyPendingRows);
+  legacyPendingRowsRef.current = legacyPendingRows;
+  const legacyGenRef = useRef(0);
   const directoryLoginEpochRef = useRef<string | null | undefined>(directoryLoginEpoch);
   directoryLoginEpochRef.current = directoryLoginEpoch;
   const scopeKeyRef = useRef(accountScopeKey);
@@ -139,6 +150,7 @@ export function HomeRelayPanel({
     return () => {
       mountedRef.current = false;
       devicesGenRef.current += 1;
+      legacyGenRef.current += 1;
     };
   }, []);
 
@@ -214,6 +226,9 @@ export function HomeRelayPanel({
         setDirectoryRows([]);
         setTotalDevices(0);
         setNextOffset(null);
+        setLegacyPendingRows([]);
+        setLegacyTotal(0);
+        setLegacyNextOffset(null);
         setConfirmRevoke(null);
         setRevocationReport(null);
         setDirectoryLoginEpoch(undefined);
@@ -239,10 +254,30 @@ export function HomeRelayPanel({
           })()
         : pageRows;
       setDirectoryRows(nextRows);
+      const nextLegacyRows = append
+        ? legacyPendingRowsRef.current
+        : Array.isArray(page.reconfirmation_pending)
+          ? page.reconfirmation_pending
+          : [];
+      if (!append) {
+        setLegacyPendingRows(nextLegacyRows);
+        setLegacyTotal(page.reconfirmation_total ?? nextLegacyRows.length);
+        setLegacyNextOffset(page.reconfirmation_next_offset ?? null);
+      }
       // Cancel any pending confirmation whose device disappeared, changed pubkey, OR changed source!
       setConfirmRevoke((prev) => {
         if (!prev) return null;
         if (prev.scopeKey !== expectedScope || prev.loginEpoch !== epochCheck.epoch) return null;
+        if (prev.fromLegacy) {
+          const legacyMatch = nextLegacyRows.some(
+            (item) =>
+              item.device_id === prev.deviceId &&
+              item.reconfirmation_required &&
+              ((prev.targetSource === "home" && item.home === "pending") ||
+                (prev.targetSource === "account" && item.account === "pending"))
+          );
+          return legacyMatch ? prev : null;
+        }
         const stillMatches = nextRows.some(
           (r) =>
             r.device.device_id === prev.deviceId &&
@@ -262,6 +297,9 @@ export function HomeRelayPanel({
         setDirectoryRows([]);
         setTotalDevices(0);
         setNextOffset(null);
+        setLegacyPendingRows([]);
+        setLegacyTotal(0);
+        setLegacyNextOffset(null);
         setConfirmRevoke(null);
         setRevocationReport(null);
         setDirectoryLoginEpoch(undefined);
@@ -276,12 +314,67 @@ export function HomeRelayPanel({
     }
   }, []);
 
+  const loadMoreLegacyPending = useCallback(async (reconfirmationOffset: number) => {
+    if (!onboardingRef.current) return;
+    const gen = ++legacyGenRef.current;
+    const expectedScope = scopeKeyRef.current;
+    setLoadingLegacyMore(true);
+    try {
+      const page: V2HomeDevicesPage = await window.wovra.v2HomeDevices({
+        offset: 0,
+        reconfirmation_offset: reconfirmationOffset,
+      });
+      if (!mountedRef.current || gen !== legacyGenRef.current || expectedScope !== scopeKeyRef.current) {
+        return;
+      }
+      const epochCheck = checkDevicesPageEpoch({
+        onboarding: onboardingRef.current,
+        pageLoginEpoch: page.login_epoch,
+        previousDirectoryEpoch: directoryLoginEpochRef.current,
+        append: true,
+      });
+      if (
+        !epochCheck.ok ||
+        (page.account_error && page.account_error.includes("ERR_ACCOUNT_CHANGED"))
+      ) {
+        setDirectoryRows([]);
+        setTotalDevices(0);
+        setNextOffset(null);
+        setLegacyPendingRows([]);
+        setLegacyTotal(0);
+        setLegacyNextOffset(null);
+        setConfirmRevoke(null);
+        setRevocationReport(null);
+        setDirectoryLoginEpoch(undefined);
+        setDirectoryStale(true);
+        setDevicesAccountErr(page.account_error ?? "ERR_ACCOUNT_CHANGED");
+        void onRefreshOnboardingAndHomeRef.current?.();
+        return;
+      }
+      const incoming = Array.isArray(page.reconfirmation_pending) ? page.reconfirmation_pending : [];
+      setLegacyPendingRows((prev) => mergeLegacyPendingRows(prev, incoming));
+      setLegacyTotal(page.reconfirmation_total ?? legacyPendingRowsRef.current.length + incoming.length);
+      setLegacyNextOffset(page.reconfirmation_next_offset ?? null);
+    } catch (err) {
+      if (!mountedRef.current || gen !== legacyGenRef.current) return;
+      setError(describeOnboardingError(err));
+    } finally {
+      if (mountedRef.current && gen === legacyGenRef.current) {
+        setLoadingLegacyMore(false);
+      }
+    }
+  }, []);
+
   // Reset and reload device directory whenever the signed-in account / login epoch changes
   useEffect(() => {
     devicesGenRef.current += 1;
+    legacyGenRef.current += 1;
     setDirectoryRows([]);
     setTotalDevices(0);
     setNextOffset(null);
+    setLegacyPendingRows([]);
+    setLegacyTotal(0);
+    setLegacyNextOffset(null);
     setConfirmRevoke(null);
     setRevocationReport(null);
     setDirectoryLoginEpoch(undefined);
@@ -980,6 +1073,157 @@ export function HomeRelayPanel({
           </button>
         )}
 
+        {legacyPendingRows.length > 0 && !directoryStale && (
+          <div className="home-revocation-card" data-legacy-pending-list="true">
+            <div className="landing-card-head">
+              <strong>
+                历史遗留待办与按来源重确认（{legacyPendingRows.length} / {legacyTotal}）
+              </strong>
+              <span className="host-chip host-warn">与当前设备列表分开追踪</span>
+            </div>
+            <p className="v2-muted-note">
+              旧版无公钥待办绝不会仅凭设备名自动跨端合并或吊销；请按来源分别核对确认，已确认但仍有未结历史中继票据的记录会在此持续显示直到中继确认。
+            </p>
+            <div className="home-device-list">
+              {legacyPendingRows.map((item) => {
+                const desc = describeLegacyPendingItem(item);
+                const confirmingHome =
+                  confirmRevoke?.fromLegacy === true &&
+                  confirmRevoke.deviceId === item.device_id &&
+                  confirmRevoke.targetSource === "home" &&
+                  confirmRevoke.scopeKey === accountScopeKey &&
+                  confirmRevoke.loginEpoch === currentLoginEpoch;
+                const confirmingAccount =
+                  confirmRevoke?.fromLegacy === true &&
+                  confirmRevoke.deviceId === item.device_id &&
+                  confirmRevoke.targetSource === "account" &&
+                  confirmRevoke.scopeKey === accountScopeKey &&
+                  confirmRevoke.loginEpoch === currentLoginEpoch;
+                return (
+                  <div
+                    key={desc.key}
+                    className="home-device-row"
+                    data-legacy-device-id={item.device_id}
+                    data-legacy-reconfirmation-required={String(item.reconfirmation_required)}
+                    data-legacy-relay-pending={String(desc.hasPendingRelay)}
+                  >
+                    <div className="home-device-info">
+                      <div className="home-device-title">
+                        <span className="sidebar-status-dot warn" aria-hidden="true" />
+                        <code>{item.device_id}</code>
+                        <span className="host-chip host-warn">{desc.badgeText}</span>
+                      </div>
+                      <div className="v2-muted-note">{desc.detailText}</div>
+                      <div className="v2-muted-note">
+                        Home: {item.home} · 账号: {item.account} · 中继: {item.relay}
+                        {desc.relayTicketLabels.length > 0 &&
+                          ` · 待确认票据：${desc.relayTicketLabels.join("；")}`}
+                        {item.pending_relays_truncated &&
+                          `（共 ${item.pending_relays_total ?? desc.unconfirmedRelayCount} 条）`}
+                      </div>
+                    </div>
+                    <div className="home-device-actions">
+                      {desc.needsHomeConfirm &&
+                        (confirmingHome ? (
+                          <>
+                            <button
+                              type="button"
+                              className="v2-mini-btn danger"
+                              data-action={`confirm-reconfirm-home-${item.device_id}`}
+                              disabled={busy || directoryStale}
+                              onClick={() => void handleRevokeDevice(confirmRevoke)}
+                            >
+                              确认仅吊销 Home 端
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost v2-xs-btn"
+                              onClick={() => setConfirmRevoke(null)}
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ghost v2-xs-btn"
+                            data-action={`reconfirm-legacy-home-${item.device_id}`}
+                            disabled={busy || directoryStale}
+                            onClick={() =>
+                              setConfirmRevoke({
+                                deviceId: item.device_id,
+                                scopeKey: accountScopeKey,
+                                loginEpoch: directoryLoginEpoch,
+                                deviceKey: null,
+                                targetSource: "home",
+                                fromLegacy: true,
+                              })
+                            }
+                          >
+                            按 Home 端重确认
+                          </button>
+                        ))}
+                      {desc.needsAccountConfirm &&
+                        (confirmingAccount ? (
+                          <>
+                            <button
+                              type="button"
+                              className="v2-mini-btn danger"
+                              data-action={`confirm-reconfirm-account-${item.device_id}`}
+                              disabled={busy || directoryStale}
+                              onClick={() => void handleRevokeDevice(confirmRevoke)}
+                            >
+                              确认仅吊销账号目录
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost v2-xs-btn"
+                              onClick={() => setConfirmRevoke(null)}
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ghost v2-xs-btn"
+                            data-action={`reconfirm-legacy-account-${item.device_id}`}
+                            disabled={busy || directoryStale}
+                            onClick={() =>
+                              setConfirmRevoke({
+                                deviceId: item.device_id,
+                                scopeKey: accountScopeKey,
+                                loginEpoch: directoryLoginEpoch,
+                                deviceKey: null,
+                                targetSource: "account",
+                                fromLegacy: true,
+                              })
+                            }
+                          >
+                            按账号目录重确认
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {legacyNextOffset !== null && (
+              <button
+                type="button"
+                className="ghost block"
+                data-action="home-legacy-pending-next"
+                disabled={loadingLegacyMore}
+                onClick={() => void loadMoreLegacyPending(legacyNextOffset)}
+              >
+                {loadingLegacyMore
+                  ? "加载历史待办中…"
+                  : `加载更多历史待办（从第 ${legacyNextOffset + 1} 条起，共 ${legacyTotal} 条）`}
+              </button>
+            )}
+          </div>
+        )}
+
         {revocationReport && breakdown && (
           <div className="home-revocation-card" data-revocation-report="true">
             <div className="landing-card-head">
@@ -992,9 +1236,12 @@ export function HomeRelayPanel({
                     : ""}
               </strong>
               <span
-                className={`host-chip ${breakdown.confirmedRevoked ? "host-ok" : "host-warn"}`}
+                className={`host-chip ${
+                  breakdown.confirmedRevoked && !breakdown.hasLegacyPending ? "host-ok" : "host-warn"
+                }`}
                 data-revocation-confirmed={String(breakdown.confirmedRevoked)}
                 data-revocation-complete={String(breakdown.complete)}
+                data-revocation-has-legacy-pending={String(breakdown.hasLegacyPending)}
                 data-revocation-status-kind={breakdown.statusKind}
               >
                 {breakdown.badgeText}
@@ -1021,6 +1268,22 @@ export function HomeRelayPanel({
                 </div>
               ))}
             </div>
+            {breakdown.hasLegacyPending && (
+              <div className="landing-banner warn" data-revocation-legacy-pending="true">
+                <strong>历史遗留未结义务（与本次单端结果分开记录）</strong>
+                {breakdown.legacyPending.map((item) => {
+                  const desc = describeLegacyPendingItem(item);
+                  return (
+                    <div key={desc.key} className="v2-muted-note">
+                      <code>{item.device_id}</code>（{desc.badgeText}）：Home={item.home} / 账号=
+                      {item.account} / 中继={item.relay}
+                      {desc.relayTicketLabels.length > 0 &&
+                        ` · 票据 ${desc.relayTicketLabels.join("；")}`}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </div>

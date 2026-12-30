@@ -37,6 +37,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -426,43 +427,56 @@ impl OnboardingManager {
     /// primary key digest) to the canonical ID in a single IMMEDIATE transaction, merging
     /// confirmed progress if a canonical row already exists, and compacts any duplicate
     /// pre-revoke `revoked_generation: None` relay placeholders on the same concrete `ticket_id`.
+    ///
+    /// Groups all rows by their target `canonical_id` first and writes/deletes each target at most
+    /// once so row enumeration order can NEVER overwrite or delete a freshly merged canonical row
+    /// with a stale prefetched snapshot.
     fn migrate_open_revocations(&self) -> Result<(), M1Error> {
         self.p.store.write(|tx| {
             let rows: Vec<(String, String)> = {
-                let mut q = tx.prepare("SELECT id, body FROM v2_open_revocations")?;
+                let mut q = tx.prepare("SELECT id, body FROM v2_open_revocations ORDER BY id ASC")?;
                 q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
             };
+            let mut groups: BTreeMap<String, Vec<(String, Revocation)>> = BTreeMap::new();
             for (row_id, body) in rows {
-                let Ok(mut legacy) = serde_json::from_str::<Revocation>(&body) else { continue };
-                let compacted = legacy.compact_relays();
-                let canonical_id = legacy.id()?;
-                if row_id == canonical_id {
-                    if compacted {
-                        if legacy.pending().is_empty() {
-                            tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [&row_id])?;
-                        } else {
-                            tx.execute(
-                                "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
-                                params![canonical_id, serde_json::to_string(&legacy)?],
-                            )?;
-                        }
+                let Ok(rec) = serde_json::from_str::<Revocation>(&body) else { continue };
+                let canonical_id = rec.id()?;
+                groups.entry(canonical_id).or_default().push((row_id, rec));
+            }
+            for (canonical_id, mut entries) in groups {
+                if entries.len() == 1 && entries[0].0 == canonical_id {
+                    let mut single = entries.remove(0).1;
+                    if !single.compact_relays() {
+                        continue;
+                    }
+                    if single.pending().is_empty() {
+                        tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [&canonical_id])?;
+                    } else {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                            params![canonical_id, serde_json::to_string(&single)?],
+                        )?;
                     }
                     continue;
                 }
-                let existing: Option<String> = tx
-                    .query_row("SELECT body FROM v2_open_revocations WHERE id = ?1", [&canonical_id], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
-                let merged = match existing.map(|b| serde_json::from_str::<Revocation>(&b)).transpose()? {
-                    Some(mut current) => {
-                        current.compact_relays();
-                        merge_revocation_progress(&mut current, &legacy);
-                        current
+                let base_idx = entries.iter().position(|(rid, _)| rid == &canonical_id).unwrap_or(0);
+                let (base_row_id, mut merged) = entries.remove(base_idx);
+                merged.compact_relays();
+                let mut old_ids = Vec::new();
+                if base_row_id != canonical_id {
+                    old_ids.push(base_row_id);
+                }
+                for (row_id, mut other) in entries {
+                    other.compact_relays();
+                    merge_revocation_progress(&mut merged, &other);
+                    if row_id != canonical_id {
+                        old_ids.push(row_id);
                     }
-                    None => legacy,
-                };
-                tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [&row_id])?;
+                }
+                merged.compact_relays();
+                for old_id in old_ids {
+                    tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [&old_id])?;
+                }
                 if merged.pending().is_empty() {
                     tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [&canonical_id])?;
                 } else {
@@ -541,7 +555,7 @@ impl OnboardingManager {
             }
             "v2.home.devices" => {
                 let a: DevicesArgs = parse_args(params)?;
-                self.devices(a.offset).await
+                self.devices(a.offset, a.reconfirmation_offset).await
             }
             "v2.home.revoke_device" => {
                 let a: DeviceArgs = parse_args(params)?;
@@ -1205,9 +1219,12 @@ impl OnboardingManager {
         })
     }
 
-    /// The devices from the `offset`th on. As many as a reader of the directory accepts at once;
-    /// `next_offset` leads to the rest.
-    async fn devices(&self, offset: usize) -> Result<Value, M1Error> {
+    /// The devices from the `offset`th on, plus bounded paginated legacy keyless revocation rows
+    /// from `reconfirmation_offset` on. Always fits within [`DeviceDirectory::parse`] byte limits
+    /// while guaranteeing forward cursor progress on both `next_offset` and
+    /// `reconfirmation_next_offset`.
+    async fn devices(&self, offset: usize, reconfirmation_offset: usize) -> Result<Value, M1Error> {
+        const MAX_RECONF_PER_PAGE: usize = 64;
         let state = self.state()?;
         let (listed, error) = self.listed(state.account.as_ref()).await?;
         let own = self.p.home.own_entry(&state).await?;
@@ -1219,11 +1236,11 @@ impl OnboardingManager {
         let current_account_key =
             state.account.as_ref().map(AccountRecord::key).transpose()?.unwrap_or_default();
         let current_home_id = self.p.home.current_home_id().await?;
-        let reconfirmation_pending =
-            self.quarantined_reconfirmations(&current_account_key, &current_home_id)?;
+        let all_reconf = self.legacy_pending_revocations(&current_account_key, &current_home_id)?;
+        let reconf_rest = all_reconf.get(reconfirmation_offset..).unwrap_or_default();
         let all = merge_devices(own, paired, listed);
         let rest = all.get(offset..).unwrap_or_default();
-        let answer = |n: usize| {
+        let answer = |n: usize, m: usize| {
             let page = &rest[..n];
             let mut sources: serde_json::Map<String, Value> = serde_json::Map::new();
             for (d, from) in page {
@@ -1247,17 +1264,19 @@ impl OnboardingManager {
                 "this_device_id": state.device_id,
                 "known_from": sources,
                 "device_sources": device_sources,
-                "reconfirmation_pending": reconfirmation_pending,
+                "reconfirmation_pending": &reconf_rest[..m],
+                "reconfirmation_total": all_reconf.len(),
+                "reconfirmation_next_offset": (m < reconf_rest.len()).then_some(reconfirmation_offset + m),
                 "account_error": error.as_ref().map(code_of),
                 "login_epoch": login_epoch,
             })
         };
-        // The whole answer is what is read, so the whole answer has to fit.
+        // Step 1: Fit `n` devices within the wire byte budget (with `m = 0` legacy items first).
         let mut n = rest.len().min(DeviceDirectory::MAX_DEVICES);
         loop {
-            let page = answer(n);
+            let page = answer(n, 0);
             match DeviceDirectory::parse(&page.to_string()) {
-                Ok(_) => return Ok(page),
+                Ok(_) => break,
                 Err(_) if n > 1 => n /= 2,
                 Err(e) => {
                     let why = format!("ERR_DEVICE_DIRECTORY_INVALID: {e}");
@@ -1265,6 +1284,49 @@ impl OnboardingManager {
                 }
             }
         }
+        // Step 2: Fit as many bounded legacy items `m` as possible (at least 1 when `reconf_rest`
+        // is non-empty so `reconfirmation_next_offset` always makes forward progress!).
+        let m_max = reconf_rest.len().min(MAX_RECONF_PER_PAGE);
+        if m_max == 0 {
+            return Ok(answer(n, 0));
+        }
+        // Fast path: most pages fit all `m_max` items immediately alongside `n` devices.
+        let full = answer(n, m_max);
+        if DeviceDirectory::parse(&full.to_string()).is_ok() {
+            return Ok(full);
+        }
+        // Ensure at least 1 legacy item fits (shrinking `n` if `devices` alone nearly filled 256 KiB).
+        while DeviceDirectory::parse(&answer(n, 1).to_string()).is_err() {
+            if n > 1 {
+                n /= 2;
+            } else if n == 1 && reconfirmation_offset > 0 {
+                n = 0;
+            } else {
+                // `n == 1` with `offset` still needed or even `(0, 1)` could not fit -> return
+                // the valid `(n, 0)` device page if `n > 0`, else surface the size error.
+                if n > 0 {
+                    return Ok(answer(n, 0));
+                }
+                let e = DeviceDirectory::parse(&answer(0, 1).to_string()).unwrap_err();
+                let why = format!("ERR_DEVICE_DIRECTORY_INVALID: {e}");
+                return Err(M1Error::new(ErrorCode::Internal, why));
+            }
+        }
+        // Binary search largest `m` in `[1, m_max]` that fits strictly inside `DeviceDirectory::parse`.
+        let mut lo = 1usize;
+        let mut hi = m_max;
+        let mut best_page = answer(n, 1);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let candidate = answer(n, mid);
+            if DeviceDirectory::parse(&candidate.to_string()).is_ok() {
+                lo = mid;
+                best_page = candidate;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Ok(best_page)
     }
 
     /// Takes every access from a device: at the Home, which alone decides who may connect, at the
@@ -1516,7 +1578,8 @@ impl OnboardingManager {
         let did_home = r.home == Step::Pending;
         let did_account = r.account == Step::Pending;
         let (mut errors, by) = self.advance(&mut r, state.account.as_ref()).await;
-        let (counts, persisted) = self.save_revocation(&mut r, by.as_ref(), None, did_home, did_account)?;
+        let (counts, persisted, legacy_pending) =
+            self.save_revocation(&mut r, by.as_ref(), None, did_home, did_account)?;
         if !counts {
             errors.insert("account_error".into(), code_of(&account_changed()).into());
         }
@@ -1528,7 +1591,7 @@ impl OnboardingManager {
         {
             return Err(M1Error::new(ErrorCode::NotFound, "ERR_DEVICE_NOT_FOUND: no such device"));
         }
-        let out = report_source.report(&errors);
+        let out = report_source.report_with_legacy(&errors, &legacy_pending);
         self.p.events.emit("home.devices_changed", out.clone());
         Ok(out)
     }
@@ -1612,31 +1675,25 @@ impl OnboardingManager {
         Ok(None)
     }
 
-    /// Lists quarantined legacy keyless revocation rows (`key == None` with `target_source` None
-    /// or `Both`) scoped to the active `(account_key, home_id)` so callers/UI can surface them for
-    /// explicit single-side re-confirmation without ever auto-executing across sides.
-    fn quarantined_reconfirmations(&self, account_key: &str, home_id: &str) -> Result<Vec<Value>, M1Error> {
+    /// Lists all open legacy unproven keyless revocation rows (`key == None` with `target_source`
+    /// `None` or `Both`) scoped to the active `(account_key, home_id)` in deterministic `id ASC`
+    /// order so callers/UI can surface BOTH rows awaiting explicit single-side re-confirmation
+    /// (`reconfirmation_required: true`) AND rows whose side was re-confirmed while historical
+    /// relay obligations remain pending (`reconfirmation_required: false`, `relay: "pending"`).
+    fn legacy_pending_revocations(&self, account_key: &str, home_id: &str) -> Result<Vec<Value>, M1Error> {
         let db = self.p.store.db();
-        let mut q = db.prepare("SELECT body FROM v2_open_revocations")?;
+        let mut q = db.prepare("SELECT body FROM v2_open_revocations ORDER BY id ASC")?;
         let rows: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         let mut out = Vec::new();
         for body in rows {
             let Ok(r) = serde_json::from_str::<Revocation>(&body) else { continue };
-            if !r.requires_source_reconfirmation() {
+            if !r.is_legacy_unproven_keyless() || r.pending().is_empty() {
                 continue;
             }
             if r.home_id != home_id || (!r.account_key.is_empty() && r.account_key != account_key) {
                 continue;
             }
-            out.push(json!({
-                "device_id": r.device_id,
-                "home": r.home,
-                "account": r.account,
-                "relay": r.relay,
-                "pending": r.pending(),
-                "target_source": r.target_source,
-                "reconfirmation_required": true,
-            }));
+            out.push(r.legacy_summary());
         }
         Ok(out)
     }
@@ -1648,7 +1705,7 @@ impl OnboardingManager {
     /// `target_source == Some(Home | Account)`), also atomically settles ONLY that confirmed side
     /// on any matching quarantined legacy row (`None` / `Both` / 3-tuple) for the exact same
     /// `(account_key, home_id, id_at_home, key: None)` while preserving all remaining obligations.
-    /// Returns `(account_counted, effective_merged_state_if_prior_existed)`.
+    /// Returns `(account_counted, effective_merged_state_if_prior_existed, remaining_legacy_obligations)`.
     fn save_revocation(
         &self,
         r: &mut Revocation,
@@ -1656,7 +1713,7 @@ impl OnboardingManager {
         source_row_id: Option<&str>,
         did_home: bool,
         did_account: bool,
-    ) -> Result<(bool, Option<Revocation>), M1Error> {
+    ) -> Result<(bool, Option<Revocation>, Vec<Value>), M1Error> {
         let id = r.id()?;
         let quarantined_ids = if r.key.is_none()
             && matches!(r.target_source, Some(RevokeTargetSource::Home | RevokeTargetSource::Account))
@@ -1703,7 +1760,9 @@ impl OnboardingManager {
             }
             // Atomically settle ONLY the explicitly re-confirmed side on matching quarantined
             // legacy keyless rows (`None` / `Both` / 3-tuple), preserving any other pending steps
-            // or relay obligations without ever inferring ownership of the unconfirmed side!
+            // or relay obligations without ever inferring ownership of the unconfirmed side, and
+            // report any still-unsettled legacy obligations separately from this single-side receipt!
+            let mut remaining_legacy = Vec::new();
             for qid in &quarantined_ids {
                 if qid == &id {
                     continue;
@@ -1716,7 +1775,7 @@ impl OnboardingManager {
                     .map(|b| serde_json::from_str(&b))
                     .transpose()?;
                 let Some(mut stored) = qrow else { continue };
-                if !stored.requires_source_reconfirmation()
+                if !stored.is_legacy_unproven_keyless()
                     || stored.account_key != r.account_key
                     || stored.home_id != r.home_id
                     || stored.id_at_home != r.id_at_home
@@ -1733,9 +1792,10 @@ impl OnboardingManager {
                         "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
                         params![qid, serde_json::to_string(&stored)?],
                     )?;
+                    remaining_legacy.push(stored.legacy_summary());
                 }
             }
-            Ok((counts, merged))
+            Ok((counts, merged, remaining_legacy))
         })
     }
 
@@ -1854,11 +1914,14 @@ impl OnboardingManager {
             let (errors, by) = self.advance(&mut r, account.as_ref()).await;
             let needs_rekey = row_id != r.id()?;
             if r != old || needs_rekey {
-                let (saved, merged) =
+                let (saved, merged, legacy_pending) =
                     self.save_revocation(&mut r, by.as_ref(), Some(&row_id), did_home, did_account)?;
                 let report_source = merged.as_ref().unwrap_or(&r);
                 if r != old && (saved || r != old) {
-                    self.p.events.emit("home.devices_changed", report_source.report(&errors));
+                    self.p.events.emit(
+                        "home.devices_changed",
+                        report_source.report_with_legacy(&errors, &legacy_pending),
+                    );
                 }
             }
         }
@@ -1952,14 +2015,38 @@ struct Revocation {
 }
 
 impl Revocation {
+    /// Whether this row is a legacy keyless row lacking single-side provenance (`None` or `Both`).
+    fn is_legacy_unproven_keyless(&self) -> bool {
+        self.key.is_none()
+            && !matches!(self.target_source, Some(RevokeTargetSource::Home | RevokeTargetSource::Account))
+    }
+
     /// A keyless revocation row is only authorized to execute automatically when explicitly bound
     /// to a single side (`Home` or `Account`). Legacy rows with `target_source: None` OR
     /// `target_source: Some(Both)` that still have a pending `home` or `account` step cannot prove
     /// cross-side identity and are quarantined until explicit single-side re-confirmation.
     fn requires_source_reconfirmation(&self) -> bool {
-        self.key.is_none()
-            && !matches!(self.target_source, Some(RevokeTargetSource::Home | RevokeTargetSource::Account))
-            && (self.home == Step::Pending || self.account == Step::Pending)
+        self.is_legacy_unproven_keyless() && (self.home == Step::Pending || self.account == Step::Pending)
+    }
+
+    /// Bounded wire summary for an open legacy keyless row (used both by paginated
+    /// `v2.home.devices.reconfirmation_pending` and by `v2.home.revoke_device.legacy_pending`).
+    fn legacy_summary(&self) -> Value {
+        const MAX_LEGACY_RELAY_PREVIEW: usize = 16;
+        let all_relays = self.effective_relay_obligations();
+        let preview: Vec<_> = all_relays.iter().take(MAX_LEGACY_RELAY_PREVIEW).cloned().collect();
+        json!({
+            "device_id": self.device_id,
+            "home": self.home,
+            "account": self.account,
+            "relay": self.relay,
+            "pending": self.pending(),
+            "target_source": self.target_source,
+            "reconfirmation_required": self.requires_source_reconfirmation(),
+            "pending_relays": preview,
+            "pending_relays_total": all_relays.len(),
+            "pending_relays_truncated": all_relays.len() > MAX_LEGACY_RELAY_PREVIEW,
+        })
     }
 
     /// Whose revocation of what this is. For keyless rows, also includes `target_source` so
@@ -2070,7 +2157,7 @@ impl Revocation {
         steps.into_iter().filter(|(_, s)| *s == Step::Pending).map(|(name, _)| name).collect()
     }
 
-    fn report(&self, errors: &serde_json::Map<String, Value>) -> Value {
+    fn report_with_legacy(&self, errors: &serde_json::Map<String, Value>, legacy_pending: &[Value]) -> Value {
         let pending = self.pending();
         // The Home alone lets devices in, so only its word makes a device revoked.
         let revoked = self.home == Step::Revoked;
@@ -2079,6 +2166,7 @@ impl Revocation {
             "ed25519_pubkey": self.key,
             "target_source": self.target_source,
             "reconfirmation_required": self.requires_source_reconfirmation(),
+            "legacy_pending": legacy_pending,
             "login_epoch": self.login_epoch,
             "revoked": revoked,
             "complete": pending.is_empty(),
@@ -2516,6 +2604,8 @@ struct SkipArgs {
 struct DevicesArgs {
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    reconfirmation_offset: usize,
 }
 
 fn given_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {

@@ -1525,6 +1525,19 @@ export interface V2DeviceDirectoryEntry {
   revoked: boolean;
 }
 
+export interface V2LegacyPendingRevocation {
+  device_id: string;
+  home: V2RevocationStep;
+  account: V2RevocationStep;
+  relay: V2RevocationStep;
+  pending: ("home" | "relay" | "account")[];
+  target_source?: V2RevokeTargetSource | null;
+  reconfirmation_required: boolean;
+  pending_relays?: V2PendingRelayTicket[];
+  pending_relays_total?: number;
+  pending_relays_truncated?: boolean;
+}
+
 export interface V2HomeDevicesPage {
   v: number;
   devices: V2DeviceDirectoryEntry[];
@@ -1533,6 +1546,9 @@ export interface V2HomeDevicesPage {
   this_device_id: string;
   known_from: Record<string, string[]>;
   device_sources?: string[][];
+  reconfirmation_pending?: V2LegacyPendingRevocation[];
+  reconfirmation_total?: number;
+  reconfirmation_next_offset?: number | null;
   account_error: string | null;
   login_epoch?: string | null;
 }
@@ -1570,6 +1586,8 @@ export interface V2HomeRevokeDeviceResult {
   device_id: string;
   ed25519_pubkey?: string | null;
   target_source?: V2RevokeTargetSource | null;
+  reconfirmation_required?: boolean;
+  legacy_pending?: V2LegacyPendingRevocation[];
   login_epoch?: string | null;
   revoked: boolean;
   complete: boolean;
@@ -1792,7 +1810,10 @@ export interface WovraBridge {
     ttl_secs?: number;
     start_home?: boolean;
   }): Promise<V2HomePairingPayload>;
-  v2HomeDevices(options?: { offset?: number }): Promise<V2HomeDevicesPage>;
+  v2HomeDevices(options?: {
+    offset?: number;
+    reconfirmation_offset?: number;
+  }): Promise<V2HomeDevicesPage>;
   v2HomeRevokeDevice(
     deviceId: string,
     options?: V2HomeRevokeDeviceInput

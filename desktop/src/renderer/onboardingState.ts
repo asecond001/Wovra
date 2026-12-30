@@ -10,6 +10,7 @@ import type {
   V2HomePairingPayload,
   V2HomeRevokeDeviceResult,
   V2HomeStatus,
+  V2LegacyPendingRevocation,
   V2OnboardingSetHomeModeInput,
   V2OnboardingStatus,
   V2Project,
@@ -1160,6 +1161,9 @@ export interface RevocationPartyRow {
 export interface RevocationBreakdown {
   confirmedRevoked: boolean;
   complete: boolean;
+  reconfirmationRequired: boolean;
+  hasLegacyPending: boolean;
+  legacyPending: V2LegacyPendingRevocation[];
   statusKind: "home_revoked" | "account_only_complete" | "pending";
   badgeText: string;
   summaryText: string;
@@ -1167,6 +1171,92 @@ export interface RevocationBreakdown {
   unconfirmedRelayCount: number;
   unknownRelayCount: number;
   rows: RevocationPartyRow[];
+}
+
+export interface LegacyPendingSummary {
+  key: string;
+  needsHomeConfirm: boolean;
+  needsAccountConfirm: boolean;
+  hasPendingRelay: boolean;
+  unconfirmedRelayCount: number;
+  relayTicketLabels: string[];
+  badgeText: string;
+  detailText: string;
+}
+
+export function legacyPendingRowKey(item: V2LegacyPendingRevocation): string {
+  return `${item.device_id}::${item.target_source ?? "none"}`;
+}
+
+export function describeLegacyPendingItem(item: V2LegacyPendingRevocation): LegacyPendingSummary {
+  const unconfirmedRelays = (item.pending_relays ?? []).filter(
+    (o) =>
+      o.revoked_generation === null ||
+      o.confirmed_generation === undefined ||
+      o.confirmed_generation === null ||
+      o.confirmed_generation < o.revoked_generation
+  );
+  const unconfirmedRelayCount =
+    item.relay === "pending"
+      ? Math.max(unconfirmedRelays.length, item.pending_relays_total ?? 0)
+      : unconfirmedRelays.length;
+  const relayTicketLabels = unconfirmedRelays.map((o) => {
+    const ticket = o.ticket_id ?? "未知票据";
+    const gen = o.revoked_generation !== null ? `gen ${o.revoked_generation}` : "待定代次";
+    const url = o.relay_url ?? "未知中继地址";
+    return `${ticket} (${gen} · ${url})`;
+  });
+  const needsHomeConfirm = item.reconfirmation_required && item.home === "pending";
+  const needsAccountConfirm = item.reconfirmation_required && item.account === "pending";
+  const hasPendingRelay = item.relay === "pending";
+
+  let badgeText: string;
+  let detailText: string;
+  if (item.reconfirmation_required) {
+    const sides: string[] = [];
+    if (needsHomeConfirm) sides.push("Home 端");
+    if (needsAccountConfirm) sides.push("账号目录");
+    badgeText = "待按来源显式重确认";
+    detailText =
+      `旧版无公钥历史记录不会仅凭同名自动跨端执行吊销；请分别核对并确认待处理来源（${sides.join("、")}）` +
+      (hasPendingRelay
+        ? `；同时存在 ${unconfirmedRelayCount} 条历史盲中继待确认票据。`
+        : "。");
+  } else if (hasPendingRelay) {
+    badgeText = "历史中继待办（后台自动重试）";
+    detailText =
+      `该历史记录的设备侧已核对结清，但仍有 ${unconfirmedRelayCount} 条历史盲中继票据等待中继确认（不会误标为全部完成）。`;
+  } else {
+    badgeText = "历史遗留待办处理中";
+    detailText = "存在历史遗留未结义务，后台将继续核对。";
+  }
+
+  return {
+    key: legacyPendingRowKey(item),
+    needsHomeConfirm,
+    needsAccountConfirm,
+    hasPendingRelay,
+    unconfirmedRelayCount,
+    relayTicketLabels,
+    badgeText,
+    detailText,
+  };
+}
+
+export function mergeLegacyPendingRows(
+  existing: V2LegacyPendingRevocation[],
+  incoming: V2LegacyPendingRevocation[]
+): V2LegacyPendingRevocation[] {
+  const out = [...existing];
+  const seen = new Set(out.map(legacyPendingRowKey));
+  for (const item of incoming) {
+    const k = legacyPendingRowKey(item);
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(item);
+    }
+  }
+  return out;
 }
 
 function describeRevocationStep(step: V2RevocationStep): {
@@ -1268,33 +1358,57 @@ export function formatRevocationBreakdown(result: V2HomeRevokeDeviceResult): Rev
   const hasHomePending = result.pending.includes("home");
   const hasAccountPending = result.pending.includes("account");
   const hasRelayPending = result.pending.includes("relay");
+  const reconfirmationRequired = result.reconfirmation_required === true;
+  const legacyPending = Array.isArray(result.legacy_pending) ? result.legacy_pending : [];
+  const hasLegacyPending = legacyPending.length > 0;
 
   let statusKind: "home_revoked" | "account_only_complete" | "pending";
   let badgeText: string;
   let summaryText: string;
   let statusBarText: string;
-  if (confirmedRevoked && result.complete) {
+  if (reconfirmationRequired) {
+    statusKind = "pending";
+    badgeText = "历史无公钥待办需按来源重确认 (revoked=false)";
+    summaryText =
+      "旧版无公钥待办无法证明两端身份一致，不会自动跨端吊销；请按 Home 端或账号目录分别核对重确认。";
+    statusBarText = `设备 ${result.device_id} 需按来源显式重确认`;
+  } else if (confirmedRevoked && result.complete && !hasLegacyPending) {
     statusKind = "home_revoked";
     badgeText = "Home 已确认吊销 (revoked=true)";
     summaryText = "设备已在 Home 确认吊销，全部相关方已同步完成。";
     statusBarText = `设备 ${result.device_id} 已在 Home 确认吊销`;
+  } else if (confirmedRevoked && result.complete && hasLegacyPending) {
+    statusKind = "home_revoked";
+    badgeText = "Home 已确认吊销 · 仍有历史未结义务";
+    summaryText = `本次单端操作已在 Home 确认吊销，但仍有 ${legacyPending.length} 条历史遗留未结义务（例如历史盲中继票据或另一端待重确认），与本次单端结果分开追踪。`;
+    statusBarText = `设备 ${result.device_id} 本次 Home 吊销已完成（另有 ${legacyPending.length} 条历史未结义务）`;
   } else if (confirmedRevoked) {
     statusKind = "home_revoked";
     badgeText = "Home 已确认吊销 (revoked=true)";
     summaryText = `设备已在 Home 确认吊销（不可再接入），但仍有待同步项：${pendingLabels.join("、")}（后台自动重试）。`;
     statusBarText = `设备 ${result.device_id} 已在 Home 确认吊销（待同步：${pendingLabels.join("、")}）`;
   } else if (result.complete && result.home === "not_paired" && result.account === "revoked") {
-    statusKind = "account_only_complete";
-    badgeText = "仅账号目录已吊销（本机 Home 未配对，revoked=false）";
-    summaryText =
-      "已完成账号目录吊销；该设备未在本机 Home 配对，因此未产生 Home 权威吊销裁决（revoked = false）。";
-    statusBarText = `设备 ${result.device_id} 已完成账号目录吊销（本机 Home 未配对）`;
+    statusKind = hasLegacyPending ? "pending" : "account_only_complete";
+    badgeText = hasLegacyPending
+      ? "仅账号目录已完成 · 仍有历史未结义务 (revoked=false)"
+      : "仅账号目录已吊销（本机 Home 未配对，revoked=false）";
+    summaryText = hasLegacyPending
+      ? `本次单端账号目录吊销已完成（未按同名合并 Home 身份），但存在 ${legacyPending.length} 条历史遗留未结义务（例如待确认的历史盲中继票据或另一端待重确认），请在下方历史待办中查看。`
+      : "已完成账号目录吊销；该设备未在本机 Home 配对，因此未产生 Home 权威吊销裁决（revoked = false）。";
+    statusBarText = hasLegacyPending
+      ? `设备 ${result.device_id} 本次账号目录吊销已完成（另有 ${legacyPending.length} 条历史未结义务）`
+      : `设备 ${result.device_id} 已完成账号目录吊销（本机 Home 未配对）`;
   } else if (result.complete && result.home === "decided_elsewhere") {
-    statusKind = "account_only_complete";
-    badgeText = "本端已同步（由远端 Home 裁决，revoked=false）";
-    summaryText =
-      "当前为远端受控节点，需由所属 Home 权威端确认吊销（revoked = false）。";
-    statusBarText = `设备 ${result.device_id} 本端已同步（由远端 Home 裁决）`;
+    statusKind = hasLegacyPending ? "pending" : "account_only_complete";
+    badgeText = hasLegacyPending
+      ? "本端已同步 · 仍有历史未结义务 (revoked=false)"
+      : "本端已同步（由远端 Home 裁决，revoked=false）";
+    summaryText = hasLegacyPending
+      ? `本端单端步骤已完成，但存在 ${legacyPending.length} 条历史遗留未结义务待处理。`
+      : "当前为远端受控节点，需由所属 Home 权威端确认吊销（revoked = false）。";
+    statusBarText = hasLegacyPending
+      ? `设备 ${result.device_id} 本端已同步（另有 ${legacyPending.length} 条历史未结义务）`
+      : `设备 ${result.device_id} 本端已同步（由远端 Home 裁决）`;
   } else if (!hasHomePending && hasAccountPending && !hasRelayPending) {
     statusKind = "pending";
     badgeText = "等待账号目录同步 (revoked=false)";
@@ -1321,6 +1435,9 @@ export function formatRevocationBreakdown(result: V2HomeRevokeDeviceResult): Rev
   return {
     confirmedRevoked,
     complete: result.complete,
+    reconfirmationRequired,
+    hasLegacyPending,
+    legacyPending,
     statusKind,
     badgeText,
     summaryText,

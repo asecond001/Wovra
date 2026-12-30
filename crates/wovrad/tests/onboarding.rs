@@ -4524,7 +4524,8 @@ async fn legacy_unproven_keyless_pending_row_never_auto_revokes_after_upgrade() 
     }
 
     // Explicitly re-confirming `legacy-both-phone` on `account` settles `account=revoked` while
-    // PRESERVING its unconfirmed `t-legacy-both/2` relay obligation!
+    // PRESERVING its unconfirmed `t-legacy-both/2` relay obligation AND exposing it separately in
+    // BOTH the single-side receipt (`legacy_pending`) AND subsequent `v2.home.devices`!
     let reconf_both = d
         .ok(
             "v2.home.revoke_device",
@@ -4536,7 +4537,26 @@ async fn legacy_unproven_keyless_pending_row_never_auto_revokes_after_upgrade() 
             }),
         )
         .await;
+    assert_eq!(reconf_both["home"], "not_paired", "single-side receipt must not merge Home identity");
     assert_eq!(reconf_both["account"], "revoked");
+    assert_eq!(reconf_both["relay"], "not_used");
+    assert_eq!(reconf_both["complete"], true);
+    let receipt_legacy = reconf_both["legacy_pending"].as_array().expect("legacy_pending present");
+    assert_eq!(receipt_legacy.len(), 1, "remaining historical relay obligation must be surfaced on receipt");
+    assert_eq!(receipt_legacy[0]["device_id"], "legacy-both-phone");
+    assert_eq!(receipt_legacy[0]["home"], "revoked");
+    assert_eq!(receipt_legacy[0]["account"], "revoked");
+    assert_eq!(receipt_legacy[0]["relay"], "pending");
+    assert_eq!(receipt_legacy[0]["reconfirmation_required"], false);
+    assert_eq!(receipt_legacy[0]["pending"], json!(["relay"]));
+    assert!(
+        receipt_legacy[0]["pending_relays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["ticket_id"] == "t-legacy-both" && o["revoked_generation"] == 2),
+        "t-legacy-both/2 must be visible on receipt legacy_pending: {reconf_both}"
+    );
     assert!(svc.with(|s| s.revoked("legacy-both-phone")));
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -4547,6 +4567,402 @@ async fn legacy_unproven_keyless_pending_row_never_auto_revokes_after_upgrade() 
         assert_eq!(parsed["account"], "revoked", "re-confirmed account side settled on quarantined row");
         assert_eq!(parsed["relay"], "pending", "unconfirmed relay obligation must stay preserved");
     }
+    // Subsequent `v2.home.devices` MUST still surface `legacy-both-phone` with its remaining
+    // historical relay pending state (`reconfirmation_required=false, relay="pending"`) while
+    // `legacy-null-phone` (fully settled) is gone!
+    let dir_after = d.ok("v2.home.devices", json!({})).await;
+    let remaining_list = dir_after["reconfirmation_pending"].as_array().unwrap();
+    assert_eq!(dir_after["reconfirmation_total"], 1, "only legacy-both-phone remains open: {dir_after}");
+    assert_eq!(remaining_list.len(), 1);
+    assert_eq!(remaining_list[0]["device_id"], "legacy-both-phone");
+    assert_eq!(remaining_list[0]["reconfirmation_required"], false);
+    assert_eq!(remaining_list[0]["account"], "revoked");
+    assert_eq!(remaining_list[0]["relay"], "pending");
+    assert_eq!(remaining_list[0]["pending"], json!(["relay"]));
+    assert!(
+        remaining_list[0]["pending_relays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["ticket_id"] == "t-legacy-both" && o["revoked_generation"] == 2),
+        "directory must keep surfacing unsettled historical relay ticket: {dir_after}"
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_migration_preserves_unconfirmed_old_ticket_and_account_in_both_insertion_orders() {
+    // Round 9 P1: When a legacy 3-tuple row (carrying unconfirmed `t-old/3` + optional pending
+    // `account`) coexists with a canonical 4-tuple row (carrying confirmed `t-new/7` PLUS a
+    // duplicate pre-revoke `(null, null)` placeholder on `t-new`), startup migration MUST yield
+    // the exact same merged row in BOTH insertion orders (`canonical` first vs `legacy` first)
+    // and preserve `t-old/3` (and `account=pending` when present) across two restarts!
+    for legacy_first in [false, true] {
+        for legacy_account_pending in [false, true] {
+            let svc = AccountService::start().await;
+            let w = World::new(Some(svc.config()));
+            let mut d = w.start().await;
+            let signed = sign_in(&mut d, None).await.unwrap();
+            let epoch = signed["login_epoch"].as_str().unwrap().to_owned();
+            d.ok(SET, json!({ "home_mode": LOCAL })).await;
+
+            // Create a positive-control pending row to extract exact `account_key` and `home_id`.
+            let key_ctrl = URL_SAFE_NO_PAD.encode([101u8; 32]);
+            let key_target = URL_SAFE_NO_PAD.encode([102u8; 32]);
+            svc.with(|s| {
+                s.devices.push(json!({
+                    "device_id": "ctrl-order-phone",
+                    "display_name": "Ctrl Order Phone",
+                    "platform": "ios",
+                    "role": "ios_companion",
+                    "online": true,
+                    "ed25519_pubkey": key_ctrl,
+                    "revoked": false,
+                }));
+            });
+            d.ok("v2.home.devices", json!({})).await;
+            svc.with(|s| s.down = true);
+            let ctrl_q = d
+                .ok(
+                    "v2.home.revoke_device",
+                    json!({
+                        "device_id": "ctrl-order-phone",
+                        "expected_login_epoch": epoch,
+                        "expected_device_key": key_ctrl,
+                        "target_source": "account",
+                    }),
+                )
+                .await;
+            assert_eq!(ctrl_q["account"], "pending");
+            d.stop().await;
+
+            let mut db_path = None;
+            let mut canonical_id = String::new();
+            let mut legacy_id = String::new();
+            for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
+                let db = f.path().join("workbench_v2.db");
+                if db.exists() {
+                    let conn = rusqlite::Connection::open(&db).unwrap();
+                    let raw: String = conn
+                        .query_row("SELECT body FROM v2_open_revocations LIMIT 1", [], |r| r.get(0))
+                        .unwrap();
+                    let sample: Value = serde_json::from_str(&raw).unwrap();
+                    let account_key = sample["account_key"].as_str().unwrap().to_owned();
+                    let home_id = sample["home_id"].as_str().unwrap().to_owned();
+
+                    canonical_id = wovra_m1::util::sha256_hex(
+                        serde_json::to_string(&(
+                            &account_key,
+                            &home_id,
+                            "order-phone",
+                            &Some(key_target.as_str()),
+                        ))
+                        .unwrap()
+                        .as_bytes(),
+                    );
+                    legacy_id = wovra_m1::util::sha256_hex(
+                        serde_json::to_string(&(&account_key, &home_id, "order-phone")).unwrap().as_bytes(),
+                    );
+                    // Canonical row has `t-new/7` confirmed PLUS a duplicate `(null, null)`
+                    // placeholder on `t-new` (so compacting this snapshot alone makes `pending()`
+                    // empty!).
+                    let canonical_body = json!({
+                        "device_id": "order-phone",
+                        "home_id": home_id,
+                        "home": "revoked",
+                        "relay": "pending",
+                        "account": if legacy_account_pending { "not_listed" } else { "revoked" },
+                        "id_at_home": "order-phone",
+                        "id_at_account": "order-phone",
+                        "account_key": account_key,
+                        "login_epoch": epoch,
+                        "key": key_target,
+                        "routes": {
+                            "ticket_id": "t-new",
+                            "revoked_generation": 7,
+                            "relays": [{ "relay_url": "wss://relay.example", "confirmed_generation": 7 }]
+                        },
+                        "pending_relays": [
+                            {
+                                "relay_url": "wss://relay.example",
+                                "ticket_id": "t-new",
+                                "revoked_generation": 7,
+                                "confirmed_generation": 7
+                            },
+                            {
+                                "relay_url": "wss://relay.example",
+                                "ticket_id": "t-new",
+                                "revoked_generation": Value::Null,
+                                "confirmed_generation": Value::Null
+                            }
+                        ]
+                    });
+                    // Legacy 3-tuple row has unconfirmed `t-old/3` (and optionally `account: pending`).
+                    let legacy_body = json!({
+                        "device_id": "order-phone",
+                        "home_id": home_id,
+                        "home": "revoked",
+                        "relay": "pending",
+                        "account": if legacy_account_pending { "pending" } else { "revoked" },
+                        "id_at_home": "order-phone",
+                        "id_at_account": "order-phone",
+                        "account_key": account_key,
+                        "login_epoch": epoch,
+                        "key": key_target,
+                        "routes": {
+                            "ticket_id": "t-old",
+                            "revoked_generation": 3,
+                            "relays": [{ "relay_url": "wss://relay.example", "confirmed_generation": Value::Null }]
+                        },
+                        "pending_relays": []
+                    });
+                    let pair = if legacy_first {
+                        [(&legacy_id, &legacy_body), (&canonical_id, &canonical_body)]
+                    } else {
+                        [(&canonical_id, &canonical_body), (&legacy_id, &legacy_body)]
+                    };
+                    for (id, body) in pair {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                            rusqlite::params![id, body.to_string()],
+                        )
+                        .unwrap();
+                    }
+                    db_path = Some(db);
+                }
+            }
+            let db_path = db_path.expect("workbench_v2.db found");
+            if legacy_account_pending {
+                svc.with(|s| {
+                    s.devices.push(json!({
+                        "device_id": "order-phone",
+                        "display_name": "Order Phone",
+                        "platform": "ios",
+                        "role": "ios_companion",
+                        "online": true,
+                        "ed25519_pubkey": key_target,
+                        "revoked": false,
+                    }));
+                });
+            }
+            // Bring Account back online so positive control (`ctrl-order-phone`) settles and,
+            // when `legacy_account_pending`, `order-phone` is ALSO revoked on Account while `t-old/3`
+            // remains pending!
+            svc.with(|s| s.down = false);
+
+            let assert_preserved = |stage: &str| {
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let legacy_exists: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM v2_open_revocations WHERE id = ?1", [&legacy_id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    legacy_exists, 0,
+                    "{stage} (legacy_first={legacy_first}, acct_pending={legacy_account_pending}): 3-tuple row must be deleted"
+                );
+                let body: String = conn
+                    .query_row("SELECT body FROM v2_open_revocations WHERE id = ?1", [&canonical_id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{stage} (legacy_first={legacy_first}, acct_pending={legacy_account_pending}): canonical row was deleted: {e}"
+                        )
+                    });
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(parsed["relay"], "pending", "{stage}: {parsed}");
+                let items = parsed["pending_relays"].as_array().unwrap();
+                assert!(
+                    items.iter().any(|o| {
+                        o["ticket_id"] == "t-old"
+                            && o["revoked_generation"] == 3
+                            && o["confirmed_generation"].is_null()
+                    }),
+                    "{stage}: t-old/3 unconfirmed obligation lost: {parsed}"
+                );
+                let t_new_count = items.iter().filter(|o| o["ticket_id"] == "t-new").count();
+                assert_eq!(
+                    t_new_count, 1,
+                    "{stage}: duplicate (null,null) placeholder on t-new must be compacted to 1 entry: {parsed}"
+                );
+            };
+
+            // Restart #1
+            let mut d = w.start().await;
+            let _ = d.status().await;
+            for _ in 0..100 {
+                if svc.with(|s| s.revoked("ctrl-order-phone")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(svc.with(|s| s.revoked("ctrl-order-phone")));
+            if legacy_account_pending {
+                for _ in 0..100 {
+                    if svc.with(|s| s.revoked("order-phone")) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert!(
+                    svc.with(|s| s.revoked("order-phone")),
+                    "legacy_first={legacy_first}: legacy account=pending must survive migration and execute"
+                );
+            }
+            assert_preserved("restart #1");
+            d.stop().await;
+
+            // Restart #2
+            let mut d = w.start().await;
+            let _ = d.status().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_preserved("restart #2");
+            d.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_legacy_reconfirmation_backlog_paginates_within_directory_byte_limit() {
+    // Round 9 P2 #2: Even with 1,800 valid legacy 4-tuple keyless rows in `v2_open_revocations`
+    // for the same `(account_key, home_id)`, `v2.home.devices` at `offset = 0, 1, 100` MUST
+    // succeed within `DeviceDirectory::parse`'s 256 KiB byte limit, AND iterating
+    // `reconfirmation_offset` via `reconfirmation_next_offset` MUST make strict forward progress
+    // across all 1,800 rows with zero duplicates and zero skips!
+    let svc = AccountService::start().await;
+    let w = World::new(Some(svc.config()));
+    let mut d = w.start().await;
+    let signed = sign_in(&mut d, None).await.unwrap();
+    let epoch = signed["login_epoch"].as_str().unwrap().to_owned();
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+
+    // Seed 120 account devices so `offset=0, 1, 100` are all real non-empty device offsets, plus
+    // 1 pending control row to grab exact `account_key` and `home_id`.
+    let key_for = |i: usize| {
+        let mut bytes = [0u8; 32];
+        bytes[0] = (i & 0xff) as u8;
+        bytes[1] = ((i >> 8) & 0xff) as u8;
+        bytes[2] = 0x7a;
+        URL_SAFE_NO_PAD.encode(bytes)
+    };
+    svc.with(|s| {
+        for i in 0..120 {
+            s.devices.push(json!({
+                "device_id": format!("acct-dev-{i:03}"),
+                "display_name": format!("Account Device {i:03}"),
+                "platform": "ios",
+                "role": "ios_companion",
+                "online": true,
+                "ed25519_pubkey": key_for(i),
+                "revoked": false,
+            }));
+        }
+    });
+    d.ok("v2.home.devices", json!({})).await;
+    svc.with(|s| s.down = true);
+    let ctrl = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "acct-dev-000",
+                "expected_login_epoch": epoch,
+                "expected_device_key": key_for(0),
+                "target_source": "account",
+            }),
+        )
+        .await;
+    assert_eq!(ctrl["account"], "pending");
+    d.stop().await;
+
+    let backlog_count = 1_800usize;
+    for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
+        let db = f.path().join("workbench_v2.db");
+        if db.exists() {
+            let mut conn = rusqlite::Connection::open(&db).unwrap();
+            let raw: String =
+                conn.query_row("SELECT body FROM v2_open_revocations LIMIT 1", [], |r| r.get(0)).unwrap();
+            let sample: Value = serde_json::from_str(&raw).unwrap();
+            let account_key = sample["account_key"].as_str().unwrap().to_owned();
+            let home_id = sample["home_id"].as_str().unwrap().to_owned();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare("INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)")
+                    .unwrap();
+                for i in 0..backlog_count {
+                    let dev_id = format!("legacy-backlog-{i:04}");
+                    let row_id = wovra_m1::util::sha256_hex(
+                        serde_json::to_string(&(&account_key, &home_id, &dev_id, &Option::<String>::None))
+                            .unwrap()
+                            .as_bytes(),
+                    );
+                    let body = json!({
+                        "device_id": dev_id,
+                        "home_id": home_id,
+                        "home": "revoked",
+                        "relay": "not_used",
+                        "account": "pending",
+                        "id_at_home": dev_id,
+                        "id_at_account": dev_id,
+                        "account_key": account_key,
+                        "login_epoch": epoch,
+                        "key": Value::Null,
+                        "routes": { "ticket_id": Value::Null, "revoked_generation": Value::Null, "relays": [] }
+                    });
+                    stmt.execute(rusqlite::params![row_id, body.to_string()]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+    }
+
+    svc.with(|s| s.down = false);
+    let mut d = w.start().await;
+    // 1. Device pages at offset = 0, 1, 100 MUST all succeed within wire byte limit!
+    for off in [0usize, 1, 100] {
+        let page = d.ok("v2.home.devices", json!({ "offset": off })).await;
+        assert!(
+            wovra_net::DeviceDirectory::parse(&page.to_string()).is_ok(),
+            "offset={off} page must satisfy DeviceDirectory::parse byte limit"
+        );
+        assert_eq!(page["reconfirmation_total"], backlog_count);
+        assert!(
+            !page["reconfirmation_pending"].as_array().unwrap().is_empty(),
+            "offset={off} must return a bounded non-empty legacy slice"
+        );
+        assert!(
+            page["reconfirmation_next_offset"].as_u64().is_some(),
+            "offset={off} must return forward reconfirmation_next_offset"
+        );
+    }
+
+    // 2. Paginate the entire 1,800-row historical backlog via `reconfirmation_offset`!
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cursor = 0usize;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages <= 200, "pagination must converge cleanly");
+        let page = d.ok("v2.home.devices", json!({ "offset": 0, "reconfirmation_offset": cursor })).await;
+        assert!(wovra_net::DeviceDirectory::parse(&page.to_string()).is_ok());
+        assert_eq!(page["reconfirmation_total"], backlog_count);
+        let items = page["reconfirmation_pending"].as_array().unwrap();
+        assert!(!items.is_empty(), "every page before end must make forward progress");
+        for item in items {
+            let id = item["device_id"].as_str().unwrap().to_owned();
+            assert!(seen.insert(id), "duplicate legacy item returned across pages");
+        }
+        match page["reconfirmation_next_offset"].as_u64() {
+            Some(next) => {
+                let next = next as usize;
+                assert!(next > cursor, "cursor must strictly advance: {next} <= {cursor}");
+                cursor = next;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), backlog_count, "all 1,800 legacy rows must be visited exactly once");
     d.stop().await;
 }
 

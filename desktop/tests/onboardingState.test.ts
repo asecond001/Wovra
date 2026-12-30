@@ -12,6 +12,7 @@ import {
   deriveAccountScopeKey,
   deriveDeviceTargetSource,
   deriveSidebarHomePill,
+  describeLegacyPendingItem,
   describeOnboardingError,
   deviceRowKey,
   doesRevocationReportMatchDevice,
@@ -19,6 +20,7 @@ import {
   formatRevocationBreakdown,
   formatSecurityCode,
   isPairingPayloadUsable,
+  mergeLegacyPendingRows,
   mergeOnboardingProbesOnly,
   parsePairingOfferPayload,
   pickInitialHomeMode,
@@ -1310,4 +1312,89 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
   assert.equal(historicalRelaysBreakdown.unknownRelayCount, 1);
   const relayRow = historicalRelaysBreakdown.rows.find((r) => r.key === "relay")!;
   assert.match(relayRow.statusText, /1 条未确认.*1 条未知地址旧中继/);
+
+  // Round 9 P2 #1 & #2: Single-side re-confirmation receipt separates scoped result from remaining
+  // historical obligations (`legacy_pending`) and never implies all obligations are finished;
+  // legacy pending list surfaces BOTH pre-reconfirmation per-source prompts AND post-reconfirmation
+  // pending relay tickets, and paginates via `reconfirmation_offset` cleanly!
+  const legacyRelayStillPending = {
+    device_id: "legacy-both-phone",
+    home: "revoked" as const,
+    account: "revoked" as const,
+    relay: "pending" as const,
+    pending: ["relay" as const],
+    target_source: "both" as const,
+    reconfirmation_required: false,
+    pending_relays: [
+      {
+        relay_url: "wss://legacy-both.example",
+        ticket_id: "t-legacy-both",
+        revoked_generation: 2,
+        confirmed_generation: null,
+      },
+    ],
+    pending_relays_total: 1,
+    pending_relays_truncated: false,
+  };
+  const postReconfReceipt = formatRevocationBreakdown({
+    device_id: "legacy-both-phone",
+    ed25519_pubkey: null,
+    target_source: "account",
+    reconfirmation_required: false,
+    legacy_pending: [legacyRelayStillPending],
+    login_epoch: epochA,
+    revoked: false,
+    complete: true,
+    pending: [],
+    home: "not_paired",
+    relay: "not_used",
+    account: "revoked",
+    home_revoked: false,
+    account_revoked: true,
+    relay_route_revoked: null,
+  });
+  assert.equal(postReconfReceipt.hasLegacyPending, true);
+  assert.equal(postReconfReceipt.legacyPending.length, 1);
+  assert.equal(postReconfReceipt.statusKind, "pending");
+  assert.match(postReconfReceipt.badgeText, /仍有历史未结义务/);
+  assert.doesNotMatch(postReconfReceipt.summaryText, /全部相关方已同步完成/);
+  assert.equal(postReconfReceipt.rows.find((r) => r.key === "home")?.step, "not_paired");
+  assert.equal(postReconfReceipt.rows.find((r) => r.key === "account")?.step, "revoked");
+
+  const reconfNeededItem = {
+    device_id: "legacy-null-phone",
+    home: "revoked" as const,
+    account: "pending" as const,
+    relay: "not_used" as const,
+    pending: ["account" as const],
+    target_source: null,
+    reconfirmation_required: true,
+    pending_relays: [],
+  };
+  const descNeeds = describeLegacyPendingItem(reconfNeededItem);
+  assert.equal(descNeeds.needsHomeConfirm, false);
+  assert.equal(descNeeds.needsAccountConfirm, true);
+  assert.equal(descNeeds.hasPendingRelay, false);
+  assert.match(descNeeds.badgeText, /待按来源显式重确认/);
+
+  const descRelayOnly = describeLegacyPendingItem(legacyRelayStillPending);
+  assert.equal(descRelayOnly.needsHomeConfirm, false);
+  assert.equal(descRelayOnly.needsAccountConfirm, false);
+  assert.equal(descRelayOnly.hasPendingRelay, true);
+  assert.equal(descRelayOnly.unconfirmedRelayCount, 1);
+  assert.match(descRelayOnly.badgeText, /历史中继待办/);
+  assert.ok(descRelayOnly.relayTicketLabels.some((l) => l.includes("t-legacy-both")));
+
+  const mergedLegacy = mergeLegacyPendingRows(
+    [reconfNeededItem],
+    [reconfNeededItem, legacyRelayStillPending]
+  );
+  assert.equal(mergedLegacy.length, 2);
+
+  // `v2HomeDevicesArgs` accepts bounded `reconfirmation_offset` and rejects invalid inputs
+  assert.deepEqual(validate.v2HomeDevicesArgs({ offset: 0, reconfirmation_offset: 64 }), {
+    offset: 0,
+    reconfirmation_offset: 64,
+  });
+  assert.throws(() => validate.v2HomeDevicesArgs({ reconfirmation_offset: -1 }));
 });

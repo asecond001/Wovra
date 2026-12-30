@@ -1036,11 +1036,17 @@ export function v2HomePairingPayloadArgs(v: unknown): { ttl_secs?: number; start
   return out;
 }
 
-export function v2HomeDevicesArgs(v: unknown): { offset?: number } {
+export function v2HomeDevicesArgs(v: unknown): {
+  offset?: number;
+  reconfirmation_offset?: number;
+} {
   if (v === undefined) return {};
-  const o = record(v, "homeDevices", [], ["offset"]);
-  const out: { offset?: number } = {};
+  const o = record(v, "homeDevices", [], ["offset", "reconfirmation_offset"]);
+  const out: { offset?: number; reconfirmation_offset?: number } = {};
   if (o.offset !== undefined) out.offset = int(o.offset, "offset", 0, 100_000);
+  if (o.reconfirmation_offset !== undefined) {
+    out.reconfirmation_offset = int(o.reconfirmation_offset, "reconfirmation_offset", 0, 100_000);
+  }
   return out;
 }
 
