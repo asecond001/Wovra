@@ -1,12 +1,19 @@
 import type {
+  M1Overview,
   M3FleetStatus,
   PingInfo,
+  V2DeviceDirectoryEntry,
+  V2HomeConfigureRelayInput,
+  V2HomeMode,
+  V2HomeModeChoice,
+  V2HomePairingPayload,
   V2HomeRevokeDeviceResult,
   V2HomeStatus,
   V2OnboardingStatus,
   V2Project,
   V2RemoteHomeTarget,
   V2RevocationStep,
+  V2Session,
 } from "../shared/types";
 import { errorText } from "./errors";
 
@@ -20,21 +27,68 @@ export interface SidebarHomePill {
 }
 
 /**
- * Only auto-shows the full-screen Landing overlay on genuine first use:
- * not paired-remote, onboarding has not been completed yet, AND the user has zero projects.
- * Existing users and workbench E2E flows with a seeded project go straight to the workbench,
- * while still able to open Landing anytime from Settings or the Sidebar status capsule.
+ * Returns true when the workspace only contains the untouched `wovrad` bootstrap seed
+ * (`proj-default` + empty `main` session, with no user turns/graphs/memories).
  */
-export function shouldAutoShowLanding(
-  onboarding: V2OnboardingStatus | null,
+export function isUnusedSeedWorkspace(
   projects: V2Project[],
-  pairedRemote: boolean
+  sessions: V2Session[],
+  overview: M1Overview | null
 ): boolean {
-  if (pairedRemote || !onboarding) return false;
-  return !onboarding.completed && projects.length === 0;
+  const onlySeedProject =
+    projects.length === 0 ||
+    (projects.length === 1 && projects[0].project_id === "proj-default");
+  if (!onlySeedProject) return false;
+
+  const onlySeedSession =
+    sessions.length === 0 ||
+    (sessions.length === 1 &&
+      sessions[0].session_id === "main" &&
+      sessions[0].last_turn_at_ms === null);
+  if (!onlySeedSession) return false;
+
+  if (overview && (overview.graphs.length > 0 || overview.memories.length > 0)) {
+    return false;
+  }
+  return true;
 }
 
-/** Matches `wovra_net::security_code(home_cert_fp)`: first 20 uppercase hex chars grouped by 4. */
+export interface AutoShowLandingInput {
+  onboarding: V2OnboardingStatus | null;
+  projects: V2Project[];
+  sessions: V2Session[];
+  overview: M1Overview | null;
+  pairedRemote: boolean;
+  installKind?: "fresh" | "migrated_existing";
+}
+
+/**
+ * Determines whether the 3-step Landing overlay should auto-open at startup:
+ * - Completed onboarding or `paired-remote` mode: never auto-opens.
+ * - Pre-Phase-4 upgraded user (`installKind === "migrated_existing"`): never auto-blocks;
+ *   existing users can reopen Landing anytime from Settings or the Sidebar capsule.
+ * - Genuine fresh install (`installKind === "fresh"`): auto-opens while `!onboarding.completed`,
+ *   even though `wovrad` seeds `proj-default` on empty HOME, and continues to open on restarts
+ *   until onboarding is completed.
+ * - Fallback when `installKind` is absent: auto-opens only on an untouched seed workspace
+ *   with `auth_mode === "uninitialized"`.
+ */
+export function shouldAutoShowLanding(input: AutoShowLandingInput): boolean {
+  const { onboarding, projects, sessions, overview, pairedRemote, installKind } = input;
+  if (pairedRemote || !onboarding || onboarding.completed) return false;
+  if (installKind === "migrated_existing") return false;
+  if (installKind === "fresh") return true;
+  return (
+    onboarding.auth_mode === "uninitialized" &&
+    isUnusedSeedWorkspace(projects, sessions, overview)
+  );
+}
+
+/**
+ * Matches `wovra_net::security_code(home_cert_fp)`:
+ * 5 groups of 4 uppercase hex characters (20 hex chars total, 24 chars with hyphens).
+ * Distinct from the 6-digit numeric pairing approval PIN shown during interactive pairing.
+ */
 export function formatSecurityCode(homeCertFp: string | null | undefined): string {
   if (!homeCertFp) return "";
   const clean = homeCertFp.trim().toUpperCase();
@@ -43,16 +97,205 @@ export function formatSecurityCode(homeCertFp: string | null | undefined): strin
   return head.match(/.{1,4}/g)?.join("-") ?? "";
 }
 
+/**
+ * Computes a stable identity key for the active account/login session so device directories,
+ * revocation confirmations, and async responses never cross account or login boundaries.
+ */
+export function deriveAccountScopeKey(onboarding: V2OnboardingStatus | null): string {
+  if (!onboarding) return "unknown";
+  const acc = onboarding.account;
+  if (!acc) return `${onboarding.auth_mode}|none`;
+  return [
+    onboarding.auth_mode,
+    acc.account_id,
+    String(acc.signed_in_at_ms),
+    acc.session,
+    acc.service.kind,
+    acc.service.kind === "http" ? acc.service.url : (acc.service.path ?? ""),
+  ].join("|");
+}
+
+/**
+ * Merges ONLY probe fields (`providers`, `import_sources`) from a slow `include_probes: true`
+ * response into the latest `V2OnboardingStatus`, preventing stale auth/home snapshots from
+ * overwriting newer state transitions.
+ */
+export function mergeOnboardingProbesOnly(
+  current: V2OnboardingStatus | null,
+  probed: V2OnboardingStatus
+): V2OnboardingStatus {
+  if (!current) return probed;
+  return {
+    ...current,
+    ...(probed.providers !== undefined ? { providers: probed.providers } : {}),
+    ...(probed.import_sources !== undefined ? { import_sources: probed.import_sources } : {}),
+  };
+}
+
+/** Picks an available default Home mode (never defaulting to an unavailable card like local on paired-remote). */
+export function pickInitialHomeMode(
+  onboarding: V2OnboardingStatus | null,
+  choices: V2HomeModeChoice[]
+): V2HomeMode {
+  if (onboarding?.home_mode) {
+    const match = choices.find((c) => c.home_mode === onboarding.home_mode);
+    if (!match || match.available) return onboarding.home_mode;
+  }
+  const recommended = choices.find((c) => c.recommended && c.available);
+  if (recommended) return recommended.home_mode;
+  const firstAvailable = choices.find((c) => c.available);
+  return firstAvailable?.home_mode ?? "remote_self_hosted_home";
+}
+
+/** Returns true only when this daemon can currently manage local Home relay & pairing offers. */
+export function canManageLocalHomeControls(homeStatus: V2HomeStatus | null): boolean {
+  if (!homeStatus) return false;
+  if (homeStatus.daemon_role_mode === "paired-remote") return false;
+  return homeStatus.home_mode === null || homeStatus.home_mode === "local_embedded_home";
+}
+
+/** Computes a route fingerprint for invalidating generated pairing payloads on network/relay changes. */
+export function derivePairingRouteKey(homeStatus: V2HomeStatus | null): string {
+  if (!homeStatus) return "none";
+  return [
+    homeStatus.home_mode ?? "null",
+    homeStatus.lan_access ? "lan1" : "lan0",
+    homeStatus.home.running ? "run1" : "run0",
+    homeStatus.home.sync_addr ?? "",
+    homeStatus.home.pairing_addr ?? "",
+    homeStatus.relay?.url ?? "",
+    homeStatus.relay?.enabled ? "rel1" : "rel0",
+    homeStatus.relay?.home_route_id ?? "",
+  ].join("|");
+}
+
+export function isPairingPayloadUsable(
+  payload: V2HomePairingPayload | null,
+  generatedRouteKey: string,
+  currentRouteKey: string,
+  nowMs = Date.now()
+): { usable: boolean; reason: "none" | "expired" | "route_changed"; remainingSecs: number } {
+  if (!payload) return { usable: false, reason: "none", remainingSecs: 0 };
+  if (generatedRouteKey !== currentRouteKey) {
+    return { usable: false, reason: "route_changed", remainingSecs: 0 };
+  }
+  const remainingMs = payload.expires_at_ms - nowMs;
+  if (remainingMs <= 0) {
+    return { usable: false, reason: "expired", remainingSecs: 0 };
+  }
+  return {
+    usable: true,
+    reason: "none",
+    remainingSecs: Math.ceil(remainingMs / 1000),
+  };
+}
+
+export type LocalRelayIntent = "unchanged" | "remove" | "disable" | "enable";
+
+export interface LocalHomeSavePlan {
+  /** Whether to run `v2.home.configure_relay` BEFORE `v2.onboarding.set_home_mode` so old relays are never dialed. */
+  configureBeforeSetMode: boolean;
+  relayInput: V2HomeConfigureRelayInput | null;
+  /** Rollback input if `configure_relay` succeeded before `set_home_mode` failed. */
+  rollbackRelayInput: V2HomeConfigureRelayInput | null;
+  setModeInput: { home_mode: "local_embedded_home"; lan_access: boolean };
+}
+
+/**
+ * Plans Step 2 local Home + blind relay persistence so that:
+ * - Clearing or disabling a relay is applied BEFORE `set_home_mode` starts Home (0 dials to old relay).
+ * - Unmodified/disabled relays are NEVER silently re-enabled (`enabled: true`).
+ * - A new/edited relay URL is validated & applied before `set_home_mode` activates Home, with clean rollback
+ *   if `set_home_mode` fails.
+ */
+export function planLocalHomeSave(params: {
+  currentHomeStatus: V2HomeStatus | null;
+  lanAccess: boolean;
+  relayIntent: LocalRelayIntent;
+  relayUrl: string;
+  relayCaPem: string;
+  relayLoopback: boolean;
+  relayAutostart: boolean;
+}): LocalHomeSavePlan {
+  const {
+    currentHomeStatus,
+    lanAccess,
+    relayIntent,
+    relayUrl,
+    relayCaPem,
+    relayLoopback,
+    relayAutostart,
+  } = params;
+  const currentRelay = currentHomeStatus?.relay ?? null;
+  const canConfigureBefore = canManageLocalHomeControls(currentHomeStatus);
+  const trimmedUrl = relayUrl.trim();
+  const trimmedCa = relayCaPem.trim();
+
+  let relayInput: V2HomeConfigureRelayInput | null = null;
+  if (relayIntent === "remove") {
+    if (currentRelay !== null) {
+      relayInput = { relay_url: null };
+    }
+  } else if (relayIntent === "disable") {
+    if (currentRelay !== null && currentRelay.enabled) {
+      relayInput = { enabled: false, start_home: false };
+    }
+  } else if (relayIntent === "enable") {
+    if (trimmedUrl) {
+      const sameUrl = currentRelay?.url === trimmedUrl;
+      relayInput = {
+        relay_url: trimmedUrl,
+        ...(trimmedCa
+          ? { relay_ca_pem: trimmedCa }
+          : !sameUrl && currentRelay?.own_ca
+            ? { relay_ca_pem: null }
+            : {}),
+        allow_insecure_loopback: relayLoopback,
+        enabled: true,
+        start_home: relayAutostart,
+      };
+    } else if (currentRelay !== null) {
+      // Explicit enable with cleared URL falls back to removing relay cleanly rather than reviving old URL.
+      relayInput = { relay_url: null };
+    }
+  }
+
+  let rollbackRelayInput: V2HomeConfigureRelayInput | null = null;
+  if (relayInput && canConfigureBefore) {
+    if (currentRelay) {
+      rollbackRelayInput = {
+        relay_url: currentRelay.url,
+        allow_insecure_loopback: currentRelay.allow_insecure_loopback,
+        enabled: currentRelay.enabled,
+        start_home: currentHomeStatus?.autostart ?? false,
+      };
+    } else {
+      rollbackRelayInput = { relay_url: null };
+    }
+  }
+
+  return {
+    configureBeforeSetMode: Boolean(relayInput && canConfigureBefore),
+    relayInput,
+    rollbackRelayInput,
+    setModeInput: {
+      home_mode: "local_embedded_home",
+      lan_access: lanAccess,
+    },
+  };
+}
+
 /** Computes the Sidebar bottom Home & Blind Relay status pill state. */
 export function deriveSidebarHomePill(params: {
   homeStatus: V2HomeStatus | null;
+  homeStatusError?: string | null;
   onboarding: V2OnboardingStatus | null;
   fleet: M3FleetStatus | null;
   ping: PingInfo | null;
   connected: boolean;
   connectionError: string | null;
 }): SidebarHomePill {
-  const { homeStatus, onboarding, fleet, ping, connected, connectionError } = params;
+  const { homeStatus, homeStatusError, onboarding, fleet, ping, connected, connectionError } = params;
   const onlineRunners = fleet?.runners.filter((r) => r.online).length ?? 0;
   const m3ModeAlert =
     fleet?.home_mode === "restored_read_only" || fleet?.home_mode === "sealed";
@@ -81,157 +324,224 @@ export function deriveSidebarHomePill(params: {
       showAlertBadge: true,
     };
   }
+  if (homeStatusError) {
+    return {
+      tone: "warn",
+      label: "Home 状态读取失败",
+      detail: describeOnboardingError(homeStatusError),
+      showAlertBadge: true,
+    };
+  }
+  if (!homeStatus) {
+    return {
+      tone: "idle",
+      label:
+        ping?.daemonRoleMode === "paired-remote"
+          ? "远端 Home · 读取中…"
+          : "正在读取 Home 状态…",
+      detail: "等待获取 Home 与盲中继实时状态",
+      showAlertBadge: false,
+    };
+  }
 
-  if (homeStatus) {
-    const activation = homeStatus.home_activation.state;
-    const remoteLink = homeStatus.remote?.link.state ?? null;
+  const activation = homeStatus.home_activation.state;
+  const remoteLink = homeStatus.remote?.link.state ?? null;
+  const remoteError = homeStatus.remote?.link.error ?? homeStatus.error ?? null;
 
-    if (activation === "revoked" || remoteLink === "revoked") {
-      return {
-        tone: "danger",
-        label: "远程 Home · 设备已吊销",
-        detail: "该设备已被远端 Home 撤销访问权限，需重新配对",
-        showAlertBadge: true,
-      };
-    }
+  if (activation === "revoked" || remoteLink === "revoked") {
+    return {
+      tone: "danger",
+      label: "远程 Home · 设备已吊销",
+      detail: "该设备已被远端 Home 撤销访问权限，需重新配对",
+      showAlertBadge: true,
+    };
+  }
 
-    if (homeStatus.home_mode === "remote_self_hosted_home") {
-      if (homeStatus.connection_state === "relay_connected") {
-        return {
-          tone: "ok",
-          label: "远程 Home · 盲中继",
-          detail: "通过零信任盲中继连接自有远程 Home",
-          showAlertBadge: false,
-        };
-      }
-      if (homeStatus.connection_state === "lan_ready") {
-        return {
-          tone: "ok",
-          label: "远程 Home · 局域网",
-          detail: "通过局域网直连自有远程 Home",
-          showAlertBadge: false,
-        };
-      }
-      if (activation === "connecting" || remoteLink === "connecting") {
-        return {
-          tone: "warn",
-          label: "远程 Home · 连接中",
-          detail: "正在尝试局域网与盲中继路由",
-          showAlertBadge: false,
-        };
-      }
-      if (activation === "needs_relaunch") {
-        return {
-          tone: "warn",
-          label: "远程 Home · 需重启模式",
-          detail: "需以 paired-remote 角色重启后连接远端 Home",
-          showAlertBadge: true,
-        };
-      }
-      if (activation === "needs_pairing") {
-        return {
-          tone: "warn",
-          label: "远程 Home · 待配对",
-          detail: "请先完成 6 位安全码配对",
-          showAlertBadge: true,
-        };
-      }
-      if (homeStatus.connection_state === "relay_error") {
-        return {
-          tone: "danger",
-          label: "远程 Home · 连接异常",
-          detail: homeStatus.error ?? "无法连接远端 Home",
-          showAlertBadge: true,
-        };
-      }
-      return {
-        tone: "warn",
-        label: "远程 Home · 未配置中继",
-        detail: "点击配置局域网地址或盲中继",
-        showAlertBadge: false,
-      };
-    }
-
-    // Local embedded / standalone Home
+  if (homeStatus.home_mode === "remote_self_hosted_home") {
+    const hasLanRoute = Boolean(
+      homeStatus.remote?.routes?.lan || homeStatus.remote?.target.lan_addr
+    );
+    const hasRelayRoute = Boolean(
+      homeStatus.remote?.routes?.relay || homeStatus.remote?.target.relay_url
+    );
     if (homeStatus.connection_state === "relay_connected") {
       return {
         tone: "ok",
-        label: "本机 Home · 盲中继已连",
-        detail: homeStatus.relay?.url
-          ? `盲中继已连接 (${homeStatus.relay.url})，中继不可读内容`
-          : "零信任盲中继已连接",
+        label: "远程 Home · 盲中继",
+        detail: "通过零信任盲中继连接自有远程 Home",
         showAlertBadge: false,
       };
     }
     if (homeStatus.connection_state === "lan_ready") {
       return {
         tone: "ok",
+        label: "远程 Home · 局域网",
+        detail: "通过局域网直连自有远程 Home",
+        showAlertBadge: false,
+      };
+    }
+    if (activation === "connecting" || remoteLink === "connecting") {
+      return {
+        tone: "warn",
+        label: "远程 Home · 连接中",
+        detail: "正在尝试局域网与盲中继路由",
+        showAlertBadge: false,
+      };
+    }
+    if (activation === "needs_relaunch") {
+      return {
+        tone: "warn",
+        label: "远程 Home · 需重启模式",
+        detail: "需以 paired-remote 角色和独立状态目录重启后连接远端 Home",
+        showAlertBadge: true,
+      };
+    }
+    if (activation === "needs_pairing" || remoteLink === "pairing_required") {
+      return {
+        tone: "warn",
+        label: "远程 Home · 待配对",
+        detail: "请先完成 6 位数字配对确认",
+        showAlertBadge: true,
+      };
+    }
+    if (homeStatus.connection_state === "relay_error" || remoteLink === "error") {
+      return {
+        tone: "danger",
         label:
-          onlineRunners > 0
-            ? `本机 Home · 局域网 (${onlineRunners} 节点)`
-            : "本机 Home · 局域网就绪",
-        detail: homeStatus.home.sync_addr
-          ? `局域网监听 ${homeStatus.home.sync_addr}`
-          : "局域网配对与同步已就绪",
-        showAlertBadge: false,
+          hasLanRoute && !hasRelayRoute ? "远程 Home · 局域网断线" : "远程 Home · 连接异常",
+        detail: remoteError ? describeOnboardingError(remoteError) : "无法连接远端 Home",
+        showAlertBadge: true,
       };
     }
-    if (homeStatus.connection_state === "relay_error") {
-      const connecting =
-        homeStatus.error === "ERR_RELAY_CONNECTING" ||
-        homeStatus.relay?.link?.state === "connecting";
+    if (hasLanRoute && !hasRelayRoute) {
       return {
-        tone: connecting ? "warn" : "danger",
-        label: connecting ? "本机 Home · 中继连接中" : "本机 Home · 中继异常",
-        detail: homeStatus.error ?? "盲中继连接失败",
-        showAlertBadge: !connecting,
-      };
-    }
-    if (onboarding?.auth_mode === "offline_local") {
-      return {
-        tone: "ok",
-        label: "仅本地离线",
-        detail: "离线工作模式，无外网账号与中继依赖",
-        showAlertBadge: false,
+        tone: remoteError ? "danger" : "warn",
+        label: "远程 Home · 局域网未连",
+        detail: remoteError
+          ? describeOnboardingError(remoteError)
+          : "仅配置了局域网地址，当前未连上远端 Home",
+        showAlertBadge: Boolean(remoteError),
       };
     }
     return {
       tone: "warn",
-      label: "本机 Home · 未配中继",
-      detail: "仅本机可用；点击配置盲中继以跨网访问",
+      label: "远程 Home · 未配置路由",
+      detail: "点击配置局域网地址或盲中继",
       showAlertBadge: false,
     };
   }
 
+  // Local embedded / standalone Home
+  if (homeStatus.connection_state === "relay_connected") {
+    return {
+      tone: "ok",
+      label: "本机 Home · 盲中继已连",
+      detail: homeStatus.relay?.url
+        ? `盲中继已连接 (${homeStatus.relay.url})，中继不可读内容`
+        : "零信任盲中继已连接",
+      showAlertBadge: false,
+    };
+  }
+  if (homeStatus.connection_state === "lan_ready") {
+    return {
+      tone: "ok",
+      label:
+        onlineRunners > 0
+          ? `本机 Home · 局域网 (${onlineRunners} 节点)`
+          : "本机 Home · 局域网就绪",
+      detail: homeStatus.home.sync_addr
+        ? `局域网监听 ${homeStatus.home.sync_addr}`
+        : "局域网配对与同步已就绪",
+      showAlertBadge: false,
+    };
+  }
+  if (homeStatus.connection_state === "relay_error") {
+    const connecting =
+      homeStatus.error === "ERR_RELAY_CONNECTING" ||
+      homeStatus.relay?.link?.state === "connecting";
+    return {
+      tone: connecting ? "warn" : "danger",
+      label: connecting ? "本机 Home · 中继连接中" : "本机 Home · 中继异常",
+      detail: homeStatus.error ? describeOnboardingError(homeStatus.error) : "盲中继连接失败",
+      showAlertBadge: !connecting,
+    };
+  }
+  if (onboarding?.auth_mode === "offline_local") {
+    return {
+      tone: "ok",
+      label: "仅本地离线",
+      detail: "离线工作模式，无外网账号与中继依赖",
+      showAlertBadge: false,
+    };
+  }
   return {
-    tone: "ok",
-    label:
-      ping?.daemonRoleMode === "paired-remote"
-        ? "远端 Home 副本"
-        : onlineRunners > 0
-          ? `本机 Home · ${onlineRunners} 节点在线`
-          : "本机 Home · 在线",
-    detail: "点击管理 Home、盲中继与设备配对",
+    tone: "warn",
+    label: "本机 Home · 未配中继",
+    detail: "仅本机可用；点击配置盲中继以跨网访问",
     showAlertBadge: false,
   };
 }
 
+// ------------------------------------------------------------------ Pairing Offer / QR v2 Parser
+
+const MAX_OFFER_TEXT_BYTES = 256 * 1024;
+const HOME_ROLES = new Set(["embedded_home", "standalone_home"]);
+
+function isValidDeviceId(id: string): boolean {
+  return id.length > 0 && id.length <= 128 && /^[A-Za-z0-9._-]+$/.test(id);
+}
+
+function isValidHostPort(addr: string): boolean {
+  const s = addr.trim();
+  if (!s || s.length > 256 || /\s/.test(s)) return false;
+  if (s.startsWith("[")) {
+    const close = s.indexOf("]");
+    if (close < 2 || s[close + 1] !== ":") return false;
+    const port = Number(s.slice(close + 2));
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
+  }
+  const colon = s.lastIndexOf(":");
+  if (colon <= 0) return false;
+  const host = s.slice(0, colon);
+  const port = Number(s.slice(colon + 1));
+  return host.length > 0 && !host.includes(":") && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 export interface ParsedPairingOfferDraft {
-  target: Partial<V2RemoteHomeTarget>;
+  /** Always contains complete normalized fields (empty/undefined when absent in this offer). */
+  target: {
+    device_id: string;
+    display_name: string;
+    home_cert_fp: string;
+    lan_addr: string;
+    relay_url: string;
+  };
   securityCode: string;
   accountId: string | null;
-  inviteId: string | null;
+  expiresAtMs: number;
+  isBareQr: boolean;
+  requiresDeviceId: boolean;
 }
 
 /**
- * Parses a pasted `PairingOffer` JSON (from `v2.home.pairing_payload`) or bare `QrPayloadV2` JSON
- * into editable `RemoteHomeTarget` fields without ever fabricating missing fields.
+ * Strictly validates a pasted `PairingOffer` v1 JSON or bare `QrPayloadV2` v2 JSON,
+ * mirroring `wovra_net::pairing_offer::ParsedOffer::parse` and `QrPayloadV2::validate`.
+ *
+ * - Reads real wire field `endpoints.sync_addr` (plus `endpoints.pairing_addr` & `endpoints.relay`).
+ * - Rejects expired invites (`nowMs >= expires_at_ms`), wrong versions, missing/invalid
+ *   `home_cert_fp`, invalid host:port, and conflated relay tickets.
+ * - Returns complete replacement fields (never partial) so pasting offer B after offer A
+ *   cannot inherit stale device/LAN/relay/loopback/CA values from A.
  */
 export function parsePairingOfferPayload(
-  raw: string
+  raw: string,
+  nowMs = Date.now()
 ): { ok: true; data: ParsedPairingOfferDraft } | { ok: false; error: string } {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: false, error: "请粘贴配对载荷 JSON" };
+  if (new TextEncoder().encode(trimmed).byteLength > MAX_OFFER_TEXT_BYTES) {
+    return { ok: false, error: "配对载荷超出 256 KiB 大小上限" };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
@@ -241,65 +551,201 @@ export function parsePairingOfferPayload(
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { ok: false, error: "配对载荷结构无效" };
   }
-  const obj = parsed as Record<string, unknown>;
-  const qr = (obj.qr && typeof obj.qr === "object" ? obj.qr : obj) as Record<string, unknown>;
-  const home = (obj.home && typeof obj.home === "object" ? obj.home : null) as
-    | Record<string, unknown>
-    | null;
-  const endpoints = (qr.endpoints && typeof qr.endpoints === "object" ? qr.endpoints : null) as
-    | Record<string, unknown>
-    | null;
-  const relayObj = (endpoints?.relay && typeof endpoints.relay === "object"
-    ? endpoints.relay
-    : null) as Record<string, unknown> | null;
 
-  const fpRaw = typeof qr.home_cert_fp === "string" ? qr.home_cert_fp.trim().toLowerCase() : "";
+  const root = parsed as Record<string, unknown>;
+  let isBareQr = true;
+  let accountId: string | null = null;
+  let deviceId = "";
+  let displayName = "";
+  let homeLanFallback = "";
+  let qrObj: Record<string, unknown>;
+
+  if ("kind" in root) {
+    isBareQr = false;
+    if (root.kind !== "wovra.pairing_offer" || root.v !== 1) {
+      return {
+        ok: false,
+        error: "不支持的配对载荷类型或版本（需要 kind=wovra.pairing_offer 且 v=1）",
+      };
+    }
+    if (root.account_id !== undefined && root.account_id !== null) {
+      if (typeof root.account_id !== "string") {
+        return { ok: false, error: "配对载荷中的 account_id 格式无效" };
+      }
+      accountId = root.account_id;
+    }
+    if (!root.home || typeof root.home !== "object" || Array.isArray(root.home)) {
+      return { ok: false, error: "配对载荷缺少 home 设备信息" };
+    }
+    const home = root.home as Record<string, unknown>;
+    if (typeof home.device_id !== "string" || !isValidDeviceId(home.device_id)) {
+      return { ok: false, error: "配对载荷中的 home.device_id 无效" };
+    }
+    if (typeof home.display_name !== "string" || !home.display_name.trim()) {
+      return { ok: false, error: "配对载荷中的 home.display_name 无效" };
+    }
+    if (typeof home.role !== "string" || !HOME_ROLES.has(home.role)) {
+      return { ok: false, error: "只有 Home 角色设备才能发出配对载荷" };
+    }
+    deviceId = home.device_id;
+    displayName = home.display_name.trim();
+    if (Array.isArray(home.lan_addrs)) {
+      for (const a of home.lan_addrs) {
+        if (typeof a !== "string" || !isValidHostPort(a)) {
+          return { ok: false, error: "配对载荷中的 home.lan_addrs 包含非法地址" };
+        }
+      }
+      if (typeof home.lan_addrs[0] === "string") {
+        homeLanFallback = home.lan_addrs[0].trim();
+      }
+    }
+    if (!root.qr || typeof root.qr !== "object" || Array.isArray(root.qr)) {
+      return { ok: false, error: "配对载荷缺少 v2 二维码字段 (qr)" };
+    }
+    qrObj = root.qr as Record<string, unknown>;
+  } else {
+    qrObj = root;
+  }
+
+  // Validate QrPayloadV2 strictly (matching crates/wovra-net/src/pairing.rs)
+  if (qrObj.v !== 2) {
+    return { ok: false, error: "配对二维码版本无效（需要 v=2 的 QrPayloadV2）" };
+  }
+  if (typeof qrObj.workspace_id !== "string" || !qrObj.workspace_id.trim()) {
+    return { ok: false, error: "配对二维码缺少 workspace_id" };
+  }
+  const fpRaw =
+    typeof qrObj.home_cert_fp === "string" ? qrObj.home_cert_fp.trim().toLowerCase() : "";
   if (!/^[0-9a-f]{64}$/.test(fpRaw)) {
     return { ok: false, error: "配对载荷缺少合法的 64 位 SHA-256 证书指纹 (home_cert_fp)" };
   }
+  const inviteToken = typeof qrObj.invite_token === "string" ? qrObj.invite_token.trim() : "";
+  if (!inviteToken) {
+    return { ok: false, error: "配对二维码缺少 invite_token" };
+  }
+  const expiresAtMs = typeof qrObj.expires_at_ms === "number" ? qrObj.expires_at_ms : NaN;
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) {
+    return { ok: false, error: "配对二维码缺少合法的过期时间戳 (expires_at_ms)" };
+  }
+  if (nowMs >= expiresAtMs) {
+    return { ok: false, error: "该配对二维码/载荷已过期，请在 Home 端重新生成" };
+  }
 
-  const deviceId =
-    (home && typeof home.device_id === "string" && home.device_id.trim()) ||
-    (typeof qr.home_id === "string" && qr.home_id.trim()) ||
-    "";
-  const displayName =
-    home && typeof home.display_name === "string" && home.display_name.trim()
-      ? home.display_name.trim()
-      : undefined;
-  const lanFromEndpoints =
-    endpoints && typeof endpoints.lan_sync_addr === "string" && endpoints.lan_sync_addr.trim()
-      ? endpoints.lan_sync_addr.trim()
-      : undefined;
-  const lanFromHome =
-    home && Array.isArray(home.lan_addrs) && typeof home.lan_addrs[0] === "string"
-      ? home.lan_addrs[0].trim()
-      : undefined;
-  const lanFromQr =
-    typeof qr.sync_addr === "string" && qr.sync_addr.trim() ? qr.sync_addr.trim() : undefined;
-  const relayUrl =
-    (relayObj && typeof relayObj.relay_url === "string" && relayObj.relay_url.trim()) ||
-    (typeof qr.relay_url === "string" && qr.relay_url.trim()) ||
-    undefined;
+  if (!qrObj.endpoints || typeof qrObj.endpoints !== "object" || Array.isArray(qrObj.endpoints)) {
+    return { ok: false, error: "配对二维码缺少 endpoints 字段" };
+  }
+  const endpoints = qrObj.endpoints as Record<string, unknown>;
+  const pairingAddr =
+    typeof endpoints.pairing_addr === "string" ? endpoints.pairing_addr.trim() : "";
+  const syncAddr = typeof endpoints.sync_addr === "string" ? endpoints.sync_addr.trim() : "";
+  if (!isValidHostPort(pairingAddr) || !isValidHostPort(syncAddr)) {
+    return { ok: false, error: "配对二维码缺少合法的 endpoints.pairing_addr / endpoints.sync_addr" };
+  }
 
-  const target: Partial<V2RemoteHomeTarget> = {
-    home_cert_fp: fpRaw,
-    ...(deviceId ? { device_id: deviceId } : {}),
-    ...(displayName ? { display_name: displayName } : {}),
-    ...(lanFromEndpoints || lanFromHome || lanFromQr
-      ? { lan_addr: lanFromEndpoints || lanFromHome || lanFromQr }
-      : {}),
-    ...(relayUrl ? { relay_url: relayUrl } : {}),
-  };
+  let relayUrl = "";
+  const hasRelay = endpoints.relay !== undefined && endpoints.relay !== null;
+  const routeTicket =
+    typeof qrObj.pairing_route_ticket === "string" ? qrObj.pairing_route_ticket.trim() : "";
+  if (hasRelay) {
+    if (typeof endpoints.relay !== "object" || Array.isArray(endpoints.relay)) {
+      return { ok: false, error: "配对二维码中的 endpoints.relay 结构无效" };
+    }
+    const relayObj = endpoints.relay as Record<string, unknown>;
+    if (
+      typeof relayObj.relay_url !== "string" ||
+      !relayObj.relay_url.trim() ||
+      typeof relayObj.home_route_id !== "string" ||
+      !relayObj.home_route_id.trim()
+    ) {
+      return { ok: false, error: "配对二维码中的 endpoints.relay 缺少 relay_url 或 home_route_id" };
+    }
+    if (!routeTicket || routeTicket === inviteToken) {
+      return { ok: false, error: "配对二维码中的盲中继路由票据缺失或与 invite_token 混用" };
+    }
+    relayUrl = relayObj.relay_url.trim();
+  } else if (qrObj.pairing_route_ticket !== undefined && qrObj.pairing_route_ticket !== null) {
+    return { ok: false, error: "配对二维码未包含中继端点，但携带了多余的 pairing_route_ticket" };
+  }
+
+  const lanAddr = syncAddr || homeLanFallback;
 
   return {
     ok: true,
     data: {
-      target,
+      target: {
+        device_id: deviceId,
+        display_name: displayName,
+        home_cert_fp: fpRaw,
+        lan_addr: lanAddr,
+        relay_url: relayUrl,
+      },
       securityCode: formatSecurityCode(fpRaw),
-      accountId: typeof obj.account_id === "string" ? obj.account_id : null,
-      inviteId: typeof qr.invite_id === "string" ? qr.invite_id : null,
+      accountId,
+      expiresAtMs,
+      isBareQr,
+      requiresDeviceId: !deviceId,
     },
   };
+}
+
+export interface RemoteTargetFormValues {
+  deviceId: string;
+  displayName: string;
+  homeCertFp: string;
+  lanAddr: string;
+  relayUrl: string;
+  allowInsecureLoopback: boolean;
+  relayCaPem: string;
+}
+
+/**
+ * Completely replaces all remote Home form fields from a newly parsed offer/QR so a second
+ * pasted offer B can NEVER inherit stale device/LAN/relay/loopback/CA settings from offer A.
+ * Preserves previously saved CA / loopback permission ONLY when the parsed target points to
+ * the exact same `home_cert_fp` AND the exact same `relay_url` as `existingSavedTarget`.
+ */
+export function applyParsedRemoteOffer(
+  parsed: ParsedPairingOfferDraft,
+  existingSavedTarget: V2RemoteHomeTarget | null | undefined
+): RemoteTargetFormValues {
+  const sameSavedTarget =
+    Boolean(existingSavedTarget) &&
+    existingSavedTarget!.home_cert_fp.trim().toLowerCase() === parsed.target.home_cert_fp &&
+    (existingSavedTarget!.relay_url ?? "") === parsed.target.relay_url;
+
+  return {
+    deviceId: parsed.target.device_id,
+    displayName: parsed.target.display_name,
+    homeCertFp: parsed.target.home_cert_fp,
+    lanAddr: parsed.target.lan_addr,
+    relayUrl: parsed.target.relay_url,
+    allowInsecureLoopback: sameSavedTarget
+      ? Boolean(existingSavedTarget?.allow_insecure_loopback)
+      : false,
+    relayCaPem: sameSavedTarget ? (existingSavedTarget?.relay_ca_pem ?? "") : "",
+  };
+}
+
+/**
+ * Distinguishes Home-confirmed device revocation from account-directory-only revocation.
+ * Per backend invariant, ONLY Home decides whether a device may still access this Home.
+ */
+export function classifyDeviceRevocationBadge(
+  device: V2DeviceDirectoryEntry,
+  sources: string[],
+  latestReport: V2HomeRevokeDeviceResult | null
+): "home_revoked" | "account_only_revoked" | "active" {
+  if (
+    latestReport &&
+    latestReport.device_id === device.device_id &&
+    latestReport.revoked === true &&
+    latestReport.home === "revoked"
+  ) {
+    return "home_revoked";
+  }
+  if (!device.revoked) return "active";
+  if (sources.includes("home")) return "home_revoked";
+  return "account_only_revoked";
 }
 
 /** Translates known Phase 4 backend error codes into clear Chinese hints while keeping exact codes. */
@@ -345,7 +791,7 @@ export function describeOnboardingError(err: unknown): string {
     return `不能吊销当前本机设备；如需退出请使用重置引导/登出 (${raw})`;
   }
   if (raw.includes("ERR_ACCOUNT_SERVICE_NOT_CONFIGURED")) {
-    return `当前未配置远端账号服务，可直接点击「跳过登录，仅本地离线使用」 (${raw})`;
+    return `当前未配置远端账号服务，可直接跳过账号或纯离线使用 (${raw})`;
   }
   if (raw.includes("ERR_ACCOUNT_SESSION_EXPIRED")) {
     return `登录会话已过期，请重新登录 (${raw})`;
@@ -355,6 +801,12 @@ export function describeOnboardingError(err: unknown): string {
   }
   if (raw.includes("ERR_SECURE_STORAGE_UNAVAILABLE")) {
     return `系统安全存储（Keychain / 凭据管理器）不可用，拒绝以明文方式保存登录凭据 (${raw})`;
+  }
+  if (raw.includes("ERR_AUTH_ATTEMPT_INVALID") || raw.includes("ERR_AUTH_ATTEMPT_EXPIRED")) {
+    return `当前登录尝试已失效或已使用，请重新发起登录 (${raw})`;
+  }
+  if (raw.includes("ERR_AUTH_URL_INVALID")) {
+    return `授权页地址未通过安全源/路径校验，已拒绝打开 (${raw})`;
   }
   return raw;
 }

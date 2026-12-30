@@ -101,6 +101,8 @@ export interface PingInfo {
   socketPath: string;
   /** Role reported by wovrad. Null if the daemon does not report a recognized role. */
   daemonRoleMode: DaemonRoleMode | null;
+  /** Persisted desktop install classification recorded before wovrad seeds `proj-default`. */
+  installKind?: "fresh" | "migrated_existing";
 }
 
 export interface ReplicaStats {
@@ -1755,7 +1757,7 @@ export interface WovraBridge {
   v2OnboardingSignInComplete(
     input: V2OnboardingSignInCompleteInput
   ): Promise<V2OnboardingStatus>;
-  v2OnboardingOpenAuthorizeUrl(url: string): Promise<{ opened: boolean }>;
+  v2OnboardingOpenAuthorizeUrl(attemptId: string): Promise<{ opened: boolean }>;
   v2OnboardingSkipLocal(options?: { continue_setup?: boolean }): Promise<V2OnboardingStatus>;
   v2OnboardingSetHomeMode(input: V2OnboardingSetHomeModeInput): Promise<V2OnboardingStatus>;
   v2OnboardingComplete(): Promise<V2OnboardingStatus>;

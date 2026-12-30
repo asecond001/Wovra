@@ -20,6 +20,7 @@ import type {
   UpdaterState,
   V2Approval,
   V2ApprovalDecision,
+  V2HomeRevokeDeviceResult,
   V2HomeStatus,
   V2ModelAlias,
   V2OnboardingStatus,
@@ -71,7 +72,7 @@ import { LandingFlow } from "./LandingFlow";
 import { LayoutTree } from "./LayoutTree";
 import { EMPTY_MEMORY_FORM, MemoryPanel, type MemoryForm } from "./MemoryPanel";
 import { useReducedMotion } from "./motion";
-import { shouldAutoShowLanding } from "./onboardingState";
+import { mergeOnboardingProbesOnly, shouldAutoShowLanding } from "./onboardingState";
 import { usePages } from "./pages";
 import { outdatedReason, type DiffSource } from "./plugins";
 import { PtyStore } from "./ptyStore";
@@ -205,6 +206,8 @@ export function App() {
   const [drawerWidth, setDrawerWidth] = useState(460);
   // Single top-level modal stack: Settings and Command Palette can never overlap (P1 #9).
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
+  const [modalInstanceId, setModalInstanceId] = useState(0);
+  const modalInstanceIdRef = useRef(0);
   const settingsOpen = activeModal?.kind === "settings";
   const settingsTab: SettingsTab = activeModal?.kind === "settings" ? activeModal.tab : "accounts";
   const paletteOpen = activeModal?.kind === "palette";
@@ -245,9 +248,14 @@ export function App() {
   const [v2Catalog, setV2Catalog] = useState<V2RuntimeCatalog | null>(null);
   const [v2Providers, setV2Providers] = useState<V2ProviderStatus[]>([]);
   const [v2Presence, setV2Presence] = useState<V2PresenceStatus | null>(null);
-  // Phase 4: Onboarding & Home / Blind Relay state
+  // Phase 4: Onboarding & Home / Blind Relay state (unified epoch guards across App + children)
   const [v2Onboarding, setV2Onboarding] = useState<V2OnboardingStatus | null>(null);
   const [v2HomeStatus, setV2HomeStatus] = useState<V2HomeStatus | null>(null);
+  const [v2HomeStatusError, setV2HomeStatusError] = useState<string | null>(null);
+  const [lastDeviceEvent, setLastDeviceEvent] = useState<{
+    seq: number;
+    report: V2HomeRevokeDeviceResult | null;
+  }>({ seq: 0, report: null });
   const landingAutoCheckedRef = useRef(false);
 
   const draftsRef = useRef<Map<string, DraftStore>>(new Map());
@@ -410,6 +418,8 @@ export function App() {
   const workspaceFilesTruncated = gitScopeMatches ? gitState.filesTruncated : false;
 
   const openModal = useCallback((next: ActiveModal) => {
+    const nextId = ++modalInstanceIdRef.current;
+    setModalInstanceId(nextId);
     setActiveModal((prev) => {
       if (prev === null && next !== null) {
         lastFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -419,6 +429,7 @@ export function App() {
   }, []);
 
   const closeModal = useCallback(() => {
+    modalInstanceIdRef.current += 1;
     setActiveModal(null);
     const prevEl = lastFocusRef.current;
     lastFocusRef.current = null;
@@ -426,6 +437,14 @@ export function App() {
       requestAnimationFrame(() => prevEl.focus());
     }
   }, []);
+
+  const closeModalIfCurrent = useCallback(
+    (expectedSessionId: number) => {
+      if (modalInstanceIdRef.current !== expectedSessionId) return;
+      closeModal();
+    },
+    [closeModal]
+  );
 
   // P1 #9: Apply `inert` to background topbar & workspace while modal is open; `.host-stack` stays OUTSIDE `inert`!
   useEffect(() => {
@@ -677,16 +696,48 @@ export function App() {
     }
   }, []);
 
-  const onboardingReads = useRef(0);
+  const onboardingEpochRef = useRef(0);
+  const homeEpochRef = useRef(0);
+
+  const getOnboardingEpoch = useCallback(() => onboardingEpochRef.current, []);
+
+  const commitOnboarding = useCallback((next: V2OnboardingStatus) => {
+    onboardingEpochRef.current += 1;
+    setV2Onboarding(next);
+  }, []);
+
+  const mergeOnboardingProbes = useCallback(
+    (probed: V2OnboardingStatus, expectedEpoch: number) => {
+      if (onboardingEpochRef.current !== expectedEpoch) return;
+      setV2Onboarding((cur) => mergeOnboardingProbesOnly(cur, probed));
+    },
+    []
+  );
+
+  const commitHomeStatus = useCallback((next: V2HomeStatus) => {
+    homeEpochRef.current += 1;
+    setV2HomeStatus(next);
+    setV2HomeStatusError(null);
+  }, []);
+
   const loadOnboardingAndHome = useCallback(async () => {
-    const read = ++onboardingReads.current;
-    const [obRes, homeRes] = await Promise.all([
-      window.wovra.v2OnboardingStatus({ include_probes: false }).catch(() => null),
-      window.wovra.v2HomeStatus().catch(() => null),
+    const obRead = ++onboardingEpochRef.current;
+    const homeRead = ++homeEpochRef.current;
+    const [obOutcome, homeOutcome] = await Promise.allSettled([
+      window.wovra.v2OnboardingStatus({ include_probes: false }),
+      window.wovra.v2HomeStatus(),
     ]);
-    if (read !== onboardingReads.current) return;
-    if (obRes) setV2Onboarding(obRes);
-    if (homeRes) setV2HomeStatus(homeRes);
+    if (obRead === onboardingEpochRef.current && obOutcome.status === "fulfilled") {
+      setV2Onboarding(obOutcome.value);
+    }
+    if (homeRead === homeEpochRef.current) {
+      if (homeOutcome.status === "fulfilled") {
+        setV2HomeStatus(homeOutcome.value);
+        setV2HomeStatusError(null);
+      } else {
+        setV2HomeStatusError(errorText(homeOutcome.reason));
+      }
+    }
   }, []);
   const mergeProviders = useCallback((changed: V2ProviderStatus[]) => {
     catalogReads.current++;
@@ -819,6 +870,7 @@ export function App() {
   const reloadAll = useCallback(() => {
     void loadV2Workspace();
     void loadV2ProvidersAndCatalog();
+    void loadOnboardingAndHome();
     void loadRecords(activeSessionRef.current);
     void refreshTail().catch(() => undefined);
     void pollOverview().catch(() => undefined);
@@ -830,6 +882,7 @@ export function App() {
   }, [
     loadV2Workspace,
     loadV2ProvidersAndCatalog,
+    loadOnboardingAndHome,
     loadRecords,
     refreshTail,
     pollOverview,
@@ -894,9 +947,18 @@ export function App() {
         case "onboarding.changed":
         case "home.relay_changed":
         case "home.remote_link":
-        case "home.devices_changed":
           void loadOnboardingAndHome();
           break;
+        case "home.devices_changed": {
+          const payload = ev.payload as unknown as V2HomeRevokeDeviceResult | null;
+          const report =
+            payload && typeof payload.device_id === "string" && typeof payload.home === "string"
+              ? payload
+              : null;
+          setLastDeviceEvent((prev) => ({ seq: prev.seq + 1, report }));
+          void loadOnboardingAndHome();
+          break;
+        }
         default:
           break;
       }
@@ -993,14 +1055,24 @@ export function App() {
     ptys,
   ]);
 
-  // Phase 4: Auto-show 3-step Landing ONLY on genuine fresh install (`!completed && projects.length === 0`).
+  // Phase 4: Auto-show 3-step Landing on genuine fresh install (even with seeded `proj-default`),
+  // while never auto-blocking upgraded pre-Phase-4 users (`installKind === "migrated_existing"`).
   useEffect(() => {
-    if (landingAutoCheckedRef.current || !workspaceKnown || !v2Onboarding) return;
+    if (landingAutoCheckedRef.current || !workspaceKnown || !v2Onboarding || !ping) return;
     landingAutoCheckedRef.current = true;
-    if (shouldAutoShowLanding(v2Onboarding, v2Projects, pairedRemote)) {
+    if (
+      shouldAutoShowLanding({
+        onboarding: v2Onboarding,
+        projects: v2Projects,
+        sessions: v2Sessions,
+        overview,
+        pairedRemote,
+        installKind: ping.installKind,
+      })
+    ) {
       openModal({ kind: "landing", canDismiss: false });
     }
-  }, [workspaceKnown, v2Onboarding, v2Projects, pairedRemote, openModal]);
+  }, [workspaceKnown, v2Onboarding, v2Projects, v2Sessions, overview, pairedRemote, ping, openModal]);
 
   useEffect(() => {
     if (!ping || activeSessionId === NO_SESSION) return;
@@ -2402,6 +2474,7 @@ export function App() {
                   fleet={fleet}
                   ping={ping}
                   homeStatus={v2HomeStatus}
+                  homeStatusError={v2HomeStatusError}
                   onboarding={v2Onboarding}
                   connected={connected}
                   connectionError={connectionError}
@@ -2453,8 +2526,9 @@ export function App() {
           fleetError={fleetError}
           homeStatus={v2HomeStatus}
           onboarding={v2Onboarding}
-          onHomeStatusChange={setV2HomeStatus}
-          onOnboardingChange={setV2Onboarding}
+          lastDeviceEvent={lastDeviceEvent}
+          onHomeStatusChange={commitHomeStatus}
+          onOnboardingChange={commitOnboarding}
           onOpenLanding={() => openModal({ kind: "landing", canDismiss: true })}
           updaterState={updaterState}
           theme={theme}
@@ -2495,21 +2569,27 @@ export function App() {
           onJumpToHostBar={jumpToHostBar}
         />
 
-        <LandingFlow
-          open={landingOpen}
-          canDismiss={landingCanDismiss}
-          onboarding={v2Onboarding}
-          homeStatus={v2HomeStatus}
-          reduceMotion={reduceMotion}
-          hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
-          onJumpToHostBar={jumpToHostBar}
-          onOnboardingChange={setV2Onboarding}
-          onHomeStatusChange={setV2HomeStatus}
-          onAddProject={addProjectFolder}
-          onComplete={closeModal}
-          onDismiss={closeModal}
-          onStatus={setStatus}
-        />
+        {landingOpen && (
+          <LandingFlow
+            key={modalInstanceId}
+            open={landingOpen}
+            modalSessionId={modalInstanceId}
+            canDismiss={landingCanDismiss}
+            onboarding={v2Onboarding}
+            homeStatus={v2HomeStatus}
+            reduceMotion={reduceMotion}
+            hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
+            onJumpToHostBar={jumpToHostBar}
+            onOnboardingChange={commitOnboarding}
+            onOnboardingProbesMerge={mergeOnboardingProbes}
+            getOnboardingEpoch={getOnboardingEpoch}
+            onHomeStatusChange={commitHomeStatus}
+            onAddProject={addProjectFolder}
+            onComplete={closeModalIfCurrent}
+            onDismiss={closeModalIfCurrent}
+            onStatus={setStatus}
+          />
+        )}
       </div>
 
       <div className="status-strip" role="status">

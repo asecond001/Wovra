@@ -5,6 +5,7 @@ import type {
   M3FleetStatus,
   ThemeConfig,
   UpdaterState,
+  V2HomeRevokeDeviceResult,
   V2HomeStatus,
   V2OnboardingStatus,
   V2PresenceStatus,
@@ -45,6 +46,7 @@ export function SettingsModal({
   fleetError,
   homeStatus = null,
   onboarding = null,
+  lastDeviceEvent,
   onHomeStatusChange,
   onOnboardingChange,
   onOpenLanding,
@@ -83,6 +85,7 @@ export function SettingsModal({
   fleetError: string | null;
   homeStatus?: V2HomeStatus | null;
   onboarding?: V2OnboardingStatus | null;
+  lastDeviceEvent?: { seq: number; report: V2HomeRevokeDeviceResult | null };
   onHomeStatusChange?: (next: V2HomeStatus) => void;
   onOnboardingChange?: (next: V2OnboardingStatus) => void;
   onOpenLanding?: () => void;
@@ -191,6 +194,7 @@ export function SettingsModal({
             <HomeRelayPanel
               homeStatus={homeStatus}
               onboarding={onboarding}
+              lastDeviceEvent={lastDeviceEvent}
               onHomeStatusChange={onHomeStatusChange}
               onOnboardingChange={onOnboardingChange}
               onOpenLanding={onOpenLanding}

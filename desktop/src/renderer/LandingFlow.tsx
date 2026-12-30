@@ -8,13 +8,18 @@ import type {
 } from "../shared/types";
 import { useIme } from "./ime";
 import {
+  applyParsedRemoteOffer,
   describeOnboardingError,
   formatSecurityCode,
   parsePairingOfferPayload,
+  pickInitialHomeMode,
+  planLocalHomeSave,
+  type LocalRelayIntent,
 } from "./onboardingState";
 
 export interface LandingFlowProps {
   open: boolean;
+  modalSessionId: number;
   /** Whether the user can dismiss Landing back to the workbench without completing (e.g. reopened from Settings). */
   canDismiss: boolean;
   onboarding: V2OnboardingStatus | null;
@@ -23,12 +28,14 @@ export interface LandingFlowProps {
   hasHostApproval?: boolean;
   onJumpToHostBar?: () => void;
   onOnboardingChange: (next: V2OnboardingStatus) => void;
+  onOnboardingProbesMerge: (probed: V2OnboardingStatus, expectedEpoch: number) => void;
+  getOnboardingEpoch: () => number;
   onHomeStatusChange: (next: V2HomeStatus) => void;
   onAddProject: () => Promise<void>;
   /** Reserved Phase 5 callback slot for opening the multi-source Import Wizard. */
   onOpenImportWizard?: () => void;
-  onComplete: () => void;
-  onDismiss: () => void;
+  onComplete: (sessionId: number) => void;
+  onDismiss: (sessionId: number) => void;
   onStatus: (text: string) => void;
 }
 
@@ -51,6 +58,10 @@ function defaultHomeChoices(homeStatus: V2HomeStatus | null): V2HomeModeChoice[]
       home_mode: "local_embedded_home",
       recommended: true,
       available: homeStatus ? homeStatus.daemon_role_mode !== "paired-remote" : true,
+      unavailable_reason:
+        homeStatus?.daemon_role_mode === "paired-remote"
+          ? "当前守护进程以 paired-remote 角色启动，无法作为本机 Home"
+          : null,
       decides_about_tasks: "this_computer",
       relay_can_read_content: false,
     },
@@ -86,9 +97,9 @@ function activationLabel(state: string): string {
     case "connecting":
       return "正在连接远端 Home…";
     case "needs_relaunch":
-      return "需以 paired-remote 角色重启后激活";
+      return "需以 paired-remote 角色及独立状态目录重启后激活";
     case "needs_pairing":
-      return "需先完成 6 位安全码配对";
+      return "需先完成 6 位数字配对确认";
     case "revoked":
       return "设备已被远端 Home 吊销";
     case "unavailable":
@@ -98,8 +109,22 @@ function activationLabel(state: string): string {
   }
 }
 
+function describeServiceEndpoint(url: string | null | undefined, loopback?: boolean): string {
+  const raw = (url ?? "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    return loopback && parsed.protocol === "http:"
+      ? `${parsed.origin}（本地回环调试）`
+      : parsed.origin;
+  } catch {
+    return raw;
+  }
+}
+
 export function LandingFlow({
   open,
+  modalSessionId,
   canDismiss,
   onboarding,
   homeStatus,
@@ -107,6 +132,8 @@ export function LandingFlow({
   hasHostApproval = false,
   onJumpToHostBar,
   onOnboardingChange,
+  onOnboardingProbesMerge,
+  getOnboardingEpoch,
   onHomeStatusChange,
   onAddProject,
   onOpenImportWizard,
@@ -114,6 +141,14 @@ export function LandingFlow({
   onDismiss,
   onStatus,
 }: LandingFlowProps) {
+  const initialChoices = useMemo(
+    () =>
+      onboarding?.home_modes && onboarding.home_modes.length > 0
+        ? onboarding.home_modes
+        : defaultHomeChoices(homeStatus),
+    [onboarding?.home_modes, homeStatus]
+  );
+
   const [step, setStep] = useState<1 | 2 | 3>(() => {
     const raw = onboarding?.current_step ?? 1;
     return raw >= 3 ? 3 : raw === 2 ? 2 : 1;
@@ -122,9 +157,11 @@ export function LandingFlow({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [deviceWarning, setDeviceWarning] = useState<string | null>(null);
 
-  // Step 1: Account sign-in
+  // Step 1: Account sign-in (strictly isolated per modalSessionId and attempt epoch)
   const [authMethod, setAuthMethod] = useState<"email" | "oauth">("email");
+  const [reloginRequested, setReloginRequested] = useState(false);
   const [email, setEmail] = useState("");
   const [oauthProvider, setOauthProvider] = useState("github");
   const [customServiceOpen, setCustomServiceOpen] = useState(false);
@@ -135,10 +172,11 @@ export function LandingFlow({
   const [callbackUrl, setCallbackUrl] = useState("");
 
   // Step 2: Home & Zero-Trust Blind Relay selection
-  const [selectedMode, setSelectedMode] = useState<V2HomeMode>(
-    onboarding?.home_mode ?? "local_embedded_home"
+  const [selectedMode, setSelectedMode] = useState<V2HomeMode>(() =>
+    pickInitialHomeMode(onboarding, initialChoices)
   );
   const [lanAccess, setLanAccess] = useState<boolean>(homeStatus?.lan_access ?? false);
+  const [relayIntent, setRelayIntent] = useState<LocalRelayIntent>("unchanged");
   const [relayUrl, setRelayUrl] = useState<string>(homeStatus?.relay?.url ?? "");
   const [relayAutostart, setRelayAutostart] = useState<boolean>(homeStatus?.autostart ?? true);
   const [relayLoopback, setRelayLoopback] = useState<boolean>(
@@ -156,9 +194,13 @@ export function LandingFlow({
   const [remoteCertFp, setRemoteCertFp] = useState(homeStatus?.remote?.target.home_cert_fp ?? "");
   const [remoteLanAddr, setRemoteLanAddr] = useState(homeStatus?.remote?.target.lan_addr ?? "");
   const [remoteRelayUrl, setRemoteRelayUrl] = useState(homeStatus?.remote?.target.relay_url ?? "");
-  const [remoteLoopback, setRemoteLoopback] = useState(
+  const [remoteLoopback, setRemoteLoopback] = useState<boolean>(
     homeStatus?.remote?.target.allow_insecure_loopback ?? false
   );
+  const [remoteRelayCaPem, setRemoteRelayCaPem] = useState<string>(
+    homeStatus?.remote?.target.relay_ca_pem ?? ""
+  );
+  const [remoteNeedsDeviceId, setRemoteNeedsDeviceId] = useState(false);
   const [cloudConsent, setCloudConsent] = useState(false);
 
   // Step 3: Local CLI & import probes
@@ -167,73 +209,90 @@ export function LandingFlow({
   const ime = useIme();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeTimerRef = useRef(0);
-  const wasOpenRef = useRef(false);
-  const onOnboardingChangeRef = useRef(onOnboardingChange);
-  onOnboardingChangeRef.current = onOnboardingChange;
+  const mountedRef = useRef(true);
+  const signInGenRef = useRef(0);
+  const probeGenRef = useRef(0);
+  const step2DirtyRef = useRef(false);
 
-  // Reset local form fields from fresh backend snapshot whenever Landing opens
+  const onOnboardingProbesMergeRef = useRef(onOnboardingProbesMerge);
+  onOnboardingProbesMergeRef.current = onOnboardingProbesMerge;
+  const getOnboardingEpochRef = useRef(getOnboardingEpoch);
+  getOnboardingEpochRef.current = getOnboardingEpoch;
+  const onStatusRef = useRef(onStatus);
+  onStatusRef.current = onStatus;
+
+  const clearStep1Sensitive = useCallback((clearCustomService = false) => {
+    signInGenRef.current += 1;
+    setSignInAttempt(null);
+    setEmailCode("");
+    setCallbackUrl("");
+    if (clearCustomService) {
+      setCustomServiceOpen(false);
+      setCustomServiceUrl("");
+      setCustomServiceLoopback(false);
+    }
+  }, []);
+
   useEffect(() => {
-    const justOpened = open && !wasOpenRef.current;
-    wasOpenRef.current = open;
-    if (!justOpened) return;
-    const raw = onboarding?.current_step ?? 1;
-    setStep(raw >= 3 ? 3 : raw === 2 ? 2 : 1);
-    setSelectedMode(onboarding?.home_mode ?? "local_embedded_home");
-    setLanAccess(homeStatus?.lan_access ?? false);
-    setRelayUrl(homeStatus?.relay?.url ?? "");
-    setRelayAutostart(homeStatus?.autostart ?? true);
-    setRelayLoopback(homeStatus?.relay?.allow_insecure_loopback ?? false);
-    setRelayCaPem("");
-    setRelayAdvancedOpen(false);
-    setPairingOfferPaste("");
-    setRemoteDeviceId(homeStatus?.remote?.target.device_id ?? "");
-    setRemoteDisplayName(homeStatus?.remote?.target.display_name ?? "");
-    setRemoteCertFp(homeStatus?.remote?.target.home_cert_fp ?? "");
-    setRemoteLanAddr(homeStatus?.remote?.target.lan_addr ?? "");
-    setRemoteRelayUrl(homeStatus?.remote?.target.relay_url ?? "");
-    setRemoteLoopback(homeStatus?.remote?.target.allow_insecure_loopback ?? false);
-    setError(null);
-    setNotice(null);
-  }, [open, onboarding, homeStatus]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      signInGenRef.current += 1;
+      probeGenRef.current += 1;
+      window.clearTimeout(closeTimerRef.current);
+    };
+  }, []);
 
-  // Sync home_mode when backend pushes updates while open
+  // Update status strip cleanly on step change (fixes stale "正在打开引导页" notice across steps)
   useEffect(() => {
     if (!open) return;
-    if (onboarding?.home_mode) setSelectedMode(onboarding.home_mode);
-  }, [open, onboarding?.home_mode]);
+    const meta = STEP_META.find((m) => m.step === step);
+    if (meta) {
+      onStatusRef.current(`引导步骤 ${meta.step}/3 · ${meta.label}`);
+    }
+  }, [open, step]);
+
+  // Only sync Step 2 fields from backend refreshes if the user has NOT started editing Step 2!
+  useEffect(() => {
+    if (!open || step2DirtyRef.current) return;
+    setSelectedMode(pickInitialHomeMode(onboarding, initialChoices));
+  }, [open, onboarding, initialChoices]);
 
   useEffect(() => {
-    if (!open || !homeStatus) return;
+    if (!open || !homeStatus || step2DirtyRef.current) return;
     setLanAccess(homeStatus.lan_access);
-    if (homeStatus.relay?.url && !relayUrl) {
-      setRelayUrl(homeStatus.relay.url);
-      setRelayLoopback(homeStatus.relay.allow_insecure_loopback);
-    }
+    setRelayUrl(homeStatus.relay?.url ?? "");
+    setRelayLoopback(homeStatus.relay?.allow_insecure_loopback ?? false);
+    setRelayAutostart(homeStatus.autostart);
+    setRelayIntent("unchanged");
     if (homeStatus.remote?.target) {
       const t = homeStatus.remote.target;
-      if (!remoteDeviceId) setRemoteDeviceId(t.device_id);
-      if (!remoteCertFp) setRemoteCertFp(t.home_cert_fp);
-      if (!remoteLanAddr && t.lan_addr) setRemoteLanAddr(t.lan_addr);
-      if (!remoteRelayUrl && t.relay_url) setRemoteRelayUrl(t.relay_url);
-      if (!remoteDisplayName && t.display_name) setRemoteDisplayName(t.display_name);
+      setRemoteDeviceId(t.device_id);
+      setRemoteCertFp(t.home_cert_fp);
+      setRemoteLanAddr(t.lan_addr ?? "");
+      setRemoteRelayUrl(t.relay_url ?? "");
+      setRemoteDisplayName(t.display_name ?? "");
+      setRemoteLoopback(Boolean(t.allow_insecure_loopback));
+      setRemoteRelayCaPem(t.relay_ca_pem ?? "");
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, homeStatus]);
 
   const finishWithMotion = useCallback(
-    (cb: () => void) => {
+    (cb: (sessionId: number) => void) => {
+      clearStep1Sensitive(true);
       window.clearTimeout(closeTimerRef.current);
       if (reduceMotion) {
-        cb();
+        cb(modalSessionId);
         return;
       }
       setClosing(true);
       closeTimerRef.current = window.setTimeout(() => {
+        if (!mountedRef.current) return;
         setClosing(false);
-        cb();
+        cb(modalSessionId);
       }, 280);
     },
-    [reduceMotion]
+    [clearStep1Sensitive, modalSessionId, reduceMotion]
   );
 
   // Focus & keyboard trap (keeps `.host-stack` reachable via F6!)
@@ -245,7 +304,7 @@ export function LandingFlow({
     }
     requestAnimationFrame(() => {
       const firstBtn = dialogRef.current?.querySelector<HTMLElement>(
-        'button:not(:disabled), input:not(:disabled)'
+        "button:not(:disabled), input:not(:disabled)"
       );
       firstBtn?.focus();
     });
@@ -264,51 +323,86 @@ export function LandingFlow({
     };
   }, [open, canDismiss, finishWithMotion, onDismiss]);
 
-  // Step 3 probe loader
+  // Step 3 probe loader: ONLY merges probe fields into current state if epoch didn't change
   const loadProbes = useCallback(async () => {
+    const gen = ++probeGenRef.current;
+    const expectedEpoch = getOnboardingEpochRef.current();
     setProbing(true);
     try {
       const fresh = await window.wovra.v2OnboardingStatus({ include_probes: true });
-      onOnboardingChangeRef.current(fresh);
+      if (!mountedRef.current || gen !== probeGenRef.current) return;
+      onOnboardingProbesMergeRef.current(fresh, expectedEpoch);
     } catch (err) {
+      if (!mountedRef.current || gen !== probeGenRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      setProbing(false);
+      if (mountedRef.current && gen === probeGenRef.current) {
+        setProbing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (open && step === 3 && !onboarding?.providers) {
+    if (open && step === 3) {
       void loadProbes();
     }
-  }, [open, step, onboarding?.providers, loadProbes]);
+  }, [open, step, loadProbes]);
 
-  const choices = useMemo(
-    () =>
-      onboarding?.home_modes && onboarding.home_modes.length > 0
-        ? onboarding.home_modes
-        : defaultHomeChoices(homeStatus),
-    [onboarding?.home_modes, homeStatus]
+  const homeChoices = initialChoices;
+  const selectedChoice = useMemo(
+    () => homeChoices.find((c) => c.home_mode === selectedMode) ?? null,
+    [homeChoices, selectedMode]
   );
-
-  const remoteSecurityCode = useMemo(() => formatSecurityCode(remoteCertFp), [remoteCertFp]);
-
-  if (!open) return null;
 
   const accountService = onboarding?.account_service ?? {
     configured: false,
     service: null,
     methods: [],
   };
-  const availableMethods = accountService.methods;
-  const canSignIn = accountService.configured || customServiceUrl.trim().length > 0;
+  const availableMethods = accountService.methods ?? [];
+  const canSignIn =
+    accountService.configured || (customServiceOpen && customServiceUrl.trim().length > 0);
+
+  const effectiveServiceTarget = useMemo(() => {
+    if (customServiceOpen && customServiceUrl.trim()) {
+      return describeServiceEndpoint(customServiceUrl, customServiceLoopback);
+    }
+    if (accountService.configured && accountService.service?.kind === "http") {
+      return describeServiceEndpoint(
+        accountService.service.url,
+        accountService.service.allow_insecure_loopback
+      );
+    }
+    if (accountService.configured && accountService.service?.kind === "local_directory") {
+      return "本地测试账号目录（local_directory）";
+    }
+    return "";
+  }, [accountService, customServiceLoopback, customServiceOpen, customServiceUrl]);
+
+  const handleToggleCustomService = () => {
+    setError(null);
+    setNotice(null);
+    if (customServiceOpen) {
+      // Collapsing custom service immediately wipes endpoint, loopback consent & active attempt
+      clearStep1Sensitive(true);
+    } else {
+      clearStep1Sensitive(false);
+      setCustomServiceOpen(true);
+    }
+  };
 
   const handleSignInStart = async () => {
+    const gen = ++signInGenRef.current;
     setBusy(true);
     setError(null);
     setNotice(null);
+    setDeviceWarning(null);
+    setSignInAttempt(null);
+    setEmailCode("");
+    setCallbackUrl("");
     try {
-      const svc = customServiceUrl.trim()
+      const useCustom = customServiceOpen && customServiceUrl.trim().length > 0;
+      const svc = useCustom
         ? {
             kind: "http" as const,
             url: customServiceUrl.trim(),
@@ -320,63 +414,118 @@ export function LandingFlow({
         ...(authMethod === "email" ? { email: email.trim() } : { provider: oauthProvider }),
         ...(svc ? { service: svc } : {}),
       });
+      if (!mountedRef.current || gen !== signInGenRef.current) return;
       setSignInAttempt(res);
-      if (res.method === "oauth" && res.authorize_url) {
-        await window.wovra.v2OnboardingOpenAuthorizeUrl(res.authorize_url);
+      if (res.method === "oauth") {
+        // Main process opens ONLY the validated daemon URL bound to this attempt_id!
+        await window.wovra.v2OnboardingOpenAuthorizeUrl(res.attempt_id);
+        if (!mountedRef.current || gen !== signInGenRef.current) return;
         setNotice("已在系统浏览器打开授权页，完成后请粘贴回调链接以完成验证。");
       } else {
-        setNotice("验证码已发起，请输入收到的验证码完成登录。");
+        const delivery = res.delivery ?? {};
+        if (delivery.channel === "local_file" && typeof delivery.path === "string") {
+          setNotice(`验证码已写入本地投递文件：${delivery.path}，请读取后输入完成登录。`);
+        } else {
+          setNotice("验证码已发送，请输入收到的验证码完成登录。");
+        }
       }
     } catch (err) {
+      if (!mountedRef.current || gen !== signInGenRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      setBusy(false);
+      if (mountedRef.current && gen === signInGenRef.current) {
+        setBusy(false);
+      }
     }
   };
 
   const handleSignInComplete = async () => {
     if (!signInAttempt) return;
+    const gen = signInGenRef.current;
+    const attempt = signInAttempt;
+    setBusy(true);
+    setError(null);
+    setDeviceWarning(null);
+    try {
+      const next = await window.wovra.v2OnboardingSignInComplete(
+        attempt.method === "email"
+          ? { attempt_id: attempt.attempt_id, code: emailCode.trim() }
+          : { attempt_id: attempt.attempt_id, callback_url: callbackUrl.trim() }
+      );
+      if (!mountedRef.current || gen !== signInGenRef.current) return;
+      onOnboardingChange(next);
+      clearStep1Sensitive(true);
+      setReloginRequested(false);
+      if (next.device_registered === false) {
+        const why = next.device_error ? describeOnboardingError(next.device_error) : "设备目录登记未成功";
+        setDeviceWarning(`账号已登录，但本机设备登记到账号目录失败：${why}`);
+      } else {
+        setNotice("账号登录成功，凭据已写入系统安全存储。");
+        setStep(2);
+      }
+    } catch (err) {
+      if (!mountedRef.current || gen !== signInGenRef.current) return;
+      setError(describeOnboardingError(err));
+    } finally {
+      if (mountedRef.current && gen === signInGenRef.current) {
+        setBusy(false);
+      }
+    }
+  };
+
+  const handleRetryDeviceRegistration = async () => {
     setBusy(true);
     setError(null);
     try {
-      const next = await window.wovra.v2OnboardingSignInComplete(
-        signInAttempt.method === "email"
-          ? { attempt_id: signInAttempt.attempt_id, code: emailCode.trim() }
-          : { attempt_id: signInAttempt.attempt_id, callback_url: callbackUrl.trim() }
-      );
-      onOnboardingChange(next);
-      setSignInAttempt(null);
-      setEmailCode("");
-      setCallbackUrl("");
-      setNotice("账号登录成功，凭据已写入系统安全存储。");
-      setStep(2);
+      const [freshOb, freshHome] = await Promise.all([
+        window.wovra.v2OnboardingStatus({ include_probes: false }),
+        window.wovra.v2HomeStatus().catch(() => null),
+      ]);
+      if (!mountedRef.current) return;
+      onOnboardingChange(freshOb);
+      if (freshHome) onHomeStatusChange(freshHome);
+      await window.wovra.v2HomeDevices({ offset: 0 }).catch(() => null);
+      setDeviceWarning(null);
+      setNotice("已重新刷新账号与设备目录状态，可继续配置 Home。");
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleSkipLocal = async (continueSetup: boolean) => {
+    clearStep1Sensitive(true);
+    const gen = signInGenRef.current;
     setBusy(true);
     setError(null);
     setNotice(null);
+    setDeviceWarning(null);
     try {
       const next = await window.wovra.v2OnboardingSkipLocal({ continue_setup: continueSetup });
+      if (!mountedRef.current || gen !== signInGenRef.current) return;
       onOnboardingChange(next);
       const hs = await window.wovra.v2HomeStatus().catch(() => null);
+      if (!mountedRef.current || gen !== signInGenRef.current) return;
       if (hs) onHomeStatusChange(hs);
       if (!continueSetup && next.completed) {
-        onStatus("已切换为仅本地离线模式，直接进入工作台");
+        onStatus("已断开外部中继/远端并进入纯本地离线模式");
         finishWithMotion(onComplete);
+      } else if (!continueSetup) {
+        setNotice("已断开外部连接；当前角色需选择或配对远端 Home 后进入工作台。");
+        setStep(2);
       } else {
-        setNotice("已选择本地离线使用（无外网账号依赖），可继续配置本机 Home 与盲中继。");
+        setNotice("已跳过账号登录，可在下方继续配置本机 Home、局域网或盲中继。");
         setStep(2);
       }
     } catch (err) {
+      if (!mountedRef.current || gen !== signInGenRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      setBusy(false);
+      if (mountedRef.current && gen === signInGenRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -387,62 +536,130 @@ export function LandingFlow({
       setError(parsed.error);
       return;
     }
-    const { target, securityCode } = parsed.data;
-    if (target.device_id) setRemoteDeviceId(target.device_id);
-    if (target.display_name) setRemoteDisplayName(target.display_name);
-    if (target.home_cert_fp) setRemoteCertFp(target.home_cert_fp);
-    if (target.lan_addr) setRemoteLanAddr(target.lan_addr);
-    if (target.relay_url) setRemoteRelayUrl(target.relay_url);
-    setNotice(`已解析配对载荷，请核对 6 组安全码：${securityCode}`);
+    step2DirtyRef.current = true;
+    const replaced = applyParsedRemoteOffer(parsed.data, homeStatus?.remote?.target);
+    setRemoteDeviceId(replaced.deviceId);
+    setRemoteDisplayName(replaced.displayName);
+    setRemoteCertFp(replaced.homeCertFp);
+    setRemoteLanAddr(replaced.lanAddr);
+    setRemoteRelayUrl(replaced.relayUrl);
+    setRemoteLoopback(replaced.allowInsecureLoopback);
+    setRemoteRelayCaPem(replaced.relayCaPem);
+    setRemoteNeedsDeviceId(parsed.data.requiresDeviceId);
+    if (parsed.data.requiresDeviceId) {
+      setNotice(
+        `已解析裸 v2 二维码（5 组证书核验码：${parsed.data.securityCode}），请手动填写远端 Home 设备 ID 后再保存。`
+      );
+    } else {
+      setNotice(
+        `已解析配对载荷并替换远端目标，请核对 5 组证书核验码（20 位十六进制）：${parsed.data.securityCode}`
+      );
+    }
   };
 
   const handleApplyHomeMode = async () => {
+    if (selectedChoice && !selectedChoice.available) {
+      setError(
+        selectedChoice.unavailable_reason
+          ? describeOnboardingError(selectedChoice.unavailable_reason)
+          : "当前角色或环境不支持所选 Home 模式"
+      );
+      return;
+    }
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      // Ensure auth_mode is initialized (skip_local continue_setup) if user jumped directly to Step 2
+      // Ensure auth_mode is initialized if user jumped directly to Step 2
       if (!onboarding || onboarding.auth_mode === "uninitialized") {
         const skipped = await window.wovra.v2OnboardingSkipLocal({ continue_setup: true });
+        if (!mountedRef.current) return;
         onOnboardingChange(skipped);
       }
 
       if (selectedMode === "local_embedded_home") {
-        const nextOb = await window.wovra.v2OnboardingSetHomeMode({
-          home_mode: "local_embedded_home",
-          lan_access: lanAccess,
+        const plan = planLocalHomeSave({
+          currentHomeStatus: homeStatus,
+          lanAccess,
+          relayIntent,
+          relayUrl,
+          relayCaPem,
+          relayLoopback,
+          relayAutostart,
         });
-        onOnboardingChange(nextOb);
-        if (relayUrl.trim()) {
-          const nextHome = await window.wovra.v2HomeConfigureRelay({
-            relay_url: relayUrl.trim(),
-            ...(relayCaPem.trim() ? { relay_ca_pem: relayCaPem.trim() } : {}),
-            allow_insecure_loopback: relayLoopback,
-            enabled: true,
-            start_home: relayAutostart,
-          });
-          onHomeStatusChange(nextHome);
-        } else {
-          const nextHome = await window.wovra.v2HomeStatus();
-          onHomeStatusChange(nextHome);
+
+        let relayConfiguredBefore = false;
+        if (plan.configureBeforeSetMode && plan.relayInput) {
+          const preHome = await window.wovra.v2HomeConfigureRelay(plan.relayInput);
+          if (!mountedRef.current) return;
+          onHomeStatusChange(preHome);
+          relayConfiguredBefore = true;
         }
+
+        let nextOb: V2OnboardingStatus;
+        try {
+          nextOb = await window.wovra.v2OnboardingSetHomeMode(plan.setModeInput);
+        } catch (setModeErr) {
+          if (relayConfiguredBefore && plan.rollbackRelayInput) {
+            const rolled = await window.wovra
+              .v2HomeConfigureRelay(plan.rollbackRelayInput)
+              .catch(() => null);
+            if (mountedRef.current && rolled) onHomeStatusChange(rolled);
+          }
+          throw setModeErr;
+        }
+        if (!mountedRef.current) return;
+        onOnboardingChange(nextOb);
+
+        if (!plan.configureBeforeSetMode && plan.relayInput) {
+          const postHome = await window.wovra.v2HomeConfigureRelay(plan.relayInput);
+          if (!mountedRef.current) return;
+          onHomeStatusChange(postHome);
+        } else {
+          const freshHome = await window.wovra.v2HomeStatus().catch(() => null);
+          if (!mountedRef.current) return;
+          if (freshHome) onHomeStatusChange(freshHome);
+        }
+
+        step2DirtyRef.current = false;
+        setRelayIntent("unchanged");
         setNotice("已应用本机 Home 配置。");
         setStep(3);
       } else if (selectedMode === "remote_self_hosted_home") {
+        const trimmedDeviceId = remoteDeviceId.trim();
+        if (!trimmedDeviceId) {
+          setError("请填写远端 Home 设备 ID（裸 v2 二维码不包含设备名称/ID）");
+          return;
+        }
+        const trimmedFp = remoteCertFp.trim().toLowerCase();
+        const trimmedRelay = remoteRelayUrl.trim();
+        const savedTarget = homeStatus?.remote?.target ?? null;
+        const sameSavedTarget =
+          Boolean(savedTarget) &&
+          savedTarget!.home_cert_fp.trim().toLowerCase() === trimmedFp &&
+          (savedTarget!.relay_url ?? "") === trimmedRelay;
+        const effectiveCaPem =
+          remoteRelayCaPem.trim() ||
+          (sameSavedTarget ? (savedTarget?.relay_ca_pem ?? "").trim() : "");
+
         const nextOb = await window.wovra.v2OnboardingSetHomeMode({
           home_mode: "remote_self_hosted_home",
           remote: {
-            device_id: remoteDeviceId.trim(),
+            device_id: trimmedDeviceId,
             ...(remoteDisplayName.trim() ? { display_name: remoteDisplayName.trim() } : {}),
             ...(remoteLanAddr.trim() ? { lan_addr: remoteLanAddr.trim() } : {}),
-            ...(remoteRelayUrl.trim() ? { relay_url: remoteRelayUrl.trim() } : {}),
+            ...(trimmedRelay ? { relay_url: trimmedRelay } : {}),
+            ...(effectiveCaPem ? { relay_ca_pem: effectiveCaPem } : {}),
             allow_insecure_loopback: remoteLoopback,
-            home_cert_fp: remoteCertFp.trim().toLowerCase(),
+            home_cert_fp: trimmedFp,
           },
         });
+        if (!mountedRef.current) return;
         onOnboardingChange(nextOb);
         const nextHome = await window.wovra.v2HomeStatus().catch(() => null);
+        if (!mountedRef.current) return;
         if (nextHome) onHomeStatusChange(nextHome);
+        step2DirtyRef.current = false;
         if (nextOb.home_activation.state === "active") {
           setNotice("远端自有 Home 已连通并验证通过。");
           setStep(3);
@@ -456,13 +673,16 @@ export function LandingFlow({
           home_mode: "cloud_managed_home",
           accept_trust_boundary: cloudConsent,
         });
+        if (!mountedRef.current) return;
         onOnboardingChange(nextOb);
+        step2DirtyRef.current = false;
         setStep(3);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -471,32 +691,41 @@ export function LandingFlow({
     setError(null);
     try {
       const done = await window.wovra.v2OnboardingComplete();
+      if (!mountedRef.current) return;
       onOnboardingChange(done);
       const hs = await window.wovra.v2HomeStatus().catch(() => null);
+      if (!mountedRef.current) return;
       if (hs) onHomeStatusChange(hs);
-      onStatus("引导已完成，欢迎进入 Wovra 工作台");
+      onStatus("欢迎使用 Wovra，已进入工作台");
       finishWithMotion(onComplete);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
+  const remoteSecurityCode = useMemo(() => formatSecurityCode(remoteCertFp), [remoteCertFp]);
+
+  if (!open) return null;
+
   const providers = onboarding?.providers ?? [];
   const importSources = onboarding?.import_sources?.sources ?? [];
-  const totalImportEntries = importSources.reduce((acc, s) => acc + s.entries, 0);
+  const totalImportEntries = importSources.reduce((sum, s) => sum + (s.entries ?? 0), 0);
+  const accountExpired = onboarding?.account?.session === "expired";
+  const showSignInControls = !onboarding?.account || accountExpired || reloginRequested;
 
   return (
     <div
-      className="landing-overlay motion-landing"
+      className={`landing-overlay ${closing ? "is-closing" : ""}`}
       data-modal="landing"
       data-landing-step={step}
-      data-closing={closing ? "true" : "false"}
       role="dialog"
-      aria-label="Wovra 初次使用引导"
+      aria-modal="true"
+      aria-label="Wovra 初始引导"
     >
-      <div ref={dialogRef} className="landing-card motion-landing-card" data-closing={closing ? "true" : "false"}>
+      <div ref={dialogRef} className="landing-card">
         <header className="landing-head">
           <div className="landing-brand">
             <svg className="brand-mark" viewBox="0 0 22 22" aria-hidden="true">
@@ -563,6 +792,32 @@ export function LandingFlow({
               安全存储正在后台清理旧登录会话凭据，清理完成前系统将自动重试。
             </div>
           )}
+          {deviceWarning && (
+            <div className="landing-banner warn" role="status" data-landing-device-warn="true">
+              <div>{deviceWarning}</div>
+              <div className="landing-offline-actions">
+                <button
+                  type="button"
+                  className="ghost v2-xs-btn"
+                  data-action="landing-retry-device-reg"
+                  disabled={busy}
+                  onClick={() => void handleRetryDeviceRegistration()}
+                >
+                  刷新并重试设备登记
+                </button>
+                <button
+                  type="button"
+                  className="primary v2-xs-btn"
+                  onClick={() => {
+                    setDeviceWarning(null);
+                    setStep(2);
+                  }}
+                >
+                  继续下一步 →
+                </button>
+              </div>
+            </div>
+          )}
           {error && (
             <div className="landing-banner danger" role="alert" data-landing-error="true">
               {error}
@@ -574,50 +829,64 @@ export function LandingFlow({
             </div>
           )}
 
+          {/* STEP 1: Welcome & Sign-in / Offline Skip */}
           {step === 1 && (
-            <section className="landing-section" data-landing-panel="step-1">
+            <section className="landing-section" data-step-content="1">
               <div className="landing-hero">
                 <h1>欢迎使用 Wovra</h1>
                 <p>
-                  对话即工作流：本地强一致执行、跨设备零信任加密同步、自由切换 Claude / Codex /
-                  Antigravity。可随时登录账号发现设备，或零依赖纯本地离线工作。
+                  对话即工作流：本机强一致执行、跨设备端到端加密同步、自由切换 Claude / Codex / Antigravity。可登录账号发现设备，或零外部依赖纯本地工作。
                 </p>
               </div>
 
-              {onboarding?.auth_mode === "signed_in" && onboarding.account ? (
+              {onboarding?.account && (
                 <div className="landing-account-box" data-landing-signed-in="true">
                   <div className="landing-account-row">
                     <div>
                       <strong>
-                        {onboarding.account.display_name ||
-                          onboarding.account.email ||
-                          onboarding.account.account_id}
+                        {accountExpired ? "账号会话已过期" : "已登录账号"}：
+                        {onboarding.account.display_name || onboarding.account.email}
                       </strong>
                       <div className="v2-muted-note">
-                        账号 ID：{onboarding.account.account_id} · 会话状态：
-                        {onboarding.account.session === "active" ? "有效（安全存储托管）" : "已过期，需重新登录"}
+                        {onboarding.account.email} · 状态：
+                        {accountExpired ? "会话已过期，需重新验证" : "活跃"}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className="primary"
-                      data-action="landing-next-step2"
-                      onClick={() => setStep(2)}
-                    >
-                      继续配置 Home →
-                    </button>
+                    <div className="home-relay-btn-row">
+                      {accountExpired && (
+                        <button
+                          type="button"
+                          className="primary"
+                          data-action="landing-relogin-expired"
+                          onClick={() => {
+                            setEmail(onboarding.account?.email ?? "");
+                            setReloginRequested(true);
+                          }}
+                        >
+                          重新登录此账号
+                        </button>
+                      )}
+                      {!accountExpired && (
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() => setStep(2)}
+                        >
+                          继续下一步 →
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
-              ) : (
+              )}
+
+              {showSignInControls && (
                 <div className="landing-auth-grid">
                   <div className="landing-panel-card">
                     <div className="landing-card-head">
                       <strong>账号登录（跨设备自动发现 · 可选）</strong>
-                      <span
-                        className={`v2-tag ${accountService.configured ? "ok" : ""}`}
-                        data-account-service-configured={String(accountService.configured)}
-                      >
-                        {accountService.configured ? "账号服务已就绪" : "未配置远端账号服务"}
+                      <span className={`v2-tag ${accountService.configured ? "ok" : ""}`}>
+                        {accountService.configured ? "账号服务就绪" : "未配置远端账号服务"}
                       </span>
                     </div>
                     <p className="v2-muted-note">
@@ -625,53 +894,75 @@ export function LandingFlow({
                     </p>
 
                     {!accountService.configured && (
-                      <div className="landing-unconfigured-note">
-                        当前环境未配置默认账号服务地址。你可以直接点击右侧「跳过登录，仅本地离线使用」，或展开填写自建账号服务 URL。
+                      <div className="landing-unconfigured-note" data-account-unconfigured="true">
+                        <span>
+                          当前环境未配置默认账号服务地址。你可以直接点击右侧跳过账号或纯离线进入，或展开填写自建账号服务 URL。
+                        </span>
                         <button
                           type="button"
                           className="ghost v2-xs-btn"
-                          onClick={() => setCustomServiceOpen((v) => !v)}
+                          data-action="landing-toggle-custom-service"
+                          onClick={handleToggleCustomService}
                         >
-                          {customServiceOpen ? "收起自建服务" : "配置自建账号服务"}
+                          {customServiceOpen ? "收起并清除自建账号服务" : "配置自建账号服务"}
                         </button>
                       </div>
                     )}
 
                     {customServiceOpen && (
-                      <div className="landing-inline-form">
-                        <input
-                          type="url"
-                          value={customServiceUrl}
-                          onChange={(e) => setCustomServiceUrl(e.target.value)}
-                          placeholder="https://accounts.example.com"
-                          aria-label="自建账号服务地址"
-                          {...ime.handlers}
-                        />
+                      <div className="landing-advanced-box">
+                        <label>
+                          <span>自建账号服务 URL</span>
+                          <input
+                            type="url"
+                            data-input="landing-custom-service-url"
+                            value={customServiceUrl}
+                            onChange={(e) => {
+                              clearStep1Sensitive(false);
+                              setCustomServiceUrl(e.target.value);
+                            }}
+                            placeholder="https://accounts.example.com"
+                            {...ime.handlers}
+                          />
+                        </label>
                         <label className="landing-check">
                           <input
                             type="checkbox"
+                            data-input="landing-custom-service-loopback"
                             checked={customServiceLoopback}
-                            onChange={(e) => setCustomServiceLoopback(e.target.checked)}
+                            onChange={(e) => {
+                              clearStep1Sensitive(false);
+                              setCustomServiceLoopback(e.target.checked);
+                            }}
                           />
-                          <span>允许本机回环 http:// 调试</span>
+                          <span>允许本地回环 http://127.0.0.1 调试</span>
                         </label>
                       </div>
                     )}
 
                     {canSignIn && (
                       <div className="landing-auth-form">
+                        {effectiveServiceTarget && (
+                          <div className="v2-muted-note" data-landing-auth-target={effectiveServiceTarget}>
+                            当前登录目标服务：<code>{effectiveServiceTarget}</code>
+                          </div>
+                        )}
                         <div className="landing-method-tabs" role="tablist" aria-label="登录方式">
                           <button
                             type="button"
                             role="tab"
                             aria-selected={authMethod === "email"}
                             disabled={
+                              !customServiceOpen &&
                               accountService.configured &&
                               availableMethods.length > 0 &&
                               !availableMethods.includes("email")
                             }
                             className={authMethod === "email" ? "active" : ""}
-                            onClick={() => setAuthMethod("email")}
+                            onClick={() => {
+                              clearStep1Sensitive(false);
+                              setAuthMethod("email");
+                            }}
                           >
                             邮箱验证码
                           </button>
@@ -680,12 +971,16 @@ export function LandingFlow({
                             role="tab"
                             aria-selected={authMethod === "oauth"}
                             disabled={
+                              !customServiceOpen &&
                               accountService.configured &&
                               availableMethods.length > 0 &&
                               !availableMethods.includes("oauth")
                             }
                             className={authMethod === "oauth" ? "active" : ""}
-                            onClick={() => setAuthMethod("oauth")}
+                            onClick={() => {
+                              clearStep1Sensitive(false);
+                              setAuthMethod("oauth");
+                            }}
                           >
                             浏览器 OAuth
                           </button>
@@ -695,6 +990,7 @@ export function LandingFlow({
                           <div className="landing-inline-form">
                             <input
                               type="email"
+                              data-input="landing-email"
                               value={email}
                               onChange={(e) => setEmail(e.target.value)}
                               placeholder="name@example.com"
@@ -704,6 +1000,7 @@ export function LandingFlow({
                             <button
                               type="button"
                               className="primary"
+                              data-action="landing-signin-start"
                               disabled={busy || !email.trim()}
                               onClick={() => void handleSignInStart()}
                             >
@@ -723,6 +1020,7 @@ export function LandingFlow({
                             <button
                               type="button"
                               className="primary"
+                              data-action="landing-signin-start"
                               disabled={busy}
                               onClick={() => void handleSignInStart()}
                             >
@@ -732,11 +1030,12 @@ export function LandingFlow({
                         )}
 
                         {signInAttempt && (
-                          <div className="landing-verify-box">
+                          <div className="landing-verify-box" data-landing-attempt={signInAttempt.attempt_id}>
                             {signInAttempt.method === "email" ? (
                               <>
                                 <input
                                   type="text"
+                                  data-input="landing-email-code"
                                   value={emailCode}
                                   onChange={(e) => setEmailCode(e.target.value)}
                                   placeholder="输入收到的验证码"
@@ -746,6 +1045,7 @@ export function LandingFlow({
                                 <button
                                   type="button"
                                   className="primary"
+                                  data-action="landing-signin-complete"
                                   disabled={busy || !emailCode.trim()}
                                   onClick={() => void handleSignInComplete()}
                                 >
@@ -756,6 +1056,7 @@ export function LandingFlow({
                               <>
                                 <input
                                   type="text"
+                                  data-input="landing-callback-url"
                                   value={callbackUrl}
                                   onChange={(e) => setCallbackUrl(e.target.value)}
                                   placeholder="wovra://auth/callback?code=...&state=..."
@@ -765,6 +1066,7 @@ export function LandingFlow({
                                 <button
                                   type="button"
                                   className="primary"
+                                  data-action="landing-signin-complete"
                                   disabled={busy || !callbackUrl.trim()}
                                   onClick={() => void handleSignInComplete()}
                                 >
@@ -780,11 +1082,11 @@ export function LandingFlow({
 
                   <div className="landing-panel-card landing-offline-card">
                     <div className="landing-card-head">
-                      <strong>本地离线工作（零外部依赖）</strong>
+                      <strong>跳过账号或纯本地离线</strong>
                       <span className="v2-tag ok">立即可用</span>
                     </div>
                     <p className="v2-muted-note">
-                      无需注册或联网账号即可使用全部本地多模型编码、Diff、PTY 与局域网配对能力，后续可随时在设置中补登账号。
+                      无需注册账号即可使用本地编码、Diff、PTY 与局域网配对。选择「立即纯离线进入」会同时断开已有盲中继与远端 Home 连接。
                     </p>
                     <div className="landing-offline-actions">
                       <button
@@ -794,16 +1096,16 @@ export function LandingFlow({
                         disabled={busy}
                         onClick={() => void handleSkipLocal(true)}
                       >
-                        跳过登录，仅本地离线使用
+                        跳过账号，继续配置 Home
                       </button>
                       <button
                         type="button"
                         className="ghost"
-                        data-action="landing-skip-direct"
+                        data-action="landing-go-offline"
                         disabled={busy}
                         onClick={() => void handleSkipLocal(false)}
                       >
-                        直接纯离线进入工作台
+                        立即纯离线进入（断开外部连接）
                       </button>
                     </div>
                   </div>
@@ -812,77 +1114,83 @@ export function LandingFlow({
             </section>
           )}
 
+          {/* STEP 2: Home & Zero-Trust Blind Relay */}
           {step === 2 && (
-            <section className="landing-section" data-landing-panel="step-2">
+            <section className="landing-section" data-step-content="2">
               <div className="landing-hero compact">
                 <h1>选择 Home 与零信任盲中继模式</h1>
                 <p>
-                  决定谁作为状态权威端与跨网通道。信任边界透明可见，后续可随时在「设置 → 设备与配对」切换。
+                  决定哪台设备作为任务状态权威端与跨网通道。信任边界透明可见，后续可随时在「设置 → 设备与配对」调整。
                 </p>
               </div>
 
               <div className="landing-mode-grid" role="radiogroup" aria-label="Home 模式">
-                {choices.map((c) => {
-                  const active = selectedMode === c.home_mode;
-                  const disabled = !c.available;
+                {homeChoices.map((choice) => {
+                  const active = selectedMode === choice.home_mode;
+                  const disabled = !choice.available;
                   const title =
-                    c.home_mode === "local_embedded_home"
+                    choice.home_mode === "local_embedded_home"
                       ? "本机 Home + 零信任盲中继"
-                      : c.home_mode === "remote_self_hosted_home"
+                      : choice.home_mode === "remote_self_hosted_home"
                         ? "连接我的另一台远程 Home"
                         : "官方云端托管 Home";
-                  const subtitle =
-                    c.home_mode === "local_embedded_home"
-                      ? "代码与对话 100% 留在本机，可选开启零信任盲中继供手机/多设备跨网访问。"
-                      : c.home_mode === "remote_self_hosted_home"
-                        ? "由家中常开 PC 或独享 VPS 作为 Home，局域网优先直连、跨网自动回退盲中继。"
+                  const desc =
+                    choice.home_mode === "local_embedded_home"
+                      ? "Home 状态与代码留在当前本机；已配对设备端到端加密同步，模型请求按所选引擎直连出站。"
+                      : choice.home_mode === "remote_self_hosted_home"
+                        ? "由常开 PC 或独享 VPS 作为 Home，局域网优先直连、跨网自动回退盲中继（需独立状态目录重启）。"
                         : "免常开设备的云端托管协调端（预留协议接口，当前版本尚未配置官方端点）。";
-
+                  const cloudCanRead = choice.trust_boundary?.operator_can_read_content ?? true;
                   return (
                     <button
-                      key={c.home_mode}
+                      key={choice.home_mode}
                       type="button"
                       role="radio"
                       aria-checked={active}
                       disabled={disabled}
-                      data-home-mode-card={c.home_mode}
+                      data-home-mode-card={choice.home_mode}
                       className={`landing-mode-card ${active ? "active" : ""} ${disabled ? "disabled" : ""}`}
                       onClick={() => {
-                        setError(null);
-                        setSelectedMode(c.home_mode);
+                        if (!disabled) {
+                          step2DirtyRef.current = true;
+                          setSelectedMode(choice.home_mode);
+                        }
                       }}
                     >
                       <div className="landing-mode-head">
                         <strong>{title}</strong>
-                        {c.recommended && <span className="v2-tag ok">推荐</span>}
-                        {c.home_mode === "cloud_managed_home" && !c.available && (
-                          <span className="v2-tag">未配置 · 预留</span>
+                        {choice.recommended && <span className="v2-tag ok">推荐</span>}
+                        {choice.needs_relaunch && !disabled && (
+                          <span className="v2-tag">需重启角色</span>
                         )}
-                        {c.home_mode === "remote_self_hosted_home" && c.needs_relaunch && (
-                          <span className="v2-tag">需重启模式</span>
+                        {disabled && (
+                          <span className="v2-tag">
+                            {choice.home_mode === "cloud_managed_home" ? "未配置 · 预留" : "当前角色不可用"}
+                          </span>
                         )}
                       </div>
-                      <p className="landing-mode-desc">{subtitle}</p>
+                      <p className="landing-mode-desc">{desc}</p>
                       <div className="landing-trust-list">
-                        {c.home_mode === "cloud_managed_home" ? (
+                        {choice.home_mode === "cloud_managed_home" ? (
                           <>
-                            <span className="landing-trust-item warn">
-                              运营方可读内容：
-                              {c.trust_boundary?.operator_can_read_content === false ? "否" : "是（透明披露）"}
+                            <span className={`landing-trust-item ${cloudCanRead ? "warn" : "ok"}`}>
+                              运营方可读内容：{cloudCanRead ? "是（透明披露）" : "否"}
                             </span>
                             <span className="landing-trust-item">
                               设备私钥留在本机：
-                              {c.trust_boundary?.operator_holds_device_keys ? "否" : "是"}
+                              {choice.trust_boundary?.operator_holds_device_keys ? "否" : "是"}
                             </span>
                           </>
                         ) : (
                           <>
                             <span className="landing-trust-item ok">
-                              盲中继可读对话与代码：否 (can_read_content: false)
+                              中继可读对话与代码：否（零知识盲转发）
                             </span>
                             <span className="landing-trust-item">
                               任务权威裁决：
-                              {c.home_mode === "local_embedded_home" ? "当前本机" : "你的另一台自有设备"}
+                              {choice.home_mode === "local_embedded_home"
+                                ? "当前本机"
+                                : "你的另一台自有设备"}
                             </span>
                           </>
                         )}
@@ -892,12 +1200,29 @@ export function LandingFlow({
                 })}
               </div>
 
-              {selectedMode === "local_embedded_home" && (
+              {selectedMode === "local_embedded_home" && selectedChoice?.available && (
                 <div className="landing-config-card" data-home-config="local_embedded_home">
                   <div className="landing-card-head">
                     <strong>本机 Home 与零信任盲中继设置</strong>
                     <span className="v2-tag ok">端到端加密 · 中继零密钥</span>
                   </div>
+
+                  {homeStatus?.relay && (
+                    <div className="v2-muted-note" data-landing-existing-relay="true">
+                      当前已存中继：<code>{homeStatus.relay.url}</code>（
+                      {homeStatus.relay.enabled ? "已启用" : "已停用"}）· 此次保存策略：
+                      <strong>
+                        {relayIntent === "unchanged"
+                          ? "保持现状不变"
+                          : relayIntent === "disable"
+                            ? "停用盲中继（不断开前先落盘）"
+                            : relayIntent === "remove"
+                              ? "彻底移除旧中继"
+                              : "启用并应用下方地址"}
+                      </strong>
+                    </div>
+                  )}
+
                   <div className="landing-form-row">
                     <label>
                       <span>盲中继地址（可选，留空仅本机/局域网使用）</span>
@@ -905,19 +1230,32 @@ export function LandingFlow({
                         type="url"
                         data-input="landing-relay-url"
                         value={relayUrl}
-                        onChange={(e) => setRelayUrl(e.target.value)}
+                        onChange={(e) => {
+                          step2DirtyRef.current = true;
+                          const val = e.target.value;
+                          setRelayUrl(val);
+                          if (!val.trim()) {
+                            setRelayIntent(homeStatus?.relay ? "remove" : "unchanged");
+                          } else {
+                            setRelayIntent("enable");
+                          }
+                        }}
                         placeholder="wss://relay.example.com"
                         {...ime.handlers}
                       />
                     </label>
                   </div>
+
                   <div className="landing-checks-row">
                     <label className="landing-check">
                       <input
                         type="checkbox"
                         data-input="landing-lan-access"
                         checked={lanAccess}
-                        onChange={(e) => setLanAccess(e.target.checked)}
+                        onChange={(e) => {
+                          step2DirtyRef.current = true;
+                          setLanAccess(e.target.checked);
+                        }}
                       />
                       <span>允许局域网设备直连（LAN 优先）</span>
                     </label>
@@ -926,10 +1264,45 @@ export function LandingFlow({
                         type="checkbox"
                         data-input="landing-relay-autostart"
                         checked={relayAutostart}
-                        onChange={(e) => setRelayAutostart(e.target.checked)}
+                        onChange={(e) => {
+                          step2DirtyRef.current = true;
+                          setRelayAutostart(e.target.checked);
+                          if (relayUrl.trim()) setRelayIntent("enable");
+                        }}
                       />
                       <span>配置中继后随守护进程自动启动</span>
                     </label>
+                    {homeStatus?.relay && (
+                      <>
+                        {homeStatus.relay.enabled && (
+                          <button
+                            type="button"
+                            className={`ghost v2-xs-btn ${relayIntent === "disable" ? "active" : ""}`}
+                            data-action="landing-relay-intent-disable"
+                            onClick={() => {
+                              step2DirtyRef.current = true;
+                              setRelayIntent("disable");
+                            }}
+                          >
+                            停用现有中继
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={`ghost v2-xs-btn ${relayIntent === "remove" ? "active" : ""}`}
+                          data-action="landing-relay-intent-remove"
+                          onClick={() => {
+                            step2DirtyRef.current = true;
+                            setRelayUrl("");
+                            setRelayCaPem("");
+                            setRelayLoopback(false);
+                            setRelayIntent("remove");
+                          }}
+                        >
+                          移除旧中继
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       className="ghost v2-xs-btn"
@@ -938,34 +1311,42 @@ export function LandingFlow({
                       {relayAdvancedOpen ? "收起高级选项" : "高级：自建 CA / 回环调试"}
                     </button>
                   </div>
+
                   {relayAdvancedOpen && (
                     <div className="landing-advanced-box">
+                      <label>
+                        <span>自建中继 CA 公钥（X.509 PEM，可选）</span>
+                        <textarea
+                          rows={3}
+                          value={relayCaPem}
+                          onChange={(e) => {
+                            step2DirtyRef.current = true;
+                            setRelayCaPem(e.target.value);
+                            if (relayUrl.trim()) setRelayIntent("enable");
+                          }}
+                          placeholder="-----BEGIN CERTIFICATE-----"
+                          {...ime.handlers}
+                        />
+                      </label>
                       <label className="landing-check">
                         <input
                           type="checkbox"
                           data-input="landing-relay-loopback"
                           checked={relayLoopback}
-                          onChange={(e) => setRelayLoopback(e.target.checked)}
+                          onChange={(e) => {
+                            step2DirtyRef.current = true;
+                            setRelayLoopback(e.target.checked);
+                            if (relayUrl.trim()) setRelayIntent("enable");
+                          }}
                         />
-                        <span>仅本机测试允许非加密回环地址（ws://127.0.0.1:...）</span>
-                      </label>
-                      <label>
-                        <span>自建中继 CA 公钥证书（PEM，仅公钥，严禁私钥）</span>
-                        <textarea
-                          rows={3}
-                          data-input="landing-relay-ca"
-                          value={relayCaPem}
-                          onChange={(e) => setRelayCaPem(e.target.value)}
-                          placeholder="-----BEGIN CERTIFICATE-----&#10;..."
-                          {...ime.handlers}
-                        />
+                        <span>允许本地回环 ws://127.0.0.1 调试（仅开发环境）</span>
                       </label>
                     </div>
                   )}
                 </div>
               )}
 
-              {selectedMode === "remote_self_hosted_home" && (
+              {selectedMode === "remote_self_hosted_home" && selectedChoice?.available && (
                 <div className="landing-config-card" data-home-config="remote_self_hosted_home">
                   <div className="landing-card-head">
                     <strong>绑定另一台自有设备作为远程 Home</strong>
@@ -978,16 +1359,22 @@ export function LandingFlow({
                       </span>
                     )}
                   </div>
+                  {homeStatus?.daemon_role_mode !== "paired-remote" && (
+                    <div className="v2-muted-note">
+                      提示：当前进程为 <code>{homeStatus?.daemon_role_mode ?? "embedded-home"}</code>{" "}
+                      角色。保存远端目标后，需以 <code>paired-remote</code> 角色配合独立状态目录及已完成配对的身份重启方可激活连接。
+                    </div>
+                  )}
                   <div className="landing-form-row">
                     <label>
-                      <span>粘贴配对载荷 JSON（自动填充地址、指纹与安全码）</span>
+                      <span>粘贴配对载荷 JSON（自动严格校验并完整替换下方目标）</span>
                       <div className="landing-inline-form">
                         <input
                           type="text"
                           data-input="landing-remote-offer"
                           value={pairingOfferPaste}
                           onChange={(e) => setPairingOfferPaste(e.target.value)}
-                          placeholder='{"v":2,"kind":"wovra.pairing_offer",...}'
+                          placeholder='{"v":1,"kind":"wovra.pairing_offer","home":{...},"qr":{"v":2,...}}'
                           {...ime.handlers}
                         />
                         <button
@@ -1003,12 +1390,19 @@ export function LandingFlow({
                   </div>
                   <div className="landing-two-col">
                     <label>
-                      <span>远端 Home 设备 ID *</span>
+                      <span>
+                        远端 Home 设备 ID *
+                        {remoteNeedsDeviceId ? "（裸 QR 未含设备 ID，请手动指定）" : ""}
+                      </span>
                       <input
                         type="text"
                         data-input="landing-remote-device-id"
                         value={remoteDeviceId}
-                        onChange={(e) => setRemoteDeviceId(e.target.value)}
+                        onChange={(e) => {
+                          step2DirtyRef.current = true;
+                          setRemoteDeviceId(e.target.value);
+                          if (e.target.value.trim()) setRemoteNeedsDeviceId(false);
+                        }}
                         placeholder="home-mac-studio"
                         {...ime.handlers}
                       />
@@ -1018,29 +1412,38 @@ export function LandingFlow({
                       <input
                         type="text"
                         value={remoteDisplayName}
-                        onChange={(e) => setRemoteDisplayName(e.target.value)}
+                        onChange={(e) => {
+                          step2DirtyRef.current = true;
+                          setRemoteDisplayName(e.target.value);
+                        }}
                         placeholder="Studio Mac"
                         {...ime.handlers}
                       />
                     </label>
                     <label>
-                      <span>局域网地址 host:port（可选）</span>
+                      <span>局域网同步地址 host:port（可选）</span>
                       <input
                         type="text"
                         data-input="landing-remote-lan"
                         value={remoteLanAddr}
-                        onChange={(e) => setRemoteLanAddr(e.target.value)}
+                        onChange={(e) => {
+                          step2DirtyRef.current = true;
+                          setRemoteLanAddr(e.target.value);
+                        }}
                         placeholder="192.168.1.20:7001"
                         {...ime.handlers}
                       />
                     </label>
                     <label>
-                      <span>盲中继 URL（可选）</span>
+                      <span>盲中继地址 wss://（可选）</span>
                       <input
                         type="url"
                         data-input="landing-remote-relay"
                         value={remoteRelayUrl}
-                        onChange={(e) => setRemoteRelayUrl(e.target.value)}
+                        onChange={(e) => {
+                          step2DirtyRef.current = true;
+                          setRemoteRelayUrl(e.target.value);
+                        }}
                         placeholder="wss://relay.example.com"
                         {...ime.handlers}
                       />
@@ -1048,48 +1451,67 @@ export function LandingFlow({
                   </div>
                   <div className="landing-form-row">
                     <label>
-                      <span>Home 证书 SHA-256 指纹（64 位十六进制）*</span>
+                      <span>远端 Home 64 位 SHA-256 证书指纹 *</span>
                       <input
                         type="text"
-                        data-input="landing-remote-fp"
+                        data-input="landing-remote-cert-fp"
                         value={remoteCertFp}
-                        onChange={(e) => setRemoteCertFp(e.target.value)}
-                        placeholder="64 位十六进制证书指纹"
+                        onChange={(e) => {
+                          step2DirtyRef.current = true;
+                          setRemoteCertFp(e.target.value);
+                        }}
+                        placeholder="64 位十六进制 SHA-256 指纹"
+                        {...ime.handlers}
+                      />
+                    </label>
+                  </div>
+                  <div className="landing-form-row">
+                    <label>
+                      <span>自建中继 CA 公钥（X.509 PEM，同目标留空保留已存 CA）</span>
+                      <textarea
+                        rows={2}
+                        data-input="landing-remote-ca-pem"
+                        value={remoteRelayCaPem}
+                        onChange={(e) => {
+                          step2DirtyRef.current = true;
+                          setRemoteRelayCaPem(e.target.value);
+                        }}
+                        placeholder="-----BEGIN CERTIFICATE-----"
                         {...ime.handlers}
                       />
                     </label>
                   </div>
                   {remoteSecurityCode && (
                     <div className="landing-security-code" data-remote-security-code={remoteSecurityCode}>
-                      <span>安全核验码（请与远端 Home 屏幕核对一致）：</span>
+                      <span>5 组证书核验码（20 位十六进制，与 6 位配对确认码区分）：</span>
                       <code>{remoteSecurityCode}</code>
                     </div>
                   )}
                   <label className="landing-check">
                     <input
                       type="checkbox"
+                      data-input="landing-remote-loopback"
                       checked={remoteLoopback}
-                      onChange={(e) => setRemoteLoopback(e.target.checked)}
+                      onChange={(e) => {
+                        step2DirtyRef.current = true;
+                        setRemoteLoopback(e.target.checked);
+                      }}
                     />
-                    <span>允许回环调试地址</span>
+                    <span>允许本地回环 ws:// 调试</span>
                   </label>
-                  {onboarding?.home_activation && onboarding.home_mode === "remote_self_hosted_home" && (
-                    <div className="v2-muted-note" data-remote-activation={onboarding.home_activation.state}>
-                      激活状态：{activationLabel(onboarding.home_activation.state)}
-                      {onboarding.home_activation.message ? ` — ${onboarding.home_activation.message}` : ""}
-                    </div>
-                  )}
                 </div>
               )}
 
-              {selectedMode === "cloud_managed_home" && (
+              {selectedMode === "cloud_managed_home" && selectedChoice?.available && (
                 <div className="landing-config-card" data-home-config="cloud_managed_home">
                   <div className="landing-card-head">
-                    <strong>官方云端托管 Home（信任边界说明）</strong>
-                    <span className="v2-tag">当前未配置</span>
+                    <strong>官方云端托管 Home · 信任边界确认</strong>
+                    <span className="v2-tag warn">云端托管</span>
                   </div>
                   <p className="v2-muted-note">
-                    云端托管模式下，云端协调服务会读取任务与会话同步元数据（设备私钥仍仅留在本机）。当前版本仅预留协议接口，尚未接入官方云端端点。
+                    {selectedChoice.trust_boundary?.operator_can_read_content === false
+                      ? "该云端托管 Home 已声明不可读取对话内容，设备私钥留在本机。"
+                      : "云端托管 Home 的任务协调与状态由云端运营方托管，运营方可读取会话内容；你的设备私钥不会离开本机。"}
                   </p>
                   <label className="landing-check">
                     <input
@@ -1097,15 +1519,16 @@ export function LandingFlow({
                       checked={cloudConsent}
                       onChange={(e) => setCloudConsent(e.target.checked)}
                     />
-                    <span>我已了解云端托管 Home 的信任边界</span>
+                    <span>我已阅读并确认云端托管 Home 的信任边界</span>
                   </label>
                 </div>
               )}
             </section>
           )}
 
+          {/* STEP 3: Ready & Quick Start */}
           {step === 3 && (
-            <section className="landing-section" data-landing-panel="step-3">
+            <section className="landing-section" data-step-content="3">
               <div className="landing-hero compact">
                 <h1>准备就绪，开始工作</h1>
                 <p>
@@ -1129,7 +1552,7 @@ export function LandingFlow({
                   <div className="landing-probe-list" data-landing-providers="true">
                     {providers.length === 0 ? (
                       <div className="v2-muted-note">
-                        {probing ? "正在探测 Claude Code / Codex / Antigravity…" : "暂未返回探测数据"}
+                        {probing ? "正在探测本机 Claude / Codex / Antigravity CLI…" : "暂未返回探测结果"}
                       </div>
                     ) : (
                       providers.map((p) => (
@@ -1229,6 +1652,7 @@ export function LandingFlow({
                 className="ghost"
                 disabled={busy}
                 onClick={() => {
+                  clearStep1Sensitive(false);
                   setError(null);
                   setStep(2);
                 }}
@@ -1243,12 +1667,13 @@ export function LandingFlow({
                 data-action="landing-save-home-mode"
                 disabled={
                   busy ||
-                  (selectedMode === "cloud_managed_home" &&
-                    !choices.find((c) => c.home_mode === "cloud_managed_home")?.available)
+                  (selectedChoice !== null && !selectedChoice.available) ||
+                  (selectedMode === "remote_self_hosted_home" &&
+                    (!remoteDeviceId.trim() || remoteCertFp.trim().length !== 64))
                 }
                 onClick={() => void handleApplyHomeMode()}
               >
-                {busy ? "保存中…" : "保存并继续 →"}
+                {busy ? "正在应用…" : "保存并继续 →"}
               </button>
             )}
             {step === 3 && (

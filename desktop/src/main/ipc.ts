@@ -13,7 +13,8 @@ import type {
 import * as contract from "./contract";
 import type { DaemonSession } from "./localIpc";
 import { checkedLoginUrl } from "./loginPage";
-import { withDaemon } from "./session";
+import { OAuthAuthorizeStore, validateOAuthAuthorizeUrl } from "./oauthAuthorize";
+import { getSessionInstallKind, withDaemon } from "./session";
 import { updater } from "./updater";
 import * as v from "./validate";
 import { assertTrustedSender, registerFlushHandler } from "./windows";
@@ -68,6 +69,30 @@ function handle(channel: string, arity: number, fn: (...args: unknown[]) => unkn
   });
 }
 
+function handleWithEvent(
+  channel: string,
+  arity: number,
+  fn: (event: Electron.IpcMainInvokeEvent, ...args: unknown[]) => unknown
+): void {
+  ipcMain.handle(channel, (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    if (args.length > arity) throw new v.InvalidArgError(`${channel} takes ${arity} arguments`);
+    return fn(event, ...args);
+  });
+}
+
+const oauthAuthorizeStore = new OAuthAuthorizeStore();
+const watchedOauthSenders = new Set<number>();
+
+function watchOauthSender(sender: Electron.WebContents): void {
+  if (watchedOauthSenders.has(sender.id)) return;
+  watchedOauthSenders.add(sender.id);
+  sender.once("destroyed", () => {
+    watchedOauthSenders.delete(sender.id);
+    oauthAuthorizeStore.invalidateWindow(sender.id);
+  });
+}
+
 /** Completes a scope with the identity the daemon proved, never with page-supplied IDs. */
 async function resolveScope(scope: MemoryScopeInput, s: DaemonSession): Promise<MemoryScope> {
   const who = s.identity();
@@ -97,7 +122,10 @@ export function registerIpcHandlers(): void {
   registerFlushHandler();
 
   // ---------------------------------------------------------------- M0 replica
-  handle("wovra:ping", 0, () => withDaemon((s) => s.data.ping()));
+  handle("wovra:ping", 0, async () => {
+    const info = await withDaemon((s) => s.data.ping());
+    return { ...info, installKind: getSessionInstallKind() };
+  });
   handle("wovra:page", 3, (session, beforeOrd, limit) => {
     const sid = v.id(session, "session");
     const before =
@@ -670,26 +698,81 @@ export function registerIpcHandlers(): void {
   handle("wovra:v2:onboardingStatus", 1, (options) =>
     callV2("v2.onboarding.status", v.v2OnboardingStatusArgs(options))
   );
-  handle("wovra:v2:onboardingSignInStart", 1, (input) =>
-    callV2("v2.onboarding.sign_in_start", { ...v.v2OnboardingSignInStart(input) })
-  );
-  handle("wovra:v2:onboardingSignInComplete", 1, (input) =>
-    callV2("v2.onboarding.sign_in_complete", { ...v.v2OnboardingSignInComplete(input) })
-  );
-  handle("wovra:v2:onboardingOpenAuthorizeUrl", 1, async (rawUrl) => {
-    const url = v.v2AuthorizeUrl(rawUrl);
-    if (testHooks.openLoginPage) testHooks.openLoginPage(url);
-    else await shell.openExternal(url);
+  handleWithEvent("wovra:v2:onboardingSignInStart", 1, async (event, input) => {
+    const checked = v.v2OnboardingSignInStart(input);
+    // Any new sign-in attempt immediately invalidates earlier browser-open grants.
+    oauthAuthorizeStore.invalidateAll();
+    const res = (await callV2("v2.onboarding.sign_in_start", { ...checked })) as {
+      attempt_id?: string;
+      method?: string;
+      authorize_url?: string;
+      expires_at_ms?: number;
+    };
+    if (
+      res &&
+      res.method === "oauth" &&
+      typeof res.attempt_id === "string" &&
+      typeof res.authorize_url === "string" &&
+      typeof res.expires_at_ms === "number"
+    ) {
+      let expectedServiceUrl =
+        checked.service?.kind === "http" ? checked.service.url : undefined;
+      let allowLoopback =
+        checked.service?.kind === "http" ? Boolean(checked.service.allow_insecure_loopback) : false;
+      if (!expectedServiceUrl) {
+        const status = (await callV2("v2.onboarding.status", { include_probes: false })) as {
+          account_service?: {
+            service?: { kind?: string; url?: string; allow_insecure_loopback?: boolean } | null;
+          };
+        };
+        const svc = status?.account_service?.service;
+        if (svc?.kind === "http" && typeof svc.url === "string") {
+          expectedServiceUrl = svc.url;
+          allowLoopback = Boolean(svc.allow_insecure_loopback);
+        }
+      }
+      if (!expectedServiceUrl) {
+        throw new v.InvalidArgError(
+          "ERR_AUTH_URL_INVALID: cannot verify OAuth authorize_url without an HTTP account service"
+        );
+      }
+      const verifiedUrl = validateOAuthAuthorizeUrl({
+        rawUrl: res.authorize_url,
+        expectedServiceUrl,
+        allowInsecureLoopback: allowLoopback,
+      });
+      watchOauthSender(event.sender);
+      oauthAuthorizeStore.record(event.sender.id, {
+        attemptId: res.attempt_id,
+        authorizeUrl: verifiedUrl,
+        expiresAtMs: res.expires_at_ms,
+      });
+    }
+    return res;
+  });
+  handle("wovra:v2:onboardingSignInComplete", 1, async (input) => {
+    oauthAuthorizeStore.invalidateAll();
+    return callV2("v2.onboarding.sign_in_complete", { ...v.v2OnboardingSignInComplete(input) });
+  });
+  handleWithEvent("wovra:v2:onboardingOpenAuthorizeUrl", 1, async (event, rawAttemptId) => {
+    const attemptId = v.v2AuthorizeAttemptId(rawAttemptId);
+    const verifiedUrl = oauthAuthorizeStore.consume(event.sender.id, attemptId);
+    if (testHooks.openLoginPage) testHooks.openLoginPage(verifiedUrl);
+    else await shell.openExternal(verifiedUrl);
     return { opened: true };
   });
-  handle("wovra:v2:onboardingSkipLocal", 1, (options) =>
-    callV2("v2.onboarding.skip_local", v.v2OnboardingSkipLocal(options))
-  );
+  handle("wovra:v2:onboardingSkipLocal", 1, async (options) => {
+    oauthAuthorizeStore.invalidateAll();
+    return callV2("v2.onboarding.skip_local", v.v2OnboardingSkipLocal(options));
+  });
   handle("wovra:v2:onboardingSetHomeMode", 1, (input) =>
     callV2("v2.onboarding.set_home_mode", { ...v.v2OnboardingSetHomeMode(input) })
   );
   handle("wovra:v2:onboardingComplete", 0, () => callV2("v2.onboarding.complete", {}));
-  handle("wovra:v2:onboardingReset", 0, () => callV2("v2.onboarding.reset", {}));
+  handle("wovra:v2:onboardingReset", 0, async () => {
+    oauthAuthorizeStore.invalidateAll();
+    return callV2("v2.onboarding.reset", {});
+  });
 
   handle("wovra:v2:homeStatus", 0, () => callV2("v2.home.status", {}));
   handle("wovra:v2:homeConfigureRelay", 1, (input) =>

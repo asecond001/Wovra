@@ -1043,18 +1043,6 @@ export function v2HomeDevicesArgs(v: unknown): { offset?: number } {
   return out;
 }
 
-export function v2AuthorizeUrl(v: unknown): string {
-  const raw = text(v, "authorizeUrl", 4096).trim();
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw new InvalidArgError("authorizeUrl must be a valid URL");
-  }
-  const isLoopback =
-    parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
-  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
-    throw new InvalidArgError("authorizeUrl must use https:// (or loopback http://)");
-  }
-  return parsed.toString();
+export function v2AuthorizeAttemptId(v: unknown): string {
+  return id(v, "attemptId");
 }

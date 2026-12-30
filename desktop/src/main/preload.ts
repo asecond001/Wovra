@@ -161,8 +161,8 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   v2OnboardingSignInStart: (input) => ipcRenderer.invoke("wovra:v2:onboardingSignInStart", input),
   v2OnboardingSignInComplete: (input) =>
     ipcRenderer.invoke("wovra:v2:onboardingSignInComplete", input),
-  v2OnboardingOpenAuthorizeUrl: (url) =>
-    ipcRenderer.invoke("wovra:v2:onboardingOpenAuthorizeUrl", url),
+  v2OnboardingOpenAuthorizeUrl: (attemptId) =>
+    ipcRenderer.invoke("wovra:v2:onboardingOpenAuthorizeUrl", attemptId),
   v2OnboardingSkipLocal: (options) => ipcRenderer.invoke("wovra:v2:onboardingSkipLocal", options),
   v2OnboardingSetHomeMode: (input) => ipcRenderer.invoke("wovra:v2:onboardingSetHomeMode", input),
   v2OnboardingComplete: () => ipcRenderer.invoke("wovra:v2:onboardingComplete"),

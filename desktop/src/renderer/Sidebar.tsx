@@ -38,6 +38,7 @@ export function Sidebar({
   fleet,
   ping,
   homeStatus = null,
+  homeStatusError = null,
   onboarding = null,
   connected,
   connectionError,
@@ -61,6 +62,7 @@ export function Sidebar({
   fleet: M3FleetStatus | null;
   ping: PingInfo | null;
   homeStatus?: V2HomeStatus | null;
+  homeStatusError?: string | null;
   onboarding?: V2OnboardingStatus | null;
   connected: boolean;
   connectionError: string | null;
@@ -81,6 +83,7 @@ export function Sidebar({
 
   const homePill = deriveSidebarHomePill({
     homeStatus,
+    homeStatusError,
     onboarding,
     fleet,
     ping,

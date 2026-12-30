@@ -5707,6 +5707,20 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   await page.click('[data-action="open-settings-devices"]');
   await page.until(`document.querySelector('[data-panel="home-relay"]')`, "home-relay panel mounted");
 
+  // 2a. Verify P1 #2: main-process OAuth authorize opener refuses arbitrary URLs and unbound attemptIds
+  const oauthUrlRefused = await page.js<string>(
+    `window.wovra.v2OnboardingOpenAuthorizeUrl("https://evil.example.com/v1/auth/authorize").then(() => "OK", (e) => String(e && e.message || e))`
+  );
+  check("phase4: OAuth opener refuses arbitrary URL string from renderer", oauthUrlRefused !== "OK", oauthUrlRefused);
+  const oauthUnboundRefused = await page.js<string>(
+    `window.wovra.v2OnboardingOpenAuthorizeUrl("signin-deadbeef").then(() => "OK", (e) => String(e && e.message || e))`
+  );
+  check(
+    "phase4: OAuth opener refuses unbound attempt_id with ERR_AUTH_ATTEMPT_INVALID",
+    oauthUnboundRefused.includes("ERR_AUTH_ATTEMPT_INVALID"),
+    oauthUnboundRefused
+  );
+
   // 2. Blind relay error path: non-loopback plain ws:// MUST be refused with ERR_ENDPOINT_NOT_ALLOWED
   await page.click('[data-input="home-relay-url"]');
   await page.type("ws://evil.example.com:8080");
@@ -5820,10 +5834,39 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     landingLayout
   );
 
+  // Verify P2 #12: bottom status strip updates cleanly on Step 1 (not stuck on "正在打开引导页")
+  await page.until(
+    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 1/3")`,
+    "status strip updated to Step 1"
+  );
+  check("phase4: status strip updates cleanly on Step 1 without stale reset message", true);
+
+  // Verify P1 #7: collapsing custom account service immediately clears URL & loopback consent
+  await page.click('[data-action="landing-toggle-custom-service"]');
+  await page.until(`document.querySelector('[data-input="landing-custom-service-url"]')`, "custom service input shown");
+  await page.js(`(() => {
+    const inp = document.querySelector('[data-input="landing-custom-service-url"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(inp, "http://127.0.0.1:8787");
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await page.click('[data-input="landing-custom-service-loopback"]');
+  await page.click('[data-action="landing-toggle-custom-service"]');
+  await page.click('[data-action="landing-toggle-custom-service"]');
+  const customCleared = await page.js<{ url: string; lb: boolean }>(`({
+    url: document.querySelector('[data-input="landing-custom-service-url"]')?.value ?? "",
+    lb: Boolean(document.querySelector('[data-input="landing-custom-service-loopback"]')?.checked)
+  })`);
+  equal("phase4: collapsing custom account service wipes endpoint URL and loopback consent", customCleared, {
+    url: "",
+    lb: false,
+  });
+  await page.click('[data-action="landing-toggle-custom-service"]');
+
   // Capture screenshot 01: Landing Step 1 (1440x900 dark)
   await phase4Shot(page, "01-landing-step1-dark.png");
 
-  // 7. Step 1 -> Step 2 via local offline skip (`v2.onboarding.skip_local`)
+  // 7. Step 1 -> Step 2 via skip account (`v2.onboarding.skip_local({ continue_setup: true })`)
   await page.click('[data-action="landing-skip-local"]');
   await page.until(
     `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`,
@@ -5833,6 +5876,10 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     "phase4: skip_local sets auth_mode to offline_local",
     await page.js(`window.wovra.v2OnboardingStatus({ include_probes: false }).then((s) => s.auth_mode)`),
     "offline_local"
+  );
+  await page.until(
+    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 2/3")`,
+    "status strip updated to Step 2"
   );
 
   // Verify cloud_managed_home is honestly disabled & refused by backend
@@ -5848,7 +5895,7 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   // Capture screenshot 02: Landing Step 2 Home & Zero-Trust Blind Relay (1440x900 dark)
   await phase4Shot(page, "02-landing-step2-home-relay.png");
 
-  // Verify pasting the generated pairing offer into Remote Home parses and shows matching security_code!
+  // Verify P1 #4: pasting Offer A then bare QrPayloadV2 B replaces ALL fields cleanly (zero leakage from A)
   await page.click('[data-home-mode-card="remote_self_hosted_home"]');
   await page.until(`document.querySelector('[data-input="landing-remote-offer"]')`, "remote home offer input visible");
   await page.js(`(() => {
@@ -5862,7 +5909,37 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === ${JSON.stringify(generatedOffer.securityCode)}`,
     "remote pairing offer parsed with matching security_code"
   );
-  check("phase4: pasting pairing offer extracts remote Home target and matching security_code", true);
+  const bareQrB = JSON.stringify({
+    v: 2,
+    workspace_id: "ws-bare-b",
+    endpoints: { pairing_addr: "10.0.0.9:7000", sync_addr: "10.0.0.9:7001" },
+    home_cert_fp: "b".repeat(64),
+    invite_token: "inv-bare-b",
+    expires_at_ms: Date.now() + 120_000,
+    pairing_route_ticket: null,
+  });
+  await page.js(`(() => {
+    const inp = document.querySelector('[data-input="landing-remote-offer"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(inp, ${JSON.stringify(bareQrB)});
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await page.click('[data-action="landing-parse-offer"]');
+  await page.until(
+    `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === "BBBB-BBBB-BBBB-BBBB-BBBB"`,
+    "bare QrPayloadV2 B parsed cleanly"
+  );
+  const afterB = await page.js<{ devId: string; lan: string; relay: string; saveDisabled: boolean }>(`({
+    devId: document.querySelector('[data-input="landing-remote-device-id"]')?.value ?? "",
+    lan: document.querySelector('[data-input="landing-remote-lan"]')?.value ?? "",
+    relay: document.querySelector('[data-input="landing-remote-relay"]')?.value ?? "",
+    saveDisabled: Boolean(document.querySelector('[data-action="landing-save-home-mode"]')?.disabled),
+  })`);
+  equal(
+    "phase4: pasting bare QrPayloadV2 B after Offer A replaces all fields with zero leakage and requires device_id",
+    afterB,
+    { devId: "", lan: "10.0.0.9:7001", relay: "", saveDisabled: true }
+  );
 
   // Switch back to recommended local_embedded_home and save -> Step 3
   await page.click('[data-home-mode-card="local_embedded_home"]');
@@ -5878,6 +5955,10 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   await page.until(
     `document.querySelectorAll('[data-landing-providers="true"] .landing-probe-row').length >= 1`,
     "Step 3 local CLI probes rendered"
+  );
+  await page.until(
+    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 3/3")`,
+    "status strip updated to Step 3"
   );
   check("phase4: Step 3 probes local CLI providers and import sources", true);
 
@@ -5901,6 +5982,44 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     pillText.includes("离线") || pillText.includes("本机 Home"),
     pillText
   );
+
+  // Verify P1 #3: removing a previously configured relay in Step 2 NEVER dials the old relay (0 hits)
+  let oldRelayHits = 0;
+  const oldRelayProbe = net.createServer((sock) => {
+    oldRelayHits += 1;
+    sock.destroy();
+  });
+  await new Promise<void>((r) => oldRelayProbe.listen(0, "127.0.0.1", () => r()));
+  const oldRelayPort = (oldRelayProbe.address() as net.AddressInfo).port;
+  try {
+    await page.js(`window.wovra.v2HomeConfigureRelay({
+      relay_url: "ws://127.0.0.1:${oldRelayPort}",
+      allow_insecure_loopback: true,
+      enabled: true,
+      start_home: true,
+    })`);
+    await page.js(`window.wovra.m2HomeStop().catch(() => undefined)`);
+    await page.js(`window.wovra.v2OnboardingReset()`);
+    await sleep(150);
+    oldRelayHits = 0;
+
+    await openSettings(page, "devices");
+    await page.click('[data-action="open-landing-from-settings"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')`, "Landing reopened for old-relay removal test");
+    await page.click('[data-action="landing-skip-local"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`, "Step 2 ready");
+    await page.until(`document.querySelector('[data-action="landing-relay-intent-remove"]')`, "existing relay remove button visible");
+    await page.click('[data-action="landing-relay-intent-remove"]');
+    await page.click('[data-action="landing-save-home-mode"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`, "saved local Home with relay removed");
+    await sleep(150);
+    const afterRemove = await page.js<{ relay: unknown }>(`window.wovra.v2HomeStatus()`);
+    equal("phase4: removing old relay in Step 2 causes 0 connections to old relay and clears relay", [oldRelayHits, afterRemove.relay], [0, null]);
+    await page.click('[data-action="landing-complete"]');
+    await page.until(`!document.querySelector('[data-modal="landing"]')`, "completed after old-relay removal");
+  } finally {
+    oldRelayProbe.close();
+  }
 
   // 8. Narrow 900x560 Light theme Landing verification + screenshot 05 (using real Settings UI theme switch & reopen)
   if (lightPreset) {
@@ -5959,6 +6078,137 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
 
   await page.js(`window.wovra.m2HomeStop().catch(() => undefined)`);
   await page.close();
+
+  // 9. P1 #1 Real empty-HOME fresh first launch, restart before/after completion, and pre-Phase-4 upgrade!
+  const savedEnv = {
+    WOVRA_SOCKET_PATH: process.env.WOVRA_SOCKET_PATH,
+    WOVRA_DB: process.env.WOVRA_DB,
+    WOVRA_STATE_DIR: process.env.WOVRA_STATE_DIR,
+    WOVRA_WORKSPACE_DIR: process.env.WOVRA_WORKSPACE_DIR,
+  };
+  const restoreLifecycleEnv = () => {
+    for (const [k, val] of Object.entries(savedEnv)) {
+      if (val === undefined) delete process.env[k];
+      else process.env[k] = val;
+    }
+  };
+  const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wovra-p4-firstlaunch-"));
+  const stopIsolatedDaemon = async () => {
+    try {
+      const s = await withDaemon(async (d) => d);
+      const pid = s.launchedPid();
+      disconnect();
+      if (pid !== null) {
+        try {
+          process.kill(pid);
+        } catch {
+          // already exited
+        }
+        await s.waitForLaunchedExit();
+      }
+    } catch {
+      disconnect();
+    }
+  };
+  try {
+    // (a) Genuine empty HOME: no dbPath, no onboarding-ui.json, empty workspace folder -> wovrad seeds proj-default
+    disconnect();
+    const freshDir = path.join(isolatedRoot, "fresh");
+    const freshWs = path.join(freshDir, "workspace");
+    fs.mkdirSync(freshWs, { recursive: true });
+    process.env.WOVRA_SOCKET_PATH = path.join(freshDir, "wovrad.sock");
+    process.env.WOVRA_DB = path.join(freshDir, "m1.sqlite");
+    process.env.WOVRA_STATE_DIR = path.join(freshDir, "state");
+    process.env.WOVRA_WORKSPACE_DIR = freshWs;
+
+    const fresh1 = await Page.open();
+    await fresh1.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`,
+      "fresh empty HOME auto-opens Landing even with seeded proj-default"
+    );
+    const fresh1Meta = await fresh1.js<{ installKind: string; projIds: string[] }>(`(async () => ({
+      installKind: (await window.wovra.ping()).installKind ?? "",
+      projIds: (await window.wovra.v2ListProjects()).projects.map((p) => p.project_id),
+    }))()`);
+    equal(
+      "phase4 (empty HOME): Landing auto-opens on genuine fresh install even with seeded proj-default",
+      fresh1Meta,
+      { installKind: "fresh", projIds: ["proj-default"] }
+    );
+    await fresh1.close();
+
+    // (b) Restart before completing onboarding -> Landing STILL auto-opens
+    const fresh2 = await Page.open();
+    await fresh2.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`,
+      "restart before completion still opens Landing"
+    );
+    check("phase4 (empty HOME): restart before completion still auto-opens Landing", true);
+    // Complete via pure offline button (`continue_setup: false`)
+    await fresh2.click('[data-action="landing-go-offline"]');
+    await fresh2.until(`!document.querySelector('[data-modal="landing"]')`, "pure offline completes Landing");
+    await fresh2.close();
+
+    // (c) Restart after completing -> goes straight to Workbench with NO Landing
+    const fresh3 = await Page.open();
+    await sleep(300);
+    equal(
+      "phase4 (empty HOME): restart after completion opens Workbench directly without Landing",
+      await fresh3.count('[data-modal="landing"]'),
+      0
+    );
+    await fresh3.close();
+    await stopIsolatedDaemon();
+
+    // (d) Pre-Phase-4 upgrade: dbPath ALREADY exists before onboarding-ui.json (completed === false)
+    const upgDir = path.join(isolatedRoot, "upgrade");
+    const upgWs = path.join(upgDir, "workspace");
+    fs.mkdirSync(upgWs, { recursive: true });
+    const upgDb = path.join(upgDir, "m1.sqlite");
+    const upgState = path.join(upgDir, "state");
+    const upgSock = path.join(upgDir, "wovrad.sock");
+    // Spawn daemon directly first so dbPath exists on disk WITHOUT desktop onboarding-ui.json!
+    const preDaemon = await connectOrLaunchDaemon({
+      ...resolveConfig(),
+      socketPath: upgSock,
+      dbPath: upgDb,
+      stateDir: upgState,
+      workspaceDir: upgWs,
+    });
+    const prePid = preDaemon.launchedPid();
+    preDaemon.close();
+    if (prePid !== null) {
+      process.kill(prePid);
+      await preDaemon.waitForLaunchedExit();
+    }
+    check("phase4 (upgrade): pre-Phase-4 db exists without onboarding-ui.json",
+      fs.existsSync(upgDb) && !fs.existsSync(path.join(upgState, "onboarding-ui.json"))
+    );
+
+    process.env.WOVRA_SOCKET_PATH = upgSock;
+    process.env.WOVRA_DB = upgDb;
+    process.env.WOVRA_STATE_DIR = upgState;
+    process.env.WOVRA_WORKSPACE_DIR = upgWs;
+
+    const upgPage = await Page.open();
+    await sleep(300);
+    const upgInfo = await upgPage.js<{ installKind: string; completed: boolean; landingCount: number }>(`(async () => ({
+      installKind: (await window.wovra.ping()).installKind ?? "",
+      completed: (await window.wovra.v2OnboardingStatus({ include_probes: false })).completed,
+      landingCount: document.querySelectorAll('[data-modal="landing"]').length,
+    }))()`);
+    equal(
+      "phase4 (upgrade): pre-Phase-4 existing DB is classified migrated_existing and skips auto-Landing",
+      upgInfo,
+      { installKind: "migrated_existing", completed: false, landingCount: 0 }
+    );
+    await upgPage.close();
+    await stopIsolatedDaemon();
+  } finally {
+    disconnect();
+    restoreLifecycleEnv();
+    fs.rmSync(isolatedRoot, { recursive: true, force: true });
+  }
 }
 
 async function scenario(): Promise<number> {
