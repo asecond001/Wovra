@@ -4,6 +4,7 @@ import type {
   PingInfo,
   V2DeviceDirectoryEntry,
   V2HomeConfigureRelayInput,
+  V2HomeDevicesPage,
   V2HomeMode,
   V2HomeModeChoice,
   V2HomePairingPayload,
@@ -934,6 +935,73 @@ export function applyParsedRemoteOffer(
   };
 }
 
+/** Stable per-row identity distinguishing conflicting Ed25519 keys on the same `device_id`. */
+export function deviceRowKey(
+  device: Pick<V2DeviceDirectoryEntry, "device_id" | "ed25519_pubkey">
+): string {
+  return `${device.device_id}\0${device.ed25519_pubkey ?? ""}`;
+}
+
+/**
+ * Extracts per-row provenance tags (`home`, `account`, `this_device`, `key_conflict`) keyed by
+ * `deviceRowKey(device)` so conflicting rows sharing a `device_id` NEVER share or merge sources
+ * across same-page, cross-page append, or refresh.
+ */
+export function extractPageRowSources(
+  page: Pick<V2HomeDevicesPage, "devices" | "known_from" | "device_sources">
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  const perRow =
+    Array.isArray(page.device_sources) && page.device_sources.length === page.devices.length
+      ? page.device_sources
+      : null;
+  page.devices.forEach((d, idx) => {
+    const src = perRow ? perRow[idx] : (page.known_from[d.device_id] ?? []);
+    out[deviceRowKey(d)] = Array.isArray(src) ? [...src] : [];
+  });
+  return out;
+}
+
+/**
+ * Matches a revocation receipt against a specific directory row on `(login_epoch, device_id, ed25519_pubkey)`.
+ * A keyless receipt (missing `ed25519_pubkey` field) NEVER matches a `key_conflict` row or a non-Home row.
+ */
+export function doesRevocationReportMatchDevice(
+  device: Pick<V2DeviceDirectoryEntry, "device_id" | "ed25519_pubkey">,
+  rowSources: string[],
+  report: V2HomeRevokeDeviceResult | null,
+  currentLoginEpoch?: string | null
+): boolean {
+  if (!report || report.device_id !== device.device_id) return false;
+  if (currentLoginEpoch !== undefined && (report.login_epoch ?? null) !== currentLoginEpoch) {
+    return false;
+  }
+  const hasConflict = rowSources.includes("key_conflict");
+  if (report.ed25519_pubkey !== undefined) {
+    return (report.ed25519_pubkey ?? null) === (device.ed25519_pubkey ?? null);
+  }
+  if (hasConflict) return false;
+  return rowSources.includes("home");
+}
+
+/**
+ * Decides whether an incoming `home.devices_changed` push receipt should update the currently
+ * displayed revocation receipt, strictly checking `(login_epoch, device_id, ed25519_pubkey)`.
+ */
+export function shouldUpdateRevocationReport(
+  prev: V2HomeRevokeDeviceResult | null,
+  incoming: V2HomeRevokeDeviceResult,
+  currentLoginEpoch: string | null
+): boolean {
+  if ((incoming.login_epoch ?? null) !== currentLoginEpoch) return false;
+  if (!prev) return true;
+  if (prev.device_id !== incoming.device_id) return false;
+  if (prev.ed25519_pubkey !== undefined || incoming.ed25519_pubkey !== undefined) {
+    return (prev.ed25519_pubkey ?? null) === (incoming.ed25519_pubkey ?? null);
+  }
+  return true;
+}
+
 /**
  * Distinguishes Home-confirmed device revocation from account-directory-only revocation.
  * Per backend invariant, ONLY Home decides whether a device may still access this Home.
@@ -941,13 +1009,14 @@ export function applyParsedRemoteOffer(
 export function classifyDeviceRevocationBadge(
   device: V2DeviceDirectoryEntry,
   sources: string[],
-  latestReport: V2HomeRevokeDeviceResult | null
+  latestReport: V2HomeRevokeDeviceResult | null,
+  currentLoginEpoch?: string | null
 ): "home_revoked" | "account_only_revoked" | "active" {
   if (
     latestReport &&
-    latestReport.device_id === device.device_id &&
     latestReport.revoked === true &&
-    latestReport.home === "revoked"
+    latestReport.home === "revoked" &&
+    doesRevocationReportMatchDevice(device, sources, latestReport, currentLoginEpoch)
   ) {
     return "home_revoked";
   }

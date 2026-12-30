@@ -13,7 +13,7 @@
 //! POST /v1/auth/sign_out
 //! GET  /v1/devices             -> {v: 1, devices: [DeviceEntry]}
 //! POST /v1/devices/register    DeviceEntry
-//! POST /v1/devices/revoke      {device_id} -> {found}
+//! POST /v1/devices/revoke      {device_id, expected_ed25519_pubkey} -> {found, key_matched}
 //! ```
 //!
 //! What a service answers is checked before it is used, and its words are never repeated in an
@@ -288,21 +288,34 @@ impl AccountServiceConfig {
         }
     }
 
-    /// Whether the account had such a device.
-    pub async fn revoke(&self, token: &str, device_id: &str) -> Answer<bool> {
+    /// Whether the account had a device matching both `device_id` and `expected_key` (either exact
+    /// Ed25519 public key or explicit `None` for keyless entries) and revoked it atomically.
+    /// HTTP servers must explicitly confirm conditional key matching (`key_matched`); unsupported
+    /// servers are rejected rather than degraded to an ID-only revoke.
+    pub async fn revoke(&self, token: &str, device_id: &str, expected_key: Option<&str>) -> Answer<bool> {
         match self {
             Self::Http { .. } => {
                 #[derive(Deserialize)]
                 struct Revoked {
                     found: bool,
+                    #[serde(default)]
+                    key_matched: Option<bool>,
                 }
-                let body = json!({ "device_id": device_id });
+                let body = json!({
+                    "device_id": device_id,
+                    "expected_ed25519_pubkey": expected_key,
+                });
                 let r: Revoked = self.ask("POST", "/v1/devices/revoke", Some(token), Some(&body)).await?;
-                Ok(r.found)
+                match (r.found, r.key_matched) {
+                    (true, Some(true)) => Ok(true),
+                    (false, Some(_)) => Ok(false),
+                    _ => Err(ServiceError::Unavailable("conditional device key revocation not confirmed")),
+                }
             }
             Self::LocalDirectory { path } => {
-                let (token, id) = (token.to_owned(), device_id.to_owned());
-                local(path, move |d, _| Ok(d.signed_in(&token)?.revoke(&id))).await
+                let (token, id, expected_key) =
+                    (token.to_owned(), device_id.to_owned(), expected_key.map(ToOwned::to_owned));
+                local(path, move |d, _| Ok(d.signed_in(&token)?.revoke(&id, expected_key.as_deref()))).await
             }
         }
     }
@@ -604,8 +617,11 @@ impl LocalAccount {
         Ok(())
     }
 
-    fn revoke(&mut self, device_id: &str) -> bool {
-        let found = self.devices.iter_mut().find(|d| d.device_id == device_id);
+    fn revoke(&mut self, device_id: &str, expected_key: Option<&str>) -> bool {
+        let found = self
+            .devices
+            .iter_mut()
+            .find(|d| d.device_id == device_id && d.ed25519_pubkey.as_deref() == expected_key);
         found.map(|d| (d.revoked, d.relay_ticket_id) = (true, None)).is_some()
     }
 }
@@ -613,6 +629,8 @@ impl LocalAccount {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use wovra_net::{DevicePlatform, DeviceRole};
 
     #[test]
     fn addresses_of_people() {
@@ -662,5 +680,44 @@ mod tests {
             s.start_email("me@x.y", "st", "c").await.unwrap();
         }
         assert!(matches!(s.start_email("me@x.y", "st", "c").await, Err(ServiceError::RateLimited)));
+    }
+
+    #[tokio::test]
+    async fn local_directory_revoke_checks_ed25519_pubkey_under_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = AccountServiceConfig::LocalDirectory { path: tmp.path().join("accounts") };
+        let sent = s.start_email("me@x.y", "st", &super::super::pkce_challenge("ver")).await.unwrap();
+        let text = fs::read_to_string(sent.delivery["path"].as_str().unwrap()).unwrap();
+        let code = text.trim().rsplit(' ').next().unwrap();
+        let session = s
+            .exchange(Grant { code, challenge_id: Some(&sent.challenge_id), state: "st", verifier: "ver" })
+            .await
+            .unwrap();
+        let mk = |key: Option<&str>| DeviceEntry {
+            device_id: "phone".into(),
+            display_name: "Phone".into(),
+            platform: DevicePlatform::Ios,
+            role: DeviceRole::IosCompanion,
+            online: true,
+            last_seen_ms: None,
+            lan_addrs: vec![],
+            relay_ticket_id: None,
+            ed25519_pubkey: key.map(ToOwned::to_owned),
+            revoked: false,
+        };
+        let k1 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([11u8; 32]);
+        let k2 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([22u8; 32]);
+        s.register(&session.access_token, &mk(Some(&k1))).await.unwrap();
+        // Same ID replaced with K2 before revoke runs:
+        s.register(&session.access_token, &mk(Some(&k2))).await.unwrap();
+        // Revoking K1 or keyless None MUST NOT revoke K2!
+        assert!(!s.revoke(&session.access_token, "phone", Some(&k1)).await.unwrap());
+        assert!(!s.revoke(&session.access_token, "phone", None).await.unwrap());
+        let list = s.devices(&session.access_token).await.unwrap();
+        assert!(!list[0].revoked, "K2 must stay active when revoking K1/None");
+        // Exact K2 revoke succeeds:
+        assert!(s.revoke(&session.access_token, "phone", Some(&k2)).await.unwrap());
+        let list = s.devices(&session.access_token).await.unwrap();
+        assert!(list[0].revoked);
     }
 }

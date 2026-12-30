@@ -1046,17 +1046,25 @@ export function v2HomeDevicesArgs(v: unknown): { offset?: number } {
 
 export function v2HomeRevokeDeviceOptions(v: unknown): {
   expected_login_epoch?: string | null;
-  expected_device_key?: string;
+  expected_device_key?: string | null;
 } {
   if (v === undefined || v === null) return {};
   const o = record(v, "revokeDeviceOptions", [], ["expected_login_epoch", "expected_device_key"]);
-  const out: { expected_login_epoch?: string | null; expected_device_key?: string } = {};
+  const out: { expected_login_epoch?: string | null; expected_device_key?: string | null } = {};
   if (o.expected_login_epoch !== undefined) {
     out.expected_login_epoch =
       o.expected_login_epoch === null ? null : id(o.expected_login_epoch, "expected_login_epoch");
   }
-  if (o.expected_device_key !== undefined && o.expected_device_key !== null) {
-    out.expected_device_key = text(o.expected_device_key, "expected_device_key", 128).trim();
+  if (o.expected_device_key !== undefined) {
+    if (o.expected_device_key === null) {
+      out.expected_device_key = null;
+    } else {
+      const trimmed = text(o.expected_device_key, "expected_device_key", 128).trim();
+      if (!trimmed) {
+        throw new Error("expected_device_key must not be empty");
+      }
+      out.expected_device_key = trimmed;
+    }
   }
   return out;
 }

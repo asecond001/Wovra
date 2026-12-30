@@ -1532,6 +1532,7 @@ export interface V2HomeDevicesPage {
   next_offset: number | null;
   this_device_id: string;
   known_from: Record<string, string[]>;
+  device_sources?: string[][];
   account_error: string | null;
   login_epoch?: string | null;
 }
@@ -1557,6 +1558,7 @@ export interface V2HomeRevokeDeviceInput {
 
 export interface V2HomeRevokeDeviceResult {
   device_id: string;
+  ed25519_pubkey?: string | null;
   login_epoch?: string | null;
   revoked: boolean;
   complete: boolean;

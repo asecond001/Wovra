@@ -11,6 +11,9 @@ import {
   deriveAccountScopeKey,
   deriveSidebarHomePill,
   describeOnboardingError,
+  deviceRowKey,
+  doesRevocationReportMatchDevice,
+  extractPageRowSources,
   formatRevocationBreakdown,
   formatSecurityCode,
   isPairingPayloadUsable,
@@ -20,6 +23,7 @@ import {
   planLocalHomeSave,
   sha256HexBytes,
   shouldAutoShowLanding,
+  shouldUpdateRevocationReport,
 } from "../src/renderer/onboardingState";
 import {
   OAuthAuthorizeStore,
@@ -924,7 +928,177 @@ test("validate.ts preserves trailing spaces in POSIX project/worktree paths (Pha
       expected_device_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     }
   );
-  assert.deepEqual(validate.v2HomeRevokeDeviceOptions({ expected_login_epoch: null }), {
-    expected_login_epoch: null,
+  assert.deepEqual(
+    validate.v2HomeRevokeDeviceOptions({ expected_login_epoch: null, expected_device_key: null }),
+    { expected_login_epoch: null, expected_device_key: null }
+  );
+  assert.throws(() => validate.v2HomeRevokeDeviceOptions({ expected_device_key: "" }));
+  assert.throws(() => validate.v2HomeRevokeDeviceOptions({ expected_device_key: "   " }));
+});
+
+test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate conflicting keys across same-page, cross-page & refresh", () => {
+  const epochA = "aaaaaaaaaaaaaaaaaaaaaaaa";
+  const epochB = "bbbbbbbbbbbbbbbbbbbbbbbb";
+  const k1 = "K1_HOME_KEY_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  const k2 = "K2_ACCT_KEY_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+  const homePhone: V2DeviceDirectoryEntry = {
+    device_id: "phone",
+    display_name: "Home Phone K1",
+    platform: "ios",
+    role: "paired_remote",
+    online: true,
+    ed25519_pubkey: k1,
+    revoked: false,
+  };
+  const acctPhoneActive: V2DeviceDirectoryEntry = {
+    device_id: "phone",
+    display_name: "Account Phone K2",
+    platform: "ios",
+    role: "ios_companion",
+    online: true,
+    ed25519_pubkey: k2,
+    revoked: false,
+  };
+  const acctPhoneRevoked: V2DeviceDirectoryEntry = {
+    ...acctPhoneActive,
+    revoked: true,
+  };
+
+  // 1. Same-page conflict: `device_sources` keeps Home and Account provenance strictly separated!
+  const samePage = extractPageRowSources({
+    devices: [homePhone, acctPhoneActive],
+    known_from: { phone: ["home", "account", "key_conflict"] },
+    device_sources: [
+      ["home", "key_conflict"],
+      ["account", "key_conflict"],
+    ],
   });
+  assert.deepEqual(samePage[deviceRowKey(homePhone)], ["home", "key_conflict"]);
+  assert.deepEqual(samePage[deviceRowKey(acctPhoneActive)], ["account", "key_conflict"]);
+
+  // Home phone/K1 revoked receipt -> ONLY K1 is `home_revoked`, active K2 stays `active`!
+  const reportK1: V2HomeRevokeDeviceResult = {
+    device_id: "phone",
+    ed25519_pubkey: k1,
+    login_epoch: epochA,
+    revoked: true,
+    complete: true,
+    pending: [],
+    home: "revoked",
+    relay: "not_used",
+    account: "not_listed",
+    home_revoked: true,
+    account_revoked: false,
+    relay_route_revoked: null,
+  };
+  assert.equal(
+    classifyDeviceRevocationBadge(homePhone, samePage[deviceRowKey(homePhone)], reportK1, epochA),
+    "home_revoked"
+  );
+  assert.equal(
+    classifyDeviceRevocationBadge(
+      acctPhoneActive,
+      samePage[deviceRowKey(acctPhoneActive)],
+      reportK1,
+      epochA
+    ),
+    "active"
+  );
+  // Wrong login_epoch receipt does NOT match K1!
+  assert.equal(
+    classifyDeviceRevocationBadge(homePhone, samePage[deviceRowKey(homePhone)], reportK1, epochB),
+    "active"
+  );
+
+  // 2. Account-only revoked K2 with `["account", "key_conflict"]` -> MUST be `account_only_revoked`, NOT `home_revoked`!
+  assert.equal(
+    classifyDeviceRevocationBadge(
+      acctPhoneRevoked,
+      samePage[deviceRowKey(acctPhoneRevoked)],
+      null,
+      epochA
+    ),
+    "account_only_revoked"
+  );
+  assert.equal(
+    classifyDeviceRevocationBadge(homePhone, samePage[deviceRowKey(homePhone)], null, epochA),
+    "active"
+  );
+
+  // 3. Keyless receipt (missing `ed25519_pubkey`) MUST NOT match either conflicted row!
+  const keylessReport: V2HomeRevokeDeviceResult = {
+    device_id: "phone",
+    login_epoch: epochA,
+    revoked: true,
+    complete: true,
+    pending: [],
+    home: "revoked",
+    relay: "not_used",
+    account: "revoked",
+    home_revoked: true,
+    account_revoked: true,
+    relay_route_revoked: null,
+  };
+  assert.equal(
+    doesRevocationReportMatchDevice(homePhone, ["home", "key_conflict"], keylessReport, epochA),
+    false
+  );
+  assert.equal(
+    doesRevocationReportMatchDevice(
+      acctPhoneActive,
+      ["account", "key_conflict"],
+      keylessReport,
+      epochA
+    ),
+    false
+  );
+
+  // 4. Cross-page append & full refresh preserve isolated per-row sources
+  const page0Sources = extractPageRowSources({
+    devices: [homePhone],
+    known_from: { phone: ["home", "key_conflict"] },
+    device_sources: [["home", "key_conflict"]],
+  });
+  const page1Sources = extractPageRowSources({
+    devices: [acctPhoneRevoked],
+    known_from: { phone: ["account", "key_conflict"] },
+    device_sources: [["account", "key_conflict"]],
+  });
+  const appended = { ...page0Sources, ...page1Sources };
+  assert.deepEqual(appended[deviceRowKey(homePhone)], ["home", "key_conflict"]);
+  assert.deepEqual(appended[deviceRowKey(acctPhoneRevoked)], ["account", "key_conflict"]);
+  assert.equal(
+    classifyDeviceRevocationBadge(
+      acctPhoneRevoked,
+      appended[deviceRowKey(acctPhoneRevoked)],
+      reportK1,
+      epochA
+    ),
+    "account_only_revoked"
+  );
+
+  // Refresh replaces previous page sources cleanly
+  const refreshed = extractPageRowSources({
+    devices: [acctPhoneActive],
+    known_from: { phone: ["account"] },
+    device_sources: [["account"]],
+  });
+  assert.equal(refreshed[deviceRowKey(homePhone)], undefined);
+  assert.deepEqual(refreshed[deviceRowKey(acctPhoneActive)], ["account"]);
+
+  // 5. Push receipt update guard: K1 push must NOT overwrite displayed K2 receipt or cross epochs!
+  const reportK2: V2HomeRevokeDeviceResult = {
+    ...reportK1,
+    ed25519_pubkey: k2,
+    revoked: false,
+    home: "not_paired",
+    account: "revoked",
+    home_revoked: false,
+    account_revoked: true,
+  };
+  assert.equal(shouldUpdateRevocationReport(reportK2, reportK1, epochA), false);
+  assert.equal(shouldUpdateRevocationReport(reportK2, { ...reportK2, complete: false }, epochA), true);
+  assert.equal(shouldUpdateRevocationReport(null, reportK1, epochB), false);
+  assert.equal(shouldUpdateRevocationReport(reportK2, keylessReport, epochA), false);
 });

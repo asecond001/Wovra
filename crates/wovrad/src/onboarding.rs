@@ -384,20 +384,76 @@ pub struct OnboardingManager {
     /// the service of the one before.
     renewing: Mutex<Arc<tokio::sync::Mutex<()>>>,
     revoking: tokio::sync::Mutex<()>,
+    revoke_stage_hook: Mutex<Option<wovra_m1::StageHook>>,
     running: AtomicBool,
 }
 
 impl OnboardingManager {
     pub(crate) fn new(p: Parts) -> Self {
-        Self {
+        let me = Self {
             p,
             attempt: Mutex::default(),
             epoch: AtomicU64::new(1),
             account_change: tokio::sync::Mutex::default(),
             renewing: Mutex::default(),
             revoking: tokio::sync::Mutex::default(),
+            revoke_stage_hook: Mutex::default(),
             running: AtomicBool::new(false),
+        };
+        let _ = me.migrate_open_revocations();
+        me
+    }
+
+    pub fn set_revoke_stage_hook_for_test(&self, hook: Option<wovra_m1::StageHook>) {
+        *self.revoke_stage_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    async fn fire_revoke_stage_hook(&self, stage: &'static str) {
+        let hook = self.revoke_stage_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(h) = hook {
+            let _ = tokio::task::spawn_blocking(move || h(stage)).await;
         }
+    }
+
+    /// Migrates any legacy 3-tuple `v2_open_revocations` rows (prior to including `key` in the
+    /// primary key digest) to the canonical 4-tuple ID in a single IMMEDIATE transaction, merging
+    /// confirmed progress if a canonical row already exists.
+    fn migrate_open_revocations(&self) -> Result<(), M1Error> {
+        self.p.store.write(|tx| {
+            let rows: Vec<(String, String)> = {
+                let mut q = tx.prepare("SELECT id, body FROM v2_open_revocations")?;
+                q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+            };
+            for (row_id, body) in rows {
+                let Ok(legacy) = serde_json::from_str::<Revocation>(&body) else { continue };
+                let canonical_id = legacy.id()?;
+                if row_id == canonical_id {
+                    continue;
+                }
+                let existing: Option<String> = tx
+                    .query_row("SELECT body FROM v2_open_revocations WHERE id = ?1", [&canonical_id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                let merged = match existing.map(|b| serde_json::from_str::<Revocation>(&b)).transpose()? {
+                    Some(mut current) => {
+                        merge_revocation_progress(&mut current, &legacy);
+                        current
+                    }
+                    None => legacy,
+                };
+                tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [&row_id])?;
+                if merged.pending().is_empty() {
+                    tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [&canonical_id])?;
+                } else {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                        params![canonical_id, serde_json::to_string(&merged)?],
+                    )?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Looks after the Home and the device list for as long as the daemon runs. Needs a runtime;
@@ -1157,6 +1213,7 @@ impl OnboardingManager {
                 }
             }
             let directory = DeviceDirectory::new(page.iter().map(|(d, _)| d.clone()).collect());
+            let device_sources: Vec<&[&'static str]> = page.iter().map(|(_, from)| from.as_slice()).collect();
             json!({
                 "v": directory.v,
                 "devices": directory.devices,
@@ -1164,6 +1221,7 @@ impl OnboardingManager {
                 "next_offset": (n < rest.len()).then_some(offset + n),
                 "this_device_id": state.device_id,
                 "known_from": sources,
+                "device_sources": device_sources,
                 "account_error": error.as_ref().map(code_of),
                 "login_epoch": login_epoch,
             })
@@ -1192,7 +1250,12 @@ impl OnboardingManager {
         // waits for its turn, or later, the same name may be another device.
         let state = self.state()?;
         let _one = self.revoking.lock().await;
-        self.unchanged(state.account.as_ref())?;
+        let live_after_lock = self.state()?;
+        if live_after_lock.setup != state.setup
+            || !same_login_snapshot(live_after_lock.account.as_ref(), state.account.as_ref())
+        {
+            return Err(account_changed());
+        }
         let current_epoch = login_epoch_of(state.account.as_ref())?;
         if let Some(expected_epoch) = &args.expected_login_epoch
             && expected_epoch != &current_epoch
@@ -1201,53 +1264,91 @@ impl OnboardingManager {
         }
         let (listed, error) = self.listed(state.account.as_ref()).await?;
         let paired = self.p.home.paired_devices().await?;
-        let expected_key = args.expected_device_key.as_deref().filter(|k| !k.is_empty());
+        let expected_key_spec = match &args.expected_device_key {
+            Some(Some(k)) if k.trim().is_empty() => {
+                return Err(invalid("ERR_INVALID_PARAMS: expected_device_key must not be empty"));
+            }
+            Some(Some(k)) => Some(Some(k.as_str())),
+            Some(None) => Some(None),
+            None => None,
+        };
 
         let (home_entry, account_entry, target_key): (
             Option<&DeviceEntry>,
             Option<&DeviceEntry>,
             Option<String>,
-        ) = if let Some(ek) = expected_key {
-            // Strict key mode: ONLY match entries holding `expected_device_key`, never fall back to ID!
-            let h = paired
-                .iter()
-                .find(|d| d.device_id == device_id && d.ed25519_pubkey.as_deref() == Some(ek))
-                .or_else(|| paired.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(ek)));
-            let a = listed
-                .iter()
-                .find(|d| d.device_id == device_id && d.ed25519_pubkey.as_deref() == Some(ek))
-                .or_else(|| listed.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(ek)));
-            if h.is_none() && a.is_none() {
-                if let Some(e) = &error {
-                    return Err(M1Error::new(
-                        ErrorCode::NotFound,
-                        format!(
-                            "{}: the device is not paired here and its account could not be asked",
-                            code_of(e)
-                        ),
+        ) = match expected_key_spec {
+            Some(Some(ek)) => {
+                // Strict key mode: ONLY match entries holding `expected_device_key`, never fall back to ID!
+                let h = paired
+                    .iter()
+                    .find(|d| d.device_id == device_id && d.ed25519_pubkey.as_deref() == Some(ek))
+                    .or_else(|| paired.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(ek)));
+                let a = listed
+                    .iter()
+                    .find(|d| d.device_id == device_id && d.ed25519_pubkey.as_deref() == Some(ek))
+                    .or_else(|| listed.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(ek)));
+                if h.is_none() && a.is_none() {
+                    if let Some(e) = &error {
+                        return Err(M1Error::new(
+                            ErrorCode::NotFound,
+                            format!(
+                                "{}: the device is not paired here and its account could not be asked",
+                                code_of(e)
+                            ),
+                        ));
+                    }
+                    return Err(account_changed());
+                }
+                (h, a, Some(ek.to_owned()))
+            }
+            Some(None) => {
+                // Explicit keyless confirmation (`expected_device_key: null`): refuse if a key has
+                // appeared on this `device_id`, and NEVER adopt a newly registered key!
+                let any_keyed = paired
+                    .iter()
+                    .chain(listed.iter())
+                    .any(|d| d.device_id == device_id && d.ed25519_pubkey.is_some());
+                if any_keyed {
+                    return Err(account_changed());
+                }
+                let h = paired.iter().find(|d| d.device_id == device_id && d.ed25519_pubkey.is_none());
+                let a = listed.iter().find(|d| d.device_id == device_id && d.ed25519_pubkey.is_none());
+                if h.is_none() && a.is_none() {
+                    if let Some(e) = &error {
+                        return Err(M1Error::new(
+                            ErrorCode::NotFound,
+                            format!(
+                                "{}: the device is not paired here and its account could not be asked",
+                                code_of(e)
+                            ),
+                        ));
+                    }
+                    return Err(account_changed());
+                }
+                (h, a, None)
+            }
+            None => {
+                let h_by_id = paired.iter().find(|d| d.device_id == device_id);
+                let a_by_id = listed.iter().find(|d| d.device_id == device_id);
+                if let (Some(h), Some(a)) = (h_by_id, a_by_id)
+                    && keys_conflict(h.ed25519_pubkey.as_deref(), a.ed25519_pubkey.as_deref())
+                {
+                    return Err(invalid(
+                        "ERR_DEVICE_KEY_CONFLICT: Home and account list different keys for this device_id; specify expected_device_key",
                     ));
                 }
-                return Err(account_changed());
+                let key = h_by_id
+                    .and_then(|d| d.ed25519_pubkey.as_deref())
+                    .or_else(|| a_by_id.and_then(|d| d.ed25519_pubkey.as_deref()));
+                let h = h_by_id.or_else(|| {
+                    key.and_then(|k| paired.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(k)))
+                });
+                let a = a_by_id.or_else(|| {
+                    key.and_then(|k| listed.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(k)))
+                });
+                (h, a, key.map(ToOwned::to_owned))
             }
-            (h, a, Some(ek.to_owned()))
-        } else {
-            let h_by_id = paired.iter().find(|d| d.device_id == device_id);
-            let a_by_id = listed.iter().find(|d| d.device_id == device_id);
-            if let (Some(h), Some(a)) = (h_by_id, a_by_id)
-                && keys_conflict(h.ed25519_pubkey.as_deref(), a.ed25519_pubkey.as_deref())
-            {
-                return Err(invalid(
-                    "ERR_DEVICE_KEY_CONFLICT: Home and account list different keys for this device_id; specify expected_device_key",
-                ));
-            }
-            let key = h_by_id
-                .and_then(|d| d.ed25519_pubkey.as_deref())
-                .or_else(|| a_by_id.and_then(|d| d.ed25519_pubkey.as_deref()));
-            let h = h_by_id
-                .or_else(|| key.and_then(|k| paired.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(k))));
-            let a = a_by_id
-                .or_else(|| key.and_then(|k| listed.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(k))));
-            (h, a, key.map(ToOwned::to_owned))
         };
 
         let at_home = home_entry.map_or(device_id, |d| d.device_id.as_str()).to_owned();
@@ -1265,9 +1366,10 @@ impl OnboardingManager {
             ));
         }
 
+        let explicit_key_bound = expected_key_spec.is_some();
         let home = if !self.p.home.decides_about_devices() {
             Step::DecidedElsewhere
-        } else if expected_key.is_some() && home_entry.is_none() {
+        } else if explicit_key_bound && home_entry.is_none() {
             Step::NotPaired
         } else {
             Step::Pending
@@ -1275,7 +1377,7 @@ impl OnboardingManager {
         let account = state.account.as_ref().map(AccountRecord::key).transpose()?;
         let account_step = if account.is_none() {
             Step::NotSignedIn
-        } else if expected_key.is_some() && account_entry.is_none() && error.is_none() {
+        } else if explicit_key_bound && account_entry.is_none() && error.is_none() {
             Step::NotListed
         } else {
             Step::Pending
@@ -1297,16 +1399,21 @@ impl OnboardingManager {
         };
         r.relay = r.relay_step();
         // Asked for again, it goes on where it was. What is confirmed stays confirmed.
-        if let Some(before) = self.open_revocation(&r.id()?)?
-            && before.account == Step::Revoked
-        {
-            r.account = before.account;
+        let mut replaced_row_id: Option<String> = None;
+        if let Some((old_id, before)) = self.open_revocation_for(&r)? {
+            if before.account == Step::Revoked {
+                r.account = before.account;
+            }
+            if old_id != r.id()? {
+                replaced_row_id = Some(old_id);
+            }
         }
-        // Transactional CAS against the full login snapshot (including signed-out None) BEFORE
-        // persisting pending state or executing any Home/Relay/Account revocation side effects!
-        self.save_initial_revocation(&r, state.account.as_ref())?;
+        self.fire_revoke_stage_hook("before_initial_revocation").await;
+        // Transactional CAS against BOTH `setup` generation AND the full login snapshot (including
+        // signed-out `None`) BEFORE persisting pending state or executing any side effects!
+        self.save_initial_revocation(&r, state.account.as_ref(), state.setup, replaced_row_id.as_deref())?;
         let (mut errors, by) = self.advance(&mut r, state.account.as_ref()).await;
-        if !self.save_revocation(&mut r, by.as_ref())? {
+        if !self.save_revocation(&mut r, by.as_ref(), None)? {
             errors.insert("account_error".into(), code_of(&account_changed()).into());
         }
         if ![r.home, r.account].iter().any(|s| matches!(s, Step::Revoked | Step::Pending)) {
@@ -1317,20 +1424,29 @@ impl OnboardingManager {
         Ok(out)
     }
 
-    /// Commits a brand-new revocation only while the full login snapshot (including signed-out
-    /// `None`) still matches `expected_account` inside the same IMMEDIATE DB transaction.
+    /// Commits a brand-new revocation only while BOTH `setup` generation and the full login
+    /// snapshot (including signed-out `None`) still match inside the same IMMEDIATE DB transaction.
     /// Any re-login, account switch, or reset during async pre-reads fails with `ERR_ACCOUNT_CHANGED`
     /// with zero persisted pending work and zero Home/Relay/Account side effects.
     fn save_initial_revocation(
         &self,
         r: &Revocation,
         expected_account: Option<&AccountRecord>,
+        expected_setup: u64,
+        replaced_row_id: Option<&str>,
     ) -> Result<(), M1Error> {
         let id = r.id()?;
         self.p.store.write(|tx| {
-            let live = read_state(tx)?.and_then(|s| s.account);
-            if !same_login_snapshot(live.as_ref(), expected_account) {
+            let live = read_state(tx)?;
+            let live_setup = live.as_ref().map_or(0, |s| s.setup);
+            let live_account = live.and_then(|s| s.account);
+            if live_setup != expected_setup || !same_login_snapshot(live_account.as_ref(), expected_account) {
                 return Err(account_changed());
+            }
+            if let Some(old_id) = replaced_row_id
+                && old_id != id
+            {
+                tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [old_id])?;
             }
             if !r.pending().is_empty() {
                 tx.execute(
@@ -1342,15 +1458,35 @@ impl OnboardingManager {
         })
     }
 
-    fn open_revocation(&self, id: &str) -> Result<Option<Revocation>, M1Error> {
+    fn open_revocation_for(&self, r: &Revocation) -> Result<Option<(String, Revocation)>, M1Error> {
+        let canonical = r.id()?;
         let sql = "SELECT body FROM v2_open_revocations WHERE id = ?1";
-        let body: Option<String> = self.p.store.db().query_row(sql, [id], |r| r.get(0)).optional()?;
-        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+        if let Some(body) =
+            self.p.store.db().query_row(sql, [&canonical], |row| row.get::<_, String>(0)).optional()?
+        {
+            return Ok(Some((canonical, serde_json::from_str(&body)?)));
+        }
+        let legacy = r.legacy_id()?;
+        if legacy != canonical
+            && let Some(body) =
+                self.p.store.db().query_row(sql, [&legacy], |row| row.get::<_, String>(0)).optional()?
+        {
+            let prev: Revocation = serde_json::from_str(&body)?;
+            if prev.key == r.key {
+                return Ok(Some((legacy, prev)));
+            }
+        }
+        Ok(None)
     }
 
     /// Keeps it for as long as something is pending. What the account answered to the sign-in `by`
     /// counts only while that one is current. Otherwise it stays pending, and this returns `false`.
-    fn save_revocation(&self, r: &mut Revocation, by: Option<&AccountRecord>) -> Result<bool, M1Error> {
+    fn save_revocation(
+        &self,
+        r: &mut Revocation,
+        by: Option<&AccountRecord>,
+        source_row_id: Option<&str>,
+    ) -> Result<bool, M1Error> {
         let id = r.id()?;
         self.p.store.write(|tx| {
             let mut counts = true;
@@ -1359,6 +1495,11 @@ impl OnboardingManager {
                 if !counts {
                     r.account = Step::Pending;
                 }
+            }
+            if let Some(src_id) = source_row_id
+                && src_id != id
+            {
+                tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [src_id])?;
             }
             if r.pending().is_empty() {
                 tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [&id])?;
@@ -1425,29 +1566,35 @@ impl OnboardingManager {
             None => d.device_id == r.id_at_account && d.ed25519_pubkey.is_none(),
         };
         let Some(id) = listed.iter().find(same).map(|d| d.device_id.clone()) else { return Ok(false) };
+        let expected_key = r.key.clone();
         self.with_account(account, |service, token| {
             let id = id.clone();
-            async move { service.revoke(&token, &id).await }
+            let expected_key = expected_key.clone();
+            async move { service.revoke(&token, &id, expected_key.as_deref()).await }
         })
         .await
     }
 
     async fn retry_revocations(&self) -> Result<(), M1Error> {
         let _one = self.revoking.lock().await;
-        let open: Vec<String> = {
+        let open: Vec<(String, String)> = {
             let db = self.p.store.db();
-            let mut q = db.prepare("SELECT body FROM v2_open_revocations")?;
-            q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+            let mut q = db.prepare("SELECT id, body FROM v2_open_revocations")?;
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
         };
-        for body in open {
+        for (row_id, body) in open {
             let old: Revocation = serde_json::from_str(&body)?;
             let mut r = old.clone();
             // Every attempt belongs to one sign-in, which may be a later one than it was asked for
             // with, but only at the same account.
             let account = self.state()?.account;
             let (errors, by) = self.advance(&mut r, account.as_ref()).await;
-            if r != old && (self.save_revocation(&mut r, by.as_ref())? || r != old) {
-                self.p.events.emit("home.devices_changed", r.report(&errors));
+            let needs_rekey = row_id != r.id()?;
+            if r != old || needs_rekey {
+                let saved = self.save_revocation(&mut r, by.as_ref(), Some(&row_id))?;
+                if r != old && (saved || r != old) {
+                    self.p.events.emit("home.devices_changed", r.report(&errors));
+                }
             }
         }
         Ok(())
@@ -1499,6 +1646,12 @@ impl Revocation {
         Ok(sha256_hex(what.as_bytes()))
     }
 
+    /// Pre-key-scoped primary key digest used before `key` was included in `id()`.
+    fn legacy_id(&self) -> Result<String, M1Error> {
+        let what = serde_json::to_string(&(&self.account_key, &self.home_id, &self.id_at_home))?;
+        Ok(sha256_hex(what.as_bytes()))
+    }
+
     fn relay_step(&self) -> Step {
         match self.routes.unconfirmed().next() {
             _ if self.routes.relays.is_empty() => Step::NotUsed,
@@ -1518,6 +1671,7 @@ impl Revocation {
         let revoked = self.home == Step::Revoked;
         json!({
             "device_id": self.device_id,
+            "ed25519_pubkey": self.key,
             "login_epoch": self.login_epoch,
             "revoked": revoked,
             "complete": pending.is_empty(),
@@ -1541,6 +1695,31 @@ impl Revocation {
             "relays": self.routes.relays,
         })
     }
+}
+
+fn merge_revocation_progress(existing: &mut Revocation, legacy: &Revocation) {
+    if existing.home == Step::Pending && legacy.home != Step::Pending {
+        existing.home = legacy.home;
+    }
+    if existing.account == Step::Pending && legacy.account != Step::Pending {
+        existing.account = legacy.account;
+    }
+    if existing.routes.revoked_generation.is_none() && legacy.routes.revoked_generation.is_some() {
+        existing.routes.revoked_generation = legacy.routes.revoked_generation;
+    }
+    if existing.routes.ticket_id.is_none() && legacy.routes.ticket_id.is_some() {
+        existing.routes.ticket_id = legacy.routes.ticket_id.clone();
+    }
+    for lr in &legacy.routes.relays {
+        if let Some(er) = existing.routes.relays.iter_mut().find(|r| r.relay_url == lr.relay_url) {
+            if lr.confirmed_generation > er.confirmed_generation {
+                er.confirmed_generation = lr.confirmed_generation;
+            }
+        } else {
+            existing.routes.relays.push(lr.clone());
+        }
+    }
+    existing.relay = existing.relay_step();
 }
 
 /// One entry per device: this one, those of the Home, and what the account adds to them.
@@ -1844,9 +2023,12 @@ struct DeviceArgs {
     /// Expected opaque non-secret login generation from the directory the user confirmed against.
     #[serde(default, deserialize_with = "given_opt")]
     expected_login_epoch: Option<Option<String>>,
-    /// Expected Ed25519 public key of the confirmed device (rejects same-ID cross-device swaps).
-    #[serde(default)]
-    expected_device_key: Option<String>,
+    /// Expected Ed25519 public key of the confirmed device:
+    /// - omitted (`None`): legacy caller without explicit key expectation
+    /// - `Some(None)`: caller explicitly confirmed a keyless (`ed25519_pubkey: null`) row
+    /// - `Some(Some(k))`: caller explicitly confirmed a row holding public key `k`
+    #[serde(default, deserialize_with = "given_opt")]
+    expected_device_key: Option<Option<String>>,
 }
 
 #[cfg(test)]
