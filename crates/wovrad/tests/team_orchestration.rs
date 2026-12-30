@@ -7864,3 +7864,293 @@ async fn round10_concurrent_decide_handoff_at_mentions_and_explicit_period() {
 
     d.stop().await;
 }
+
+/// Round-11 regression test covering ALL remaining 2 P1 + 1 P2 items:
+/// - P1 #1: When invalidating a mismatched `pending` approval hits a SQLite write error,
+///   `validate_team_approval_before_decide` MUST propagate the error instead of falling through to
+///   `turns.decide_detailed` — NEVER committing `approved`, NEVER committing `rejected`, and NEVER
+///   cancelling the team! Once the transient write failure clears, retrying cleanly invalidates the
+///   mismatched approval and freezes the team into `awaiting_user` with zero M1 launches/discards.
+/// - P1 #2: Role-label-before `@missing` without colon (`实现者 @missing，审查者 @astra`,
+///   `指定实现模型 @missing，审查模型 @astra`, `实现模型=@missing，审查模型=@astra`,
+///   `implementer @missing, reviewer @astra`) MUST block in `awaiting_auth` with ZERO dispatch on
+///   BOTH `v2.team.create` AND empty `v2.team.resume` (NEVER injecting project default implementer!).
+/// - P2 #3: Adding an unrelated alias `unused -> codex/gpt-6.3-astra.` MUST NOT interfere with
+///   stripping the sentence-final `.` on `...review with codex/gpt-6.3-astra.`.
+#[tokio::test(flavor = "multi_thread")]
+async fn round11_invalidate_write_failure_role_label_at_and_unused_alias_dot() {
+    let w = World::new();
+    write_verify_json(&w.alpha, "true");
+    fs::create_dir_all(w.dir().join("logins/api-keys")).unwrap();
+    fs::write(w.dir().join("logins/api-keys/OPENAI_API_KEY"), "sk-proj-r11-0123456789abcdefghij").unwrap();
+
+    let mut d = w.start_real_egress().await;
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let v2_db = find_db(&w.dir().join("state"), "workbench_v2.db");
+    let m1_db = find_db(&w.dir().join("state"), "m1.db");
+
+    d.ok("v2.project.update", json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }))
+        .await;
+
+    // ------------------------------------------------------------------ P1 #1: SQLite write failure during `invalidated`
+    let c_app = d
+        .ok(
+            "v2.team.create",
+            json!({ "project_id": "proj-default", "goal": "用 astra 实现 r11-app，用 astra 审查 SCENARIO_STRICT_SINGLE" }),
+        )
+        .await;
+    let tid_app = c_app["team"]["team_id"].as_str().unwrap().to_owned();
+    let aid_app = d.wait_team_status(&tid_app, &["awaiting_approval"]).await["team"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let c_rej = d
+        .ok(
+            "v2.team.create",
+            json!({ "project_id": "proj-default", "goal": "用 astra 实现 r11-rej，用 astra 审查 SCENARIO_STRICT_SINGLE" }),
+        )
+        .await;
+    let tid_rej = c_rej["team"]["team_id"].as_str().unwrap().to_owned();
+    let aid_rej = d.wait_team_status(&tid_rej, &["awaiting_approval"]).await["team"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let pending = d.pending_approvals().await;
+    let app_obj_a = pending.iter().find(|a| a["approval_id"] == aid_app).unwrap().clone();
+    let app_obj_r = pending.iter().find(|a| a["approval_id"] == aid_rej).unwrap().clone();
+    let gid_a = app_obj_a["graph_id"].as_str().unwrap().to_owned();
+    let gid_r = app_obj_r["graph_id"].as_str().unwrap().to_owned();
+
+    // Tamper `team_id` on tid_app's approval and `team_execution_id` on tid_rej's approval, AND
+    // inject a SQLite trigger that fails ONLY `state = 'invalidated'` updates!
+    {
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        v2c.execute("UPDATE v2_approvals SET team_id = 'team-wrong-r11' WHERE approval_id = ?1", [&aid_app])
+            .unwrap();
+        v2c.execute(
+            "UPDATE v2_approvals SET team_execution_id = 'exec-wrong-r11' WHERE approval_id = ?1",
+            [&aid_rej],
+        )
+        .unwrap();
+        v2c.execute(
+            "CREATE TRIGGER fail_invalidate_r11
+             BEFORE UPDATE ON v2_approvals
+             WHEN NEW.state = 'invalidated'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated_invalidate_write_failure');
+             END;",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 1a. Mismatched `approve=true` when `invalidated` write fails: MUST fail WITHOUT writing `approved`!
+    let err_a = d
+        .call(
+            "v2.approval.decide",
+            json!({
+                "approval_id": app_obj_a["approval_id"],
+                "approve": true,
+                "policy_version": app_obj_a["policy_version"],
+                "model": app_obj_a["model"],
+                "budget_usd": app_obj_a["budget_usd"],
+            }),
+        )
+        .await
+        .expect_err("#1a: write failure during mismatch invalidation MUST fail RPC");
+    assert!(
+        err_a.contains("simulated_invalidate_write_failure"),
+        "#1a: expected propagated DB write error, got: {err_a}"
+    );
+
+    // 1b. Mismatched `approve=false` when `invalidated` write fails: MUST fail WITHOUT writing `rejected`
+    //     and WITHOUT cancelling the team!
+    let err_r = d
+        .call(
+            "v2.approval.decide",
+            json!({
+                "approval_id": app_obj_r["approval_id"],
+                "approve": false,
+                "policy_version": app_obj_r["policy_version"],
+                "model": app_obj_r["model"],
+                "budget_usd": app_obj_r["budget_usd"],
+            }),
+        )
+        .await
+        .expect_err("#1b: write failure during mismatch reject MUST fail RPC (never Ok!)");
+    assert!(
+        err_r.contains("simulated_invalidate_write_failure"),
+        "#1b: expected propagated DB write error, got: {err_r}"
+    );
+
+    // Verify NEITHER approval was flipped to `approved`/`rejected`, NEITHER team was cancelled, and ZERO starts!
+    for (label, tid, aid, gid) in
+        [("approve", &tid_app, &aid_app, &gid_a), ("reject", &tid_rej, &aid_rej, &gid_r)]
+    {
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        let st: String = v2c
+            .query_row("SELECT state FROM v2_approvals WHERE approval_id = ?1", [aid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(st, "pending", "#1 ({label}): approval MUST stay pending after write failure!");
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let tst: String =
+            tc.query_row("SELECT status FROM team_runs WHERE team_id = ?1", [tid], |r| r.get(0)).unwrap();
+        assert_eq!(
+            tst, "awaiting_approval",
+            "#1 ({label}): team MUST NOT be cancelled or corrupted after write failure!"
+        );
+        assert_eq!(
+            d.state.team_start_graph_count_for_test(gid),
+            0,
+            "#1 ({label}): graph MUST NOT be started!"
+        );
+    }
+
+    // Clear the transient SQLite failure and RETRY -> MUST cleanly invalidate & freeze BOTH teams!
+    {
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        v2c.execute("DROP TRIGGER fail_invalidate_r11", []).unwrap();
+    }
+    for (label, tid, aid, app_obj, approve, gid) in [
+        ("retry_approve", &tid_app, &aid_app, &app_obj_a, true, &gid_a),
+        ("retry_reject", &tid_rej, &aid_rej, &app_obj_r, false, &gid_r),
+    ] {
+        let retry_err = d
+            .call(
+                "v2.approval.decide",
+                json!({
+                    "approval_id": app_obj["approval_id"],
+                    "approve": approve,
+                    "policy_version": app_obj["policy_version"],
+                    "model": app_obj["model"],
+                    "budget_usd": app_obj["budget_usd"],
+                }),
+            )
+            .await
+            .expect_err(&format!("#1 ({label}): retry must reject mismatched approval"));
+        assert!(
+            retry_err.contains("ERR_APPROVAL_BINDING_MISMATCH"),
+            "#1 ({label}): retry must report ERR_APPROVAL_BINDING_MISMATCH, got: {retry_err}"
+        );
+        let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+        let st: String = v2c
+            .query_row("SELECT state FROM v2_approvals WHERE approval_id = ?1", [aid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(st, "invalidated", "#1 ({label}): retry must invalidate mismatched pending approval!");
+        let tc = rusqlite::Connection::open(&teams_db).unwrap();
+        let tst: String =
+            tc.query_row("SELECT status FROM team_runs WHERE team_id = ?1", [tid], |r| r.get(0)).unwrap();
+        assert_eq!(tst, "awaiting_user", "#1 ({label}): retry must freeze team to awaiting_user!");
+        assert_eq!(d.state.team_start_graph_count_for_test(gid), 0);
+    }
+    d.ok("v2.team.cancel", json!({ "team_id": tid_app })).await;
+    d.ok("v2.team.cancel", json!({ "team_id": tid_rej })).await;
+
+    // Switch to Standard smooth mode (`w.start()`) for P1 #2 and P2 #3 E2E tests!
+    d.ok(
+        "v2.project.update",
+        json!({ "project_id": "proj-default", "sensitivity": "standard", "subscription_mode": "smooth_attended" }),
+    )
+    .await;
+    d.stop().await;
+    let mut d = w.start().await;
+
+    // ------------------------------------------------------------------ P1 #2: Role-label-before `@missing` without colon
+    let attempts_before: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    for (label, goal) in [
+        ("zh_role_noun", "实现者 @missing，审查者 @astra"),
+        ("zh_model_label", "指定实现模型 @missing，审查模型 @astra"),
+        ("zh_model_eq", "实现模型=@missing，审查模型=@astra"),
+        ("en_role_noun", "implementer @missing, reviewer @astra"),
+    ] {
+        let c = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": goal,
+                }),
+            )
+            .await;
+        assert_eq!(c["preflight_ok"], false, "#2 ({label}): create MUST block preflight: {c}");
+        assert_eq!(c["team"]["status"], "awaiting_auth", "#2 ({label}): MUST enter awaiting_auth: {c}");
+        assert!(
+            c["workers"].as_array().is_some_and(|w| w.is_empty()),
+            "#2 ({label}): MUST dispatch zero workers: {c}"
+        );
+        assert!(
+            c["team"]["role_bindings"].get("implementer").is_none(),
+            "#2 ({label}): MUST NOT silently inject project default implementer: {c}"
+        );
+        assert!(
+            c["team"]["unresolved_roles"]
+                .as_array()
+                .is_some_and(|u| u.iter().any(|slot| slot["role"] == "implementer"
+                    && slot["token"].as_str().is_some_and(|t| t.contains("@missing")))),
+            "#2 ({label}): unresolved_roles must record (implementer, @missing): {c}"
+        );
+
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let res = d.ok("v2.team.resume", json!({ "team_id": tid })).await;
+        assert_eq!(res["preflight_ok"], false, "#2 ({label}): empty resume MUST stay blocked: {res}");
+        assert_eq!(
+            res["team"]["status"], "awaiting_auth",
+            "#2 ({label}): empty resume MUST stay awaiting_auth: {res}"
+        );
+        let exec_cnt: i64 = {
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            tc.query_row("SELECT COUNT(*) FROM team_executions WHERE team_id = ?1", [&tid], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(exec_cnt, 0, "#2 ({label}): ZERO executions may be created!");
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+    let attempts_after: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(
+        attempts_after, attempts_before,
+        "#2: role-label `@missing` create + empty resume MUST cause ZERO M1 engine attempts!"
+    );
+
+    // ------------------------------------------------------------------ P2 #3: Unrelated alias targeting `codex/gpt-6.3-astra.`
+    d.ok(
+        "v2.aliases.set",
+        json!({
+            "alias": "unused",
+            "harness": "codex",
+            "model_id": "gpt-6.3-astra.",
+            "effort": "high"
+        }),
+    )
+    .await;
+    let c_unused = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "Implement feature using antigravity/gemini-4-neon-high and review with codex/gpt-6.3-astra.",
+                "features": [{ "feature_id": "f-r11-dot", "title": "Unused dotted alias target" }]
+            }),
+        )
+        .await;
+    assert_eq!(
+        c_unused["preflight_ok"], true,
+        "P2 #3: unrelated dotted alias target MUST NOT break sentence-final explicit model: {c_unused}"
+    );
+    assert_eq!(
+        c_unused["team"]["role_bindings"]["reviewer"]["model"], "gpt-6.3-astra",
+        "P2 #3: sentence-final period MUST still be stripped to gpt-6.3-astra: {c_unused}"
+    );
+    let tid_unused = c_unused["team"]["team_id"].as_str().unwrap().to_owned();
+    let _ = d.wait_team_status(&tid_unused, &["awaiting_integration"]).await;
+    d.ok("v2.team.cancel", json!({ "team_id": tid_unused })).await;
+
+    d.stop().await;
+}

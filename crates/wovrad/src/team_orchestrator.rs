@@ -1324,10 +1324,10 @@ impl TeamOrchestrator {
         match approval.state.as_str() {
             "pending" => {
                 if !ownership_ok {
-                    // Round-9 #1 & Round-10 #1: Conditionally invalidate ONLY if still `pending`
-                    // (preserving audit row) and conditionally freeze ONLY if execution is still
-                    // `pending_approval` at `team.version` so a concurrent valid decide can never be clobbered!
-                    if self.drop_pending_approval_id(&approval.approval_id) {
+                    // Round-9 #1, Round-10 #1 & Round-11 #1: Propagate DB errors from conditional
+                    // pending invalidation instead of swallowing them; freeze conditionally ONLY
+                    // after `pending -> invalidated` CAS succeeds!
+                    if self.drop_pending_approval_id(&approval.approval_id)? {
                         let why = format!(
                             "ERR_APPROVAL_BINDING_MISMATCH: pending approval {} ownership mismatch (team={:?}, exec={:?}, graph={:?}, project={}, policy_v={}); invalidated pending approval and froze team",
                             approval.approval_id,
@@ -3311,11 +3311,12 @@ impl TeamOrchestrator {
 
     /// Conditionally invalidates a genuinely mismatched `pending` approval (`WHERE state = 'pending'`)
     /// and ONLY if that CAS wins (`Ok(true)`) conditionally freezes a matching `intent`/`pending_approval`
-    /// execution & team into `reconciling`/`awaiting_user` (Round-10 #1):
-    /// - If `drop_pending_approval_by_id` returns `Ok(false)` (a concurrent valid `v2.approval.decide`
-    ///   already flipped `state` from `pending` to `approved`/`rejected`/`used`/`invalidated`), does
-    ///   NOTHING and returns `Ok(false)` so the caller lets `v2_store.decide_approval` return
-    ///   `ERR_APPROVAL_OUTDATED` cleanly!
+    /// execution & team into `reconciling`/`awaiting_user` (Round-10 #1, Round-11 #1):
+    /// - Propagates ALL SQLite read/write errors (`Err(e)`) instead of swallowing them into `Ok(false)`,
+    ///   so a write failure NEVER falls through into `turns.decide_detailed` (never approving, rejecting,
+    ///   or cancelling the team) and remains cleanly retryable!
+    /// - Returns `Ok(false)` ONLY when the CAS actually ran and matched 0 rows (e.g. a concurrent valid
+    ///   `v2.approval.decide` already transitioned `state` out of `pending`).
     /// - NEVER touches `approved`/`used`/`rejected` approvals and NEVER overwrites `starting`/`running`
     ///   or terminal executions!
     fn freeze_mismatched_pending_approval(
@@ -3324,34 +3325,34 @@ impl TeamOrchestrator {
         expected_target: Option<(&str, &str, Option<&str>, u64)>,
         why: &str,
     ) -> Result<bool, M1Error> {
-        if !self.drop_pending_approval_id(&approval.approval_id) {
+        if !self.drop_pending_approval_id(&approval.approval_id)? {
             return Ok(false);
         }
         if let Some((exec_id, exec_status, exp_aid, team_ver)) = expected_target {
             if matches!(exec_status, "intent" | "pending_approval")
-                && let Ok(Some(frozen)) = self.team_store.mark_execution_reconciling_if_expected(
+                && let Some(frozen) = self.team_store.mark_execution_reconciling_if_expected(
                     exec_id,
                     &[exec_status],
                     exp_aid,
                     Some(team_ver),
                     why,
-                )
+                )?
             {
                 self.emit_team_updated(&frozen, "awaiting_user_reconcile");
             }
-        } else if let Ok(Some((exec, team))) = self
+        } else if let Some((exec, team)) = self
             .team_store
-            .find_pending_execution_for_approval(&approval.approval_id, approval.graph_id.as_deref())
+            .find_pending_execution_for_approval(&approval.approval_id, approval.graph_id.as_deref())?
         {
             let exp_aid =
                 if exec.status == "pending_approval" { Some(approval.approval_id.as_str()) } else { None };
-            if let Ok(Some(frozen)) = self.team_store.mark_execution_reconciling_if_expected(
+            if let Some(frozen) = self.team_store.mark_execution_reconciling_if_expected(
                 &exec.execution_id,
                 &[exec.status.as_str()],
                 exp_aid,
                 Some(team.version),
                 why,
-            ) {
+            )? {
                 self.emit_team_updated(&frozen, "awaiting_user_reconcile");
             }
         }
@@ -3360,16 +3361,17 @@ impl TeamOrchestrator {
 
     /// Cross-checks M1 graph owner, `TeamStore` execution/team binding (read in ONE consistent
     /// SQLite transaction), and live `v2_approvals` state BEFORE `v2.approval.decide` commits any
-    /// decision (Round-9 #1, Round-10 #1):
+    /// decision (Round-9 #1, Round-10 #1, Round-11 #1):
     /// - Already-decided/invalidated approvals (`state != "pending"`) — including concurrent duplicate
-    ///   decides racing after another request already claimed `approved -> starting` — return `Ok(())`
-    ///   so `v2_store.decide_approval` returns `ERR_APPROVAL_OUTDATED` with ZERO mutation to `v2_approvals`,
-    ///   `TeamStore`, or M1!
+    ///   decides racing after another request already claimed `approved -> starting` — return
+    ///   `ERR_APPROVAL_OUTDATED` (or let `decide_approval` do so before mismatch detection) with ZERO
+    ///   mutation to `v2_approvals`, `TeamStore`, or M1!
     /// - Legitimate `intent -> pending_approval` handoffs are read atomically in ONE transaction
     ///   (`load_execution_and_team_by_graph_id`) so cross-read skew can NEVER misclassify a valid binding.
-    /// - Only genuine `pending` ownership/binding mismatches win the `pending -> invalidated` CAS and
-    ///   conditionally freeze matching `intent`/`pending_approval` executions before returning
-    ///   `ERR_APPROVAL_BINDING_MISMATCH`.
+    /// - Once any mismatch is detected, `handle_mismatch` NEVER returns `Ok(())` and NEVER falls through
+    ///   to `turns.decide_detailed`: it propagates any DB error, returns `ERR_APPROVAL_OUTDATED` ONLY
+    ///   after confirming `latest.state != "pending"`, or invalidates & conditionally freezes and returns
+    ///   `ERR_APPROVAL_BINDING_MISMATCH`!
     pub fn validate_team_approval_before_decide(&self, approval_id: &str) -> Result<(), M1Error> {
         self.fire_stage_hook("after_approval_read_before_validate");
         let (approval, _) = self.v2_store.approval_body(approval_id)?;
@@ -3379,16 +3381,28 @@ impl TeamOrchestrator {
         let handle_mismatch = |detail: String,
                                expected_target: Option<(&str, &str, Option<&str>, u64)>|
          -> Result<(), M1Error> {
-            // Re-check live approval state: if a concurrent valid decide already transitioned this
-            // approval out of `pending`, let `decide_approval` return `ERR_APPROVAL_OUTDATED`!
-            if let Ok((latest, _)) = self.v2_store.approval_body(approval_id)
-                && latest.state != "pending"
-            {
-                return Ok(());
+            // Re-check live approval state (propagating any DB error): if a concurrent valid decide
+            // already transitioned this approval out of `pending`, return `ERR_APPROVAL_OUTDATED`
+            // directly without touching M1, TeamStore, or `turns.decide_detailed`!
+            let (latest, _) = self.v2_store.approval_body(approval_id)?;
+            if latest.state != "pending" {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!("ERR_APPROVAL_OUTDATED: this request is {} already", latest.state),
+                ));
             }
             let msg = format!("ERR_APPROVAL_BINDING_MISMATCH: {detail}");
-            if !self.freeze_mismatched_pending_approval(&approval, expected_target, &msg)? {
-                return Ok(());
+            let dropped = self.freeze_mismatched_pending_approval(&approval, expected_target, &msg)?;
+            if !dropped {
+                // CAS matched 0 rows: confirm live state actually left `pending` before reporting
+                // `ERR_APPROVAL_OUTDATED`, and NEVER fall through to `turns.decide_detailed`!
+                let (after, _) = self.v2_store.approval_body(approval_id)?;
+                if after.state != "pending" {
+                    return Err(M1Error::new(
+                        ErrorCode::VersionConflict,
+                        format!("ERR_APPROVAL_OUTDATED: this request is {} already", after.state),
+                    ));
+                }
             }
             Err(M1Error::new(ErrorCode::PolicyDenied, msg))
         };
@@ -7706,14 +7720,13 @@ impl TeamOrchestrator {
         }
     }
 
-    /// Conditionally drops an approval ONLY if still `pending` (Round-10 #1).
-    fn drop_pending_approval_id(&self, approval_id: &str) -> bool {
-        if let Ok(true) = self.v2_store.drop_pending_approval_by_id(approval_id) {
+    /// Conditionally drops an approval ONLY if still `pending`, propagating DB errors (Round-10 #1, Round-11 #1).
+    fn drop_pending_approval_id(&self, approval_id: &str) -> Result<bool, M1Error> {
+        let dropped = self.v2_store.drop_pending_approval_by_id(approval_id)?;
+        if dropped {
             self.events.emit("approval.changed", json!({ "approval_id": approval_id }));
-            true
-        } else {
-            false
         }
+        Ok(dropped)
     }
 
     fn drop_graph_approval(&self, graph_id: &str) {
@@ -8250,20 +8263,15 @@ pub fn parse_nl_roles_strict_with_catalog(
     let mut mentions: Vec<(usize, usize, String)> = Vec::new();
     let mut occupied: Vec<(usize, usize)> = Vec::new();
 
-    // Round-8 #4, Round-9 #2 & Round-10 #2: Lex FULL alias/spec tokens (`[a-z0-9\-_./]+`) FIRST with
-    // shared full-alias-first + real-catalog-hit resolution: if the raw token matches a registered
-    // alias (e.g. `astra.`) or an actual catalog `harness/model` ID, keep it intact; ONLY strip a
-    // single trailing `.` when there is NO full match AND the token is followed by a real sentence /
-    // clause boundary (EOS, whitespace, or punctuation — NEVER before Chinese words like `和`/`审查`)!
+    // Round-8 #4, Round-9 #2, Round-10 #2 & Round-11 P2 #3:
+    // Lex FULL alias/spec tokens (`[a-z0-9\-_./]+`) FIRST with shared full-alias-first +
+    // real-catalog-hit resolution:
+    // - `alias_set` contains ONLY registered alias names (for matching alias mentions themselves).
+    // - `known_models` contains ONLY real `catalog.models` entries (NEVER unrelated aliases' target
+    //   `model_id`s!), so an unused alias targeting `codex/gpt-6.3-astra.` never tricks explicit
+    //   `harness/model` sentence-period stripping!
     let alias_set: HashSet<String> = aliases.iter().map(|a| a.alias.to_ascii_lowercase()).collect();
-    let mut known_models: HashSet<String> = catalog_models.iter().map(|m| m.to_ascii_lowercase()).collect();
-    for a in aliases {
-        known_models.insert(format!(
-            "{}/{}",
-            a.harness.to_ascii_lowercase(),
-            a.model_id.to_ascii_lowercase()
-        ));
-    }
+    let known_models: HashSet<String> = catalog_models.iter().map(|m| m.to_ascii_lowercase()).collect();
     for (start, end, tok) in lex_model_tokens(&lower, &alias_set, &known_models) {
         if is_explicit_harness_model_spec(tok) {
             occupied.push((start, end));
@@ -8685,17 +8693,25 @@ fn contains_any_role_verb(s: &str) -> bool {
         "带队",
         "主控",
         "implement",
+        "implementer",
         "build",
         "code",
+        "coder",
         "write",
         "develop",
+        "developer",
         "review",
+        "reviewer",
         "audit",
+        "auditor",
         "verify",
+        "verifier",
         "check",
         "lead",
         "orchestrate",
+        "orchestrator",
         "coordinate",
+        "coordinator",
     ];
     ALL_ROLE_VERBS.iter().any(|&v| {
         if v.is_ascii() {
@@ -9078,12 +9094,18 @@ fn extract_role_position_at_tokens(
             || earliest_match(after_at, rev_verbs).is_some()
             || earliest_match(after_at, lead_verbs).is_some();
 
-        // Qualification (b): Explicit role label + colon (`"reviewer: @missing"`, `"审查：@missing"`).
+        // Qualification (b): Explicit role/model label immediately preceding `@token` via
+        // whitespace, `:`, `：`, `=`, or `＝` (e.g. `"实现者 @missing"`, `"指定实现模型 @missing"`,
+        // `"实现模型=@missing"`, `"审查者 @missing"`, `"implementer @missing"`, `"reviewer=@missing"`,
+        // `"reviewer: @missing"`, `"审查：@missing"`) (Round-11 #2).
         let before_trim = before_at.trim_end();
-        let has_role_colon_before = before_trim
+        let has_role_punct_before = before_trim
             .strip_suffix(':')
             .or_else(|| before_trim.strip_suffix('：'))
-            .is_some_and(|head| latest_match(head, ROLE_NOUNS_AND_VERBS).is_some());
+            .or_else(|| before_trim.strip_suffix('='))
+            .or_else(|| before_trim.strip_suffix('＝'))
+            .is_some_and(|head| latest_match(head.trim_end(), ROLE_NOUNS_AND_VERBS).is_some());
+        let has_role_label_before = ends_with_role_label(before_trim);
 
         // Qualification (c): Coordinated directly after a known model mention or earlier `@` mention
         // (`"review @astra and @missing"`, `"审查 @astra、@missing"`).
@@ -9093,13 +9115,77 @@ fn extract_role_position_at_tokens(
                 || found.iter().any(|&(_, e, _)| e == head_end_abs)
         });
 
-        if (has_verb_after || has_role_colon_before || coordinated_after_model)
+        if (has_verb_after || has_role_punct_before || has_role_label_before || coordinated_after_model)
             && !found.iter().any(|&(s, e, _)| abs_start < e && abs_end > s)
         {
             found.push((abs_start, abs_end, format!("@{tok}")));
         }
     }
     found
+}
+
+/// Returns `true` when `s` ends with an explicit role noun or model-slot label (e.g. `实现者`,
+/// `实现模型`, `审查者`, `审查模型`, `implementer`, `reviewer`, `lead model`) that directly
+/// introduces an `@`-prefixed model slot without requiring a colon or `用`/`with` (Round-11 #2).
+fn ends_with_role_label(s: &str) -> bool {
+    const ROLE_PREFIX_LABELS: &[&str] = &[
+        "实现者",
+        "开发者",
+        "编码者",
+        "编写者",
+        "实现模型",
+        "开发模型",
+        "编码模型",
+        "编写模型",
+        "审查者",
+        "评审者",
+        "复审者",
+        "审核者",
+        "验收者",
+        "审查模型",
+        "评审模型",
+        "复审模型",
+        "审核模型",
+        "验收模型",
+        "编排者",
+        "统筹者",
+        "协调者",
+        "主控者",
+        "编排模型",
+        "统筹模型",
+        "主控模型",
+        "implementer",
+        "impl",
+        "coder",
+        "developer",
+        "implementer model",
+        "implementation model",
+        "coding model",
+        "dev model",
+        "reviewer",
+        "auditor",
+        "verifier",
+        "reviewer model",
+        "review model",
+        "audit model",
+        "lead",
+        "orchestrator",
+        "coordinator",
+        "lead model",
+        "orchestrator model",
+    ];
+    let t = s.trim_end();
+    ROLE_PREFIX_LABELS.iter().any(|&lbl| {
+        if let Some(prefix) = t.strip_suffix(lbl) {
+            if lbl.is_ascii() {
+                prefix.chars().next_back().is_none_or(|c| !is_model_token_char(c))
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    })
 }
 
 /// If `s` ends with a model-list coordinator (`和`, `与`, `跟`, `及`, `以及`, `、`, `,`, `，`, `+`,
@@ -10333,6 +10419,50 @@ mod tests {
             Some("codex/gpt-6.3-dot."),
             "real catalog dotted explicit model MUST be preserved verbatim"
         );
+
+        // Round-11 P1 #2: Role-label-before `@missing` (space, `=`, `:`) MUST block implementer!
+        for prompt in [
+            "实现者 @missing，审查者 @astra",
+            "指定实现模型 @missing，审查模型 @astra",
+            "实现模型=@missing，审查模型=@astra",
+            "implementer @missing, reviewer @astra",
+            "implementer=@missing, reviewer=@astra",
+        ] {
+            let r = parse_nl_roles_strict(prompt, &aliases);
+            assert_eq!(
+                r.bindings.get("reviewer").map(String::as_str),
+                Some("astra"),
+                "prompt={prompt}: reviewer must resolve to astra: {:?}",
+                r.bindings
+            );
+            assert!(
+                !r.bindings.contains_key("implementer"),
+                "prompt={prompt}: @missing MUST block implementer: {:?}",
+                r.bindings
+            );
+            assert!(
+                r.unresolved.iter().any(|(role, tok, _)| role == "implementer" && tok.contains("@missing")),
+                "prompt={prompt}: expected unresolved implementer @missing: {:?}",
+                r.unresolved
+            );
+        }
+
+        // Round-11 P2 #3: An UNRELATED alias targeting `codex/gpt-6.3-astra.` MUST NOT fool explicit
+        // `harness/model` sentence-period stripping (ONLY real `catalog.models` entries count)!
+        let mut aliases_with_unused_dot_target = aliases.clone();
+        let mut unused_dot = aliases[1].clone();
+        unused_dot.alias = "unused".into();
+        unused_dot.model_id = "gpt-6.3-astra.".into();
+        aliases_with_unused_dot_target.push(unused_dot);
+        let r_unused =
+            parse_nl_roles_strict_with_catalog(exp_period, &aliases_with_unused_dot_target, &dot_catalog);
+        assert_eq!(
+            r_unused.bindings.get("reviewer").map(String::as_str),
+            Some("codex/gpt-6.3-astra"),
+            "unrelated alias target MUST NOT block stripping sentence period: {:?}",
+            r_unused.bindings
+        );
+        assert!(r_unused.unresolved.is_empty());
     }
 
     #[test]
