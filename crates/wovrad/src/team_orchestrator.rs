@@ -9661,15 +9661,20 @@ fn extract_local_subject_slots(
 
         let before_at = &clause[..at_rel];
         let after_at = &clause[at_rel + raw_end..];
+        // Any genuine `use <model> to/as/for <Role>` was ALREADY captured by Slot 2; any remaining
+        // `use @X` (e.g. `can use @main.go as input to build AST`) is ordinary prose, NOT a subject!
+        if ends_with_prose_use(before_at) {
+            continue;
+        }
         let prefix_role = resolve_role_prefix_cue(before_at);
         let post_role = resolve_use_following_role(after_at);
         if prefix_role.is_none() && post_role.is_none() && !alias_set.contains(tok) && is_likely_file_ref(tok)
         {
             continue;
         }
-        // Only treat an `@` token as agent-before-verb when a role verb follows IMMEDIATELY
-        // (optionally across a coordinated model list like `@astra和@missing审查`), NEVER across
-        // unrelated prose like `can use @main.go as input to build AST`!
+        // Treat an `@` token as agent-before-verb when a role verb follows locally (allowing English
+        // auxiliaries/adverbs like `will implement`, Chinese modifiers like `独立实现` / `逐项审查`,
+        // and coordinated sibling models like `@astra和@missing审查`), NEVER jumping across prose!
         let after_verb_role = resolve_agent_following_verb(after_at);
         let before_trim = before_at.trim_end();
         let coordinated_after_slot = strip_trailing_model_coordinator(before_trim).is_some_and(|head| {
@@ -9678,7 +9683,37 @@ fn extract_local_subject_slots(
                 || found.iter().any(|s| s.abs_end == head_end_abs)
         });
 
-        let explicit_role = prefix_role.or(post_role).or(after_verb_role);
+        let mut explicit_role = prefix_role.or(post_role).or(after_verb_role);
+        // Round-16 P1: If a clause starts directly with an explicit `@` subject (already excluding
+        // ordinary file refs & emails) whose verb could not be mapped cleanly, preserve it as a
+        // subject slot symmetrically for BOTH known and unknown `@` tokens (limiting role-cue search
+        // strictly to this subject's own tail before any subsequent agent) so it NEVER silently
+        // falls back to default Neon!
+        if explicit_role.is_none()
+            && !coordinated_after_slot
+            && (before_trim.is_empty() || before_trim.ends_with('+'))
+            && !is_likely_file_ref(tok)
+        {
+            let tail_base = at_rel + raw_end;
+            let mut own_tail_end = after_at.len();
+            if let Some(next_at) = after_at.find('@') {
+                own_tail_end = own_tail_end.min(next_at);
+            }
+            for s in existing {
+                if s.abs_start >= cstart + tail_base && s.abs_start < cend {
+                    own_tail_end = own_tail_end.min(s.abs_start - (cstart + tail_base));
+                }
+            }
+            for (rel_s, _, known_tok) in lex_model_tokens(after_at, alias_set, known_models) {
+                if alias_set.contains(known_tok) || is_explicit_harness_model_spec(known_tok) {
+                    own_tail_end = own_tail_end.min(rel_s);
+                    break;
+                }
+            }
+            explicit_role = Some(
+                find_earliest_role_cue(&after_at[..own_tail_end], None).map_or("implementer", |(r, _)| r),
+            );
+        }
         if explicit_role.is_some() || coordinated_after_slot {
             found.push(ExtractedSlot {
                 abs_start,
@@ -9691,9 +9726,8 @@ fn extract_local_subject_slots(
     }
 
     // 5b. Bare known aliases / explicit `harness/model` directly in local agent-before-verb or
-    //     coordinated-model position (`neon实现，astra审查`, `neon 和 astra 审查`).
-    //     Strictly requires an IMMEDIATE local role relationship (never inheriting an earlier verb
-    //     across prose like `implement a parser that can use SQLite`)!
+    //     coordinated-model position (`Neon 实现 + Astra 逐项审查`, `neon实现，astra审查`).
+    //     Strictly requires a local role relationship and skips prose `use <X>` objects!
     for (rel_start, rel_end, tok) in lex_model_tokens(clause, alias_set, known_models) {
         if !alias_set.contains(tok) && !is_explicit_harness_model_spec(tok) {
             continue;
@@ -9705,6 +9739,9 @@ fn extract_local_subject_slots(
         }
         let before = &clause[..rel_start];
         let after = &clause[rel_end..];
+        if ends_with_prose_use(before) {
+            continue;
+        }
         let prefix_role = resolve_role_prefix_cue(before);
         let post_role = resolve_use_following_role(after);
         let immediate_verb_after = resolve_agent_following_verb(after);
@@ -9730,9 +9767,18 @@ fn extract_local_subject_slots(
     found
 }
 
-/// Returns the role of a verb appearing IMMEDIATELY after an agent token — optionally stepping over
-/// coordinated sibling model tokens (`@astra和@missing审查`, `@astra and @missing review`) and short
-/// Chinese agent connectors (`负责`/`进行`/`来`), NEVER jumping across unrelated prose!
+/// Returns `true` when `before` ends with the English verb `use` (e.g. `that can use @main.go` or
+/// `that can use SQLite`): any genuine `use <model> to/as/for <Role>` was ALREADY captured by
+/// Slot 2 (`extract_use_role_slots`), so any remaining `use <X>` is technical prose!
+fn ends_with_prose_use(before: &str) -> bool {
+    let t = before.trim_end();
+    t.strip_suffix("use").is_some_and(|head| head.chars().next_back().is_none_or(|c| !is_model_token_char(c)))
+}
+
+/// Returns the role of a verb appearing locally after an agent token — optionally stepping over
+/// coordinated sibling model tokens (`@astra和@missing审查`, `@astra and @missing review`), English
+/// auxiliaries/adverbs (`@astra will implement`), and short Chinese modifiers (`@astra独立实现`,
+/// `Astra 逐项审查`), NEVER jumping across unrelated prose, file refs, or other roles (Round-16 P1/P2)!
 fn resolve_agent_following_verb(after: &str) -> Option<&'static str> {
     const COORDS: &[&str] = &["以及", "和", "与", "跟", "及", "、", ",", "，", "+", "and", "or"];
     let mut cur = after;
@@ -9761,31 +9807,113 @@ fn resolve_agent_following_verb(after: &str) -> Option<&'static str> {
     }
 }
 
-/// Returns the role of a verb appearing IMMEDIATELY after a bare known alias (allowing optional
-/// whitespace and short Chinese agent connectors like `来`/`负责`/`进行`), e.g. `"neon实现"`,
-/// `"astra 负责审查"`, `"neon implement"` — NEVER reaching across unrelated prose!
+/// Matches a `RoleCueKind::Verb` cue at the start of `after`, optionally preceded by:
+/// - up to 3 plain English auxiliary/adverb words (`will`, `should`, `can`, `independently`,
+///   `is going to`, etc. — NEVER crossing prose prepositions like `as`, `for`, `that`, `which`,
+///   `with`, `using`, `by`, `use`, `of`, `in`, `on`, `from`, `into`, or another role/punctuation!), OR
+/// - up to 6 short CJK modifier characters (`独立`, `逐项`, `严格`, `全面`, `负责`, `共同`, `单独`,
+///   etc. — NEVER crossing punctuation, another role cue, or object prepositions `用`/`使`/`把`/
+///   `将`/`对`/`给`/`从`/`向`/`在`)!
 fn resolve_immediate_following_verb(after: &str) -> Option<&'static str> {
-    let mut r = after.trim_start();
-    for conn in ["负责", "进行", "来做", "来", "去"] {
-        if let Some(rest) = r.strip_prefix(conn) {
-            r = rest.trim_start();
-            break;
+    const EN_AUX_MODIFIERS: &[&str] = &[
+        "will", "would", "shall", "should", "can", "could", "may", "might", "must", "to", "be", "being",
+        "been", "is", "am", "are", "was", "were", "has", "have", "had", "do", "does", "did", "going", "also",
+        "only", "just", "now", "always", "still", "then", "first", "next", "alone", "solo", "joint",
+    ];
+    let is_en_verb_modifier = |w: &str| EN_AUX_MODIFIERS.contains(&w) || (w.len() >= 4 && w.ends_with("ly"));
+    let match_verb_at = |s: &str| -> Option<&'static str> {
+        ROLE_CUES
+            .iter()
+            .filter(|c| c.kind == RoleCueKind::Verb)
+            .filter_map(|c| {
+                if !s.starts_with(c.text) {
+                    return None;
+                }
+                if c.text.is_ascii() && !is_ascii_role_cue_right_boundary(&s[c.text.len()..]) {
+                    return None;
+                }
+                Some((c.role, c.text.len()))
+            })
+            .max_by_key(|&(_, len)| len)
+            .map(|(role, _)| role)
+    };
+
+    let mut cur = after.trim_start();
+    if let Some(role) = match_verb_at(cur) {
+        return Some(role);
+    }
+
+    // Path A: Up to 3 English auxiliary / `-ly` adverb words before a role verb
+    // (e.g. `"@astra will implement"`, `"@missing should independently review"`,
+    // `"@astra is going to implement"`), NEVER crossing nouns or prepositions!
+    if cur.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        let mut en_cur = cur;
+        for _ in 0..3 {
+            let word_len: usize =
+                en_cur.chars().take_while(|c| c.is_ascii_alphabetic()).map(char::len_utf8).sum();
+            if word_len == 0 {
+                break;
+            }
+            let rest_after_word = &en_cur[word_len..];
+            if !rest_after_word.chars().next().is_some_and(char::is_whitespace) {
+                break;
+            }
+            let word = &en_cur[..word_len];
+            if !is_en_verb_modifier(word) || ROLE_CUES.iter().any(|c| c.text == word) {
+                break;
+            }
+            en_cur = rest_after_word.trim_start();
+            if let Some(role) = match_verb_at(en_cur) {
+                return Some(role);
+            }
         }
     }
-    ROLE_CUES
-        .iter()
-        .filter(|c| c.kind == RoleCueKind::Verb)
-        .filter_map(|c| {
-            if !r.starts_with(c.text) {
-                return None;
+
+    // Path B: Up to 6 short CJK modifier characters before a role verb
+    // (e.g. `"@astra独立实现"`, `"@missing独立实现"`, `"Astra 逐项审查"`, `"@astra 共同审查"`).
+    let mut cjk_skipped = 0usize;
+    while cjk_skipped < 6 {
+        let Some(ch) = cur.chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            cur = cur.trim_start();
+            if let Some(role) = match_verb_at(cur) {
+                return Some(role);
             }
-            if c.text.is_ascii() && !is_ascii_role_cue_right_boundary(&r[c.text.len()..]) {
-                return None;
-            }
-            Some((c.role, c.text.len()))
-        })
-        .max_by_key(|&(_, len)| len)
-        .map(|(role, _)| role)
+            continue;
+        }
+        let is_cjk = ('\u{4E00}'..='\u{9FFF}').contains(&ch);
+        if !is_cjk
+            || matches!(
+                ch,
+                '用' | '使'
+                    | '把'
+                    | '将'
+                    | '对'
+                    | '给'
+                    | '从'
+                    | '向'
+                    | '在'
+                    | '和'
+                    | '与'
+                    | '跟'
+                    | '及'
+                    | '并'
+            )
+        {
+            break;
+        }
+        if ROLE_CUES.iter().any(|c| !c.text.is_ascii() && cur.starts_with(c.text)) {
+            break;
+        }
+        cur = &cur[ch.len_utf8()..];
+        cjk_skipped += 1;
+        if let Some(role) = match_verb_at(cur.trim_start()) {
+            return Some(role);
+        }
+    }
+    None
 }
 
 /// If `s` ends with a model-list coordinator (`和`, `与`, `跟`, `及`, `以及`, `、`, `,`, `，`, `+`,
@@ -11350,6 +11478,41 @@ mod tests {
             assert!(
                 r.unresolved.is_empty(),
                 "R15 P2 prose goal={goal:?} MUST NOT trigger ambiguity/unresolved: {:?}",
+                r.unresolved
+            );
+        }
+
+        // Round-16 P1 & P2: Subject-position agents with English auxiliaries/adverbs or Chinese
+        // modifiers (`@astra will implement`, `@astra独立实现`, `Neon 实现 + Astra 逐项审查`)!
+        for (goal, exp_impl, exp_rev, exp_rev_req) in [
+            ("@astra will implement the feature; verifier @neon", Some("astra"), Some("neon"), true),
+            ("@astra独立实现，@neon审查", Some("astra"), Some("neon"), true),
+            ("Neon 实现 + Astra 逐项审查", Some("neon"), Some("astra"), true),
+            ("@astra should independently review; impl @neon", Some("neon"), Some("astra"), true),
+            ("@astra handles the feature; verifier @neon", Some("astra"), Some("neon"), true),
+        ] {
+            let r = parse_nl_roles_strict(goal, &aliases);
+            assert_eq!(r.bindings.get("implementer").map(String::as_str), exp_impl, "R16 goal={goal:?}");
+            assert_eq!(r.bindings.get("reviewer").map(String::as_str), exp_rev, "R16 goal={goal:?}");
+            assert_eq!(r.review_requested, exp_rev_req, "R16 goal={goal:?}");
+            assert!(r.unresolved.is_empty(), "R16 goal={goal:?}: {:?}", r.unresolved);
+        }
+        for goal in [
+            "@missing will implement the feature; verifier @neon",
+            "@missing独立实现，@neon审查",
+            "@missing handles the feature; verifier @neon",
+            "@missing handles the feature and @neon reviews",
+        ] {
+            let r = parse_nl_roles_strict(goal, &aliases);
+            assert!(
+                !r.bindings.contains_key("implementer"),
+                "R16 unknown goal={goal:?} MUST block implementer: {:?}",
+                r.bindings
+            );
+            assert_eq!(r.bindings.get("reviewer").map(String::as_str), Some("neon"), "goal={goal:?}");
+            assert!(
+                r.unresolved.iter().any(|(role, tok, _)| role == "implementer" && tok.contains("@missing")),
+                "R16 unknown goal={goal:?}: {:?}",
                 r.unresolved
             );
         }

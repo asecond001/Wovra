@@ -8933,3 +8933,117 @@ async fn round15_for_implementation_build_as_role_and_registered_prose_use() {
 
     d.stop().await;
 }
+
+/// Round-16 regression test covering subject-position agents with auxiliaries & modifiers:
+/// - P1: `"@astra will implement the feature; verifier @neon"` and `"@astra独立实现，@neon审查"`
+///   MUST bind Astra as actual implementer worker (NEVER default Neon!), while
+///   `"@missing will implement the feature; verifier @neon"`, `"@missing独立实现，@neon审查"`, and
+///   `"@missing handles the feature; verifier @neon"` MUST block in `awaiting_auth` with ZERO
+///   workers / ZERO executions / ZERO M1 attempts on BOTH `v2.team.create` AND empty `v2.team.resume`!
+/// - P2: Exact doc phrase `"Neon 实现 + Astra 逐项审查"` (`docs/dev-plan-v0.2.md:31`) MUST resolve
+///   `implementer = gemini-4-neon-high` AND `reviewer = gpt-6.3-astra` and actually run Astra as
+///   Reviewer worker!
+#[tokio::test(flavor = "multi_thread")]
+async fn round16_subject_auxiliaries_modifiers_and_doc_standard_phrase() {
+    let w = World::new();
+    write_verify_json(&w.alpha, "true");
+    let mut d = w.start().await;
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let m1_db = find_db(&w.dir().join("state"), "m1.db");
+
+    // ------------------------------------------------------------------ P1 (known) & P2 (doc phrase)
+    for (label, goal, exp_impl, exp_rev) in [
+        (
+            "en_will_impl",
+            "@astra will implement the feature; verifier @neon",
+            "gpt-6.3-astra",
+            "gemini-4-neon-high",
+        ),
+        ("zh_mod_impl", "@astra独立实现，@neon审查", "gpt-6.3-astra", "gemini-4-neon-high"),
+        ("doc_phrase", "Neon 实现 + Astra 逐项审查", "gemini-4-neon-high", "gpt-6.3-astra"),
+    ] {
+        let c = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": goal,
+                    "features": [{ "feature_id": format!("f-r16-{label}"), "title": label }]
+                }),
+            )
+            .await;
+        assert_eq!(c["preflight_ok"], true, "R16 known ({label}): must pass preflight: {c}");
+        assert!(
+            c["team"]["unresolved_roles"].as_array().is_some_and(|u| u.is_empty()),
+            "R16 known ({label}): must have zero unresolved roles: {c}"
+        );
+        assert_eq!(
+            c["team"]["role_bindings"]["implementer"]["model"], exp_impl,
+            "R16 known ({label}): implementer binding mismatch: {c}"
+        );
+        assert_eq!(
+            c["team"]["role_bindings"]["reviewer"]["model"], exp_rev,
+            "R16 known ({label}): reviewer binding mismatch: {c}"
+        );
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let done = d.wait_team_status(&tid, &["awaiting_integration"]).await;
+        let workers = done["workers"].as_array().unwrap();
+        assert!(
+            workers.iter().any(|wk| wk["role"] == "implementer" && wk["model"] == exp_impl),
+            "R16 known ({label}): actual implementer worker MUST be {exp_impl}, got: {workers:?}"
+        );
+        assert!(
+            workers.iter().any(|wk| wk["role"] == "reviewer" && wk["model"] == exp_rev),
+            "R16 known ({label}): actual reviewer worker MUST be {exp_rev}, got: {workers:?}"
+        );
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    // ------------------------------------------------------------------ P1 (unknown subject with auxiliary/modifier -> ZERO dispatch!)
+    let attempts_before: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    for (label, goal) in [
+        ("en_will_missing", "@missing will implement the feature; verifier @neon"),
+        ("zh_mod_missing", "@missing独立实现，@neon审查"),
+        ("en_unmapped_verb_missing", "@missing handles the feature; verifier @neon"),
+    ] {
+        let c = d.ok("v2.team.create", json!({ "project_id": "proj-default", "goal": goal })).await;
+        assert_eq!(c["preflight_ok"], false, "R16 unknown ({label}): create MUST block preflight: {c}");
+        assert_eq!(c["team"]["status"], "awaiting_auth", "R16 unknown ({label}): MUST await auth: {c}");
+        assert!(c["workers"].as_array().is_some_and(|w| w.is_empty()));
+        assert!(
+            c["team"]["role_bindings"].get("implementer").is_none(),
+            "R16 unknown ({label}): MUST NOT silently inject default implementer: {c}"
+        );
+        assert!(
+            c["team"]["unresolved_roles"].as_array().is_some_and(|u| u.iter().any(|slot| {
+                slot["role"] == "implementer"
+                    && slot["token"].as_str().is_some_and(|t| t.contains("@missing"))
+            })),
+            "R16 unknown ({label}): expected (implementer, @missing) in {c}"
+        );
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let res = d.ok("v2.team.resume", json!({ "team_id": tid })).await;
+        assert_eq!(res["preflight_ok"], false, "R16 unknown ({label}): empty resume MUST stay blocked");
+        assert_eq!(res["team"]["status"], "awaiting_auth");
+        let exec_cnt: i64 = {
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            tc.query_row("SELECT COUNT(*) FROM team_executions WHERE team_id = ?1", [&tid], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(exec_cnt, 0, "R16 unknown ({label}): ZERO executions allowed!");
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+    let attempts_after: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(
+        attempts_after, attempts_before,
+        "R16 unknown subject slots MUST cause ZERO M1 attempts across create + empty resume!"
+    );
+
+    d.stop().await;
+}
