@@ -158,28 +158,56 @@ export function canManageLocalHomeControls(homeStatus: V2HomeStatus | null): boo
   return homeStatus.home_mode === null || homeStatus.home_mode === "local_embedded_home";
 }
 
-/**
- * Computes the live route + Home cert fingerprint key from `V2HomeStatus` so any change to
- * certificate, listen address, LAN toggle, or active relay route invalidates prior payloads.
- */
-export function derivePairingRouteKey(homeStatus: V2HomeStatus | null): string {
-  if (!homeStatus) return "none";
-  const relayOn = Boolean(homeStatus.relay?.enabled);
-  return [
-    (homeStatus.home.home_cert_fp ?? "").trim().toLowerCase(),
-    (homeStatus.home.sync_addr ?? "").trim(),
-    relayOn ? (homeStatus.relay?.url ?? "").trim() : "",
-    relayOn ? (homeStatus.relay?.home_route_id ?? "").trim() : "",
-  ].join("|");
+export interface DevicesPageEpochCheck {
+  ok: boolean;
+  reason?: "onboarding_unloaded" | "epoch_mismatch";
+  epoch: string | null;
 }
 
 /**
- * Extracts the exact route + Home cert fingerprint embedded inside an issued `V2HomePairingPayload`.
- * Binding directly to the issued payload (rather than a later `v2.home.status` read) ensures that
- * if routes changed A -> B while generating, A's payload is immediately recognized as stale.
+ * Strictly validates that EVERY `v2.home.devices` page (first page, full refresh, AND append)
+ * matches the currently displayed `onboarding` login epoch (distinguishing `onboarding === null`
+ * unloaded state from explicit signed-out `login_epoch === null`).
  */
-export function deriveIssuedPayloadRouteKey(payload: V2HomePairingPayload): string {
-  const fp = (payload.home_cert_fp ?? "").trim().toLowerCase();
+export function checkDevicesPageEpoch(params: {
+  onboarding: V2OnboardingStatus | null;
+  pageLoginEpoch: string | null | undefined;
+  previousDirectoryEpoch: string | null | undefined;
+  append: boolean;
+}): DevicesPageEpochCheck {
+  const { onboarding, pageLoginEpoch, previousDirectoryEpoch, append } = params;
+  if (!onboarding) {
+    return { ok: false, reason: "onboarding_unloaded", epoch: null };
+  }
+  const expectedEpoch: string | null =
+    onboarding.login_epoch ?? onboarding.account?.login_epoch ?? null;
+  const pageEpoch: string | null = pageLoginEpoch ?? null;
+  if (pageEpoch !== expectedEpoch) {
+    return { ok: false, reason: "epoch_mismatch", epoch: pageEpoch };
+  }
+  if (append && previousDirectoryEpoch !== undefined && pageEpoch !== previousDirectoryEpoch) {
+    return { ok: false, reason: "epoch_mismatch", epoch: pageEpoch };
+  }
+  return { ok: true, epoch: pageEpoch };
+}
+
+export interface IssuedPairingEndpoints {
+  homeCertFp: string;
+  syncAddr: string;
+  relayUrl: string;
+  homeRouteId: string;
+  hasRelay: boolean;
+}
+
+/**
+ * Extracts the exact endpoints & cert fingerprint actually embedded inside an issued
+ * `V2HomePairingPayload`. Used to compare against live `V2HomeStatus` without falsely
+ * invalidating a valid LAN-only fallback invite when a relay is enabled-but-unreachable.
+ */
+export function extractIssuedPairingEndpoints(
+  payload: V2HomePairingPayload
+): IssuedPairingEndpoints | null {
+  const homeCertFp = (payload.home_cert_fp ?? "").trim().toLowerCase();
   try {
     const qr = JSON.parse(payload.qr_payload) as {
       endpoints?: {
@@ -189,26 +217,67 @@ export function deriveIssuedPayloadRouteKey(payload: V2HomePairingPayload): stri
     };
     const syncAddr = (qr.endpoints?.sync_addr ?? "").trim();
     const relayUrl = (qr.endpoints?.relay?.relay_url ?? "").trim();
-    const routeId = (qr.endpoints?.relay?.home_route_id ?? "").trim();
-    return [fp, syncAddr, relayUrl, routeId].join("|");
+    const homeRouteId = (qr.endpoints?.relay?.home_route_id ?? "").trim();
+    return {
+      homeCertFp,
+      syncAddr,
+      relayUrl,
+      homeRouteId,
+      hasRelay: Boolean(relayUrl),
+    };
   } catch {
-    return `${fp}|malformed`;
+    return null;
   }
 }
 
+/**
+ * Validates whether an issued `V2HomePairingPayload` is still usable against live `homeStatus`
+ * and `nowMs`:
+ * - Enforces exact expiry (`nowMs < expires_at_ms`).
+ * - Always checks Home running state, cert fingerprint, and `sync_addr`.
+ * - If the issued invite included a relay ticket (`hasRelay`), strictly checks relay enabled,
+ *   URL, and `home_route_id`.
+ * - If the issued invite is a LAN-only fallback (`!hasRelay`, e.g. relay enabled but currently
+ *   `ERR_RELAY_UNAVAILABLE`), does NOT falsely invalidate it due to `homeStatus.relay.enabled`.
+ */
 export function isPairingPayloadUsable(
   payload: V2HomePairingPayload | null,
-  generatedRouteKey: string,
-  currentRouteKey: string,
+  homeStatus: V2HomeStatus | null,
   nowMs = Date.now()
 ): { usable: boolean; reason: "none" | "expired" | "route_changed"; remainingSecs: number } {
   if (!payload) return { usable: false, reason: "none", remainingSecs: 0 };
-  if (generatedRouteKey !== currentRouteKey) {
-    return { usable: false, reason: "route_changed", remainingSecs: 0 };
-  }
   const remainingMs = payload.expires_at_ms - nowMs;
   if (remainingMs <= 0) {
     return { usable: false, reason: "expired", remainingSecs: 0 };
+  }
+  const issued = extractIssuedPairingEndpoints(payload);
+  if (!issued) {
+    return { usable: false, reason: "route_changed", remainingSecs: 0 };
+  }
+  if (homeStatus) {
+    if (!homeStatus.home.running) {
+      return { usable: false, reason: "route_changed", remainingSecs: 0 };
+    }
+    const liveFp = (homeStatus.home.home_cert_fp ?? "").trim().toLowerCase();
+    if (liveFp && issued.homeCertFp && liveFp !== issued.homeCertFp) {
+      return { usable: false, reason: "route_changed", remainingSecs: 0 };
+    }
+    const liveSyncAddr = (homeStatus.home.sync_addr ?? "").trim();
+    if (issued.syncAddr && liveSyncAddr && liveSyncAddr !== issued.syncAddr) {
+      return { usable: false, reason: "route_changed", remainingSecs: 0 };
+    }
+    if (issued.hasRelay) {
+      const liveRelayEnabled = Boolean(homeStatus.relay?.enabled);
+      const liveRelayUrl = (homeStatus.relay?.url ?? "").trim();
+      const liveRouteId = (homeStatus.relay?.home_route_id ?? "").trim();
+      if (
+        !liveRelayEnabled ||
+        liveRelayUrl !== issued.relayUrl ||
+        (issued.homeRouteId && liveRouteId !== issued.homeRouteId)
+      ) {
+        return { usable: false, reason: "route_changed", remainingSecs: 0 };
+      }
+    }
   }
   return {
     usable: true,
@@ -892,6 +961,9 @@ export function describeOnboardingError(err: unknown): string {
   const raw = errorText(err);
   if (raw.includes("ERR_ACCOUNT_CHANGED")) {
     return `账号登录状态在操作期间已变更，请刷新后重试 (${raw})`;
+  }
+  if (raw.includes("ERR_DEVICE_KEY_CONFLICT")) {
+    return `该设备 ID 在 Home 与账号目录中对应不同的 Ed25519 公钥，请刷新列表并按明确公钥核对后再吊销 (${raw})`;
   }
   if (raw.includes("ERR_ACTIVE_TASKS_RUNNING")) {
     return `当前仍有运行中的任务，无法立即重启或切换 Home/盲中继，请等待任务完成后再试 (${raw})`;

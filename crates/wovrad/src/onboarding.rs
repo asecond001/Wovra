@@ -141,6 +141,18 @@ fn login_epoch_of(account: Option<&AccountRecord>) -> Result<Option<String>, M1E
     account.map(AccountRecord::login_epoch).transpose()
 }
 
+fn same_login_snapshot(a: Option<&AccountRecord>, b: Option<&AccountRecord>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.same_login(y),
+        _ => false,
+    }
+}
+
+fn keys_conflict(a: Option<&str>, b: Option<&str>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x != y)
+}
+
 /// Everything decided so far. No secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1132,8 +1144,18 @@ impl OnboardingManager {
         let rest = all.get(offset..).unwrap_or_default();
         let answer = |n: usize| {
             let page = &rest[..n];
-            let sources: serde_json::Map<String, Value> =
-                page.iter().map(|(d, from)| (d.device_id.clone(), json!(from))).collect();
+            let mut sources: serde_json::Map<String, Value> = serde_json::Map::new();
+            for (d, from) in page {
+                let entry = sources.entry(d.device_id.clone()).or_insert_with(|| Value::Array(Vec::new()));
+                if let Value::Array(arr) = entry {
+                    for s in from {
+                        let v = json!(s);
+                        if !arr.contains(&v) {
+                            arr.push(v);
+                        }
+                    }
+                }
+            }
             let directory = DeviceDirectory::new(page.iter().map(|(d, _)| d.clone()).collect());
             json!({
                 "v": directory.v,
@@ -1179,38 +1201,99 @@ impl OnboardingManager {
         }
         let (listed, error) = self.listed(state.account.as_ref()).await?;
         let paired = self.p.home.paired_devices().await?;
-        // A device has one name at the Home and another at the account, but one key.
-        let at_home = same_device(device_id, &listed, &paired);
-        let at_account = same_device(device_id, &paired, &listed);
+        let expected_key = args.expected_device_key.as_deref().filter(|k| !k.is_empty());
+
+        let (home_entry, account_entry, target_key): (
+            Option<&DeviceEntry>,
+            Option<&DeviceEntry>,
+            Option<String>,
+        ) = if let Some(ek) = expected_key {
+            // Strict key mode: ONLY match entries holding `expected_device_key`, never fall back to ID!
+            let h = paired
+                .iter()
+                .find(|d| d.device_id == device_id && d.ed25519_pubkey.as_deref() == Some(ek))
+                .or_else(|| paired.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(ek)));
+            let a = listed
+                .iter()
+                .find(|d| d.device_id == device_id && d.ed25519_pubkey.as_deref() == Some(ek))
+                .or_else(|| listed.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(ek)));
+            if h.is_none() && a.is_none() {
+                if let Some(e) = &error {
+                    return Err(M1Error::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "{}: the device is not paired here and its account could not be asked",
+                            code_of(e)
+                        ),
+                    ));
+                }
+                return Err(account_changed());
+            }
+            (h, a, Some(ek.to_owned()))
+        } else {
+            let h_by_id = paired.iter().find(|d| d.device_id == device_id);
+            let a_by_id = listed.iter().find(|d| d.device_id == device_id);
+            if let (Some(h), Some(a)) = (h_by_id, a_by_id)
+                && keys_conflict(h.ed25519_pubkey.as_deref(), a.ed25519_pubkey.as_deref())
+            {
+                return Err(invalid(
+                    "ERR_DEVICE_KEY_CONFLICT: Home and account list different keys for this device_id; specify expected_device_key",
+                ));
+            }
+            let key = h_by_id
+                .and_then(|d| d.ed25519_pubkey.as_deref())
+                .or_else(|| a_by_id.and_then(|d| d.ed25519_pubkey.as_deref()));
+            let h = h_by_id
+                .or_else(|| key.and_then(|k| paired.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(k))));
+            let a = a_by_id
+                .or_else(|| key.and_then(|k| listed.iter().find(|d| d.ed25519_pubkey.as_deref() == Some(k))));
+            (h, a, key.map(ToOwned::to_owned))
+        };
+
+        let at_home = home_entry.map_or(device_id, |d| d.device_id.as_str()).to_owned();
+        let at_account = account_entry.map_or(device_id, |d| d.device_id.as_str()).to_owned();
         if [device_id, &at_home, &at_account].contains(&state.device_id.as_str()) {
             return Err(invalid("ERR_CANNOT_REVOKE_SELF: sign out instead"));
         }
-        let entry = paired.iter().chain(&listed).find(|d| d.device_id == device_id);
-        if let Some(expected_key) = args.expected_device_key.as_deref().filter(|k| !k.is_empty())
-            && entry.and_then(|d| d.ed25519_pubkey.as_deref()) != Some(expected_key)
+        if home_entry.is_none()
+            && account_entry.is_none()
+            && let Some(e) = &error
         {
-            return Err(account_changed());
-        }
-        if let (None, Some(e)) = (entry, &error) {
             return Err(M1Error::new(
                 ErrorCode::NotFound,
                 format!("{}: the device is not paired here and its account could not be asked", code_of(e)),
             ));
         }
-        let home = if self.p.home.decides_about_devices() { Step::Pending } else { Step::DecidedElsewhere };
+
+        let home = if !self.p.home.decides_about_devices() {
+            Step::DecidedElsewhere
+        } else if expected_key.is_some() && home_entry.is_none() {
+            Step::NotPaired
+        } else {
+            Step::Pending
+        };
         let account = state.account.as_ref().map(AccountRecord::key).transpose()?;
+        let account_step = if account.is_none() {
+            Step::NotSignedIn
+        } else if expected_key.is_some() && account_entry.is_none() && error.is_none() {
+            Step::NotListed
+        } else {
+            Step::Pending
+        };
+        let routes =
+            if home == Step::Pending { self.p.home.routes_of(&at_home).await? } else { Routes::default() };
         let mut r = Revocation {
             device_id: device_id.to_owned(),
             home,
             relay: Step::NotUsed,
             home_id: self.p.home.home_id().to_owned(),
-            routes: self.p.home.routes_of(&at_home).await?,
-            account: if account.is_some() { Step::Pending } else { Step::NotSignedIn },
+            routes,
+            account: account_step,
             id_at_home: at_home,
             id_at_account: at_account,
             account_key: account.unwrap_or_default(),
             login_epoch: current_epoch,
-            key: entry.and_then(|d| d.ed25519_pubkey.clone()),
+            key: target_key,
         };
         r.relay = r.relay_step();
         // Asked for again, it goes on where it was. What is confirmed stays confirmed.
@@ -1219,8 +1302,9 @@ impl OnboardingManager {
         {
             r.account = before.account;
         }
-        // Written down first, so that it is finished also if the daemon stops in the middle.
-        self.save_revocation(&mut r, None)?;
+        // Transactional CAS against the full login snapshot (including signed-out None) BEFORE
+        // persisting pending state or executing any Home/Relay/Account revocation side effects!
+        self.save_initial_revocation(&r, state.account.as_ref())?;
         let (mut errors, by) = self.advance(&mut r, state.account.as_ref()).await;
         if !self.save_revocation(&mut r, by.as_ref())? {
             errors.insert("account_error".into(), code_of(&account_changed()).into());
@@ -1231,6 +1315,31 @@ impl OnboardingManager {
         let out = r.report(&errors);
         self.p.events.emit("home.devices_changed", out.clone());
         Ok(out)
+    }
+
+    /// Commits a brand-new revocation only while the full login snapshot (including signed-out
+    /// `None`) still matches `expected_account` inside the same IMMEDIATE DB transaction.
+    /// Any re-login, account switch, or reset during async pre-reads fails with `ERR_ACCOUNT_CHANGED`
+    /// with zero persisted pending work and zero Home/Relay/Account side effects.
+    fn save_initial_revocation(
+        &self,
+        r: &Revocation,
+        expected_account: Option<&AccountRecord>,
+    ) -> Result<(), M1Error> {
+        let id = r.id()?;
+        self.p.store.write(|tx| {
+            let live = read_state(tx)?.and_then(|s| s.account);
+            if !same_login_snapshot(live.as_ref(), expected_account) {
+                return Err(account_changed());
+            }
+            if !r.pending().is_empty() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                    params![id, serde_json::to_string(r)?],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     fn open_revocation(&self, id: &str) -> Result<Option<Revocation>, M1Error> {
@@ -1311,8 +1420,10 @@ impl OnboardingManager {
         if let Some(e) = error {
             return Err(e);
         }
-        let same =
-            |d: &&DeviceEntry| d.device_id == r.id_at_account || r.key.is_some() && d.ed25519_pubkey == r.key;
+        let same = |d: &&DeviceEntry| match r.key.as_deref() {
+            Some(k) => d.ed25519_pubkey.as_deref() == Some(k),
+            None => d.device_id == r.id_at_account && d.ed25519_pubkey.is_none(),
+        };
         let Some(id) = listed.iter().find(same).map(|d| d.device_id.clone()) else { return Ok(false) };
         self.with_account(account, |service, token| {
             let id = id.clone();
@@ -1384,7 +1495,7 @@ struct Revocation {
 impl Revocation {
     /// Whose revocation of what this is. The relays follow from it, each with its ticket.
     fn id(&self) -> Result<String, M1Error> {
-        let what = serde_json::to_string(&(&self.account_key, &self.home_id, &self.id_at_home))?;
+        let what = serde_json::to_string(&(&self.account_key, &self.home_id, &self.id_at_home, &self.key))?;
         Ok(sha256_hex(what.as_bytes()))
     }
 
@@ -1432,18 +1543,9 @@ impl Revocation {
     }
 }
 
-/// The id in `there` of the device called `id` in `here`, matched by its key.
-fn same_device(id: &str, here: &[DeviceEntry], there: &[DeviceEntry]) -> String {
-    let key = here.iter().find(|d| d.device_id == id).and_then(|d| d.ed25519_pubkey.as_ref());
-    there
-        .iter()
-        .find(|d| d.device_id != id && key.is_some() && d.ed25519_pubkey.as_ref() == key)
-        .filter(|_| !there.iter().any(|d| d.device_id == id))
-        .map_or(id, |d| &d.device_id)
-        .to_owned()
-}
-
 /// One entry per device: this one, those of the Home, and what the account adds to them.
+/// Entries sharing a `device_id` with different known Ed25519 keys are NEVER merged; both are
+/// kept separate and flagged with `"key_conflict"`.
 fn merge_devices(
     own: DeviceEntry,
     paired: Vec<DeviceEntry>,
@@ -1453,23 +1555,47 @@ fn merge_devices(
     out.extend(paired.into_iter().map(|d| (d, vec!["home"])));
     for l in listed {
         let same_key = |d: &DeviceEntry| d.ed25519_pubkey.is_some() && d.ed25519_pubkey == l.ed25519_pubkey;
-        match out.iter_mut().find(|(d, _)| d.device_id == l.device_id || same_key(d)) {
-            Some((d, from)) => {
-                let first = from[0];
+        if let Some((d, from)) = out.iter_mut().find(|(d, _)| same_key(d)) {
+            let first = from[0];
+            if !from.contains(&"account") {
                 from.push("account");
-                if first == "home" {
-                    // The device knows its own name and kind best. What it may do and whether it
-                    // is connected, the Home does.
-                    (d.display_name, d.platform) = (l.display_name, l.platform);
-                    if !l.role.is_home() {
-                        d.role = l.role;
-                    }
-                    d.lan_addrs = l.lan_addrs;
-                    d.last_seen_ms = d.last_seen_ms.max(l.last_seen_ms);
+            }
+            if first == "home" {
+                (d.display_name, d.platform) = (l.display_name, l.platform);
+                if !l.role.is_home() {
+                    d.role = l.role;
+                }
+                d.lan_addrs = l.lan_addrs;
+                d.last_seen_ms = d.last_seen_ms.max(l.last_seen_ms);
+            }
+            continue;
+        }
+        if let Some((d, from)) = out.iter_mut().find(|(d, _)| d.device_id == l.device_id) {
+            if keys_conflict(d.ed25519_pubkey.as_deref(), l.ed25519_pubkey.as_deref()) {
+                if !from.contains(&"key_conflict") {
+                    from.push("key_conflict");
+                }
+                out.push((l, vec!["account", "key_conflict"]));
+                continue;
+            }
+            let first = from[0];
+            if !from.contains(&"account") {
+                from.push("account");
+            }
+            if first == "home" {
+                (d.display_name, d.platform) = (l.display_name, l.platform);
+                if !l.role.is_home() {
+                    d.role = l.role;
+                }
+                d.lan_addrs = l.lan_addrs;
+                d.last_seen_ms = d.last_seen_ms.max(l.last_seen_ms);
+                if d.ed25519_pubkey.is_none() {
+                    d.ed25519_pubkey = l.ed25519_pubkey;
                 }
             }
-            None => out.push((l, vec!["account"])),
+            continue;
         }
+        out.push((l, vec!["account"]));
     }
     out
 }

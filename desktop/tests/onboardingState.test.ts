@@ -6,10 +6,9 @@ import test from "node:test";
 import {
   applyParsedRemoteOffer,
   canManageLocalHomeControls,
+  checkDevicesPageEpoch,
   classifyDeviceRevocationBadge,
   deriveAccountScopeKey,
-  deriveIssuedPayloadRouteKey,
-  derivePairingRouteKey,
   deriveSidebarHomePill,
   describeOnboardingError,
   formatRevocationBreakdown,
@@ -629,9 +628,123 @@ test("P1 #5 & P1 #6: probe-only merge preserves newer auth/home state; account s
   assert.equal(classifyDeviceRevocationBadge(dev, ["home", "account"], null), "home_revoked");
 });
 
-test("P2 #9, #10, #11: payload issued-route binding, paired-remote mode gating, and honest sidebar pill states", () => {
+test("P1 #1 (Round 3) & P2 #9, #10, #11: first-page/refresh login_epoch strict check, LAN-only fallback invite preservation, paired-remote gating, and honest sidebar pill", () => {
+  // P1 #1 (Round 3): UI displaying Account A MUST reject Page 0 / refresh returning Account B or re-login epoch!
+  const onboardingA = mockOnboarding({
+    auth_mode: "signed_in",
+    login_epoch: "aaaaaaaaaaaaaaaaaaaaaaaa",
+    account: {
+      account_id: "acc-a",
+      email: "a@example.com",
+      display_name: "A",
+      service: { kind: "http", url: "https://acc.example.com" },
+      signed_in_at_ms: 1000,
+      session: "active",
+      login_epoch: "aaaaaaaaaaaaaaaaaaaaaaaa",
+    },
+  });
+  // Unloaded onboarding (null) is distinguished from explicit signed-out (login_epoch: null)!
+  assert.equal(
+    checkDevicesPageEpoch({
+      onboarding: null,
+      pageLoginEpoch: null,
+      previousDirectoryEpoch: undefined,
+      append: false,
+    }).reason,
+    "onboarding_unloaded"
+  );
+  // Signed-out onboarding (login_epoch: null) matches page login_epoch: null
+  assert.equal(
+    checkDevicesPageEpoch({
+      onboarding: mockOnboarding({ auth_mode: "offline_local", login_epoch: null }),
+      pageLoginEpoch: null,
+      previousDirectoryEpoch: undefined,
+      append: false,
+    }).ok,
+    true
+  );
+  // UI at Account A + Page 0 returns Account B -> REJECTED!
+  assert.equal(
+    checkDevicesPageEpoch({
+      onboarding: onboardingA,
+      pageLoginEpoch: "bbbbbbbbbbbbbbbbbbbbbbbb",
+      previousDirectoryEpoch: undefined,
+      append: false,
+    }).reason,
+    "epoch_mismatch"
+  );
+  // UI at Account A + Page 0 returns signed-out null -> REJECTED!
+  assert.equal(
+    checkDevicesPageEpoch({
+      onboarding: onboardingA,
+      pageLoginEpoch: null,
+      previousDirectoryEpoch: undefined,
+      append: false,
+    }).reason,
+    "epoch_mismatch"
+  );
+  // UI at Account A + Page 0 returns matching Account A epoch -> ACCEPTED!
+  assert.equal(
+    checkDevicesPageEpoch({
+      onboarding: onboardingA,
+      pageLoginEpoch: "aaaaaaaaaaaaaaaaaaaaaaaa",
+      previousDirectoryEpoch: undefined,
+      append: false,
+    }).ok,
+    true
+  );
+
+  // P2 #4 (Round 3): LAN-only fallback pairing invite when relay is enabled-but-down MUST stay usable!
   const fpA = "a".repeat(64);
-  const payload: V2HomePairingPayload = {
+  const liveStatusWithRelayDown = mockHomeStatus({
+    connection_state: "lan_ready",
+    error: "ERR_RELAY_UNAVAILABLE",
+    home: { running: true, lan_ready: true, home_cert_fp: fpA, sync_addr: "192.168.1.2:7001", pending_pairings: [] },
+    relay: {
+      url: "wss://relay-a.example.com",
+      enabled: true,
+      own_ca: false,
+      allow_insecure_loopback: false,
+      home_route_id: "route-a",
+      link: { state: "error", last_error: "ERR_RELAY_UNAVAILABLE" },
+      can_read_content: false,
+    },
+  });
+  const lanFallbackPayload: V2HomePairingPayload = {
+    payload: "{}",
+    qr_payload: JSON.stringify({
+      v: 2,
+      endpoints: {
+        pairing_addr: "192.168.1.2:7000",
+        sync_addr: "192.168.1.2:7001",
+      },
+    }),
+    invite_id: "inv-lan-fallback",
+    expires_at_ms: 170_000,
+    home_cert_fp: fpA,
+    security_code: "AAAA-AAAA-AAAA-AAAA-AAAA",
+    reach: { lan: true, relay: false, loopback_only: false },
+    relay_error: "ERR_RELAY_UNAVAILABLE",
+    approve_with: "m2.pairing.approve",
+  };
+  const fallbackCheck = isPairingPayloadUsable(lanFallbackPayload, liveStatusWithRelayDown, 50_000);
+  assert.equal(fallbackCheck.usable, true);
+  assert.equal(fallbackCheck.remainingSecs, 120);
+  // Changing sync_addr or cert fp invalidates the LAN fallback invite
+  assert.equal(
+    isPairingPayloadUsable(
+      lanFallbackPayload,
+      mockHomeStatus({
+        ...liveStatusWithRelayDown,
+        home: { ...liveStatusWithRelayDown.home, sync_addr: "192.168.1.99:7001" },
+      }),
+      50_000
+    ).reason,
+    "route_changed"
+  );
+
+  // Relay-included payload still strictly checks relay URL, enabled, and home_route_id!
+  const relayPayload: V2HomePairingPayload = {
     payload: "{}",
     qr_payload: JSON.stringify({
       v: 2,
@@ -649,39 +762,33 @@ test("P2 #9, #10, #11: payload issued-route binding, paired-remote mode gating, 
     relay_error: null,
     approve_with: "m2.pairing.approve",
   };
-  const issuedKey = deriveIssuedPayloadRouteKey(payload);
-  const liveRouteA = derivePairingRouteKey(
-    mockHomeStatus({
-      home: { running: true, lan_ready: true, home_cert_fp: fpA, sync_addr: "192.168.1.2:7001", pending_pairings: [] },
-      relay: {
-        url: "wss://relay-a.example.com",
-        enabled: true,
-        own_ca: false,
-        allow_insecure_loopback: false,
-        home_route_id: "route-a",
-        link: null,
-        can_read_content: false,
-      },
-    })
-  );
-  const liveRouteB = derivePairingRouteKey(
-    mockHomeStatus({
-      home: { running: true, lan_ready: true, home_cert_fp: fpA, sync_addr: "192.168.1.2:7001", pending_pairings: [] },
-      relay: {
-        url: "wss://relay-b.example.com",
-        enabled: true,
-        own_ca: false,
-        allow_insecure_loopback: false,
-        home_route_id: "route-b",
-        link: null,
-        can_read_content: false,
-      },
-    })
-  );
-  assert.equal(isPairingPayloadUsable(payload, issuedKey, liveRouteA, 50_000).usable, true);
-  assert.equal(isPairingPayloadUsable(payload, issuedKey, liveRouteA, 100_000).reason, "expired");
-  // If status shifted to route B even while generating A's payload, A's issuedKey immediately detects route_changed!
-  assert.equal(isPairingPayloadUsable(payload, issuedKey, liveRouteB, 50_000).reason, "route_changed");
+  const liveRouteA = mockHomeStatus({
+    home: { running: true, lan_ready: true, home_cert_fp: fpA, sync_addr: "192.168.1.2:7001", pending_pairings: [] },
+    relay: {
+      url: "wss://relay-a.example.com",
+      enabled: true,
+      own_ca: false,
+      allow_insecure_loopback: false,
+      home_route_id: "route-a",
+      link: null,
+      can_read_content: false,
+    },
+  });
+  const liveRouteB = mockHomeStatus({
+    home: { running: true, lan_ready: true, home_cert_fp: fpA, sync_addr: "192.168.1.2:7001", pending_pairings: [] },
+    relay: {
+      url: "wss://relay-b.example.com",
+      enabled: true,
+      own_ca: false,
+      allow_insecure_loopback: false,
+      home_route_id: "route-b",
+      link: null,
+      can_read_content: false,
+    },
+  });
+  assert.equal(isPairingPayloadUsable(relayPayload, liveRouteA, 50_000).usable, true);
+  assert.equal(isPairingPayloadUsable(relayPayload, liveRouteA, 100_000).reason, "expired");
+  assert.equal(isPairingPayloadUsable(relayPayload, liveRouteB, 50_000).reason, "route_changed");
 
   // P2 #10: paired-remote after reset MUST pick available remote_self_hosted_home, not unavailable local!
   const pairedChoices = [

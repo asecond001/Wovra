@@ -10,10 +10,9 @@ import type {
 import { useIme } from "./ime";
 import {
   canManageLocalHomeControls,
+  checkDevicesPageEpoch,
   classifyDeviceRevocationBadge,
   deriveAccountScopeKey,
-  deriveIssuedPayloadRouteKey,
-  derivePairingRouteKey,
   describeOnboardingError,
   formatRevocationBreakdown,
   isPairingPayloadUsable,
@@ -83,9 +82,8 @@ export function HomeRelayPanel({
   const [showCaInput, setShowCaInput] = useState(false);
   const relayDirtyRef = useRef(false);
 
-  // Pairing payload with route binding & 120s live countdown
+  // Pairing payload with endpoint/cert binding & 120s live countdown
   const [pairingPayload, setPairingPayload] = useState<V2HomePairingPayload | null>(null);
-  const [pairingRouteKey, setPairingRouteKey] = useState<string>("");
   const [pairingInvalidReason, setPairingInvalidReason] = useState<"expired" | "route_changed" | null>(
     null
   );
@@ -94,7 +92,10 @@ export function HomeRelayPanel({
 
   // Paginated devices & 3-party revocation (strictly bound to server `login_epoch` & `accountScopeKey`)
   const accountScopeKey = useMemo(() => deriveAccountScopeKey(onboarding), [onboarding]);
-  const currentLoginEpoch = onboarding?.login_epoch ?? onboarding?.account?.login_epoch ?? null;
+  const onboardingLoaded = onboarding !== null;
+  const currentLoginEpoch: string | null = onboarding
+    ? (onboarding.login_epoch ?? onboarding.account?.login_epoch ?? null)
+    : null;
   const [directoryLoginEpoch, setDirectoryLoginEpoch] = useState<string | null | undefined>(undefined);
   const [devices, setDevices] = useState<V2DeviceDirectoryEntry[]>([]);
   const [knownFrom, setKnownFrom] = useState<Record<string, string[]>>({});
@@ -115,6 +116,12 @@ export function HomeRelayPanel({
   const devicesGenRef = useRef(0);
   // Ignore cached `lastDeviceEvent` emitted BEFORE this panel mounted so reopening Settings never replays old reports!
   const mountedEventSeqRef = useRef(lastDeviceEvent?.seq ?? 0);
+  const onboardingRef = useRef(onboarding);
+  onboardingRef.current = onboarding;
+  const devicesRef = useRef(devices);
+  devicesRef.current = devices;
+  const directoryLoginEpochRef = useRef<string | null | undefined>(directoryLoginEpoch);
+  directoryLoginEpochRef.current = directoryLoginEpoch;
   const scopeKeyRef = useRef(accountScopeKey);
   scopeKeyRef.current = accountScopeKey;
   const loginEpochRef = useRef<string | null>(currentLoginEpoch);
@@ -140,8 +147,6 @@ export function HomeRelayPanel({
     setRelayStartHome(homeStatus.autostart);
   }, [homeStatus]);
 
-  const currentRouteKey = useMemo(() => derivePairingRouteKey(homeStatus), [homeStatus]);
-
   // 1s ticker while an active pairing payload is displayed
   useEffect(() => {
     if (!pairingPayload) return;
@@ -151,8 +156,8 @@ export function HomeRelayPanel({
   }, [pairingPayload]);
 
   const payloadState = useMemo(
-    () => isPairingPayloadUsable(pairingPayload, pairingRouteKey, currentRouteKey, nowMs),
-    [pairingPayload, pairingRouteKey, currentRouteKey, nowMs]
+    () => isPairingPayloadUsable(pairingPayload, homeStatus, nowMs),
+    [pairingPayload, homeStatus, nowMs]
   );
 
   // Immediately clear stale pairing payload when expired or when LAN/relay routes change
@@ -180,6 +185,10 @@ export function HomeRelayPanel({
   }, []);
 
   const loadDevicesPage = useCallback(async (offset: number, append: boolean) => {
+    if (!onboardingRef.current) {
+      // Wait until authoritative onboarding login_epoch is loaded (never confuse unloaded with signed-out null!)
+      return;
+    }
     const gen = ++devicesGenRef.current;
     const expectedScope = scopeKeyRef.current;
     setLoadingDevices(true);
@@ -188,8 +197,17 @@ export function HomeRelayPanel({
       if (!mountedRef.current || gen !== devicesGenRef.current || expectedScope !== scopeKeyRef.current) {
         return;
       }
-      if (page.account_error && page.account_error.includes("ERR_ACCOUNT_CHANGED")) {
-        // Account changed mid-flight: clear stale directory & disable stale confirmations immediately
+      const epochCheck = checkDevicesPageEpoch({
+        onboarding: onboardingRef.current,
+        pageLoginEpoch: page.login_epoch,
+        previousDirectoryEpoch: directoryLoginEpochRef.current,
+        append,
+      });
+      if (
+        !epochCheck.ok ||
+        (page.account_error && page.account_error.includes("ERR_ACCOUNT_CHANGED"))
+      ) {
+        // Login epoch mismatch on ANY page (page 0, refresh, or append) -> wipe directory/confirm/report & resync onboarding!
         setDevices([]);
         setKnownFrom({});
         setTotalDevices(0);
@@ -198,32 +216,37 @@ export function HomeRelayPanel({
         setRevocationReport(null);
         setDirectoryLoginEpoch(undefined);
         setDirectoryStale(true);
-        setDevicesAccountErr(page.account_error);
-        return;
-      }
-      if (
-        append &&
-        page.login_epoch !== undefined &&
-        directoryLoginEpoch !== undefined &&
-        page.login_epoch !== directoryLoginEpoch
-      ) {
-        // Pagination crossed a login epoch boundary -> discard stale page and force fresh reload
-        setDevices([]);
-        setKnownFrom({});
-        setTotalDevices(0);
-        setNextOffset(null);
-        setConfirmRevoke(null);
-        setRevocationReport(null);
-        setDirectoryLoginEpoch(page.login_epoch);
-        setDirectoryStale(true);
+        setDevicesAccountErr(page.account_error ?? "ERR_ACCOUNT_CHANGED");
+        void onRefreshOnboardingAndHomeRef.current?.();
         return;
       }
       setDirectoryStale(false);
-      setDirectoryLoginEpoch(page.login_epoch ?? null);
-      setDevices((prev) => {
-        if (!append) return page.devices;
-        const seen = new Set(prev.map((d) => d.device_id));
-        return [...prev, ...page.devices.filter((d) => !seen.has(d.device_id))];
+      setDirectoryLoginEpoch(epochCheck.epoch);
+      const nextDevices = append
+        ? (() => {
+            const out = [...devicesRef.current];
+            const seen = new Set(out.map((d) => `${d.device_id}:${d.ed25519_pubkey ?? ""}`));
+            for (const d of page.devices) {
+              const k = `${d.device_id}:${d.ed25519_pubkey ?? ""}`;
+              if (!seen.has(k)) {
+                seen.add(k);
+                out.push(d);
+              }
+            }
+            return out;
+          })()
+        : page.devices;
+      setDevices(nextDevices);
+      // Cancel any pending confirmation whose device disappeared or changed Ed25519 public key on refresh!
+      setConfirmRevoke((prev) => {
+        if (!prev) return null;
+        if (prev.scopeKey !== expectedScope || prev.loginEpoch !== epochCheck.epoch) return null;
+        const stillMatches = nextDevices.some(
+          (d) =>
+            d.device_id === prev.deviceId &&
+            (d.ed25519_pubkey ?? null) === prev.deviceKey
+        );
+        return stillMatches ? prev : null;
       });
       setKnownFrom((prev) => (append ? { ...prev, ...page.known_from } : page.known_from));
       setThisDeviceId(page.this_device_id);
@@ -242,6 +265,7 @@ export function HomeRelayPanel({
         setRevocationReport(null);
         setDirectoryLoginEpoch(undefined);
         setDirectoryStale(true);
+        void onRefreshOnboardingAndHomeRef.current?.();
       }
       setError(msg);
     } finally {
@@ -249,7 +273,7 @@ export function HomeRelayPanel({
         setLoadingDevices(false);
       }
     }
-  }, [directoryLoginEpoch]);
+  }, []);
 
   // Reset and reload device directory whenever the signed-in account / login epoch changes
   useEffect(() => {
@@ -264,25 +288,31 @@ export function HomeRelayPanel({
     setDirectoryStale(false);
     setDevicesAccountErr(null);
     void refreshHome();
-    void loadDevicesPage(0, false);
+    if (onboardingLoaded) {
+      void loadDevicesPage(0, false);
+    } else {
+      void onRefreshOnboardingAndHomeRef.current?.();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountScopeKey, refreshHome]);
+  }, [accountScopeKey, onboardingLoaded, refreshHome]);
 
   // Consume ONLY NEW `home.devices_changed` push events matching the active server login_epoch
   useEffect(() => {
     if (!lastDeviceEvent || lastDeviceEvent.seq <= mountedEventSeqRef.current) return;
     mountedEventSeqRef.current = lastDeviceEvent.seq;
+    if (!onboardingRef.current) return;
     const report = lastDeviceEvent.report;
     if (report && typeof report.device_id === "string") {
       const reportEpoch = report.login_epoch ?? null;
-      if (report.login_epoch === undefined || reportEpoch === loginEpochRef.current) {
+      if (reportEpoch === loginEpochRef.current) {
         setRevocationReport((prev) =>
           !prev || prev.device_id === report.device_id ? report : prev
         );
       }
     }
     void loadDevicesPage(0, false);
-  }, [lastDeviceEvent, loadDevicesPage]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastDeviceEvent]);
 
   const handleConfigureRelay = async (mode: "save" | "disable" | "remove") => {
     setBusy(true);
@@ -331,11 +361,11 @@ export function HomeRelayPanel({
         ttl_secs: 120,
         start_home: true,
       });
-      // Refresh live status through unified epoch-checked reader, but bind payload to ITS OWN issued route & cert fp!
+      // Refresh live status through unified epoch-checked reader; `isPairingPayloadUsable` checks
+      // the payload's actual issued endpoints (so LAN-only fallback invites stay valid when relay is down).
       await refreshHome();
       if (!mountedRef.current) return;
       setPairingPayload(payload);
-      setPairingRouteKey(deriveIssuedPayloadRouteKey(payload));
       setPairingInvalidReason(null);
       setNowMs(Date.now());
       setCopiedPayload(false);
@@ -350,13 +380,8 @@ export function HomeRelayPanel({
 
   const handleCopyPayload = () => {
     if (!pairingPayload) return;
-    // Re-check exact Date.now() and route at the instant of copying!
-    const liveCheck = isPairingPayloadUsable(
-      pairingPayload,
-      pairingRouteKey,
-      currentRouteKey,
-      Date.now()
-    );
+    // Re-check exact Date.now() and issued endpoints against live homeStatus at the instant of copying!
+    const liveCheck = isPairingPayloadUsable(pairingPayload, homeStatus, Date.now());
     if (!liveCheck.usable) {
       setPairingPayload(null);
       setCopiedPayload(false);
@@ -380,10 +405,15 @@ export function HomeRelayPanel({
   };
 
   const handleRevokeDevice = async (confirm: PendingRevokeConfirm) => {
-    if (confirm.scopeKey !== scopeKeyRef.current || directoryStale) {
+    if (
+      !onboardingRef.current ||
+      confirm.scopeKey !== scopeKeyRef.current ||
+      confirm.loginEpoch !== loginEpochRef.current ||
+      directoryStale
+    ) {
       setConfirmRevoke(null);
       setError("账号状态已变更，旧设备确认已自动取消，请重新核对最新设备列表。");
-      void loadDevicesPage(0, false);
+      void onRefreshOnboardingAndHomeRef.current?.();
       return;
     }
     setBusy(true);
@@ -821,17 +851,28 @@ export function HomeRelayPanel({
         )}
 
         <div className="home-device-list">
-          {devices.map((d) => {
+          {devices.map((d, idx) => {
             const isSelf = d.device_id === thisDeviceId;
             const sources = knownFrom[d.device_id] ?? [];
+            const hasKeyConflict =
+              sources.includes("key_conflict") ||
+              devices.some(
+                (other) =>
+                  other.device_id === d.device_id &&
+                  other.ed25519_pubkey &&
+                  d.ed25519_pubkey &&
+                  other.ed25519_pubkey !== d.ed25519_pubkey
+              );
             const confirming =
               confirmRevoke !== null &&
               confirmRevoke.deviceId === d.device_id &&
-              confirmRevoke.scopeKey === accountScopeKey;
+              confirmRevoke.scopeKey === accountScopeKey &&
+              confirmRevoke.loginEpoch === currentLoginEpoch &&
+              confirmRevoke.deviceKey === (d.ed25519_pubkey ?? null);
             const badgeKind = classifyDeviceRevocationBadge(d, sources, revocationReport);
             return (
               <div
-                key={d.device_id}
+                key={`${d.device_id}:${d.ed25519_pubkey ?? "nokey"}:${idx}`}
                 className="home-device-row"
                 data-home-device-id={d.device_id}
               >
@@ -841,7 +882,7 @@ export function HomeRelayPanel({
                       className={`sidebar-status-dot ${
                         badgeKind === "home_revoked"
                           ? "danger"
-                          : badgeKind === "account_only_revoked"
+                          : badgeKind === "account_only_revoked" || hasKeyConflict
                             ? "warn"
                             : d.online
                               ? "ok"
@@ -851,6 +892,11 @@ export function HomeRelayPanel({
                     />
                     <strong>{d.display_name || d.device_id}</strong>
                     {isSelf && <span className="v2-tag ok">当前设备</span>}
+                    {hasKeyConflict && (
+                      <span className="host-chip host-warn" data-device-key-conflict="true">
+                        公钥冲突（请按公钥核对）
+                      </span>
+                    )}
                     {badgeKind === "home_revoked" && (
                       <span className="host-chip host-error" data-device-revocation-badge="home">
                         访问已吊销
@@ -864,8 +910,12 @@ export function HomeRelayPanel({
                   </div>
                   <div className="v2-muted-note">
                     <code>{d.device_id}</code> · {d.platform} · {d.role}
+                    {d.ed25519_pubkey && ` · 公钥 ${d.ed25519_pubkey.slice(0, 8)}…`}
                     {sources.length > 0 &&
-                      ` · 来源：${sources.map((s) => SOURCE_BADGES[s] ?? s).join(" / ")}`}
+                      ` · 来源：${sources
+                        .filter((s) => s !== "key_conflict")
+                        .map((s) => SOURCE_BADGES[s] ?? s)
+                        .join(" / ")}`}
                   </div>
                 </div>
                 <div className="home-device-actions">
