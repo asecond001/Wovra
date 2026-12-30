@@ -1344,7 +1344,11 @@ impl M1Engine {
 
     /// Drops the remembered identity of a project the user removed. Its graphs stay readable.
     pub fn forget_project(&self, dir: &Path) -> Result<()> {
-        self.db().execute("DELETE FROM m1_project_repo WHERE root = ?1", [dir.display().to_string()])?;
+        // It is stored as the system names it: on Windows with the verbatim prefix.
+        self.db().execute(
+            r"DELETE FROM m1_project_repo WHERE root IN (?1, '\\?\' || ?1)",
+            [dir.display().to_string()],
+        )?;
         Ok(())
     }
 

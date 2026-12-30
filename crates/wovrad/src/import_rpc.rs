@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    fs, io,
+    io,
     path::PathBuf,
 };
 use wovra_import::{
@@ -37,7 +37,10 @@ use wovra_import::{
     redact::{scrub_path, scrub_shown},
     scan, summary_of,
 };
-use wovra_m1::{ErrorCode, M1Error, util::sha256_hex};
+use wovra_m1::{
+    ErrorCode, M1Error,
+    util::{canonical_path, sha256_hex},
+};
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
 /// Sessions written in one transaction, and bytes of them as they are stored, after which it is
@@ -1217,7 +1220,7 @@ fn wish(
     env: &HostEnv,
     targets: &Targets<'_>,
 ) -> Result<Wish, M1Error> {
-    let dir = dir.map(|d| user_path(d, env)).transpose()?.map(fs::canonicalize).transpose()?;
+    let dir = dir.map(|d| user_path(d, env)).transpose()?.map(canonical_path).transpose()?;
     let wish = Wish { dir, project_id: project_id.cloned(), keep_project };
     targets.check(&wish)?;
     Ok(wish)
@@ -1812,7 +1815,8 @@ fn announce(events: &EventBus, out: &Outcome) {
 mod tests {
     use super::*;
     use crate::role::{DaemonRoleMode, RoleBinding, RoleGuard};
-    use std::{fmt::Write as _, path::Path, process::Command};
+    use std::{fmt::Write as _, fs, path::Path, process::Command};
+    use wovra_m1::util::normalize_windows_drive_path;
 
     struct World {
         tmp: tempfile::TempDir,
@@ -1841,7 +1845,7 @@ mod tests {
 
     impl World {
         fn path(&self, name: &str) -> PathBuf {
-            fs::canonicalize(self.tmp.path()).unwrap().join(name)
+            normalize_windows_drive_path(&fs::canonicalize(self.tmp.path()).unwrap().join(name))
         }
 
         /// Writes a Claude Code session of `turns` questions and answers in `cwd`.
@@ -3354,9 +3358,11 @@ mod tests {
     fn a_source_with_very_many_places_and_fields_is_paged_to_its_end() {
         let w = world();
         let dir = w.path("data");
-        // Every place has a database with fields nobody knows, by names as long as can be.
+        // Every place has a database with fields nobody knows, whose names take six times their
+        // length in an answer. The directories are named as every system allows, and short enough
+        // for the 260 characters of a path on Windows.
         for n in 0..60 {
-            let place = dir.join(format!("Cindy{n:02}{}", "\u{1}".repeat(180)));
+            let place = dir.join(format!("Cindy{n:02}{}", "长".repeat(60)));
             fs::create_dir_all(&place).unwrap();
             let conn = Connection::open(place.join("cindy-x.db")).unwrap();
             let odd: Vec<_> = (0..20).map(|k| format!("\"{n}_{k}{}\" TEXT", "\u{1}".repeat(90))).collect();
@@ -3372,11 +3378,13 @@ mod tests {
         let env = HostEnv { app_data: Some(dir), ..HostEnv::default() };
         let sources = vec![json!({ "source": "cindy" }); 8];
         let (mut offset, mut snapshot, mut seen) = (json!(0), Value::Null, 0);
+        let mut shortened = false;
         while !offset.is_null() {
             let params = json!({ "sources": sources, "offset": offset, "snapshot": snapshot }).to_string();
             let v = call(&w.store, &w.events, &env, "v2.import.scan", &params, &mut vec![]).unwrap();
             assert!(v.to_string().len() <= MAX_ANSWER);
             assert!(v["sources"][0]["roots"].as_array().unwrap().len() <= 21);
+            shortened |= v["sources"][0]["is_shortened"] == true;
             let all = v["sources"].as_array().unwrap().iter().flat_map(|s| s["projects"].as_array().unwrap());
             let here: usize = all.map(|p| p["sessions"].as_array().unwrap().len()).sum();
             assert!(here > 0, "every answer gets further");
@@ -3384,6 +3392,7 @@ mod tests {
             (offset, snapshot) = (v["next_offset"].clone(), v["snapshot"].clone());
         }
         assert_eq!(seen, 8 * 60);
+        assert!(shortened, "there was more to say than fits");
     }
 
     #[test]

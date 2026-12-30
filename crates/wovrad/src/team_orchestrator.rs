@@ -59,7 +59,7 @@ use wovra_m1::{
     git_iso::MAX_DIFF_BYTES,
     isolation::ISOLATION_LABEL,
     now_wall_ms,
-    util::{ensure_private_dir, sha256_hex},
+    util::{canonical_path, ensure_private_dir, normalize_windows_drive_path, sha256_hex},
 };
 
 const NODE: &str = "worker-1";
@@ -304,7 +304,7 @@ impl TeamOrchestrator {
             providers: p.providers,
             catalog: p.catalog,
             egress: p.egress,
-            worktree_root: p.worktree_root,
+            worktree_root: normalize_windows_drive_path(&p.worktree_root),
             publisher_id: p.publisher_id,
             closing: AtomicBool::new(false),
             driver_state: Mutex::default(),
@@ -961,8 +961,7 @@ impl TeamOrchestrator {
         };
         let project = self.open_project(&fresh.project_id)?;
         let repo_dir = PathBuf::from(&project.repo_path);
-        let canon_repo = fs::canonicalize(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
-        let repo_str = canon_repo.display().to_string();
+        let canon_repo = canonical_path(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
         let rlock = self.repo_lock(&project.repo_path);
         let _rguard = rlock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1026,7 +1025,8 @@ impl TeamOrchestrator {
         });
         if intent.publisher_id != self.publisher_id
             || intent.project_id != fresh.project_id
-            || intent.repo_path != repo_str
+            // It is part of what was signed, so one of an earlier version keeps its spelling.
+            || normalize_windows_drive_path(Path::new(&intent.repo_path)) != canon_repo
             || intent.policy_version != project.policy_version
             || intent.verification_trust != VERIFICATION_TRUST_LOCAL_SANDBOX
             || intent.expires_at_ms <= intent.recorded_at_ms
@@ -2960,7 +2960,7 @@ impl TeamOrchestrator {
         }
 
         let target_ref = format!("refs/heads/{}", proposal.target_branch);
-        let canon_repo = fs::canonicalize(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
+        let canon_repo = canonical_path(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
         let checked_out_in = find_worktree_for_branch(&repo_dir, &target_ref)?;
         let checked_out_in_main = match checked_out_in {
             Some(wt) if wt == canon_repo => true,
@@ -5891,7 +5891,7 @@ impl TeamOrchestrator {
         exec_seq: Option<(&str, i64)>,
     ) -> Result<IntegrationProposal, M1Error> {
         let repo_dir = PathBuf::from(&project.repo_path);
-        let canon_repo = fs::canonicalize(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
+        let canon_repo = canonical_path(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
         let repo_str = canon_repo.display().to_string();
         let lock = self.repo_lock(&project.repo_path);
         let _serial = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -7155,7 +7155,7 @@ impl TeamOrchestrator {
             ));
         }
         // #15: Keep `team_owned_branches.expected_sha` synced with the landed worker commit!
-        let canon_repo = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+        let canon_repo = canonical_path(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
         let _ = self.team_store.update_owned_branch_sha(
             &canon_repo.display().to_string(),
             &branch_ref,
@@ -7182,9 +7182,9 @@ impl TeamOrchestrator {
         expected_branch: &str,
         allow_active_candidate_head: bool,
     ) -> Result<String, M1Error> {
-        let canon_root = fs::canonicalize(&self.worktree_root).unwrap_or_else(|_| self.worktree_root.clone());
+        let canon_root = canonical_path(&self.worktree_root).unwrap_or_else(|_| self.worktree_root.clone());
         let expected_wt = canon_root.join(team_id).join(&worker.worker_id);
-        let canon_wt = fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+        let canon_wt = canonical_path(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
         if !canon_wt.starts_with(&canon_root) || canon_wt != expected_wt {
             return Err(M1Error::new(
                 ErrorCode::PolicyDenied,
@@ -7207,7 +7207,7 @@ impl TeamOrchestrator {
             ));
         }
 
-        let canon_repo = fs::canonicalize(expected_repo).unwrap_or_else(|_| expected_repo.to_path_buf());
+        let canon_repo = canonical_path(expected_repo).unwrap_or_else(|_| expected_repo.to_path_buf());
         let repo_str = canon_repo.display().to_string();
         if let Some(owner_repo) = worker.worktree_repo_path.as_deref()
             && owner_repo != repo_str
@@ -7279,7 +7279,7 @@ impl TeamOrchestrator {
         feature: &TeamFeature,
         worker: &TeamWorker,
     ) -> Result<(PathBuf, String, String, String), M1Error> {
-        let canon_repo = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+        let canon_repo = canonical_path(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
         let repo_str = canon_repo.display().to_string();
 
         if let (Some(wt), Some(br)) = (worker.worktree_path.as_deref(), worker.branch_name.as_deref()) {
@@ -7373,7 +7373,7 @@ impl TeamOrchestrator {
                 format!("git worktree add failed: {}", add.stderr.trim()),
             ));
         }
-        let canon = fs::canonicalize(&wt_path).unwrap_or(wt_path);
+        let canon = canonical_path(&wt_path).unwrap_or(wt_path);
         if let Err(e) = self.v2_store.register_team_worktree(
             &project.project_id,
             &team.team_id,
@@ -7498,8 +7498,8 @@ impl TeamOrchestrator {
         wt: &Path,
         branch: Option<&str>,
     ) -> Result<bool, M1Error> {
-        let canon_root = fs::canonicalize(&self.worktree_root).unwrap_or_else(|_| self.worktree_root.clone());
-        let canon_wt = fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
+        let canon_root = canonical_path(&self.worktree_root).unwrap_or_else(|_| self.worktree_root.clone());
+        let canon_wt = canonical_path(wt).unwrap_or_else(|_| wt.to_path_buf());
         if !canon_wt.starts_with(&canon_root) {
             return Err(M1Error::new(
                 ErrorCode::PolicyDenied,
@@ -7567,7 +7567,7 @@ impl TeamOrchestrator {
         branch_name: &str,
         fallback_expected_sha: Option<&str>,
     ) -> Result<bool, M1Error> {
-        let canon_repo = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+        let canon_repo = canonical_path(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
         let repo_str = canon_repo.display().to_string();
         let branch_ref = format!("refs/heads/{branch_name}");
         let expected_sha = match self.team_store.get_owned_branch(&repo_str, &branch_ref)? {
@@ -7708,8 +7708,8 @@ impl TeamOrchestrator {
         project_id: &str,
         team_id: &str,
     ) -> Result<(), M1Error> {
-        let canon_root = fs::canonicalize(&self.worktree_root).unwrap_or_else(|_| self.worktree_root.clone());
-        let canon_repo = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+        let canon_root = canonical_path(&self.worktree_root).unwrap_or_else(|_| self.worktree_root.clone());
+        let canon_repo = canonical_path(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
         let repo_common = git_common_dir(&canon_repo)?;
 
         let bound_worker_ids: HashSet<String> = self
@@ -7733,7 +7733,7 @@ impl TeamOrchestrator {
             }
             let expected_wt = canon_root.join(team_id).join(&worker_id);
             let wt_pb = PathBuf::from(&wt_str);
-            let canon_wt = fs::canonicalize(&wt_pb).unwrap_or_else(|_| wt_pb.clone());
+            let canon_wt = canonical_path(&wt_pb).unwrap_or_else(|_| wt_pb.clone());
             if !canon_wt.starts_with(&canon_root) || canon_wt != expected_wt {
                 continue;
             }
@@ -10116,6 +10116,7 @@ impl GitOut {
     }
 }
 
+#[cfg(not(windows))]
 fn developer_dir() -> PathBuf {
     fs::read_link("/var/db/xcode_select_link")
         .ok()
@@ -10528,7 +10529,7 @@ fn git_common_dir(dir: &Path) -> Result<PathBuf, M1Error> {
     }
     let raw = PathBuf::from(out.stdout.trim());
     let abs = if raw.is_absolute() { raw } else { dir.join(raw) };
-    Ok(fs::canonicalize(&abs).unwrap_or(abs))
+    Ok(canonical_path(&abs).unwrap_or(abs))
 }
 
 fn git_rev_parse_head(dir: &Path) -> Result<String, M1Error> {
@@ -10585,7 +10586,7 @@ fn find_worktree_for_branch(repo_dir: &Path, target_ref: &str) -> Result<Option<
     for line in out.stdout.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             let path = PathBuf::from(p.trim());
-            current_wt = Some(fs::canonicalize(&path).unwrap_or(path));
+            current_wt = Some(canonical_path(&path).unwrap_or(path));
         } else if let Some(b) = line.strip_prefix("branch ") {
             if b.trim() == target_ref {
                 return Ok(current_wt);

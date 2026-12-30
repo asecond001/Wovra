@@ -24,7 +24,7 @@ use crate::{
     process::OWNER_CONFIG,
     sandbox::{RelPath, WorkspaceGuard},
     supervisor::{self, Hooks, Limits},
-    util::{clip, create_private_dir, path_dev_ino, sha256_hex, validate_id},
+    util::{clip, create_private_dir, normalize_windows_drive_path, path_dev_ino, sha256_hex, validate_id},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -118,6 +118,11 @@ pub enum Composition {
     Conflict { node_id: String, files: Vec<String>, message: String },
 }
 
+/// `path` as Git is told it. On Windows it takes a verbatim one for the name of a server.
+fn git_path(path: &Path) -> String {
+    normalize_windows_drive_path(path).display().to_string()
+}
+
 /// A Git command context with fixed hardening.
 #[derive(Debug, Clone)]
 pub struct Git {
@@ -131,7 +136,7 @@ pub struct Git {
 
 impl Git {
     fn new(cwd: &Path) -> Self {
-        let ceiling = cwd.parent().unwrap_or(cwd).display().to_string();
+        let ceiling = git_path(cwd.parent().unwrap_or(cwd));
         Self {
             cwd: cwd.to_path_buf(),
             env: vec![
@@ -145,7 +150,7 @@ impl Git {
 
     fn with_env(&self, key: &str, value: impl AsRef<Path>) -> Self {
         let mut git = self.clone();
-        git.env.push((key.into(), value.as_ref().display().to_string()));
+        git.env.push((key.into(), git_path(value.as_ref())));
         git
     }
 
@@ -896,7 +901,7 @@ impl GraphRepo {
                 "--no-tags",
                 "--no-write-fetch-head",
                 "--depth=1",
-                &source.root.display().to_string(),
+                &git_path(&source.root),
                 base,
             ],
             None,
@@ -998,7 +1003,7 @@ impl GraphRepo {
             "--template=",
             "--object-format",
             format,
-            &git_dir.display().to_string(),
+            &git_path(git_dir),
         ])?;
         fs::create_dir_all(git_dir.join("info"))?;
         fs::write(git_dir.join("info/attributes"), NEUTRAL_ATTRIBUTES)?;
@@ -1070,10 +1075,7 @@ impl GraphRepo {
         self.pin("export", candidate)?;
         let _ = fs::remove_file(dest);
         let not_base = format!("^{base}");
-        self.git.bytes(
-            &["bundle", "create", &dest.display().to_string(), "refs/wovra/export", &not_base],
-            None,
-        )?;
+        self.git.bytes(&["bundle", "create", &git_path(dest), "refs/wovra/export", &not_base], None)?;
         Ok(())
     }
 

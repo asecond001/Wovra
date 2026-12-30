@@ -14,6 +14,7 @@ use std::{
     fs,
     path::Path,
 };
+use wovra_m1::util::normalize_windows_drive_path;
 
 /// The fields of a record that are used. Everything else is passed over without being kept.
 #[derive(Default, Deserialize)]
@@ -256,7 +257,7 @@ fn session(
     // A session may have moved about. The directory it belongs to is the one it was filed under.
     let path = said_in
         .iter()
-        .find(|c| encode(c) == dir_name)
+        .find(|c| encode(c) == without_verbatim(&dir_name))
         .map(|c| (*c).to_owned())
         .or_else(|| known.path.clone())
         .or_else(|| said_in.first().map(|c| (*c).to_owned()))
@@ -391,12 +392,22 @@ fn answer(b: &mut Builder, m: &Message, at: Option<u64>) {
 
 /// How Claude Code names the folder of a project.
 fn encode(path: &str) -> String {
+    let path = normalize_windows_drive_path(Path::new(path)).display().to_string();
     path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+/// The folder name of the same directory if Claude Code was started with it as `\\?\C:\…`.
+fn without_verbatim(name: &str) -> &str {
+    match name.strip_prefix("----") {
+        Some(rest) if matches!(rest.as_bytes(), [d, b'-', b'-', ..] if d.is_ascii_alphabetic()) => rest,
+        _ => name,
+    }
 }
 
 /// The directory a folder name stands for. `-` may have been any character, so directories that
 /// exist decide; what does not exist is taken to have been `/`.
 fn decode(name: &str) -> Option<String> {
+    let name = without_verbatim(name);
     let (root, rest) = match name.as_bytes() {
         [b'-', _, ..] => ("/".to_owned(), &name[1..]),
         [drive, b'-', b'-', ..] if drive.is_ascii_alphabetic() => {
@@ -431,16 +442,28 @@ fn decode(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wovra_m1::util::canonical_path;
 
     #[test]
     fn folder_names_are_decoded_by_what_exists() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = fs::canonicalize(tmp.path()).unwrap().join("my-app/sub.dir");
+        let dir = canonical_path(tmp.path()).unwrap().join("my-app").join("sub.dir");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.display().to_string();
         assert_eq!(decode(&encode(&path)), Some(path));
         assert_eq!(decode("-nowhere-at-all").as_deref(), Some("/nowhere/at/all"));
         assert_eq!(decode("nothing"), None);
+    }
+
+    #[test]
+    fn a_verbatim_windows_directory_is_the_same_one() {
+        assert_eq!(encode(r"\\?\C:\no such\app"), "C--no-such-app");
+        assert_eq!(encode(r"C:\no such\app"), "C--no-such-app");
+        for name in ["C--nowhere-app", "----C--nowhere-app"] {
+            assert_eq!(decode(name).as_deref(), Some(r"C:\nowhere\app"));
+        }
+        // A share has no drive, and is what it was.
+        assert_eq!(encode(r"\\?\UNC\server\app"), "----UNC-server-app");
     }
 
     #[test]

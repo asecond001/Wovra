@@ -24,7 +24,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wovra_m1::{ErrorCode, M1Error};
+use wovra_m1::{ErrorCode, M1Error, util::canonical_path};
 
 pub const MAX_CONCURRENT_PTYS: usize = 8;
 const MAX_WRITE_BYTES: usize = 256 * 1024;
@@ -190,7 +190,7 @@ impl PtyManager {
                 format!("PTY cwd does not exist: {}", cwd.display()),
             ));
         }
-        let cwd = std::fs::canonicalize(cwd)?;
+        let cwd = canonical_path(cwd)?;
         let size =
             PtySize { rows: rows.clamp(5, 200), cols: cols.clamp(20, 400), pixel_width: 0, pixel_height: 0 };
         let slot = Slot::take(&self.shared)?;

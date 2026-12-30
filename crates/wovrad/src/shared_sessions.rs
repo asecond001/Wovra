@@ -23,7 +23,10 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use wovra_m1::{ErrorCode, M1Error, util::ensure_private_dir};
+use wovra_m1::{
+    ErrorCode, M1Error,
+    util::{canonical_path, ensure_private_dir, normalize_windows_drive_path},
+};
 
 fn refuse(message: String) -> M1Error {
     M1Error::new(ErrorCode::InvalidArgument, format!("ERR_SHARED_SESSIONS: {message}"))
@@ -436,11 +439,15 @@ fn adopt_stepwise(
         .query_row("SELECT repo_path FROM v2_projects WHERE project_id = 'proj-default'", [], |r| {
             r.get::<_, String>(0)
         })
-        .optional()?;
-    let here = workspace_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
+        .optional()?
+        .map(|p| normalize_windows_drive_path(Path::new(&p)));
+    let here = workspace_dir.map(|d| canonical_path(d).unwrap_or_else(|_| d.to_path_buf()));
     let here = match project {
-        Some(p) if here.as_deref() == Some(Path::new(&p)) => PathBuf::from(p),
-        Some(p) => return Err(refuse(format!("the sessions belong to {p}; name it with --workspace-dir"))),
+        Some(p) if here.as_ref() == Some(&p) => p,
+        Some(p) => {
+            let p = p.display();
+            return Err(refuse(format!("the sessions belong to {p}; name it with --workspace-dir")));
+        }
         None => return Err(refuse(format!("{} holds no project", shared.display()))),
     };
     let copy = copy(&source, &ensure_private_dir(&root.join("workbench"))?)?;
@@ -488,7 +495,7 @@ mod tests {
         /// The shared database has the conversations `main`, "of alice", and `second`.
         fn new() -> Self {
             let tmp = tempfile::tempdir().unwrap();
-            let base = fs::canonicalize(tmp.path()).unwrap();
+            let base = canonical_path(tmp.path()).unwrap();
             let (root, project) = (ensure_private_dir(&base.join("state")).unwrap(), base.join("p"));
             fs::create_dir(&project).unwrap();
             drop(V2Store::open(&root, Some(&project)).unwrap());
@@ -637,17 +644,25 @@ mod tests {
         }
     }
 
-    /// Runs SQL as another program would, or at least as another connection.
+    /// Runs SQL as another program would, or at least as another connection. `true` only if all of
+    /// it was done: without `-bail`, some versions of the program end well after an error.
     fn elsewhere(db: &Path, sql: &str) -> bool {
-        match std::process::Command::new("sqlite3").arg(db).arg(sql).output() {
-            Ok(out) => out.status.success(),
-            Err(_) => Connection::open(db).unwrap().execute_batch(sql).is_ok(),
+        let sql = format!("PRAGMA foreign_keys = ON; {sql}");
+        match std::process::Command::new("sqlite3").arg("-bail").arg(db).arg(&sql).output() {
+            Ok(out) => out.status.success() && out.stderr.is_empty(),
+            Err(_) => Connection::open(db).unwrap().execute_batch(&sql).is_ok(),
         }
     }
 
     #[test]
     fn what_others_write_meanwhile_is_kept_or_refused() {
-        let device = "INSERT INTO v2_devices VALUES ('late', '{}')";
+        let device = "INSERT INTO v2_devices VALUES ('late', '{}')".to_owned();
+        // A new database has no project yet, and no conversation is without one.
+        let conversation_of_its_own = format!(
+            "INSERT OR IGNORE INTO v2_projects (project_id, name, repo_path, created_at_ms, updated_at_ms)
+             VALUES ('proj-default', 'late', 'late', 1, 1); {}",
+            insert("late")
+        );
         for had_one in [false, true] {
             for at in [Step::Copied, Step::Opened, Step::Imported, Step::Done] {
                 for conversation in [false, true] {
@@ -660,7 +675,7 @@ mod tests {
                     }
                     let shared = f.root.join(FILE_NAME);
                     let mut written = false;
-                    let sql = if conversation { insert("late") } else { device.to_owned() };
+                    let sql = if conversation { &conversation_of_its_own } else { &device };
                     let done = adopt_stepwise(&f.root, &f.binding("alice"), Some(&f.project), &mut |step| {
                         assert!(!elsewhere(&shared, &insert("late")), "nobody can add to the source");
                         if step == at {
@@ -668,7 +683,7 @@ mod tests {
                                 // Another workbench appears where there was none.
                                 fs::write(&target, &own).unwrap();
                             }
-                            written = elsewhere(&target, &sql);
+                            written = elsewhere(&target, sql);
                         }
                         Ok(())
                     });
@@ -693,28 +708,39 @@ mod tests {
     #[test]
     fn a_change_that_is_being_written_is_never_left_out() {
         for own in [false, true] {
-            for wait in [1500, 6500] {
+            // Whether the other one is done while this one waits, or only after it has given up.
+            for in_time in [true, false] {
                 let f = Fixture::new();
                 drop(f.launch("alice"));
                 let path = if own { f.dir("alice").join(FILE_NAME) } else { f.root.join(FILE_NAME) };
                 let (ready, started) = mpsc::channel();
+                let (release, released) = mpsc::channel();
                 let done = std::thread::scope(|s| {
                     s.spawn(move || {
                         let conn = Connection::open(path).unwrap();
                         conn.execute_batch("BEGIN IMMEDIATE; UPDATE v2_sessions SET title = 'new';").unwrap();
                         conn.execute_batch(&insert("late")).unwrap();
                         ready.send(()).unwrap();
-                        std::thread::sleep(Duration::from_millis(wait));
+                        released.recv().unwrap();
+                        if in_time {
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
                         conn.execute_batch("COMMIT").unwrap();
                     });
                     started.recv().unwrap();
-                    f.adopt("alice")
+                    if in_time {
+                        release.send(()).unwrap();
+                        return f.adopt("alice");
+                    }
+                    let done = f.adopt("alice");
+                    release.send(()).unwrap();
+                    done
                 });
                 match done {
                     // It waited, and has all of it.
-                    Ok(_) => assert!(!own && wait < 5000),
+                    Ok(_) => assert!(!own && in_time),
                     Err(e) => {
-                        assert!(own || (wait > 5000 && e.code() == ErrorCode::StateLocked), "{e}");
+                        assert!(own || (!in_time && e.code() == ErrorCode::StateLocked), "{e}");
                         // The workspace has what it had, and nothing is in the way of trying again.
                         let has = titles(&f.launch("alice").db());
                         assert_eq!(has, if own { vec!["late", "new"] } else { vec!["主对话"] });

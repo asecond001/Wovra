@@ -43,7 +43,9 @@ use std::{path::PathBuf, sync::Arc};
 use wovra_client::WovraClient;
 use wovra_import::HostEnv;
 use wovra_m1::{
-    AuthenticatedSession, ErrorCode, GraphOwner, M1Engine, M1Error, NewTask, TaskGraph, codex::EngineSpec,
+    AuthenticatedSession, ErrorCode, GraphOwner, M1Engine, M1Error, NewTask, TaskGraph,
+    codex::EngineSpec,
+    util::{canonical_path, normalize_windows_drive_path},
 };
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
@@ -322,7 +324,7 @@ impl V2Manager {
     /// The project new tasks of the workspace itself are for.
     pub fn workspace_owner(&self) -> Result<Option<GraphOwner>, M1Error> {
         let Some(dir) = &self.workspace_dir else { return Ok(None) };
-        let dir = std::fs::canonicalize(dir)?;
+        let dir = canonical_path(dir)?;
         Ok(self.store.project_at(&dir)?.as_ref().map(owner_of))
     }
 
@@ -468,7 +470,9 @@ impl V2Manager {
             graph_id: &graph.id,
             title: &graph.title,
             body: &body,
-            work_dir: &graph.repo_path,
+            work_dir: &normalize_windows_drive_path(std::path::Path::new(&graph.repo_path))
+                .display()
+                .to_string(),
             allowed_paths: &allowed,
             harness: engine.as_str(),
             model: model.unwrap_or_default(),

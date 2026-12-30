@@ -24,7 +24,7 @@ use std::{
 };
 use wovra_m1::{
     ErrorCode, M1Error,
-    util::{ensure_private_dir, sha256_hex, validate_id},
+    util::{canonical_path, ensure_private_dir, normalize_windows_drive_path, sha256_hex, validate_id},
 };
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
@@ -702,6 +702,18 @@ pub(crate) fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Res
 }
 
 /// Creates the schema or brings that of the first builds up to date, in one transaction.
+/// Earlier versions stored directories on Windows as `\\?\C:\…`. They are compared as text with
+/// those of [`canonical_path`], so they are spelled as those are.
+pub(crate) fn drop_verbatim_prefixes(tx: &Transaction<'_>, columns: &[(&str, &str)]) -> Result<(), M1Error> {
+    for (table, column) in columns {
+        tx.execute_batch(&format!(
+            r"UPDATE OR IGNORE {table} SET {column} = substr({column}, 5)
+              WHERE {column} GLOB '\\[?]\[A-Za-z]:\*'"
+        ))?;
+    }
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -812,6 +824,16 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
     crate::import_rpc::ensure_schema(&tx)?;
+    drop_verbatim_prefixes(
+        &tx,
+        &[
+            ("v2_projects", "repo_path"),
+            ("v2_sessions", "worktree_path"),
+            ("v2_team_worktrees", "worktree_path"),
+            ("v2_approvals", "work_dir"),
+            ("v2_handoff_packets", "work_dir"),
+        ],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -931,7 +953,7 @@ impl V2Store {
     }
 
     fn ensure_default_project_and_session(&self, ws_dir: &Path) -> Result<(), M1Error> {
-        let canon = fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
+        let canon = canonical_path(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
         let snap = inspect_git_summary(&canon);
         let project = default_project(&canon);
         self.write(|tx| {
@@ -968,7 +990,7 @@ impl V2Store {
                 format!("project directory does not exist: {}", input.repo_path.display()),
             ));
         }
-        let canon = fs::canonicalize(&input.repo_path)?;
+        let canon = canonical_path(&input.repo_path)?;
         let repo_path_str = canon.display().to_string();
         let harness = input.default_harness.unwrap_or_else(|| "antigravity".to_owned());
         validate_harness(&harness)?;
@@ -1152,6 +1174,7 @@ impl V2Store {
     /// The projects in use that work in `path`: it is their directory, the worktree of one of
     /// their sessions, or an isolated team worker worktree.
     fn projects_at(&self, path: &Path) -> Result<Vec<ProjectRecord>, M1Error> {
+        let path = normalize_windows_drive_path(path);
         let conn = self.db();
         let mut stmt = conn.prepare(&format!(
             "SELECT {PROJECT_COLUMNS} FROM v2_projects WHERE archived = 0 AND (repo_path = ?1 OR project_id IN
@@ -1171,7 +1194,7 @@ impl V2Store {
         worker_id: &str,
         worktree_path: &Path,
     ) -> Result<(), M1Error> {
-        let canon = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        let canon = canonical_path(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
         let path_str = canon.display().to_string();
         let now = now_wall_ms() as i64;
         self.write(|tx| {
@@ -1212,7 +1235,7 @@ impl V2Store {
         worker_id: &str,
         worktree_path: &Path,
     ) -> Result<bool, M1Error> {
-        let canon = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        let canon = canonical_path(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
         let exists: bool = self.db().query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM v2_team_worktrees
@@ -1268,7 +1291,7 @@ impl V2Store {
         worker_id: &str,
         worktree_path: &Path,
     ) -> Result<bool, M1Error> {
-        let canon = fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        let canon = canonical_path(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
         self.write(|tx| {
             let n = tx.execute(
                 "DELETE FROM v2_team_worktrees
@@ -1482,7 +1505,7 @@ impl V2Store {
         // Looked at before the transaction: Git must not run while the database is locked.
         let worktree = match &patch.worktree_path {
             PatchField::Value(p) => {
-                let path = fs::canonicalize(p)
+                let path = canonical_path(p)
                     .map_err(|e| invalid(format!("worktree {p:?} cannot be opened: {e}")))?;
                 Some((path.clone(), git_common_dir(&path)))
             }
@@ -2886,7 +2909,7 @@ pub(crate) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
         .output()
         .ok()
         .filter(|o| o.status.success())?;
-    fs::canonicalize(String::from_utf8(out.stdout).ok()?.trim_end()).ok()
+    canonical_path(String::from_utf8(out.stdout).ok()?.trim_end()).ok()
 }
 
 /// Resource bounds for bounded streaming Git inspection (P1 #2).
@@ -2953,6 +2976,9 @@ enum StreamChunkMsg {
 /// Kills the entire process group created via `crate::cli::own_group` (including any descendants
 /// that inherited pipes even if the direct leader already exited) and reaps `child`.
 fn kill_stream_group(child: &mut Child, pgid: u32) {
+    // Windows has no such groups.
+    #[cfg(not(unix))]
+    let _ = pgid;
     #[cfg(unix)]
     if let Some(pid) = rustix::process::Pid::from_raw(pgid as i32) {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
@@ -3724,13 +3750,39 @@ mod tests {
         fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     }
 
+    #[test]
+    fn directories_of_earlier_versions_are_spelled_as_those_of_now() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = repo(&tmp.path().join("p"));
+        let store = V2Store::open(tmp.path(), Some(&dir)).unwrap();
+        let set = |path: &str| {
+            store.db().execute("UPDATE v2_projects SET repo_path = ?1", [path]).unwrap();
+            store.db().execute("UPDATE v2_sessions SET worktree_path = ?1", [path]).unwrap();
+        };
+        for (old, new) in [
+            (r"\\?\C:\work\repo", r"C:\work\repo"),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share"),
+            (r"C:\work\repo", r"C:\work\repo"),
+            ("/work/repo", "/work/repo"),
+        ] {
+            set(old);
+            drop(V2Store::open(tmp.path(), None).unwrap());
+            let (session, project) = store.session_and_project("main").unwrap();
+            assert_eq!((project.repo_path.as_str(), session.worktree_path.as_deref()), (new, Some(new)));
+            // The engine still says it as the system does.
+            for path in [old, new] {
+                assert_eq!(store.project_at(Path::new(path)).unwrap().unwrap().project_id, "proj-default");
+            }
+        }
+    }
+
     fn repo(at: &Path) -> PathBuf {
         fs::create_dir_all(at).unwrap();
         git(at, &["init", "-q", "-b", "main"]);
         fs::write(at.join("a.txt"), "a\n").unwrap();
         git(at, &["add", "."]);
         git(at, &["commit", "-q", "-m", "one"]);
-        fs::canonicalize(at).unwrap()
+        canonical_path(at).unwrap()
     }
 
     fn new_project(path: &Path) -> NewProjectInput {
@@ -4105,9 +4157,9 @@ mod tests {
         assert!(bind(&q).is_err() && bind(&tmp.path().join("none")).is_err());
         let x = bind(&tree).unwrap();
         let project = s.get_project("proj-default").unwrap();
-        assert_eq!(x.work_dir(&project), fs::canonicalize(&tree).unwrap());
+        assert_eq!(x.work_dir(&project), canonical_path(&tree).unwrap());
         // Egress decisions find the project from either directory.
-        for dir in [&p, &fs::canonicalize(&tree).unwrap()] {
+        for dir in [&p, &canonical_path(&tree).unwrap()] {
             assert_eq!(s.project_at(dir).unwrap().unwrap().project_id, "proj-default");
         }
         assert!(s.project_at(&q).unwrap().is_none());
@@ -4460,7 +4512,7 @@ mod tests {
         let NextTurn::AwaitingApproval(t, b) = s.begin_next_turn("main").unwrap() else { panic!() };
         assert_eq!(
             (t.turn_id.as_str(), b.work_dir),
-            ("t1", fs::canonicalize(tree).unwrap().display().to_string())
+            ("t1", canonical_path(tree).unwrap().display().to_string())
         );
         assert_eq!(s.approval_body(&a.approval_id).unwrap().0.state, "invalidated");
     }

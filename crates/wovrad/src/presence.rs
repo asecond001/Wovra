@@ -330,7 +330,7 @@ impl SessionPresenceLeaseManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn registered(&self) -> usize {
         self.inner().proxies.len()
     }

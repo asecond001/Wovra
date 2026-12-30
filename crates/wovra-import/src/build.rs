@@ -7,7 +7,8 @@ use crate::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
+use wovra_m1::util::normalize_windows_drive_path;
 
 const MAX_TEXT: usize = 64_000;
 const MAX_THINKING: usize = 8_000;
@@ -326,7 +327,10 @@ impl Builder {
 
     pub fn finish(mut self, app: SourceApp, m: Meta) -> ImportedSession {
         let mut warnings = m.warnings;
-        let mut local = m.project_path.filter(|p| !p.trim().is_empty());
+        let mut local = m
+            .project_path
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| normalize_windows_drive_path(Path::new(&p)).display().to_string());
         if local.as_ref().is_some_and(|p| p.len() > MAX_PATH) {
             local = None;
             warnings.push("the directory it names is no path; choose a project directory for it".into());

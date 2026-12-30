@@ -532,6 +532,7 @@ mod tests {
         path::Path,
         time::Duration,
     };
+    use wovra_m1::util::canonical_path;
     use wovra_m1::{AttemptIdentity, EgressProfile, GraphOwner};
     use wovra_proxy::{BrokerEndpoint, DnsResolver, TunnelDialer, TunnelStream, WorkspaceSensitivity};
 
@@ -601,7 +602,7 @@ mod tests {
             (c.resolver, c.dialer) = (Arc::new(Outside(echo)), Arc::new(Outside(echo)));
             c
         });
-        let repo = fs::canonicalize(repo).unwrap();
+        let repo = canonical_path(repo).unwrap();
         World { _tmp: tmp, store, presence, egress, repo }
     }
 
@@ -775,7 +776,7 @@ mod tests {
                 .unwrap();
             assert!(ok.success());
         };
-        let tree = fs::canonicalize(w._tmp.path()).unwrap().join("tree");
+        let tree = canonical_path(w._tmp.path()).unwrap().join("tree");
         git(&["init", "-q", "-b", "main"]);
         git(&["commit", "-q", "--allow-empty", "-m", "one"]);
         git(&["worktree", "add", "-q", "-b", "side", tree.to_str().unwrap()]);
@@ -1007,7 +1008,7 @@ mod tests {
     /// A Codex that renews its sign-in when asked over its app server, if `how` says so.
     fn renewing(w: &mut World, how: &str) {
         use std::os::unix::fs::PermissionsExt;
-        let dir = fs::canonicalize(w._tmp.path()).unwrap();
+        let dir = canonical_path(w._tmp.path()).unwrap();
         let bin = dir.join("codex");
         let script = format!(
             r#"#!/bin/sh
@@ -1040,7 +1041,7 @@ esac
     #[test]
     fn a_sign_in_that_is_about_to_end_is_renewed_once_by_its_own_program() {
         let mut w = world(&[]);
-        let dir = fs::canonicalize(w._tmp.path()).unwrap();
+        let dir = canonical_path(w._tmp.path()).unwrap();
         fs::write(dir.join("next.json"), token_json("at-2", 3_600_000)).unwrap();
         fs::write(dir.join("auth.json"), token_json("at-1", 60_000)).unwrap();
         renewing(&mut w, &format!("cp '{0}/next.json' '{0}/auth.json'", dir.display()));
@@ -1058,7 +1059,7 @@ esac
     #[test]
     fn a_sign_in_that_cannot_be_renewed_is_refused_with_the_reason() {
         let mut w = world(&[]);
-        let dir = fs::canonicalize(w._tmp.path()).unwrap();
+        let dir = canonical_path(w._tmp.path()).unwrap();
         renewing(&mut w, "true");
         // Ends in a minute, or just before the least it has to last: nothing starts with it.
         present(&w);

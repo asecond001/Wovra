@@ -208,14 +208,20 @@ pub fn verify_windows_owner_only_acl(report: &str, expected_sid: &str) -> std::r
 /// `Directory::GetAccessControl` / `File::GetAccessControl`) accept paths produced by
 /// `fs::canonicalize`. Leaves UNC paths (`\\?\UNC\...`), relative paths, and Unix paths untouched.
 pub fn normalize_windows_drive_path(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+    // A name that is no Unicode stays as it is; it could only be replaced by another one.
+    if let Some(rest) = path.to_str().and_then(|raw| raw.strip_prefix(r"\\?\")) {
         let b = rest.as_bytes();
         if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
             return PathBuf::from(rest);
         }
     }
     path.to_path_buf()
+}
+
+/// [`fs::canonicalize`] in the spelling that other programs, Git above all, accept on Windows and
+/// that is stored and compared: without the verbatim prefix of a drive.
+pub fn canonical_path(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    Ok(normalize_windows_drive_path(&fs::canonicalize(path)?))
 }
 
 /// Built-in .NET BCL PowerShell script that hardens a Windows directory or file DACL exclusively

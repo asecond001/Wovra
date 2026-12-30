@@ -10,13 +10,15 @@ use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap},
-    fs,
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
 };
 use wovra_import::{HostEnv, ImportedSession, redact::scrub_path};
-use wovra_m1::{ErrorCode, M1Error, util::sha256_hex};
+use wovra_m1::{
+    ErrorCode, M1Error,
+    util::{canonical_path, sha256_hex},
+};
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
 /// Where the user wants sessions to go, if they said so.
@@ -157,7 +159,7 @@ const CONFLICT: &str = "project_conflict";
 
 /// Where `path` is or would be, although its end does not exist.
 fn resolved(path: &Path) -> PathBuf {
-    let there = path.ancestors().find_map(|a| Some((a, fs::canonicalize(a).ok()?)));
+    let there = path.ancestors().find_map(|a| Some((a, canonical_path(a).ok()?)));
     there.and_then(|(a, real)| Some(real.join(path.strip_prefix(a).ok()?))).unwrap_or_else(|| path.to_owned())
 }
 
@@ -185,7 +187,7 @@ fn repository_of(dir: &Path) -> Option<Repository> {
         .ok()
         .filter(|o| o.status.success())?;
     let out = String::from_utf8(out.stdout).ok()?;
-    let mut lines = out.lines().map(|l| fs::canonicalize(l).ok());
+    let mut lines = out.lines().map(|l| canonical_path(l).ok());
     Some(Repository { top: lines.next()??, common: lines.next()?? })
 }
 
@@ -203,7 +205,7 @@ impl<'a> Targets<'a> {
     pub fn new(store: &'a V2Store, env: &HostEnv) -> Result<Self, M1Error> {
         let mut new = Self {
             store,
-            home: env.home.as_ref().and_then(|h| fs::canonicalize(h).ok()),
+            home: env.home.as_ref().and_then(|h| canonical_path(h).ok()),
             projects: vec![],
             known: Rc::default(),
             repositories: HashMap::new(),
@@ -354,14 +356,14 @@ impl<'a> Targets<'a> {
             return refuse("needs_project", format!("{shown:?} is no directory on this computer; {CHOOSE}"));
         }
         if path.is_dir()
-            && let Ok(dir) = fs::canonicalize(path)
+            && let Ok(dir) = canonical_path(path)
         {
             return self.safe(dir).map(|dir| (dir, None));
         }
         // A worktree that is gone, or a directory below: the repository around it may still exist.
         let repository = path.ancestors().skip(1).find(|a| a.join(".git").exists());
         let repository =
-            repository.and_then(|r| fs::canonicalize(r).ok()).filter(|r| self.home.as_ref() != Some(r));
+            repository.and_then(|r| canonical_path(r).ok()).filter(|r| self.home.as_ref() != Some(r));
         // It was in a strict project that is nearer than that.
         let gone = resolved(path);
         let around = self.projects.iter().filter(|p| p.is_strict() && gone.starts_with(&p.repo_path));

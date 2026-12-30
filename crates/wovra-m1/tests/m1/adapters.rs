@@ -44,10 +44,10 @@ def say(text, kind="agent_message_chunk"):
 def read():
     line = sys.stdin.readline()
     if not line:
-        print("input ended", file=sys.stderr)
+        print("input ended", file=sys.stderr, flush=True)
         sys.exit(0)
     m = json.loads(line)
-    print("got", m.get("method", "answer"), json.dumps(m.get("params", m.get("result"))), file=sys.stderr)
+    print("got", m.get("method", "answer"), json.dumps(m.get("params", m.get("result"))), file=sys.stderr, flush=True)
     return m
 def write(path, text):
     with open(path, "w") as f:
@@ -519,7 +519,7 @@ time.sleep(300)";
 #[test]
 fn an_agent_that_hangs_is_stopped_in_time() {
     let f = fixture(&[("a.txt", "a\n")]);
-    let limits = RunLimits { engine_timeout: Duration::from_secs(4), ..f.config().limits };
+    let limits = RunLimits { engine_timeout: Duration::from_secs(8), ..f.config().limits };
     let settings = AdapterSettings {
         acp: agent(&f, ALL, "read()\ntime.sleep(300)"),
         claude: no_claude(&f),

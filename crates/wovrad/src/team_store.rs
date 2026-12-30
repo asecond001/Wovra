@@ -1509,6 +1509,15 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
 
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
+    // The intents to publish keep theirs: it is part of what was signed.
+    crate::v2_store::drop_verbatim_prefixes(
+        &tx,
+        &[
+            ("team_workers", "worktree_path"),
+            ("team_workers", "worktree_repo_path"),
+            ("team_owned_branches", "repo_path"),
+        ],
+    )?;
     tx.commit()?;
     Ok(())
 }

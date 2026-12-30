@@ -9,7 +9,7 @@ use crate::{
     memory::{MemoryEntry, MemoryScope},
     session::AuthenticatedSession,
     store::{self, Artifact},
-    util::clip,
+    util::{clip, normalize_windows_drive_path},
     workdir::WorkdirKind,
 };
 use rusqlite::Connection;
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
+    path::Path,
 };
 
 /// The overview is polled, so it stays far below the 256 KiB contract limit.
@@ -104,7 +105,8 @@ fn summary(g: &TaskGraph, bound: bool, instance: &str) -> Value {
         "title": g.title,
         "status": g.status,
         "buddy_id": g.buddy_id,
-        "repo_path": g.repo_path,
+        // Spelled as the projects are, which it is compared with.
+        "repo_path": normalize_windows_drive_path(Path::new(&g.repo_path)),
         "repo_identity": g.repo.id(),
         // Whether the graph belongs to the directory this workspace is bound to now.
         "workspace_bound": bound,
@@ -210,7 +212,7 @@ impl M1Engine {
             "account_id": self.account_id(),
             "local_device_id": self.local_device_id(),
             "workspace_id": self.workspace_id(),
-            "workspace_dir": self.workspace_dir().map(|p| p.display().to_string()),
+            "workspace_dir": self.workspace_dir().map(normalize_windows_drive_path),
             "db_path": self.replica_path().display().to_string(),
             "repo_identity": self.repo_identity(),
             "buddies": self.list_buddies()?,

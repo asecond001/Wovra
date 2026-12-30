@@ -386,17 +386,15 @@ impl DaemonState {
         ));
         // Also without an engine, a daemon does not serve a directory that is none.
         let workspace_dir = match &config.workspace_dir {
-            Some(dir) => Some(
-                WorkspaceGuard::read_only(dir)
-                    .map_err(|e| {
-                        M1Error::new(
-                            ErrorCode::WorkspaceNotConfigured,
-                            format!("{}: {}", dir.display(), e.message()),
-                        )
-                    })?
-                    .root()
-                    .to_owned(),
-            ),
+            Some(dir) => {
+                let guard = WorkspaceGuard::read_only(dir).map_err(|e| {
+                    M1Error::new(
+                        ErrorCode::WorkspaceNotConfigured,
+                        format!("{}: {}", dir.display(), e.message()),
+                    )
+                })?;
+                Some(wovra_m1::util::normalize_windows_drive_path(guard.root()))
+            }
             None => None,
         };
         let events = Arc::new(EventBus::with_instance(daemon_instance_id.clone()));
