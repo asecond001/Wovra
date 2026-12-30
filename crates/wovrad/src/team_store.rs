@@ -5438,6 +5438,28 @@ impl TeamStore {
         id.map(|eid| load_execution_in(&conn, &eid)).transpose()
     }
 
+    /// The review of a feature that has been claimed and is not settled, with its reviewer. Its graph
+    /// may have been started, so it is to be settled whatever the implementer does by now.
+    pub fn claimed_review(
+        &self,
+        team_id: &str,
+        feature_id: &str,
+    ) -> Result<Option<(TeamWorker, TeamExecutionRecord)>, M1Error> {
+        let sql = "SELECT w.worker_id, e.execution_id
+                   FROM team_features f
+                   JOIN team_workers w ON w.worker_id = f.reviewer_worker_id AND w.team_id = f.team_id
+                     AND w.feature_id = f.feature_id AND w.role = 'reviewer'
+                   JOIN team_executions e ON e.worker_id = w.worker_id AND e.team_id = f.team_id
+                     AND e.feature_id = f.feature_id AND e.graph_id = w.active_graph_id
+                   JOIN team_graphs g ON g.graph_id = e.graph_id AND g.team_id = f.team_id
+                   WHERE f.team_id = ?1 AND f.feature_id = ?2 AND f.status = 'reviewing'
+                     AND e.phase = 'review' AND e.status IN ('starting', 'running')";
+        let conn = self.db();
+        let ids = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+        let found = conn.query_row(sql, [team_id, feature_id], ids).optional()?;
+        found.map(|(w, e)| Ok((load_worker_in(&conn, &w)?, load_execution_in(&conn, &e)?))).transpose()
+    }
+
     pub fn list_open_executions(&self, team_id: &str) -> Result<Vec<TeamExecutionRecord>, M1Error> {
         let conn = self.db();
         let mut st = conn.prepare(
@@ -6943,7 +6965,9 @@ fn require_reviewable(
     let is_same = seen.is_none_or(|s| {
         s.worker_id == id && s.stop_gen == now.stop_gen && s.worktree_path == now.worktree_path
     });
-    if is_same && (now.is_dispatchable() || now.superseded_by_rebind) {
+    // It keeps the mark of a replaced one also while it is discarded and after that.
+    let is_replaced = now.status == TeamWorkerStatus::Cancelled && now.superseded_by_rebind;
+    if is_same && (now.is_dispatchable() || is_replaced) {
         return Ok(());
     }
     Err(superseded(format!("implementer {id:?} is {:?}@gen={}", now.status, now.stop_gen)))
@@ -8514,7 +8538,42 @@ mod tests {
         assert!(err.message().contains("ERR_EXECUTION_NOT_BOUND"), "{err}");
 
         // Finalize -> settle with atomic Reviewer bounce (#5)!
+        assert!(store.claimed_review(&team.team_id, "f1").unwrap().is_none(), "not claimed yet");
         let (bound, _) = store.finalize_execution_intent(&intent.execution_id, 1, None, 0, false).unwrap();
+        // It is the claimed review only if all of it belongs together.
+        assert!(store.claimed_review(&team.team_id, "f1").unwrap().is_none(), "its graph is not registered");
+        store.register_team_graph("g-rev-1", &team.team_id).unwrap();
+        let claimed = || store.claimed_review(&team.team_id, "f1").unwrap().map(|(w, e)| (w.worker_id, e));
+        let is_it = Some((rev_w.worker_id.clone(), bound.clone()));
+        assert_eq!(claimed(), is_it);
+        for (table, column, other) in [
+            ("team_executions", "feature_id", "f2"),
+            ("team_executions", "phase", "implement"),
+            ("team_executions", "graph_id", "g-other"),
+            ("team_executions", "status", "pending_approval"),
+            ("team_workers", "feature_id", "f2"),
+            ("team_workers", "active_graph_id", "g-other"),
+            ("team_features", "status", "fixing"),
+        ] {
+            let id = if table == "team_executions" { &bound.execution_id } else { &rev_w.worker_id };
+            let key = match table {
+                "team_executions" => "execution_id",
+                "team_workers" => "worker_id",
+                _ => "reviewer_worker_id",
+            };
+            let was: String = store
+                .db()
+                .query_row(&format!("SELECT {column} FROM {table} WHERE {key} = ?1"), [id], |r| r.get(0))
+                .unwrap();
+            let set = |to: &str| {
+                let sql = format!("UPDATE {table} SET {column} = ?2 WHERE {key} = ?1");
+                assert_eq!(store.db().execute(&sql, [id, to]).unwrap(), 1);
+            };
+            set(other);
+            assert_eq!(claimed(), None, "{table}.{column}");
+            set(&was);
+            assert_eq!(claimed(), is_it, "{table}.{column}");
+        }
         let (_, _, bounce_msg) = store
             .settle_execution_and_advance(
                 &bound.execution_id,

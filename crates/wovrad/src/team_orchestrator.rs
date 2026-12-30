@@ -4476,6 +4476,7 @@ impl TeamOrchestrator {
                     &steer_ids,
                     max_steer_id,
                     WorkspaceMode::ReadOnlySnapshot,
+                    None,
                 ) {
                     Ok(WorkerTurnOutcome::Completed(e, out)) => break (*e, out),
                     Ok(WorkerTurnOutcome::WaitingForApproval)
@@ -4793,6 +4794,7 @@ impl TeamOrchestrator {
                     &steer_ids,
                     max_steer_id,
                     WorkspaceMode::ReadOnlySnapshot,
+                    None,
                 ) {
                     Ok(WorkerTurnOutcome::Completed(e, out)) => break (*e, out),
                     Ok(WorkerTurnOutcome::WaitingForApproval)
@@ -5439,6 +5441,7 @@ impl TeamOrchestrator {
                     &steer_ids,
                     max_steer_id,
                     WorkspaceMode::WriteSubset,
+                    None,
                 ) {
                     Ok(WorkerTurnOutcome::Completed(e, o)) => break (*e, o),
                     Ok(WorkerTurnOutcome::WaitingForApproval)
@@ -5645,31 +5648,12 @@ impl TeamOrchestrator {
         };
         self.fire_stage_hook("before_reviewer_admitted");
 
-        // #1 & #6: Atomically bind Reviewer worker to `(team_id, feature_id)` in ONE transaction!
-        // But only if the implementer has not been stopped: then whoever did that goes on with the team.
-        let admitted = self.team_store.spawn_or_get_reviewer(
-            &team.team_id,
-            project.policy_version,
-            &feature.feature_id,
-            &impl_worker,
-            NewTeamWorkerInput {
-                team_id: team.team_id.clone(),
-                feature_id: Some(feature.feature_id.clone()),
-                name: format!(
-                    "{} · Review {}",
-                    rev_rb.alias.as_deref().unwrap_or(&rev_rb.model),
-                    feature.feature_id
-                ),
-                role: "reviewer".into(),
-                harness: rev_rb.harness.clone(),
-                model: rev_rb.model.clone(),
-                effort: rev_rb.effort.clone(),
-                workspace_mode: WorkspaceMode::ReadOnlySnapshot,
-                worktree_path: None,
-                branch_name: None,
-                status: TeamWorkerStatus::Pending,
-            },
-        );
+        // What has been claimed is only watched and settled, also if the implementer has been paused.
+        let claimed = self.team_store.claimed_review(&team.team_id, &feature.feature_id)?;
+        let (claimed, admitted) = match claimed {
+            Some((reviewer, exec)) => (Some(exec), Ok((reviewer, false))),
+            None => (None, self.admit_reviewer(team, project, feature, rev_rb, &impl_worker)),
+        };
         let (reviewer_worker, spawned_now) = match admitted {
             Ok(admitted) => admitted,
             Err(e) if is_team_superseded_error(&e) => return Ok(false),
@@ -5687,11 +5671,49 @@ impl TeamOrchestrator {
             worktree_path,
             reviewer_worker.clone(),
             spawned_now,
+            claimed,
         );
         self.unless_superseded(team, &reviewer_worker, res)
     }
 
-    /// What the reviewer that [`Self::run_review_gate`] has chosen does.
+    /// The reviewer who is to be given a new review, and whether there was none before.
+    fn admit_reviewer(
+        &self,
+        team: &TeamRun,
+        project: &ProjectRecord,
+        feature: &TeamFeature,
+        rev_rb: &RoleRuntimeBinding,
+        implementer: &TeamWorker,
+    ) -> Result<(TeamWorker, bool), M1Error> {
+        // #1 & #6: Atomically bind Reviewer worker to `(team_id, feature_id)` in ONE transaction!
+        // But only if the implementer has not been stopped: then whoever did that goes on with the team.
+        self.team_store.spawn_or_get_reviewer(
+            &team.team_id,
+            project.policy_version,
+            &feature.feature_id,
+            implementer,
+            NewTeamWorkerInput {
+                team_id: team.team_id.clone(),
+                feature_id: Some(feature.feature_id.clone()),
+                name: format!(
+                    "{} · Review {}",
+                    rev_rb.alias.as_deref().unwrap_or(&rev_rb.model),
+                    feature.feature_id
+                ),
+                role: "reviewer".into(),
+                harness: rev_rb.harness.clone(),
+                model: rev_rb.model.clone(),
+                effort: rev_rb.effort.clone(),
+                workspace_mode: WorkspaceMode::ReadOnlySnapshot,
+                worktree_path: None,
+                branch_name: None,
+                status: TeamWorkerStatus::Pending,
+            },
+        )
+    }
+
+    /// What the reviewer that [`Self::run_review_gate`] has chosen does. If a review is `claimed`,
+    /// that is only watched and settled.
     #[allow(clippy::too_many_arguments)]
     fn run_reviewer(
         &self,
@@ -5702,6 +5724,7 @@ impl TeamOrchestrator {
         worktree_path: PathBuf,
         reviewer_worker: TeamWorker,
         spawned_now: bool,
+        claimed: Option<TeamExecutionRecord>,
     ) -> Result<bool, M1Error> {
         let repo_dir = PathBuf::from(&project.repo_path);
         if spawned_now {
@@ -5725,7 +5748,11 @@ impl TeamOrchestrator {
         }
 
         // Preserve round number if resuming an already-bound review execution (#1).
-        let existing_exec = self.team_store.active_execution_for_worker(&reviewer_worker.worker_id)?;
+        let claimed_id = claimed.as_ref().map(|e| e.execution_id.clone());
+        let existing_exec = match claimed {
+            Some(claimed) => Some(claimed),
+            None => self.team_store.active_execution_for_worker(&reviewer_worker.worker_id)?,
+        };
         let review_round = existing_exec
             .as_ref()
             .filter(|e| e.phase == "review")
@@ -5811,6 +5838,7 @@ impl TeamOrchestrator {
                     &steer_ids,
                     max_steer_id,
                     WorkspaceMode::ReadOnlySnapshot,
+                    claimed_id.as_deref(),
                 ) {
                     Ok(o) => break o,
                     Err(e) if is_steer_cas_conflict(&e) && attempt < MAX_STEER_CAS_RETRIES => {
@@ -6644,6 +6672,8 @@ impl TeamOrchestrator {
         Ok(false)
     }
 
+    /// Has `worker` do something, or goes on with what it does. With `only`, just with that execution:
+    /// nothing new is given to it.
     #[allow(clippy::too_many_arguments)]
     fn execute_worker_turn(
         &self,
@@ -6658,6 +6688,7 @@ impl TeamOrchestrator {
         steer_ids: &[i64],
         expected_max_steer_id: i64,
         workspace_mode: WorkspaceMode,
+        only: Option<&str>,
     ) -> Result<WorkerTurnOutcome, M1Error> {
         // #6: Pre-execution full 5-field binding & permission consistency verification!
         validate_worker_workspace_mode(&worker.role, workspace_mode)?;
@@ -6695,7 +6726,12 @@ impl TeamOrchestrator {
 
         // #1 & #2: Check for an existing open execution for this worker FIRST!
         // NEVER blindly create a new graph on get_graph error — transition to `awaiting_user` reconciling!
-        let exec = if let Some(existing) = self.team_store.active_execution_for_worker(&worker.worker_id)? {
+        let existing = self.team_store.active_execution_for_worker(&worker.worker_id)?;
+        if only.is_some_and(|id| existing.as_ref().is_none_or(|e| e.execution_id != id)) {
+            // Stopped meanwhile. Whoever did that goes on with the team.
+            return Ok(WorkerTurnOutcome::Stopped);
+        }
+        let exec = if let Some(existing) = existing {
             let g = match self.m1.get_graph(&existing.graph_id) {
                 Ok(g) => g,
                 Err(e) => {

@@ -10191,3 +10191,121 @@ async fn nothing_is_decided_while_the_state_of_a_team_cannot_be_read() {
     }
     d.stop().await;
 }
+
+/// An implementer that was replaced, as its role is bound to another model, still is reviewed. But
+/// not if it is being discarded when the reviewer gets its graph.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_implementer_that_is_being_discarded_is_not_reviewed() {
+    let w = World::new();
+    let mut d = w.start().await;
+    d.state.enable_team_start_graph_tracking_for_test(true);
+    let goal = "用 neon 实现 2 个 feature，用 astra 审查 SCENARIO_TWO_RECOVER";
+    let held = hold_driver(&d, None, "before_driver_step", 4);
+    let id = create_team(&mut d, goal, &["recover-1", "recover-2"], "per_feature_review").await;
+    held.there.wait("the review").await;
+    let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+    assert_eq!(find(&now, "features", "feature_id", "recover-1")["status"], "reviewing", "{now}");
+    let old = find(&now, "features", "feature_id", "recover-1")["implementer_worker_id"].clone();
+    let lead = find(&now, "workers", "role", "lead")["worker_id"].clone();
+    d.ok("v2.team.worker.pause", json!({ "worker_id": lead })).await;
+    held.go_on.0.set();
+    held.exited.wait("the end of the driver").await;
+
+    let held = hold_driver(&d, None, "before_steer_bind", 1);
+    let rebind = json!({ "team_id": id, "role_bindings": { "implementer": { "alias": "astra" } } });
+    let resumed = d.ok("v2.team.resume", rebind).await;
+    assert_eq!(resumed["preflight_ok"], true, "{resumed}");
+    held.there.wait("the graph of the review").await;
+    let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+    assert_eq!(find(&now, "features", "feature_id", "recover-1")["implementer_worker_id"], old);
+    assert_eq!(find(&now, "workers", "worker_id", old.as_str().unwrap())["status"], "cancelled");
+    let teams = rusqlite::Connection::open(find_db(&w.dir().join("state"), "teams_v2.db")).unwrap();
+    let last = "SELECT graph_id FROM team_graphs WHERE team_id = ?1 ORDER BY rowid DESC LIMIT 1";
+    let graph: String = teams.query_row(last, [&id], |r| r.get(0)).unwrap();
+
+    // The reviewer goes on in the middle of the discard, which waits until the driver is done with it.
+    let (go_on, done) = (held.go_on.0.clone(), Signal::default());
+    d.state.set_team_stage_hook_for_test(Some(Arc::new(move |at: &str| match at {
+        "after_begin_discard_stop" => {
+            go_on.set();
+            done.hold();
+        }
+        "after_driver_exit" | "before_standard_graph_start" => done.set(),
+        _ => {}
+    })));
+    let gone = d.ok("v2.team.worker.discard", json!({ "worker_id": old })).await;
+    assert_eq!(gone["worktree_removed"], true, "{gone}");
+    d.state.set_team_stage_hook_for_test(None);
+    let done = d.wait_team_status(&id, &["awaiting_integration"]).await;
+    assert_eq!(find(&done, "workers", "worker_id", old.as_str().unwrap())["status"], "discarded");
+    assert_eq!(find(&done, "features", "feature_id", "recover-1")["status"], "cancelled", "{done}");
+    assert_eq!(find(&done, "features", "feature_id", "recover-2")["status"], "passed", "{done}");
+    assert_eq!(d.state.team_start_graph_count_for_test(&graph), 0);
+    let reviews = "SELECT COUNT(*) FROM team_executions
+                   WHERE team_id = ?1 AND feature_id = 'recover-1' AND phase = 'review'";
+    assert_eq!(teams.query_row(reviews, [&id], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    d.stop().await;
+}
+
+/// A review that waits for its approval may be approved while the implementer is paused. Then it is
+/// started, and so it is settled too, without waiting for the implementer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_review_is_settled_while_its_implementer_is_paused() {
+    let w = World::new();
+    let mut d = w.start().await;
+    d.state.enable_team_start_graph_tracking_for_test(true);
+    d.ok("v2.project.update", json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }))
+        .await;
+    let goal = "用 astra 实现 strict-f1，用 astra 审查 SCENARIO_STRICT_SINGLE";
+    let id = create_team(&mut d, goal, &["strict-f1"], "per_feature_review").await;
+    // The plan, the implementer and the turn of the lead.
+    let exited = Signal::default();
+    for turn in 0..3 {
+        d.wait_team_status(&id, &["awaiting_approval"]).await;
+        if turn == 2 {
+            // The next approval is that of the review, after which the driver ends.
+            let (asked, exited) = (Signal::default(), exited.clone());
+            d.state.set_team_stage_hook_for_test(Some(Arc::new(move |at: &str| match at {
+                "after_approval_created_before_bind" => asked.set(),
+                "after_driver_exit" if asked.is_set() => exited.set(),
+                _ => {}
+            })));
+        }
+        let approval = d.pending_approvals().await.remove(0);
+        d.decide_approval(&approval, true).await;
+    }
+    exited.wait("the end of the driver").await;
+    d.state.set_team_stage_hook_for_test(None);
+    let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+    assert_eq!(now["team"]["status"], "awaiting_approval", "{now}");
+    assert_eq!(find(&now, "features", "feature_id", "strict-f1")["status"], "reviewing", "{now}");
+    let approval = d.pending_approvals().await.remove(0);
+    assert!(approval["title"].as_str().unwrap().contains("[reviewer]"), "{approval}");
+    let worker = find(&now, "workers", "role", "implementer")["worker_id"].clone();
+    d.ok("v2.team.worker.pause", json!({ "worker_id": worker })).await;
+    d.decide_approval(&approval, true).await;
+
+    let teams = rusqlite::Connection::open(find_db(&w.dir().join("state"), "teams_v2.db")).unwrap();
+    let mut now = Value::Null;
+    for _ in 0..400 {
+        now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+        if find(&now, "features", "feature_id", "strict-f1")["status"] != "reviewing" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(find(&now, "features", "feature_id", "strict-f1")["status"], "passed", "{now}");
+    assert_eq!(find(&now, "workers", "worker_id", worker.as_str().unwrap())["status"], "paused", "{now}");
+    let sql = "SELECT graph_id, status FROM team_executions WHERE team_id = ?1 AND phase = 'review'";
+    let mut st = teams.prepare(sql).unwrap();
+    let reviews: Vec<(String, String)> =
+        st.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(reviews.len(), 1, "{reviews:?}");
+    assert_eq!(reviews[0].1, "settled", "{reviews:?}");
+    assert_eq!(d.state.team_start_graph_count_for_test(&reviews[0].0), 1);
+    // The team goes on as well.
+    d.wait_team_status(&id, &["awaiting_approval"]).await;
+    let approval = d.pending_approvals().await.remove(0);
+    assert!(approval["title"].as_str().unwrap().contains("[lead]"), "{approval}");
+    d.stop().await;
+}
