@@ -880,4 +880,82 @@ export function registerIpcHandlers(): void {
       ...v.v2HomeRevokeDeviceOptions(options),
     })
   );
+
+  // -------------------------------------------------------------- Phase 6: Multi-Agent Teams
+  const callTeam = (method: string, params: Record<string, unknown> = {}, timeoutMs = 2 * MINUTE) =>
+    withDaemon(async (s) => {
+      if (s.identity().daemonRoleMode === "paired-remote") {
+        throw new Error(
+          `ERR_ROLE_MODE_FORBIDDEN: ${method} is not available in paired-remote mode`
+        );
+      }
+      return s.m1.m1Call(method, params, timeoutMs);
+    });
+
+  handle("wovra:v2:teamTemplatesList", 1, (projectId) =>
+    callTeam("v2.team.templates.list", v.v2TeamTemplatesListArgs(projectId))
+  );
+  handle("wovra:v2:teamTemplatesSave", 1, (input) =>
+    callTeam("v2.team.templates.save", { ...v.v2TeamTemplateSave(input) })
+  );
+  handle("wovra:v2:teamTemplatesDelete", 2, (templateId, projectId) =>
+    callTeam("v2.team.templates.delete", {
+      template_id: v.id(templateId, "templateId"),
+      project_id: v.id(projectId, "projectId"),
+    })
+  );
+  handle("wovra:v2:teamPlanParse", 1, (input) =>
+    callTeam("v2.team.plan.parse", { ...v.v2TeamPlanParse(input) })
+  );
+  handle("wovra:v2:teamCreate", 1, (input) =>
+    callTeam("v2.team.create", { ...v.v2TeamCreate(input) })
+  );
+  handle("wovra:v2:teamGet", 1, (teamId) =>
+    callTeam("v2.team.get", { team_id: v.id(teamId, "teamId") })
+  );
+  handle("wovra:v2:teamList", 1, (options) =>
+    callTeam("v2.team.list", v.v2TeamListArgs(options))
+  );
+  handle("wovra:v2:teamWorkerMessages", 2, (workerId, options) =>
+    callTeam("v2.team.worker.messages", {
+      worker_id: v.id(workerId, "workerId"),
+      ...v.v2TeamWorkerMessagesOptions(options),
+    })
+  );
+  handle("wovra:v2:teamWorkerSteer", 2, (workerId, message) =>
+    callTeam("v2.team.worker.steer", {
+      worker_id: v.id(workerId, "workerId"),
+      message: v.text(message, "message", 8000),
+    })
+  );
+  handle("wovra:v2:teamWorkerPause", 2, (workerId, resume) =>
+    callTeam("v2.team.worker.pause", {
+      worker_id: v.id(workerId, "workerId"),
+      resume: resume === undefined ? false : v.bool(resume, "resume"),
+    })
+  );
+  handle("wovra:v2:teamWorkerDiscard", 2, (workerId, reason) =>
+    callTeam("v2.team.worker.discard", {
+      worker_id: v.id(workerId, "workerId"),
+      ...(reason === undefined ? {} : { reason: v.text(reason, "reason", 1000, true) }),
+    })
+  );
+  handle("wovra:v2:teamResume", 1, (input) =>
+    callTeam("v2.team.resume", { ...v.v2TeamResume(input) })
+  );
+  handle("wovra:v2:teamUserDecision", 1, (input) =>
+    callTeam("v2.team.user_decision", { ...v.v2TeamUserDecision(input) })
+  );
+  handle("wovra:v2:teamIntegrationDiff", 1, (input) =>
+    callTeam("v2.team.integration.diff", { ...v.v2TeamIntegrationDiff(input) }, 3 * MINUTE)
+  );
+  handle("wovra:v2:teamApproveIntegration", 1, (input) =>
+    callTeam("v2.team.approve_integration", { ...v.v2TeamApproveIntegration(input) }, 3 * MINUTE)
+  );
+  handle("wovra:v2:teamCancel", 2, (teamId, reason) =>
+    callTeam("v2.team.cancel", {
+      team_id: v.id(teamId, "teamId"),
+      ...(reason === undefined ? {} : { reason: v.text(reason, "reason", 1000, true) }),
+    })
+  );
 }

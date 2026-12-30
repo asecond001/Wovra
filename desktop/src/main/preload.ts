@@ -181,6 +181,30 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   v2HomeRevokeDevice: (deviceId, options) =>
     ipcRenderer.invoke("wovra:v2:homeRevokeDevice", deviceId, options),
 
+  v2TeamTemplatesList: (projectId) =>
+    ipcRenderer.invoke("wovra:v2:teamTemplatesList", projectId),
+  v2TeamTemplatesSave: (input) => ipcRenderer.invoke("wovra:v2:teamTemplatesSave", input),
+  v2TeamTemplatesDelete: (templateId, projectId) =>
+    ipcRenderer.invoke("wovra:v2:teamTemplatesDelete", templateId, projectId),
+  v2TeamPlanParse: (input) => ipcRenderer.invoke("wovra:v2:teamPlanParse", input),
+  v2TeamCreate: (input) => ipcRenderer.invoke("wovra:v2:teamCreate", input),
+  v2TeamGet: (teamId) => ipcRenderer.invoke("wovra:v2:teamGet", teamId),
+  v2TeamList: (options) => ipcRenderer.invoke("wovra:v2:teamList", options),
+  v2TeamWorkerMessages: (workerId, options) =>
+    ipcRenderer.invoke("wovra:v2:teamWorkerMessages", workerId, options),
+  v2TeamWorkerSteer: (workerId, message) =>
+    ipcRenderer.invoke("wovra:v2:teamWorkerSteer", workerId, message),
+  v2TeamWorkerPause: (workerId, resume) =>
+    ipcRenderer.invoke("wovra:v2:teamWorkerPause", workerId, resume),
+  v2TeamWorkerDiscard: (workerId, reason) =>
+    ipcRenderer.invoke("wovra:v2:teamWorkerDiscard", workerId, reason),
+  v2TeamResume: (input) => ipcRenderer.invoke("wovra:v2:teamResume", input),
+  v2TeamUserDecision: (input) => ipcRenderer.invoke("wovra:v2:teamUserDecision", input),
+  v2TeamIntegrationDiff: (input) => ipcRenderer.invoke("wovra:v2:teamIntegrationDiff", input),
+  v2TeamApproveIntegration: (input) =>
+    ipcRenderer.invoke("wovra:v2:teamApproveIntegration", input),
+  v2TeamCancel: (teamId, reason) => ipcRenderer.invoke("wovra:v2:teamCancel", teamId, reason),
+
   onV2Event: (listener) => {
     v2EventListeners.add(listener);
     return () => {

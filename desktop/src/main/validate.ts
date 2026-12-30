@@ -33,12 +33,24 @@ import type {
   V2OnboardingSetHomeModeInput,
   V2OnboardingSignInCompleteInput,
   V2OnboardingSignInStartInput,
+  V2PendingInputAction,
   V2ProviderId,
   V2RemoteHomeTarget,
+  V2RoleBindingInput,
   V2SessionStatus,
   V2SetAliasInput,
   V2SubscriptionMode,
   V2SwitchRuntimeInput,
+  V2TeamApproveIntegrationInput,
+  V2TeamCreateInput,
+  V2TeamFeatureInput,
+  V2TeamIntegrationDiffInput,
+  V2TeamLoopPolicy,
+  V2TeamPlanParseInput,
+  V2TeamResumeInput,
+  V2TeamTemplateSaveInput,
+  V2TeamUserDecisionInput,
+  V2TeamUserDecisionKind,
   V2UpdateProjectInput,
   V2UpdateSessionInput,
   V2WorkspaceSensitivity,
@@ -1271,4 +1283,266 @@ export function v2HomeRevokeDeviceOptions(v: unknown): {
 
 export function v2AuthorizeAttemptId(v: unknown): string {
   return id(v, "attemptId");
+}
+
+// ------------------------------------------------------------------ Phase 6: Multi-Agent Teams
+
+const V2_TEAM_LOOP_POLICIES: readonly V2TeamLoopPolicy[] = [
+  "per_feature_review",
+  "compete_and_select",
+  "parallel_and_verify",
+];
+
+const V2_TEAM_DECISIONS: readonly V2TeamUserDecisionKind[] = [
+  "continue_one_round",
+  "finish_orchestration",
+  "accept_candidate",
+  "select_candidate",
+  "reconcile_publish",
+  "cancel",
+];
+
+const V2_PENDING_INPUT_ACTIONS: readonly V2PendingInputAction[] = ["migrate", "discard"];
+
+const GIT_SHA = /^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$/;
+
+function v2TeamLoopPolicy(v: unknown, name = "loop_policy"): V2TeamLoopPolicy {
+  if (typeof v !== "string" || !(V2_TEAM_LOOP_POLICIES as readonly string[]).includes(v)) {
+    throw new InvalidArgError(
+      `${name} must be per_feature_review, compete_and_select or parallel_and_verify`
+    );
+  }
+  return v as V2TeamLoopPolicy;
+}
+
+function v2TeamRoleBinding(v: unknown, roleName: string): V2RoleBindingInput {
+  const o = record(v, `role_bindings.${roleName}`, [], ["alias", "harness", "model", "effort"]);
+  const out: V2RoleBindingInput = {};
+  if (o.alias !== undefined) out.alias = text(o.alias, `${roleName}.alias`, 64);
+  if (o.harness !== undefined) out.harness = text(o.harness, `${roleName}.harness`, 64);
+  if (o.model !== undefined) out.model = text(o.model, `${roleName}.model`, 160);
+  if (o.effort !== undefined) out.effort = text(o.effort, `${roleName}.effort`, 32);
+  if (!out.alias && !out.model && !out.harness) {
+    throw new InvalidArgError(`role_bindings.${roleName} requires alias or harness/model`);
+  }
+  return out;
+}
+
+function v2TeamRoleBindingsMap(v: unknown): Record<string, V2RoleBindingInput> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) {
+    throw new InvalidArgError("role_bindings must be an object");
+  }
+  const entries = Object.entries(v as Record<string, unknown>);
+  if (entries.length > 16) {
+    throw new InvalidArgError("role_bindings accepts at most 16 roles");
+  }
+  const out: Record<string, V2RoleBindingInput> = {};
+  for (const [rawRole, rawSpec] of entries) {
+    const role = id(rawRole, "role");
+    out[role] = v2TeamRoleBinding(rawSpec, role);
+  }
+  return out;
+}
+
+function v2TeamFeatureInput(v: unknown, idx: number): V2TeamFeatureInput {
+  const o = record(v, `features[${idx}]`, ["title"], ["feature_id", "description", "role"]);
+  const out: V2TeamFeatureInput = {
+    title: text(o.title, `features[${idx}].title`, 200),
+  };
+  if (o.feature_id !== undefined) out.feature_id = id(o.feature_id, `features[${idx}].feature_id`);
+  if (o.description !== undefined) {
+    out.description = text(o.description, `features[${idx}].description`, 4000);
+  }
+  if (o.role !== undefined) out.role = id(o.role, `features[${idx}].role`);
+  return out;
+}
+
+export function v2TeamTemplatesListArgs(projectId: unknown): { project_id?: string } {
+  if (projectId === undefined || projectId === null) return {};
+  return { project_id: id(projectId, "projectId") };
+}
+
+export function v2TeamTemplateSave(v: unknown): V2TeamTemplateSaveInput {
+  const o = record(
+    v,
+    "teamTemplateSave",
+    ["project_id", "name", "role_bindings"],
+    ["template_id", "description", "loop_policy", "max_review_rounds"]
+  );
+  const out: V2TeamTemplateSaveInput = {
+    project_id: id(o.project_id, "project_id"),
+    name: text(o.name, "name", 120),
+    role_bindings: v2TeamRoleBindingsMap(o.role_bindings),
+  };
+  if (Object.keys(out.role_bindings).length === 0) {
+    throw new InvalidArgError("role_bindings must not be empty");
+  }
+  if (o.template_id !== undefined) out.template_id = id(o.template_id, "template_id");
+  if (o.description !== undefined) out.description = text(o.description, "description", 1000, true);
+  if (o.loop_policy !== undefined) out.loop_policy = v2TeamLoopPolicy(o.loop_policy);
+  if (o.max_review_rounds !== undefined) {
+    out.max_review_rounds = int(o.max_review_rounds, "max_review_rounds", 1, 5);
+  }
+  return out;
+}
+
+export function v2TeamPlanParse(v: unknown): V2TeamPlanParseInput {
+  const o = record(
+    v,
+    "teamPlanParse",
+    ["project_id", "goal"],
+    [
+      "template_id",
+      "loop_policy",
+      "combo_test_cmd",
+      "role_bindings",
+      "features",
+      "max_review_rounds",
+      "budget_cap_usd",
+      "target_branch",
+    ]
+  );
+  const out: V2TeamPlanParseInput = {
+    project_id: id(o.project_id, "project_id"),
+    goal: text(o.goal, "goal", 8000),
+  };
+  if (o.template_id !== undefined) out.template_id = id(o.template_id, "template_id");
+  if (o.loop_policy !== undefined) out.loop_policy = v2TeamLoopPolicy(o.loop_policy);
+  if (o.combo_test_cmd !== undefined) {
+    out.combo_test_cmd = text(o.combo_test_cmd, "combo_test_cmd", 1024);
+  }
+  if (o.role_bindings !== undefined) out.role_bindings = v2TeamRoleBindingsMap(o.role_bindings);
+  if (o.features !== undefined) {
+    if (!Array.isArray(o.features) || o.features.length > 32) {
+      throw new InvalidArgError("features must be an array of at most 32 items");
+    }
+    out.features = o.features.map((f, i) => v2TeamFeatureInput(f, i));
+  }
+  if (o.max_review_rounds !== undefined) {
+    out.max_review_rounds = int(o.max_review_rounds, "max_review_rounds", 1, 5);
+  }
+  if (o.budget_cap_usd !== undefined) {
+    if (typeof o.budget_cap_usd !== "number" || !Number.isFinite(o.budget_cap_usd) || o.budget_cap_usd <= 0 || o.budget_cap_usd > 200) {
+      throw new InvalidArgError("budget_cap_usd must be a finite number in (0, 200]");
+    }
+    out.budget_cap_usd = o.budget_cap_usd;
+  }
+  if (o.target_branch !== undefined) {
+    out.target_branch = text(o.target_branch, "target_branch", 256);
+  }
+  return out;
+}
+
+export function v2TeamCreate(v: unknown): V2TeamCreateInput {
+  const o = record(
+    v,
+    "teamCreate",
+    ["project_id", "goal"],
+    [
+      "session_id",
+      "template_id",
+      "loop_policy",
+      "combo_test_cmd",
+      "role_bindings",
+      "features",
+      "max_review_rounds",
+      "budget_cap_usd",
+      "target_branch",
+    ]
+  );
+  const { session_id, ...rest } = o;
+  const parsed = v2TeamPlanParse(rest);
+  const out: V2TeamCreateInput = { ...parsed };
+  if (session_id !== undefined) out.session_id = id(session_id, "session_id");
+  return out;
+}
+
+export function v2TeamListArgs(v: unknown): {
+  project_id?: string;
+  session_id?: string;
+  limit?: number;
+} {
+  if (v === undefined || v === null) return {};
+  const o = record(v, "teamList", [], ["project_id", "session_id", "limit"]);
+  const out: { project_id?: string; session_id?: string; limit?: number } = {};
+  if (o.project_id !== undefined) out.project_id = id(o.project_id, "project_id");
+  if (o.session_id !== undefined) out.session_id = id(o.session_id, "session_id");
+  if (o.limit !== undefined) out.limit = int(o.limit, "limit", 1, 200);
+  return out;
+}
+
+export function v2TeamWorkerMessagesOptions(v: unknown): {
+  after_id?: number;
+  limit?: number;
+} {
+  if (v === undefined || v === null) return {};
+  const o = record(v, "teamWorkerMessages", [], ["after_id", "limit"]);
+  const out: { after_id?: number; limit?: number } = {};
+  if (o.after_id !== undefined) out.after_id = int(o.after_id, "after_id", 0, Number.MAX_SAFE_INTEGER);
+  if (o.limit !== undefined) out.limit = int(o.limit, "limit", 1, 500);
+  return out;
+}
+
+export function v2TeamResume(v: unknown): V2TeamResumeInput {
+  const o = record(v, "teamResume", ["team_id"], ["role_bindings", "pending_input_action"]);
+  const out: V2TeamResumeInput = {
+    team_id: id(o.team_id, "team_id"),
+  };
+  if (o.role_bindings !== undefined) out.role_bindings = v2TeamRoleBindingsMap(o.role_bindings);
+  if (o.pending_input_action !== undefined) {
+    if (
+      typeof o.pending_input_action !== "string" ||
+      !(V2_PENDING_INPUT_ACTIONS as readonly string[]).includes(o.pending_input_action)
+    ) {
+      throw new InvalidArgError("pending_input_action must be migrate or discard");
+    }
+    out.pending_input_action = o.pending_input_action as V2PendingInputAction;
+  }
+  return out;
+}
+
+export function v2TeamUserDecision(v: unknown): V2TeamUserDecisionInput {
+  const o = record(v, "teamUserDecision", ["team_id", "decision"], ["feature_id", "note"]);
+  if (typeof o.decision !== "string" || !(V2_TEAM_DECISIONS as readonly string[]).includes(o.decision)) {
+    throw new InvalidArgError(`decision must be one of ${V2_TEAM_DECISIONS.join(", ")}`);
+  }
+  const out: V2TeamUserDecisionInput = {
+    team_id: id(o.team_id, "team_id"),
+    decision: o.decision as V2TeamUserDecisionKind,
+  };
+  if (o.feature_id !== undefined) out.feature_id = id(o.feature_id, "feature_id");
+  if (o.note !== undefined) out.note = text(o.note, "note", 2000, true);
+  return out;
+}
+
+export function v2TeamIntegrationDiff(v: unknown): V2TeamIntegrationDiffInput {
+  const o = record(
+    v,
+    "teamIntegrationDiff",
+    ["team_id", "candidate_sha"],
+    ["offset", "limit"]
+  );
+  const out: V2TeamIntegrationDiffInput = {
+    team_id: id(o.team_id, "team_id"),
+    candidate_sha: matching(o.candidate_sha, "candidate_sha", GIT_SHA),
+  };
+  if (o.offset !== undefined) out.offset = int(o.offset, "offset", 0, 50 * 1024 * 1024);
+  if (o.limit !== undefined) out.limit = int(o.limit, "limit", 1, 256 * 1024);
+  return out;
+}
+
+export function v2TeamApproveIntegration(v: unknown): V2TeamApproveIntegrationInput {
+  const o = record(
+    v,
+    "teamApproveIntegration",
+    ["team_id", "candidate_sha", "expected_target_sha", "test_digest", "policy_version"],
+    []
+  );
+  return {
+    team_id: id(o.team_id, "team_id"),
+    candidate_sha: matching(o.candidate_sha, "candidate_sha", GIT_SHA),
+    expected_target_sha: matching(o.expected_target_sha, "expected_target_sha", GIT_SHA),
+    test_digest: digest(o.test_digest, "test_digest"),
+    policy_version: int(o.policy_version, "policy_version", 0, Number.MAX_SAFE_INTEGER),
+  };
 }

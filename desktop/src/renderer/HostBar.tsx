@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { errorText } from "./errors";
+import { checkTeamIntegrationApproval } from "./teamState";
 import type {
   ApprovalBinding,
   GraphDetail,
@@ -8,6 +9,8 @@ import type {
   V2Approval,
   V2ApprovalDecision,
   V2Project,
+  V2TeamApproveIntegrationInput,
+  V2TeamRun,
 } from "../shared/types";
 
 /**
@@ -315,12 +318,25 @@ export function HostStrictApprovalBar({
   return (
     <HostAlert tone="pending" name="strict-approval">
       <div className="host-approval-head">
-        <strong>高敏项目待批准：{a.turn_id ? "回答一条消息" : "执行 Worker 任务"}</strong>
+        <strong>
+          {a.team_id
+            ? "高敏项目多 Agent 协同待批准：执行 Team Worker 任务"
+            : `高敏项目待批准：${a.turn_id ? "回答一条消息" : "执行 Worker 任务"}`}
+        </strong>
         <span className="host-dim">
           只对下面这一次执行有效{a.turn_id && "，引擎还会读到这个对话里已完成的内容"}{approvals.length > 1 && `，之后还有 ${approvals.length - 1} 个`}
         </span>
       </div>
       <dl className="host-binding" data-strict-approval={a.approval_id}>
+        {a.team_id && (
+          <>
+            <dt>协同团队</dt>
+            <dd data-binding="team_id">
+              {a.team_id}
+              {a.team_execution_id ? ` · 执行 ${a.team_execution_id}` : ""}
+            </dd>
+          </>
+        )}
         <dt>内容</dt>
         <dd>
           {(!full || full.failed || !a.turn_id) && <div className="host-approval-title">{a.title}</div>}
@@ -386,6 +402,118 @@ export function HostStrictApprovalBar({
         </button>
       </div>
     </HostAlert>
+  );
+}
+
+/**
+ * Host-owned Multi-Agent Team integration CAS approval strip (ADR-002).
+ * Uses only fixed `.host-*` styling outside the layout/theme tree so themes cannot hide or alter
+ * the CAS binding tuple (`team_id`, `candidate_sha`, `expected_target_sha`, `test_digest`, `policy_version`).
+ */
+export function HostTeamIntegrationBar({
+  teams,
+  preferredTeamId,
+  projects,
+  reviewedDiff,
+  busy,
+  error,
+  onInspectDiff,
+  onApprove,
+}: {
+  teams: V2TeamRun[];
+  preferredTeamId: string | null;
+  projects: V2Project[];
+  reviewedDiff: {
+    teamId: string;
+    candidateSha: string;
+    diffObjectSha256: string;
+    complete: boolean;
+  } | null;
+  busy: boolean;
+  error: string | null;
+  onInspectDiff: (team: V2TeamRun) => void;
+  onApprove: (team: V2TeamRun, binding: V2TeamApproveIntegrationInput) => void;
+}) {
+  const awaiting = teams.filter((t) => t.status === "awaiting_integration" && t.integration_proposal);
+  if (awaiting.length === 0) return null;
+  const team = awaiting.find((t) => t.team_id === preferredTeamId) ?? awaiting[0];
+  const proposal = team.integration_proposal!;
+  const project = projects.find((p) => p.project_id === team.project_id) ?? null;
+  const check = checkTeamIntegrationApproval({ team, project, reviewedDiff });
+
+  return (
+    <>
+      <HostAlert tone="pending" name="team-integration-approval">
+        <div className="host-approval-head">
+          <strong>
+            多 Agent 候选分支合入审批：{team.team_id}
+            {awaiting.length > 1 ? `（另有 ${awaiting.length - 1} 个团队待合入）` : ""}
+          </strong>
+          <span className="host-dim">
+            批准严格绑定下方 CAS 元组；目标分支或策略变更将拒绝发布
+          </span>
+        </div>
+        <dl className="host-binding" data-team-integration-binding={team.team_id}>
+          <dt>团队 · 项目</dt>
+          <dd>
+            <span data-binding="team_id">{team.team_id}</span> ·{" "}
+            <span>{project ? project.name : team.project_id}</span>
+          </dd>
+          <dt>目标分支 · 候选分支</dt>
+          <dd data-binding="target_branch">
+            {proposal.target_branch} ← {proposal.candidate_branch}
+          </dd>
+          <dt>候选提交 (candidate_sha)</dt>
+          <dd data-binding="candidate_sha">{proposal.candidate_sha}</dd>
+          <dt>目标基线 (expected_target_sha)</dt>
+          <dd data-binding="expected_target_sha">{proposal.expected_target_sha}</dd>
+          <dt>组合测试摘要 (test_digest)</dt>
+          <dd data-binding="test_digest">
+            {proposal.tests_run && proposal.tests_passed
+              ? `${proposal.test_digest ?? "无"}（已通过）`
+              : "未通过组合测试"}
+          </dd>
+          <dt>安全策略版本 (policy_version)</dt>
+          <dd data-binding="policy_version">第 {proposal.policy_version} 版</dd>
+          <dt>变更统计</dt>
+          <dd data-binding="diff_stat">
+            {proposal.diff_stat || "（无摘要）"} · {proposal.diff_total_bytes} B ·{" "}
+            {proposal.diff_complete ? "完整可审阅" : "超出完整审阅上限"}
+            {check.diffReviewed ? " · 已在 CM6 完成审阅" : ""}
+          </dd>
+        </dl>
+        {error && (
+          <div className="host-block-reason" role="alert" data-host="team-integration-error">
+            {error}
+          </div>
+        )}
+        <div className="host-actions">
+          {check.blockReason && (
+            <span className="host-block-reason" data-host="team-approval-block">
+              {check.blockReason}
+            </span>
+          )}
+          <button
+            type="button"
+            className="host-secondary"
+            data-host="team-inspect-diff"
+            disabled={busy || !proposal.diff_complete}
+            onClick={() => onInspectDiff(team)}
+          >
+            查看完整 Diff
+          </button>
+          <button
+            type="button"
+            className="host-approve"
+            data-host="team-approve-integration"
+            disabled={busy || !check.ready || !check.binding}
+            onClick={() => check.binding && onApprove(team, check.binding)}
+          >
+            {busy ? "正在发布…" : "批准合并到目标分支"}
+          </button>
+        </div>
+      </HostAlert>
+    </>
   );
 }
 

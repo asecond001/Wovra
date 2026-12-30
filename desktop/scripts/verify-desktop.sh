@@ -41,6 +41,10 @@ cleanup() {
       fi
     done <"$pids"
   fi
+  if [ "$(uname -s)" = "Darwin" ] && command -v security >/dev/null 2>&1 \
+     && [ -f "$tmp_dir/home/Library/Keychains/login.keychain-db" ]; then
+    HOME="$tmp_dir/home" security delete-keychain "$tmp_dir/home/Library/Keychains/login.keychain-db" 2>/dev/null || true
+  fi
   rm -rf "$tmp_dir"
   exit "$status"
 }
@@ -58,6 +62,15 @@ if [ ! -f "$sample" ]; then
 fi
 mkdir -p "$tmp_dir/data" "$tmp_dir/workspace" "$tmp_dir/home"
 cp "$sample" "$tmp_dir/data/replica-100k.db"
+
+# Give the isolated `$tmp_dir/home` its own ephemeral unlocked macOS Keychain so Phase 4
+# account sign-in tests never hang on missing default-keychain and never touch the user's real keychain.
+if [ "$(uname -s)" = "Darwin" ] && command -v security >/dev/null 2>&1; then
+  mkdir -p "$tmp_dir/home/Library/Keychains" "$tmp_dir/home/Library/Preferences"
+  HOME="$tmp_dir/home" security create-keychain -p "wovra-e2e" "$tmp_dir/home/Library/Keychains/login.keychain-db"
+  HOME="$tmp_dir/home" security list-keychains -d user -s "$tmp_dir/home/Library/Keychains/login.keychain-db"
+  HOME="$tmp_dir/home" security default-keychain -d user -s "$tmp_dir/home/Library/Keychains/login.keychain-db"
+fi
 
 # Scratch workspace: the terminal and task checks never touch a real repository.
 # Includes trusted `.wovra/verify.json` (verify_cmd only, no combo_test_cmd) and
