@@ -1128,17 +1128,40 @@ impl HomeRelayManager {
     }
 
     /// Ends every access of one device: its session at the Home and its route at the relay.
-    /// `None` if the records of the Home do not contain it.
-    pub async fn revoke_paired(&self, device_id: &str) -> Result<Option<Routes>, M1Error> {
+    /// Verifies `expected_home_id`, `device_id`, and `expected_key` (exact key or keyless) at the
+    /// actual Home record before mutating or starting a stopped Home.
+    /// `None` if the records of the Home do not contain `device_id`.
+    /// Returns `ERR_HOME_ID_MISMATCH` / `ERR_DEVICE_KEY_CONFLICT` if the persisted identity does
+    /// not match, leaving the currently paired device and its relay ticket untouched.
+    pub async fn revoke_paired(
+        &self,
+        expected_home_id: &str,
+        device_id: &str,
+        expected_key: HomeKeyMatch<'_>,
+    ) -> Result<Option<Routes>, M1Error> {
         if !self.role.may_run_home() {
             return Ok(None);
         }
+        if self.home_id() != expected_home_id {
+            return Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                "ERR_HOME_ID_MISMATCH: revocation targets a different Home",
+            ));
+        }
         let _held = self.hold().await;
         if let Some(rt) = self.p.m2.running_runtime().await {
-            return self.revoke_at(&rt, device_id).await;
+            return self.revoke_at(&rt, device_id, expected_key).await;
         }
-        if !self.records_on_disk()?.iter().any(|d| d.device_id == device_id) {
-            return Ok(None);
+        let on_disk = self.records_on_disk()?;
+        match on_disk.iter().find(|d| d.device_id == device_id && device_id != LOCAL_OPERATOR_DEVICE) {
+            None => return Ok(None),
+            Some(d) if !expected_key.matches(d.ed25519_pubkey.as_deref()) => {
+                return Err(M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    "ERR_DEVICE_KEY_CONFLICT: Home paired device key does not match revocation target",
+                ));
+            }
+            Some(_) => {}
         }
         // A stopped Home has to learn it too, or the device is let in at its next start. It runs
         // for this alone and takes on nothing else. It uses the relay it would use anyway, which
@@ -1153,7 +1176,7 @@ impl HomeRelayManager {
                 if rt.relay_link().is_some() {
                     self.wait_for_relay(CONFIGURE_WAIT).await;
                 }
-                self.revoke_at(&rt, device_id).await
+                self.revoke_at(&rt, device_id, expected_key).await
             }
         };
         self.p.m2.stop_if_running().await;
@@ -1167,10 +1190,22 @@ impl HomeRelayManager {
     }
 
     /// Lets the relay that is connected now confirm what is revoked, and returns the routes of the
-    /// device as the Home has them on record. Contacts no relay that is not in use.
-    pub async fn routes_of(&self, device_id: &str) -> Result<Routes, M1Error> {
+    /// device as the Home has them on record (verified against `expected_home_id` and `expected_key`).
+    /// Contacts no relay that is not in use.
+    pub async fn routes_of(
+        &self,
+        expected_home_id: &str,
+        device_id: &str,
+        expected_key: HomeKeyMatch<'_>,
+    ) -> Result<Routes, M1Error> {
         if !self.role.may_run_home() {
             return Ok(Routes::default());
+        }
+        if self.home_id() != expected_home_id {
+            return Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                "ERR_HOME_ID_MISMATCH: revocation targets a different Home",
+            ));
         }
         let records = match self.p.m2.running_runtime().await {
             Some(rt) => {
@@ -1182,7 +1217,14 @@ impl HomeRelayManager {
             }
             None => self.records_on_disk()?,
         };
-        Ok(records.into_iter().find(|r| r.device_id == device_id).map(routes_in).unwrap_or_default())
+        match records.into_iter().find(|r| r.device_id == device_id) {
+            None => Ok(Routes::default()),
+            Some(r) if !expected_key.matches(r.ed25519_pubkey.as_deref()) => Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                "ERR_DEVICE_KEY_CONFLICT: Home paired device key does not match revocation target",
+            )),
+            Some(r) => Ok(routes_in(r)),
+        }
     }
 
     /// Why this relay has not confirmed something yet.
@@ -1196,11 +1238,22 @@ impl HomeRelayManager {
         if in_use { "ERR_RELAY_UNAVAILABLE" } else { "ERR_RELAY_NOT_IN_USE" }
     }
 
-    async fn revoke_at(&self, rt: &HomeRuntime, device_id: &str) -> Result<Option<Routes>, M1Error> {
+    async fn revoke_at(
+        &self,
+        rt: &HomeRuntime,
+        device_id: &str,
+        expected_key: HomeKeyMatch<'_>,
+    ) -> Result<Option<Routes>, M1Error> {
         let known = rt.device_records().map_err(map_net_err)?;
         let device =
             known.into_iter().find(|d| d.device_id == device_id && device_id != LOCAL_OPERATOR_DEVICE);
         let Some(device) = device else { return Ok(None) };
+        if !expected_key.matches(device.ed25519_pubkey.as_deref()) {
+            return Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                "ERR_DEVICE_KEY_CONFLICT: Home paired device key does not match revocation target",
+            ));
+        }
         if !device.revoked {
             rt.revoke_device(device_id).map_err(map_net_err)?;
         }
@@ -1211,7 +1264,10 @@ impl HomeRelayManager {
             let _ = rt.sync_relay().await;
         }
         let records = rt.device_records().map_err(map_net_err)?;
-        Ok(records.into_iter().find(|r| r.device_id == device_id).map(routes_in))
+        Ok(records
+            .into_iter()
+            .find(|r| r.device_id == device_id && expected_key.matches(r.ed25519_pubkey.as_deref()))
+            .map(routes_in))
     }
 
     // ----------------------------------------------------------------- Link to a remote Home
@@ -1481,6 +1537,31 @@ fn yes() -> bool {
 }
 
 /// Tells `null`, which removes a value, from a field that is not there, which leaves it.
+/// What Ed25519 public key a Home paired device record must match before mutating or reading routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HomeKeyMatch<'a> {
+    /// Must match this exact Ed25519 public key.
+    Exact(&'a str),
+    /// Must have no Ed25519 public key (`ed25519_pubkey: None`).
+    Keyless,
+}
+
+impl<'a> HomeKeyMatch<'a> {
+    pub(crate) fn from_opt(key: Option<&'a str>) -> Self {
+        match key {
+            Some(k) => Self::Exact(k),
+            None => Self::Keyless,
+        }
+    }
+
+    fn matches(self, record_key: Option<&str>) -> bool {
+        match self {
+            Self::Exact(k) => record_key == Some(k),
+            Self::Keyless => record_key.is_none(),
+        }
+    }
+}
+
 fn given<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
     Option::deserialize(d).map(Some)
 }

@@ -861,9 +861,7 @@ export function HomeRelayPanel({
               devices.some(
                 (other) =>
                   other.device_id === d.device_id &&
-                  other.ed25519_pubkey &&
-                  d.ed25519_pubkey &&
-                  other.ed25519_pubkey !== d.ed25519_pubkey
+                  (other.ed25519_pubkey ?? null) !== (d.ed25519_pubkey ?? null)
               );
             const confirming =
               confirmRevoke !== null &&
@@ -902,7 +900,7 @@ export function HomeRelayPanel({
                     {isSelf && <span className="v2-tag ok">当前设备</span>}
                     {hasKeyConflict && (
                       <span className="host-chip host-warn" data-device-key-conflict="true">
-                        公钥冲突（请按公钥核对）
+                        公钥冲突（按端/公钥独立核对）
                       </span>
                     )}
                     {badgeKind === "home_revoked" && (
@@ -918,7 +916,9 @@ export function HomeRelayPanel({
                   </div>
                   <div className="v2-muted-note">
                     <code>{d.device_id}</code> · {d.platform} · {d.role}
-                    {d.ed25519_pubkey && ` · 公钥 ${d.ed25519_pubkey.slice(0, 8)}…`}
+                    {d.ed25519_pubkey
+                      ? ` · 公钥 ${d.ed25519_pubkey.slice(0, 8)}…`
+                      : " · 无公钥（按该端独立核对）"}
                     {sources.length > 0 &&
                       ` · 来源：${sources
                         .filter((s) => s !== "key_conflict")
@@ -988,9 +988,11 @@ export function HomeRelayPanel({
             <div className="landing-card-head">
               <strong>
                 设备吊销回执 · <code>{revocationReport.device_id}</code>
-                {revocationReport.ed25519_pubkey && (
-                  <> · 公钥 {revocationReport.ed25519_pubkey.slice(0, 8)}…</>
-                )}
+                {revocationReport.ed25519_pubkey
+                  ? ` · 公钥 ${revocationReport.ed25519_pubkey.slice(0, 8)}…`
+                  : revocationReport.ed25519_pubkey === null
+                    ? " · 无公钥记录"
+                    : ""}
               </strong>
               <span
                 className={`host-chip ${breakdown.confirmedRevoked ? "host-ok" : "host-warn"}`}

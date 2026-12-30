@@ -1101,4 +1101,86 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
   assert.equal(shouldUpdateRevocationReport(reportK2, { ...reportK2, complete: false }, epochA), true);
   assert.equal(shouldUpdateRevocationReport(null, reportK1, epochB), false);
   assert.equal(shouldUpdateRevocationReport(reportK2, keylessReport, epochA), false);
+
+  // 6. Round 5 P1 #2: Mixed keyless (`null`) + keyed (`K1`/`K2`) rows on the same `device_id`
+  //    MUST stay separated in BOTH directions (same-page & cross-page) and isolate receipts!
+  const homeKeyless: V2DeviceDirectoryEntry = {
+    device_id: "phone",
+    display_name: "Home Legacy Keyless",
+    platform: "ios",
+    role: "paired_remote",
+    online: true,
+    ed25519_pubkey: null,
+    revoked: false,
+  };
+  const acctKeylessRevoked: V2DeviceDirectoryEntry = {
+    device_id: "phone",
+    display_name: "Account Keyless",
+    platform: "ios",
+    role: "ios_companion",
+    online: false,
+    ed25519_pubkey: null,
+    revoked: true,
+  };
+
+  // Direction A: Home phone/null + Account phone/K2
+  const mixedA = extractPageRowSources({
+    devices: [homeKeyless, acctPhoneActive],
+    known_from: { phone: ["home", "account", "key_conflict"] },
+    device_sources: [
+      ["home", "key_conflict"],
+      ["account", "key_conflict"],
+    ],
+  });
+  const reportKeylessHome: V2HomeRevokeDeviceResult = {
+    ...reportK1,
+    ed25519_pubkey: null,
+    revoked: true,
+    home: "revoked",
+    account: "not_listed",
+  };
+  assert.equal(
+    classifyDeviceRevocationBadge(
+      homeKeyless,
+      mixedA[deviceRowKey(homeKeyless)],
+      reportKeylessHome,
+      epochA
+    ),
+    "home_revoked"
+  );
+  assert.equal(
+    classifyDeviceRevocationBadge(
+      acctPhoneActive,
+      mixedA[deviceRowKey(acctPhoneActive)],
+      reportKeylessHome,
+      epochA
+    ),
+    "active"
+  );
+
+  // Direction B: Home phone/K1 + Account phone/null (revoked at account only)
+  const mixedBPage0 = extractPageRowSources({
+    devices: [homePhone],
+    known_from: { phone: ["home", "key_conflict"] },
+    device_sources: [["home", "key_conflict"]],
+  });
+  const mixedBPage1 = extractPageRowSources({
+    devices: [acctKeylessRevoked],
+    known_from: { phone: ["account", "key_conflict"] },
+    device_sources: [["account", "key_conflict"]],
+  });
+  const mixedB = { ...mixedBPage0, ...mixedBPage1 };
+  assert.equal(
+    classifyDeviceRevocationBadge(homePhone, mixedB[deviceRowKey(homePhone)], reportK1, epochA),
+    "home_revoked"
+  );
+  assert.equal(
+    classifyDeviceRevocationBadge(
+      acctKeylessRevoked,
+      mixedB[deviceRowKey(acctKeylessRevoked)],
+      reportK1,
+      epochA
+    ),
+    "account_only_revoked"
+  );
 });

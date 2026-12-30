@@ -13,7 +13,7 @@
 //! POST /v1/auth/sign_out
 //! GET  /v1/devices             -> {v: 1, devices: [DeviceEntry]}
 //! POST /v1/devices/register    DeviceEntry
-//! POST /v1/devices/revoke      {device_id, expected_ed25519_pubkey} -> {found, key_matched}
+//! POST /v1/devices/revoke_conditional {device_id, expected_ed25519_pubkey} -> {found, key_matched}
 //! ```
 //!
 //! What a service answers is checked before it is used, and its words are never repeated in an
@@ -290,8 +290,9 @@ impl AccountServiceConfig {
 
     /// Whether the account had a device matching both `device_id` and `expected_key` (either exact
     /// Ed25519 public key or explicit `None` for keyless entries) and revoked it atomically.
-    /// HTTP servers must explicitly confirm conditional key matching (`key_matched`); unsupported
-    /// servers are rejected rather than degraded to an ID-only revoke.
+    /// HTTP calls the dedicated `/v1/devices/revoke_conditional` endpoint (which legacy ID-only
+    /// servers do not implement, so they return 404 without mutating any device) and still requires
+    /// explicit `key_matched` confirmation in the response; it never falls back to `/v1/devices/revoke`.
     pub async fn revoke(&self, token: &str, device_id: &str, expected_key: Option<&str>) -> Answer<bool> {
         match self {
             Self::Http { .. } => {
@@ -305,7 +306,8 @@ impl AccountServiceConfig {
                     "device_id": device_id,
                     "expected_ed25519_pubkey": expected_key,
                 });
-                let r: Revoked = self.ask("POST", "/v1/devices/revoke", Some(token), Some(&body)).await?;
+                let r: Revoked =
+                    self.ask("POST", "/v1/devices/revoke_conditional", Some(token), Some(&body)).await?;
                 match (r.found, r.key_matched) {
                     (true, Some(true)) => Ok(true),
                     (false, Some(_)) => Ok(false),
