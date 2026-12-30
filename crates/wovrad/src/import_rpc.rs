@@ -2805,6 +2805,24 @@ mod tests {
             let warned = out["warnings"].to_string().contains("belong to no call");
             assert_eq!(warned, name.is_none(), "{out}");
         }
+        // The same words once more from another place are another turn, with nothing in it that
+        // nobody knows the turn of.
+        for late in [&event, &item] {
+            let w = world();
+            let mut late = late.clone();
+            late["turn_id"] = json!("T0");
+            let event = |v: Value| json!({ "type": "event_msg", "payload": v });
+            let out = w.codex(&[
+                said("user", "go on"),
+                said("assistant", "one"),
+                event(json!({ "type": "user_message", "message": "go on" })),
+                event(late),
+                said("assistant", "two"),
+            ]);
+            let id = out["sessions"][0]["session_id"].as_str().unwrap();
+            assert_eq!(w.texts(id), ["go on", "one", "go on", "two"]);
+            assert!(out["warnings"].to_string().contains("belong to no call"), "{out}");
+        }
         // The same if only a message has said which turn it was, with the call and without it.
         for (late, has_call) in [(&event, true), (&event, false), (&item, true), (&item, false)] {
             let w = world();

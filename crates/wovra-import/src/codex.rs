@@ -138,7 +138,37 @@ struct Entry {
     section: usize,
     /// Its own name, or that of the call it is about.
     id: Option<String>,
+    /// Of a message of the user: which one it is, in which group of them.
+    asked: Asked,
     what: What,
+}
+
+/// The same message may be there from several places. All of them have the same number then.
+#[derive(Clone, Copy, Default)]
+struct Asked {
+    group: usize,
+    message: usize,
+}
+
+/// Messages with the same text: how often each place has it, and the number of each message with
+/// the entry it came with first.
+#[derive(Default)]
+struct Same {
+    counts: [usize; 3],
+    all: Vec<(usize, usize)>,
+}
+
+/// Messages of the user with nothing by the engine in between. Only within such a group can one
+/// be there again from another place; what comes later was said once more. This decides both
+/// where a turn begins and what is there twice.
+#[derive(Default)]
+struct Group {
+    number: usize,
+    is_open: bool,
+    texts: HashMap<String, Same>,
+    /// Some versions begin to count anew in every turn.
+    ids: HashMap<(String, Result<String, usize>), usize>,
+    messages: usize,
 }
 
 impl Entry {
@@ -157,6 +187,11 @@ struct Log<'a> {
     turn: Option<String>,
     /// How many entries there were when it began.
     turn_from: usize,
+    /// Whether the engine did something in this part of the log, and whether it has what the
+    /// user typed, and not only what the model got.
+    has_begun: bool,
+    has_typed: bool,
+    group: Group,
     section: usize,
     /// The turns there were, and the parts of the log that began with them.
     turns: HashMap<String, usize>,
@@ -191,53 +226,58 @@ impl Log<'_> {
         }
         // The lines before may have been of this turn without saying so. A message of the user
         // after what an engine did begins another one.
-        let has_begun = self.has_begun(self.entries.len());
-        let is_same = !is_mark && self.turn.is_none() && !(starts == Some(Kind::User) && has_begun);
+        let is_same = !is_mark && self.turn.is_none() && !(starts == Some(Kind::User) && self.has_begun);
         if !is_same {
-            self.turn_from = self.entries.len();
-            self.section += 1;
+            self.next_part(self.entries.len());
         }
         self.left = None;
         self.turn = Some(turn.to_owned());
         self.turns.insert(turn.to_owned(), self.section);
     }
 
-    /// Whether the engine did something in this part of the log, before the entry `to`.
-    fn has_begun(&self, to: usize) -> bool {
-        let is_done = |e: &Entry| !matches!(e.what, What::Model(_)) && !e.is_text(Kind::User);
-        self.entries[self.turn_from..to].iter().any(is_done)
+    /// Another part of the log begins with the entry `from`.
+    fn next_part(&mut self, from: usize) {
+        self.turn_from = from;
+        self.section += 1;
+        (self.has_begun, self.has_typed) = (false, false);
     }
 
-    /// The user says something in a line that names no turn. After what the engine did that is
-    /// another turn, also if nothing else says so. The turns before keep their parts.
-    fn asks(&mut self, from: From, text: &str) {
-        let text = &words(text);
-        let here = &self.entries[self.turn_from..];
-        let same = |f: From| {
-            let is_same = move |e: &Entry| match &e.what {
-                What::Text(Kind::User, parts) => e.from == f && words(&parts.join("\n")) == *text,
-                _ => false,
-            };
-            here.iter().enumerate().filter(move |(_, e)| is_same(e)).map(|(i, _)| self.turn_from + i)
-        };
-        // The same message may be there already, from another place.
-        let mine = same(from).count();
-        let others = [From::Item, From::Event, From::Response].into_iter().filter(|f| *f != from);
-        let copy = others.filter_map(|f| same(f).nth(mine)).min();
+    /// The user says something. After what the engine did that is another turn, also if nothing
+    /// else says so. The turns before keep their parts.
+    fn asks(&mut self, from: From, id: Option<&str>, text: &str) -> Asked {
+        let (turn, section) = self.place();
+        let g = &mut self.group;
+        if !g.is_open {
+            *g = Group { number: g.number + 1, is_open: true, messages: g.messages, ..Group::default() };
+        }
+        let group = g.number;
+        let id = id.filter(|id| !id.is_empty()).map(|id| (id.to_owned(), turn.ok_or(section)));
+        if let Some(&message) = id.as_ref().and_then(|id| g.ids.get(id)) {
+            return Asked { group, message };
+        }
+        let Same { counts, all } = g.texts.entry(words(text)).or_default();
+        let nth = counts[from as usize];
+        counts[from as usize] += 1;
+        let is_copy = nth < all.len();
+        if !is_copy {
+            g.messages += 1;
+            all.push((g.messages, self.entries.len()));
+        }
+        let (message, at) = all[nth];
+        g.ids.extend(id.map(|id| (id, message)));
+
         // If the turn has what the user typed, then what only the model got is by the program. If
         // it is not, what was typed follows, and says so for both.
-        let is_typed = |e: &Entry| e.from != From::Response && e.is_text(Kind::User);
-        let may_be_program = from == From::Response && self.turn.is_some() && here.iter().any(is_typed);
-        let at = copy.unwrap_or(self.entries.len());
-        if may_be_program || !self.has_begun(at) {
-            return;
+        let may_be_program = from == From::Response && self.turn.is_some() && self.has_typed;
+        if self.own.is_none() && self.has_begun && !may_be_program {
+            self.next_part(at);
+            self.left = self.turn.take();
+            for e in self.entries[at..].iter_mut().filter(|e| !e.is_sure) {
+                (e.turn, e.section) = (None, self.section);
+            }
         }
-        self.section += 1;
-        self.turn_from = at;
-        self.left = self.turn.take();
-        for e in self.entries[at..].iter_mut().filter(|e| !e.is_sure) {
-            (e.turn, e.section) = (None, self.section);
-        }
+        self.has_typed |= from != From::Response;
+        Asked { group, message }
     }
 
     /// Whether the call that ends now was written down when it began: in the same turn, or beside
@@ -249,6 +289,14 @@ impl Log<'_> {
     }
 
     fn add(&mut self, from: From, id: Option<&str>, what: What) {
+        let asked = match &what {
+            What::Text(Kind::User, parts) => self.asks(from, id, &parts.join("\n")),
+            _ => Asked::default(),
+        };
+        if !matches!(what, What::Model(_) | What::Text(Kind::User, _)) {
+            self.has_begun = true;
+            self.group.is_open = false;
+        }
         let (turn, section) = self.place();
         let id = id.filter(|id| !id.is_empty());
         if let (What::Call { .. }, Some(id)) = (&what, id) {
@@ -263,6 +311,7 @@ impl Log<'_> {
             is_lost: self.own.as_ref().is_some_and(|(_, section)| section.is_none()),
             section,
             id: id.map(str::to_owned),
+            asked,
             what,
         });
     }
@@ -270,9 +319,6 @@ impl Log<'_> {
     fn say(&mut self, from: From, kind: Kind, id: Option<&str>, text: Vec<String>) {
         let text: Vec<_> = text.into_iter().filter(|t| !t.trim().is_empty()).collect();
         if !text.is_empty() {
-            if kind == Kind::User && self.own.is_none() {
-                self.asks(from, &text.join("\n"));
-            }
             self.add(from, id, What::Text(kind, text));
         }
     }
@@ -537,8 +583,9 @@ fn once_each(mut entries: Vec<Entry>, report: &mut SourceReport) -> (Vec<Entry>,
     let at: Vec<Option<u64>> = entries.iter().map(|e| e.at).collect();
 
     let mut said = Said::default();
-    // Messages of the user with nothing in between, and what follows such a group.
-    let (mut group, mut in_group, mut round) = (0, false, 0);
+    let mut asked: HashSet<usize> = HashSet::new();
+    // The messages of the user that all of this follows.
+    let mut round = 0;
     let mut out: Vec<(usize, Entry)> = vec![];
     let mut own_tools: HashSet<usize> = HashSet::new();
     for (i, mut e) in entries.into_iter().enumerate() {
@@ -550,36 +597,30 @@ fn once_each(mut entries: Vec<Entry>, report: &mut SourceReport) -> (Vec<Entry>,
             What::Result { .. } => false,
             What::Text(kind, parts) => {
                 let kind = *kind;
-                if kind == Kind::User && !in_group {
-                    group += 1;
-                    in_group = true;
-                }
-                let part = if kind == Kind::User { group } else { round };
                 let turn = e.turn.as_ref().filter(|_| kind == Kind::User && e.from == From::Response);
                 let new: Vec<String> = if let Some(typed) = turn.and_then(|t| typed.get(t)) {
                     if parts.iter().any(|t| !typed.contains(&words(t))) {
                         report.ignored("message: user, put in by the program");
                     }
                     vec![]
+                } else if kind == Kind::User {
+                    if asked.insert(e.asked.message) { parts.clone() } else { vec![] }
                 } else if e.id.as_ref().is_some_and(|id| {
                     let turn = e.turn.clone().ok_or(e.section);
                     !said.ids.insert((kind, id.clone(), turn))
                 }) {
                     vec![]
                 } else {
-                    parts.iter().filter(|t| !said.repeats(kind, t, &e, part)).cloned().collect()
+                    parts.iter().filter(|t| !said.repeats(kind, t, &e, round)).cloned().collect()
                 };
                 let keep = !new.is_empty();
                 e.what = What::Text(kind, new);
                 keep
             }
         };
-        if !e.is_text(Kind::User) && !matches!(e.what, What::Model(_)) {
-            in_group = false;
-        }
         if keep {
             if e.is_text(Kind::User) {
-                round = group;
+                round = e.asked.group;
             }
             if e.is_tool() && e.from != From::Response {
                 own_tools.insert(round);
@@ -596,11 +637,14 @@ fn once_each(mut entries: Vec<Entry>, report: &mut SourceReport) -> (Vec<Entry>,
                 // There is no use in waiting for its result.
                 e.id = None;
             }
-            let (from, turn, is_sure, is_lost, section) =
-                (e.from, e.turn.clone(), e.is_sure, e.is_lost, e.section);
+            let (from, turn, is_sure, is_lost, section, asked) =
+                (e.from, e.turn.clone(), e.is_sure, e.is_lost, e.section, e.asked);
             out.push((round, e));
             if let Some((at, id, what)) = result {
-                out.push((round, Entry { from, at, turn, is_sure, is_lost, section, id: Some(id), what }));
+                out.push((
+                    round,
+                    Entry { from, at, turn, is_sure, is_lost, section, id: Some(id), asked, what },
+                ));
             }
         }
     }
@@ -634,6 +678,9 @@ fn session(
         entries: vec![],
         turn: None,
         turn_from: 0,
+        has_begun: false,
+        has_typed: false,
+        group: Group::default(),
         section: 0,
         turns: HashMap::new(),
         left: None,
@@ -669,8 +716,7 @@ fn session(
                 {
                     // Another turn, by a version that gives them no names.
                     (log.turn, log.left) = (None, None);
-                    log.turn_from = log.entries.len();
-                    log.section += 1;
+                    log.next_part(log.entries.len());
                 }
             }
         }

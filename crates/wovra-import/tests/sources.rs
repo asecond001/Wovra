@@ -1537,6 +1537,44 @@ fn a_change_of_a_file_counts_once_it_is_known_to_have_happened() {
             }
         }
     }
+    // The same words once more, from the other place: what the engine did in between tells that
+    // it was said twice, and does not leave the end of anything to the first one.
+    for (one, two) in [(said("user", "go on"), typed("go on")), (typed("go on"), said("user", "go on"))] {
+        for mark in [vec![begin(Value::Null)], vec![]] {
+            for end in late("T0") {
+                let s = read(
+                    &[
+                        &mark[..],
+                        &[
+                            one.clone(),
+                            said("assistant", "first"),
+                            two.clone(),
+                            end,
+                            said("assistant", "second"),
+                        ],
+                    ]
+                    .concat(),
+                );
+                assert_eq!(
+                    (s.turns.len(), shown(&s, 0)),
+                    (2, vec!["user: go on".into(), "assistant: first".into()])
+                );
+                assert_eq!(shown(&s, 1), ["user: go on", "assistant: second"]);
+                assert!(lost(&s), "{:?}", s.warnings);
+            }
+        }
+        // Both places, both times.
+        let s = read(&[
+            one.clone(),
+            two.clone(),
+            said("assistant", "first"),
+            two,
+            one,
+            said("assistant", "second"),
+        ]);
+        assert_eq!((s.turns.len(), shown(&s, 0)), (2, vec!["user: go on".into(), "assistant: first".into()]));
+        assert_eq!(shown(&s, 1), ["user: go on", "assistant: second"]);
+    }
     // The program may put something in the user's place, and the user may say something while the
     // engine is at work. The turn goes on after either, and nothing in it changes its place.
     let named = |v: Value| of("T1", v);
@@ -1599,6 +1637,22 @@ fn a_change_of_a_file_counts_once_it_is_known_to_have_happened() {
                 let s = read(&[&rows[1..4], &rows[5..]].concat());
                 assert_eq!(shown(&s, 0), ["user: q1", "shell(ls old) = ? None", "assistant: first"]);
                 assert_eq!(shown(&s, 1), ["user: q2", "shell(ls new) = x Some(false)", "assistant: second"]);
+            }
+            if first.is_empty() && second.is_empty() {
+                // And if that says the same as the first one, from another place.
+                let s = read(&[
+                    said("user", "go on"),
+                    list("c1"),
+                    said("assistant", "first"),
+                    typed("go on"),
+                    ran(Value::Null),
+                    said("assistant", "second"),
+                ]);
+                assert_eq!(shown(&s, 0), ["user: go on", "shell(ls old) = ? None", "assistant: first"]);
+                assert_eq!(
+                    shown(&s, 1),
+                    ["user: go on", "shell(ls new) = x Some(false)", "assistant: second"]
+                );
             }
             // With its beginning in the same part it is there once.
             rows.insert(6, list("c1"));
@@ -1666,4 +1720,36 @@ fn a_failed_edit_changed_nothing_in_any_source() {
     let shown = shown(&all_of(SourceApp::Lody, &export).0[0], 0).join("\n");
     assert!(shown.contains("yes.rs +1 -1") && shown.contains("old.rs +1 -1"), "{shown}");
     assert!(!shown.contains("no.rs +") && !shown.contains("later.rs"), "{shown}");
+}
+
+#[test]
+fn very_many_messages_of_the_user_take_no_longer_each() {
+    let (_tmp, root) = dir();
+    let typed = |text: String| codex_row("event_msg", json!({ "type": "user_message", "message": text }));
+    let got = |text: String| {
+        let content = [json!({ "type": "text", "text": text })];
+        codex_row("response_item", json!({ "type": "message", "role": "user", "content": content }))
+    };
+    let answer = codex_row("event_msg", json!({ "type": "agent_message", "message": "a" }));
+    type Row<'a> = &'a dyn Fn(usize) -> Vec<Value>;
+    let kinds: [(&str, Row<'_>); 4] = [
+        ("different", &|n| vec![typed(format!("question {n}"))]),
+        ("the same", &|_| vec![typed("go on".into())]),
+        ("in both places", &|n| vec![got(format!("question {n}")), typed(format!("question {n}"))]),
+        ("with answers", &|n| vec![typed(format!("question {n}")), answer.clone()]),
+    ];
+    for (what, rows) in kinds {
+        let time = |n: usize| {
+            let all: Vec<Value> = std::iter::once(codex_meta()).chain((0..n).flat_map(rows)).collect();
+            put(&root.join(ROLLOUT), &jsonl(&all));
+            let began = std::time::Instant::now();
+            let s = all_of(SourceApp::Codex, &root).0.remove(0);
+            assert_eq!(s.turns.len(), n, "{what}");
+            began.elapsed()
+        };
+        let (few, many) = (time(2_500), time(20_000));
+        println!("{what}: {few:?}, {many:?}");
+        // Eight times as many: 64 times as long if each was compared with all before it.
+        assert!(many < std::time::Duration::from_secs(1) || many < few * 24, "{what}: {few:?}, {many:?}");
+    }
 }
