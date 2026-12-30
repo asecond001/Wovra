@@ -100,3 +100,24 @@ export function rowOffsetOf(
   }
   return null;
 }
+
+/**
+ * The row to hold in place, and how far below its top the view begins. A row that always stays
+ * first (`pinnedKey`) is no anchor: what is loaded goes below it, so the row after it is held.
+ */
+export function scrollAnchorOf(
+  keys: readonly string[],
+  heights: ReadonlyMap<string, number>,
+  defaultHeight: number,
+  win: VirtualWindow,
+  pinnedKey: string
+): { visibleKey: string | null; visibleDelta: number } {
+  if (win.firstVisibleKey !== pinnedKey || keys[0] !== pinnedKey || keys.length < 2) {
+    return { visibleKey: win.firstVisibleKey, visibleDelta: win.firstVisibleOffset };
+  }
+  const h = heights.get(pinnedKey);
+  return {
+    visibleKey: keys[1],
+    visibleDelta: win.firstVisibleOffset - (h !== undefined && h > 0 ? h : defaultHeight),
+  };
+}

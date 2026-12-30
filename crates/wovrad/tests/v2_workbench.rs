@@ -1345,6 +1345,58 @@ async fn messages_already_waiting_are_answered_by_the_engine_they_were_sent_to()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn more_sessions_than_fit_one_answer_are_listed_in_pages() {
+    let w = World::new();
+    let mut d = w.start().await;
+    sql(
+        &w,
+        "workbench_v2.db",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 12000)
+         INSERT INTO v2_sessions (session_id, project_id, title, created_at_ms, updated_at_ms, archived)
+         SELECT printf('many-%05d', i), 'proj-default', 'A conversation with a title of its own ' || i, i, i, i % 100 = 0 FROM n",
+    );
+    let e = d.call("v2.session.list", json!({})).await.unwrap_err();
+    assert!(e.contains("ERR_RESPONSE_TOO_LARGE"), "{e}");
+
+    let (mut after, mut ids, mut pages) = (Value::Null, vec![], 0);
+    loop {
+        let mut ask = json!({ "paged": true });
+        if !after.is_null() {
+            ask["after"] = after;
+        }
+        let v = d.ok("v2.session.list", ask).await;
+        assert!(v.to_string().len() < 3 * 1024 * 1024);
+        ids.extend(
+            v["sessions"].as_array().unwrap().iter().map(|s| s["session_id"].as_str().unwrap().to_owned()),
+        );
+        pages += 1;
+        after = v["next_after"].clone();
+        if after.is_null() {
+            break;
+        }
+        // What changes its place in time meanwhile is still listed once.
+        let touch = json!({ "session_id": "many-11999", "title": format!("t{pages}"), "touch_turn": true });
+        d.ok("v2.session.update", touch).await;
+    }
+    assert!(pages > 1);
+    assert_eq!(ids.len(), 11_880 + 1);
+    assert!(ids.is_sorted_by(|a, b| a < b));
+
+    let some = json!({ "session_ids": ["main", "many-00100", "many-00101", "gone"] });
+    let v = d.ok("v2.session.list", some.clone()).await;
+    let named = |v: &Value| -> Vec<String> {
+        v["sessions"].as_array().unwrap().iter().map(|s| s["session_id"].as_str().unwrap().into()).collect()
+    };
+    assert_eq!(named(&v), ["main", "many-00101"]);
+    let mut all = some;
+    all["include_archived"] = json!(true);
+    assert_eq!(named(&d.ok("v2.session.list", all).await), ["main", "many-00100", "many-00101"]);
+    let v = d.ok("v2.project.list", json!({ "paged": true })).await;
+    assert_eq!((v["projects"].as_array().unwrap().len(), &v["next_after"]), (1, &Value::Null));
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_imported_conversation_goes_on_with_any_engine() {
     let w = World::new();
     let mut d = w.start().await;
@@ -1420,7 +1472,7 @@ async fn an_imported_conversation_goes_on_with_any_engine() {
     let first = d.ok("v2.import.execute", chosen.clone()).await;
     assert_eq!(counts(&first), [1, 0, 1, 0, 8, 0], "{first}");
     let mut heard = String::new();
-    while !heard.contains("imported") {
+    while !heard.contains("session.changed") {
         let e: LocalResponse = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut sub))
             .await
             .unwrap()
@@ -1428,7 +1480,7 @@ async fn an_imported_conversation_goes_on_with_any_engine() {
             .unwrap();
         heard.push_str(&format!("{e:?}"));
     }
-    assert!(heard.contains("project.changed") && heard.contains("session.changed"), "{heard}");
+    assert!(heard.contains("project.changed") && heard.contains(r#"\"action\":\"imported\""#), "{heard}");
     assert_eq!(counts(&d.ok("v2.import.execute", chosen.clone()).await), [0, 1, 0, 0, 0, 8]);
     // The conversation went on in the source.
     let mut more = String::from_utf8(before.clone()).unwrap();

@@ -35,6 +35,12 @@ import type { DraftStore } from "./draft";
 import { errorText } from "./errors";
 import { ExecutionSteps, InlineDiffCard } from "./ExecutionSteps";
 import { useIme } from "./ime";
+import {
+  ImportedHead,
+  ImportedRowView,
+  ImportedTail,
+  useImportedHistory,
+} from "./ImportedHistory";
 import { MarkdownView } from "./MarkdownView";
 import { useSlidingIndicator } from "./motion";
 import {
@@ -48,7 +54,7 @@ import {
   VERIFICATIONS,
 } from "./runtime";
 import { buildRows, type Paged, type RowItem } from "./timeline";
-import { computeVirtualWindow, rowOffsetOf } from "./virtualList";
+import { computeVirtualWindow, rowOffsetOf, scrollAnchorOf } from "./virtualList";
 
 const ROW_ESTIMATE_PX = 104;
 const OVERSCAN = 10;
@@ -281,8 +287,8 @@ export function SessionPanel({
   sessionMeta,
   switches,
   turns,
-  hasMore,
-  onLoadOlder,
+  hasMore: hasLiveOlder,
+  onLoadOlder: onLoadLiveOlder,
   catalog,
   strict,
   projectPolicyVersion,
@@ -361,7 +367,7 @@ export function SessionPanel({
     setPendingRetryPrompt(null);
   }, [timeline.sessionId]);
 
-  const rows = useMemo(
+  const liveRows = useMemo(
     () =>
       buildRows({
         blocks: timeline.blocks,
@@ -373,6 +379,28 @@ export function SessionPanel({
       }),
     [timeline.blocks, timeline.gaps, timeline.bubbles, timeline.hasMore, turns, switches]
   );
+  // What was imported comes before everything said here, so only once the beginning of that is
+  // on screen: otherwise it would look as if one followed the other.
+  const imported = useImportedHistory(sessionMeta, onStatus);
+  const showsImported = imported.label !== null && !hasLiveOlder && timeline.stats !== null;
+  const importedRows = imported.rows;
+  const rows = useMemo(
+    () =>
+      showsImported
+        ? [
+            { kind: "imported-head" as const, key: "imported-head" },
+            ...importedRows,
+            ...(importedRows.length > 0
+              ? [{ kind: "imported-tail" as const, key: "imported-tail" }]
+              : []),
+            ...liveRows,
+          ]
+        : liveRows,
+    [showsImported, importedRows, liveRows]
+  );
+  const hasMore = hasLiveOlder || (showsImported && imported.hasEarlier);
+  const isLoadingOlder = timeline.loading || (showsImported && imported.loading);
+  const onLoadOlder = () => (hasLiveOlder ? onLoadLiveOlder() : imported.loadEarlier());
 
   const rowKeys = useMemo(() => rows.map((r) => r.key), [rows]);
 
@@ -400,7 +428,7 @@ export function SessionPanel({
       tracker.lastKey = null;
       tracker.entering = new Set();
     }
-    if (isScrolling || timeline.loading) {
+    if (isScrolling || isLoadingOlder) {
       // Consume any pending entrance flags while scrolling/paging so they never replay after stop.
       tracker.entering.clear();
       for (const k of rowKeys) tracker.keys.add(k);
@@ -427,7 +455,7 @@ export function SessionPanel({
     tracker.lastKey = rowKeys[rowKeys.length - 1] ?? null;
     tracker.entering = fresh;
     return fresh;
-  }, [rowKeys, timeline.sessionId, timeline.loading, isScrolling]);
+  }, [rowKeys, timeline.sessionId, isLoadingOlder, isScrolling]);
 
   const vwin = useMemo(
     () =>
@@ -482,8 +510,7 @@ export function SessionPanel({
     );
     anchorRef.current = {
       firstRowKey: rowKeys[0] ?? null,
-      visibleKey: updated.firstVisibleKey,
-      visibleDelta: updated.firstVisibleOffset,
+      ...scrollAnchorOf(rowKeys, heightsRef.current, ROW_ESTIMATE_PX, updated, "imported-head"),
     };
   }, [rowKeys, heightsVersion, scrollMemory]);
 
@@ -586,19 +613,19 @@ export function SessionPanel({
           title="向上翻页，载入更早的消息和回答"
           data-action="load-older"
           onClick={onLoadOlder}
-          disabled={!hasMore || timeline.loading}
+          disabled={!hasMore || isLoadingOlder}
         >
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M8 12.5v-9M4.25 7.25 8 3.5l3.75 3.75" />
           </svg>
-          {timeline.loading ? "加载中…" : hasMore ? "加载更早" : "已到最早"}
+          {isLoadingOlder ? "加载中…" : hasMore ? "加载更早" : "已到最早"}
         </button>
       </div>
       <main
         className="timeline"
         ref={scrollerRef}
         data-scrolling={isScrolling ? "true" : "false"}
-        data-paging={timeline.loading ? "true" : "false"}
+        data-paging={isLoadingOlder ? "true" : "false"}
         onScroll={(e) => {
           const el = e.currentTarget;
           const atTail = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
@@ -615,8 +642,7 @@ export function SessionPanel({
           );
           anchorRef.current = {
             firstRowKey: rowKeys[0] ?? null,
-            visibleKey: curWin.firstVisibleKey,
-            visibleDelta: curWin.firstVisibleOffset,
+            ...scrollAnchorOf(rowKeys, heightsRef.current, ROW_ESTIMATE_PX, curWin, "imported-head"),
           };
           if (!isScrolling) {
             seenRef.current.entering.clear();
@@ -631,23 +657,31 @@ export function SessionPanel({
           <div style={{ height: vwin.topSpacer }} />
           {rows.slice(vwin.startIdx, vwin.endIdx).map((row) => (
             <MeasuredRow key={row.key} rowKey={row.key} onMeasure={measureRow}>
-              <Row
-                row={row}
-                entering={enteringKeys.has(row.key)}
-                changedFiles={changedFiles}
-                onFollowUp={onFollowUp}
-                onCancel={(b) => void cancel(b)}
-                onHandoff={(id) => void inspectHandoff(id)}
-                onOpenDiff={onOpenDiff}
-                onOpenGraph={onOpenGraph}
-                onRetryWithModel={retryWithAnotherModel}
-                onResend={(text) => {
-                  const written = draft.getText();
-                  draft.set(written.trim() ? `${written}\n${text}` : text);
-                  onStatus("已放回输入框，确认后再发送");
-                }}
-                onStatus={onStatus}
-              />
+              {row.kind === "imported-head" ? (
+                <ImportedHead view={imported} />
+              ) : row.kind === "imported-tail" ? (
+                <ImportedTail />
+              ) : row.kind === "imported" ? (
+                <ImportedRowView row={row} />
+              ) : (
+                <Row
+                  row={row}
+                  entering={enteringKeys.has(row.key)}
+                  changedFiles={changedFiles}
+                  onFollowUp={onFollowUp}
+                  onCancel={(b) => void cancel(b)}
+                  onHandoff={(id) => void inspectHandoff(id)}
+                  onOpenDiff={onOpenDiff}
+                  onOpenGraph={onOpenGraph}
+                  onRetryWithModel={retryWithAnotherModel}
+                  onResend={(text) => {
+                    const written = draft.getText();
+                    draft.set(written.trim() ? `${written}\n${text}` : text);
+                    onStatus("已放回输入框，确认后再发送");
+                  }}
+                  onStatus={onStatus}
+                />
+              )}
             </MeasuredRow>
           ))}
           <div style={{ height: vwin.bottomSpacer }} />

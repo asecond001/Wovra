@@ -20,7 +20,7 @@ export type InlineNode =
 export type BlockNode =
   | { type: "heading"; level: 1 | 2 | 3 | 4 | 5 | 6; children: InlineNode[] }
   | { type: "paragraph"; children: InlineNode[] }
-  | { type: "code"; lang: string; code: string }
+  | { type: "code"; lang: string; code: string; tokens: CodeToken[] }
   | { type: "blockquote"; blocks: BlockNode[] }
   | { type: "list"; ordered: boolean; items: InlineNode[][] }
   | { type: "table"; headers: InlineNode[][]; rows: InlineNode[][][] }
@@ -65,23 +65,48 @@ export function sanitizeUrl(raw: string): string | null {
   }
 }
 
-/** Parses inline Markdown constructs (code, bold, italic, strikethrough, safe links). */
-export function parseInline(input: string, depth = 0): InlineNode[] {
+/** What a text may still ask for. Everything that is put into the tree takes one of it. */
+interface Budget {
+  left: number;
+  tokens: number;
+}
+
+/**
+ * Parses inline Markdown constructs (code, bold, italic, strikethrough, safe links). Each node
+ * takes one of the budget; when there is none left, the rest is one text as it is written.
+ */
+export function parseInline(
+  input: string,
+  depth = 0,
+  budget: { left: number } = { left: MAX_NODES }
+): InlineNode[] {
   if (!input) return [];
-  if (depth > 4) return [{ type: "text", text: input }];
+  if (depth > 4 || budget.left <= 1) {
+    budget.left -= 1;
+    return [{ type: "text", text: input }];
+  }
 
   const out: InlineNode[] = [];
+  const add = (node: InlineNode) => {
+    budget.left -= 1;
+    out.push(node);
+  };
   let i = 0;
   let buf = "";
 
   const flush = () => {
     if (buf) {
-      out.push({ type: "text", text: buf });
+      add({ type: "text", text: buf });
       buf = "";
     }
   };
 
   while (i < input.length) {
+    // Room for what is still in `buf`, and for one more with a text in it.
+    if (budget.left < 4) {
+      buf += input.slice(i);
+      break;
+    }
     const ch = input[i];
 
     // Escaped punctuation
@@ -96,7 +121,7 @@ export function parseInline(input: string, depth = 0): InlineNode[] {
       const end = input.indexOf("`", i + 1);
       if (end > i + 1) {
         flush();
-        out.push({ type: "code", text: input.slice(i + 1, end) });
+        add({ type: "code", text: input.slice(i + 1, end) });
         i = end + 1;
         continue;
       }
@@ -113,10 +138,10 @@ export function parseInline(input: string, depth = 0): InlineNode[] {
           const safeHref = sanitizeUrl(rawHref);
           flush();
           if (safeHref) {
-            out.push({ type: "link", label, href: safeHref });
+            add({ type: "link", label, href: safeHref });
           } else {
             // Unsafe URL is downgraded to plain text, never rendered as an anchor.
-            out.push({ type: "text", text: label });
+            add({ type: "text", text: label });
           }
           i = closeParen + 1;
           continue;
@@ -130,7 +155,8 @@ export function parseInline(input: string, depth = 0): InlineNode[] {
       const end = input.indexOf(delim, i + 2);
       if (end > i + 2) {
         flush();
-        out.push({ type: "strong", children: parseInline(input.slice(i + 2, end), depth + 1) });
+        budget.left -= 1;
+        out.push({ type: "strong", children: parseInline(input.slice(i + 2, end), depth + 1, budget) });
         i = end + 2;
         continue;
       }
@@ -141,7 +167,8 @@ export function parseInline(input: string, depth = 0): InlineNode[] {
       const end = input.indexOf("~~", i + 2);
       if (end > i + 2) {
         flush();
-        out.push({ type: "del", children: parseInline(input.slice(i + 2, end), depth + 1) });
+        budget.left -= 1;
+        out.push({ type: "del", children: parseInline(input.slice(i + 2, end), depth + 1, budget) });
         i = end + 2;
         continue;
       }
@@ -152,7 +179,8 @@ export function parseInline(input: string, depth = 0): InlineNode[] {
       const end = input.indexOf("*", i + 1);
       if (end > i + 1 && input[end - 1] !== " ") {
         flush();
-        out.push({ type: "em", children: parseInline(input.slice(i + 1, end), depth + 1) });
+        budget.left -= 1;
+        out.push({ type: "em", children: parseInline(input.slice(i + 1, end), depth + 1, budget) });
         i = end + 1;
         continue;
       }
@@ -168,7 +196,8 @@ export function parseInline(input: string, depth = 0): InlineNode[] {
 
 function findClosingParen(input: string, start: number): number {
   let depth = 1;
-  for (let i = start; i < input.length; i++) {
+  // No address is longer, and looking on from every bracket takes for ever.
+  for (let i = start; i < Math.min(input.length, start + 4_096); i++) {
     const ch = input[i];
     if (ch === "(") depth++;
     else if (ch === ")") {
@@ -188,13 +217,41 @@ function isTableSeparator(line: string): boolean {
   return cells.length >= 2 && cells.every((c) => /^:?-{3,}:?$/.test(c.trim()));
 }
 
+function mostCells(line: string): number {
+  let n = 1;
+  for (let at = line.indexOf("|"); at >= 0; at = line.indexOf("|", at + 1)) n++;
+  return n;
+}
+
 function splitTableRow(line: string): string[] {
   const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
   return trimmed.split("|").map((c) => c.trim());
 }
 
-/** Parses Markdown text into a safe block AST (handles partial/streaming fences gracefully). */
+/**
+ * Quotes in quotes; everything in the tree of a text, that is blocks, items, rows, cells and what
+ * is in them; parts of its code with a color; and its length. Beyond it is plain text.
+ */
+export const MAX_QUOTE_DEPTH = 12;
+export const MAX_NODES = 5_000;
+export const MAX_CODE_TOKENS = 20_000;
+export const MAX_SOURCE = 200_000;
+
+const plainBlock = (text: string): BlockNode => ({
+  type: "paragraph",
+  children: [{ type: "text", text }],
+});
+
+/**
+ * Parses Markdown text into a safe block AST (handles partial/streaming fences gracefully).
+ * What a text can ask for is limited, as it may come from anywhere: the rest stays as written.
+ */
 export function parseMarkdown(source: string): BlockNode[] {
+  if (source.length > MAX_SOURCE) return [plainBlock(source)];
+  return parseBlocks(source, 0, { left: MAX_NODES, tokens: MAX_CODE_TOKENS });
+}
+
+function parseBlocks(source: string, depth: number, budget: Budget): BlockNode[] {
   if (!source) return [];
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   const blocks: BlockNode[] = [];
@@ -207,6 +264,12 @@ export function parseMarkdown(source: string): BlockNode[] {
     if (!trimmed) {
       i++;
       continue;
+    }
+
+    budget.left -= 1;
+    if (budget.left <= 0) {
+      blocks.push(plainBlock(lines.slice(i).join("\n")));
+      break;
     }
 
     // Fenced code block (``` or ~~~)
@@ -226,7 +289,10 @@ export function parseMarkdown(source: string): BlockNode[] {
         codeLines.push(lines[i]);
         i++;
       }
-      blocks.push({ type: "code", lang, code: codeLines.join("\n") });
+      const code = codeLines.join("\n");
+      const tokens = tokenizeCode(code, lang, budget.tokens);
+      budget.tokens -= tokens.length;
+      blocks.push({ type: "code", lang, code, tokens });
       continue;
     }
 
@@ -236,7 +302,7 @@ export function parseMarkdown(source: string): BlockNode[] {
       blocks.push({
         type: "heading",
         level: heading[1].length as 1 | 2 | 3 | 4 | 5 | 6,
-        children: parseInline(heading[2]),
+        children: parseInline(heading[2], 0, budget),
       });
       i++;
       continue;
@@ -256,19 +322,38 @@ export function parseMarkdown(source: string): BlockNode[] {
         quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
         i++;
       }
-      blocks.push({ type: "blockquote", blocks: parseMarkdown(quoteLines.join("\n")) });
+      const quoted = quoteLines.join("\n");
+      blocks.push({
+        type: "blockquote",
+        blocks:
+          depth + 1 < MAX_QUOTE_DEPTH ? parseBlocks(quoted, depth + 1, budget) : [plainBlock(quoted)],
+      });
       continue;
     }
 
     // GFM Table
-    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
-      const headers = splitTableRow(trimmed).map((cell) => parseInline(cell));
+    if (
+      trimmed.includes("|") &&
+      i + 1 < lines.length &&
+      isTableSeparator(lines[i + 1]) &&
+      mostCells(lines[i]) <= budget.left
+    ) {
+      const cells = (line: string) =>
+        splitTableRow(line).map((cell) => {
+          budget.left -= 1;
+          return parseInline(cell, 0, budget);
+        });
+      const headers = cells(trimmed);
       i += 2;
       const rows: InlineNode[][][] = [];
-      while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
-        rows.push(splitTableRow(lines[i]).map((cell) => parseInline(cell)));
+      // By what a row really has, before any of it is made: it may be far wider than its head.
+      while (i < lines.length && lines[i].includes("|") && mostCells(lines[i]) < budget.left) {
+        budget.left -= 1;
+        rows.push(cells(lines[i]));
         i++;
       }
+      // What had no room is not to be read as something else.
+      if (i < lines.length && lines[i].includes("|")) budget.left = 0;
       blocks.push({ type: "table", headers, rows });
       continue;
     }
@@ -276,8 +361,9 @@ export function parseMarkdown(source: string): BlockNode[] {
     // Unordered list
     if (/^[-*+]\s+/.test(trimmed)) {
       const items: InlineNode[][] = [];
-      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-        items.push(parseInline(lines[i].trim().replace(/^[-*+]\s+/, "")));
+      while (i < lines.length && budget.left > 0 && /^[-*+]\s+/.test(lines[i].trim())) {
+        budget.left -= 1;
+        items.push(parseInline(lines[i].trim().replace(/^[-*+]\s+/, ""), 0, budget));
         i++;
       }
       blocks.push({ type: "list", ordered: false, items });
@@ -287,8 +373,9 @@ export function parseMarkdown(source: string): BlockNode[] {
     // Ordered list
     if (/^\d+\.\s+/.test(trimmed)) {
       const items: InlineNode[][] = [];
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(parseInline(lines[i].trim().replace(/^\d+\.\s+/, "")));
+      while (i < lines.length && budget.left > 0 && /^\d+\.\s+/.test(lines[i].trim())) {
+        budget.left -= 1;
+        items.push(parseInline(lines[i].trim().replace(/^\d+\.\s+/, ""), 0, budget));
         i++;
       }
       blocks.push({ type: "list", ordered: true, items });
@@ -315,7 +402,7 @@ export function parseMarkdown(source: string): BlockNode[] {
       paraLines.push(lines[i]);
       i++;
     }
-    blocks.push({ type: "paragraph", children: parseInline(paraLines.join("\n")) });
+    blocks.push({ type: "paragraph", children: parseInline(paraLines.join("\n"), 0, budget) });
   }
 
   return blocks;
@@ -331,12 +418,19 @@ const KEYWORDS = new Set([
   "or", "SELECT", "FROM", "WHERE", "INSERT", "UPDATE", "DELETE", "CREATE", "TABLE",
 ]);
 
-/** Pure-JS deterministic syntax tokenizer for fenced code blocks (zero HTML injection). */
-export function tokenizeCode(code: string, lang = ""): CodeToken[] {
+/**
+ * Pure-JS deterministic syntax tokenizer for fenced code blocks (zero HTML injection). Of more
+ * than `max` parts the last is all the rest, without a color.
+ */
+export function tokenizeCode(code: string, lang = "", max = MAX_CODE_TOKENS): CodeToken[] {
+  if (max <= 1) return code ? [{ kind: "plain", text: code }] : [];
   const lowerLang = lang.toLowerCase();
   if (lowerLang === "diff" || lowerLang === "patch") {
-    return code.split("\n").flatMap((line, idx, arr) => {
-      const nl = idx < arr.length - 1 ? "\n" : "";
+    const all = code.split("\n");
+    const colored = all.length > max ? all.slice(0, max - 1) : all;
+    const rest = all.slice(colored.length).join("\n");
+    const lines = colored.flatMap((line, idx) => {
+      const nl = idx < all.length - 1 ? "\n" : "";
       const kind: CodeTokenKind = line.startsWith("+")
         ? "diff-add"
         : line.startsWith("-")
@@ -346,6 +440,7 @@ export function tokenizeCode(code: string, lang = ""): CodeToken[] {
             : "plain";
       return [{ kind, text: line + nl }];
     });
+    return rest ? [...lines, { kind: "plain", text: rest }] : lines;
   }
 
   const tokens: CodeToken[] = [];
@@ -354,7 +449,7 @@ export function tokenizeCode(code: string, lang = ""): CodeToken[] {
 
   let lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = regex.exec(code)) !== null) {
+  while (tokens.length < max - 2 && (match = regex.exec(code)) !== null) {
     if (match.index > lastIndex) {
       tokens.push({ kind: "plain", text: code.slice(lastIndex, match.index) });
     }

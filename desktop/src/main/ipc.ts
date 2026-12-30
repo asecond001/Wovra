@@ -46,6 +46,14 @@ export const testHooks: {
   afterList?: () => Promise<void>;
   diffChunk?: (c: DiffChunk) => DiffChunk;
   logChunk?: (c: TextChunk) => TextChunk;
+  /** Sees what wovrad found, before the page does. */
+  importScan?: (found: unknown) => unknown;
+  /** The same of the receipt of an import that was done. May fail instead. */
+  importExecute?: (receipt: unknown) => unknown;
+  /** Holds the list of conversations back. */
+  listSessions?: () => Promise<void>;
+  /** The same of a page of imported turns. May fail instead. */
+  importTurns?: (page: unknown, cursor: unknown) => unknown;
   sampleDiff?: (s: { lines: number; bytes: number; diff: string }) => {
     lines: number;
     bytes: number;
@@ -66,6 +74,16 @@ function handle(channel: string, arity: number, fn: (...args: unknown[]) => unkn
     if (args.length > arity) throw new v.InvalidArgError(`${channel} takes ${arity} arguments`);
     return fn(...args);
   });
+}
+
+/**
+ * On a copy of another Home there is no workbench to import to, and the page has no business with
+ * the histories of this computer. wovrad refuses it as well.
+ */
+function assertLocalHome(s: DaemonSession): void {
+  if (s.identity().daemonRoleMode === "paired-remote") {
+    throw new Error("ERR_ROLE_MODE_FORBIDDEN: history import is not available in paired-remote mode");
+  }
 }
 
 /** Completes a scope with the identity the daemon proved, never with page-supplied IDs. */
@@ -477,6 +495,23 @@ export function registerIpcHandlers(): void {
   const callV2 = (method: string, params: Record<string, unknown> = {}, timeoutMs = MINUTE) =>
     withDaemon((s) => s.m1.m1Call(method, params, timeoutMs));
 
+  /** All of a list that may be larger than one answer: a page goes on after the last ID. */
+  const listPaged = (list: "projects" | "sessions", method: string, params: Record<string, unknown>) =>
+    withDaemon(async (s) => {
+      const all: unknown[] = [];
+      let after: string | undefined;
+      do {
+        const part = v.v2ListPage(
+          await s.m1.m1Call(method, { ...params, paged: true, ...(after === undefined ? {} : { after }) }, MINUTE),
+          list,
+          after
+        );
+        for (const item of part.items) all.push(item);
+        after = part.after;
+      } while (after !== undefined);
+      return { [list]: all };
+    });
+
   handle("wovra:v2:pickProjectFolder", 0, async () => {
     const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
     const res = await dialog.showOpenDialog(win, {
@@ -488,7 +523,7 @@ export function registerIpcHandlers(): void {
 
   handle("wovra:v2:listProjects", 1, (includeArchived) => {
     const inc = includeArchived === undefined ? false : v.bool(includeArchived, "includeArchived");
-    return callV2("v2.project.list", { include_archived: inc });
+    return listPaged("projects", "v2.project.list", { include_archived: inc });
   });
   handle("wovra:v2:addProject", 1, (input) =>
     callV2("v2.project.add", { ...v.v2AddProject(input) })
@@ -507,7 +542,8 @@ export function registerIpcHandlers(): void {
     return callV2("v2.project.git_status", params);
   });
 
-  handle("wovra:v2:listSessions", 2, (projectId, includeArchived) => {
+  handle("wovra:v2:listSessions", 3, async (projectId, includeArchived, sessionIds) => {
+    await testHooks.listSessions?.();
     const params: Record<string, unknown> = {};
     if (projectId !== undefined && projectId !== null) {
       params.project_id = v.id(projectId, "projectId");
@@ -515,7 +551,8 @@ export function registerIpcHandlers(): void {
     if (includeArchived !== undefined) {
       params.include_archived = v.bool(includeArchived, "includeArchived");
     }
-    return callV2("v2.session.list", params);
+    if (sessionIds !== undefined) params.session_ids = v.v2SessionIds(sessionIds);
+    return listPaged("sessions", "v2.session.list", params);
   });
   handle("wovra:v2:createSession", 1, (input) =>
     callV2("v2.session.create", { ...v.v2CreateSession(input) })
@@ -665,4 +702,47 @@ export function registerIpcHandlers(): void {
     )
   );
   handle("wovra:v2:ptyList", 0, () => withDaemon((s) => s.exec.m1Call("v2.pty.list")));
+
+  // -------------------------------------------------------------- History import (Phase 5)
+  handle("wovra:v2:pickImportPath", 1, async (kind) => {
+    const what = v.v2ImportPathKind(kind);
+    await withDaemon(async (s) => assertLocalHome(s));
+    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const res = await dialog.showOpenDialog(win, {
+      title: what === "file" ? "选择导出的历史文件" : "选择历史记录所在的目录",
+      // The usual places all begin with a dot.
+      properties: [what === "file" ? "openFile" : "openDirectory", "showHiddenFiles"],
+    });
+    return { path: res.canceled ? null : (res.filePaths[0] ?? null) };
+  });
+  // Whole histories are read, which may take minutes: never on the connection others poll on.
+  const callImport = (method: string, params: Record<string, unknown>) =>
+    withDaemon(async (s) => {
+      assertLocalHome(s);
+      return s.exec.m1Call(method, params, 15 * MINUTE);
+    });
+  handle("wovra:v2:importScan", 1, async (input) => {
+    const found = await callImport("v2.import.scan", { ...v.v2ImportScan(input) });
+    return testHooks.importScan?.(found) ?? found;
+  });
+  handle("wovra:v2:importPreview", 1, (input) =>
+    callImport("v2.import.preview", { ...v.v2ImportPreview(input) })
+  );
+  handle("wovra:v2:importExecute", 1, async (selections) => {
+    const receipt = await callImport("v2.import.execute", { selections: v.v2ImportSelections(selections) });
+    return testHooks.importExecute?.(receipt) ?? receipt;
+  });
+  handle("wovra:v2:importTurns", 3, (sessionId, limit, cursor) =>
+    withDaemon(async (s) => {
+      const params = {
+        session_id: v.id(sessionId, "sessionId"),
+        backwards: true,
+        ...(limit === undefined ? {} : { limit: v.int(limit, "limit", 1, 200) }),
+        ...(cursor === undefined ? {} : v.v2ImportCursor(cursor)),
+      };
+      assertLocalHome(s);
+      const page = await s.m1.m1Call("v2.import.turns", params, MINUTE);
+      return testHooks.importTurns ? testHooks.importTurns(page, cursor) : page;
+    })
+  );
 }

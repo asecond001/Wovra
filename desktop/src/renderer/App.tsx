@@ -46,6 +46,8 @@ import {
 } from "./diffState";
 import { decodeDraft, DraftStore, type PendingSend } from "./draft";
 import { errorText } from "./errors";
+import { ImportWizardModal } from "./ImportWizardModal";
+import { openable, openWhenThere, sessionsOf, WorkspaceLists } from "./workspace";
 import { FleetPanel } from "./FleetPanel";
 import {
   beginProjectGitRefresh,
@@ -83,7 +85,6 @@ import {
   refusalText,
   SESSION,
   visibleRuntimeError,
-  visibleSessions,
   type BoundRuntimeError,
 } from "./runtime";
 import {
@@ -116,6 +117,7 @@ const MIN_CANVAS_PX = 380;
 type ActiveModal =
   | { kind: "settings"; tab: SettingsTab }
   | { kind: "palette" }
+  | { kind: "import" }
   | null;
 
 interface StatusNotice {
@@ -451,6 +453,9 @@ export function App() {
     [openModal]
   );
 
+  // Phase 5: history import. Only a Home of this computer can read the histories on it.
+  const openImport = useCallback(() => openModal({ kind: "import" }), [openModal]);
+
   // P2 #8: Keyboard bridge allowing users inside a modal to jump into `.host-stack` approvals
   // via `F6` (or the modal's jump button) and return focus cleanly back to the modal via `F6`/`Escape`.
   const jumpToHostBar = useCallback(() => {
@@ -538,24 +543,30 @@ export function App() {
     }
   }, []);
 
-  const workspaceReads = useRef(0);
+  const [lists] = useState(
+    () =>
+      new WorkspaceLists(
+        {
+          projects: async () => (await window.wovra.v2ListProjects(false)).projects,
+          sessions: async (ids) => (await window.wovra.v2ListSessions(undefined, false, ids)).sessions,
+        },
+        (view) => {
+          setV2Projects(view.projects);
+          setV2Sessions(view.sessions);
+        },
+        (err) => setStatus(`读取项目与对话失败: ${errorText(err)}`)
+      )
+  );
   const readV2Workspace = useCallback(async (): Promise<V2Session[]> => {
-    const read = ++workspaceReads.current;
-    const [projRes, sessRes, presRes] = await Promise.all([
-      window.wovra.v2ListProjects(false),
-      window.wovra.v2ListSessions(undefined, false),
+    const [view, presRes] = await Promise.all([
+      lists.reload(),
       window.wovra.v2PresenceStatus(),
       loadApprovals(),
     ]);
-    const sessions = visibleSessions(projRes.projects, sessRes.sessions);
-    if (read === workspaceReads.current) {
-      setV2Projects(projRes.projects);
-      setV2Sessions(sessions);
-      setV2Presence(presRes);
-      setWorkspaceKnown(true);
-    }
-    return sessions;
-  }, [loadApprovals]);
+    setV2Presence(presRes);
+    setWorkspaceKnown(true);
+    return view.sessions;
+  }, [lists, loadApprovals]);
 
   const loadV2Workspace = useCallback(async (): Promise<void> => {
     if (pairedRef.current) return;
@@ -566,6 +577,38 @@ export function App() {
     }
   }, [readV2Workspace]);
   loadV2WorkspaceRef.current = loadV2Workspace;
+
+  /** See `openWhenThere`. Choosing another conversation in the meantime voids it as well. */
+  const activeNow = useRef(activeSessionId);
+  activeNow.current = activeSessionId;
+  const openImported = useCallback(
+    (sid: string, projectId: string, restore: boolean, isWanted: () => boolean) => {
+      const was = activeNow.current;
+      return openWhenThere(
+        {
+          look: async () => {
+            const [{ projects }, { sessions }] = await Promise.all([
+              window.wovra.v2ListProjects(true),
+              window.wovra.v2ListSessions(undefined, true, [sid]),
+            ]);
+            const project = projects.find((p) => p.project_id === projectId);
+            return openable(sessions[0], project, { sessionId: sid, projectId });
+          },
+          restoreProject: () => window.wovra.v2UpdateProject({ project_id: projectId, archived: false }),
+          restoreSession: () => window.wovra.v2UpdateSession({ session_id: sid, archived: false }),
+          isListed: async () =>
+            (await lists.reload()).sessions.some((s) => s.session_id === sid && s.project_id === projectId),
+          show: () => {
+            closeModal();
+            setActiveSessionId(sid);
+          },
+        },
+        restore,
+        () => isWanted() && activeNow.current === was
+      );
+    },
+    [lists, closeModal]
+  );
 
   const recordsRef = useRef(records);
   recordsRef.current = records;
@@ -836,9 +879,18 @@ export function App() {
           }
           break;
         case "project.changed":
-        case "session.changed":
-          void loadV2Workspace();
+          if (pairedRef.current) break;
+          // One that an import has made: its conversations are told of apart.
+          if (ev.payload.imported === true) void lists.reloadProjects();
+          else void loadV2Workspace();
           break;
+        case "session.changed": {
+          if (pairedRef.current) break;
+          const ids = sessionsOf(ev.payload);
+          if (ids) void lists.changed(ids);
+          else void loadV2Workspace();
+          break;
+        }
         case "session.runtime_switched":
           void loadV2Workspace();
           void loadRecords(String(ev.payload.session_id ?? active));
@@ -881,6 +933,7 @@ export function App() {
     loadApprovals,
     loadV2Workspace,
     loadV2ProvidersAndCatalog,
+    lists,
   ]);
 
   useEffect(() => {
@@ -1800,6 +1853,16 @@ export function App() {
               添加项目
             </button>
           )}
+          {!pairedRemote && (
+            <button
+              type="button"
+              className="empty-import"
+              data-action="open-import-empty"
+              onClick={openImport}
+            >
+              导入 Claude Code / Codex / Lody / Cindy 历史
+            </button>
+          )}
         </div>
       );
     }
@@ -1993,6 +2056,7 @@ export function App() {
             onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
             onOpenPalette={() => openModal({ kind: "palette" })}
             onOpenSettings={openSettingsTo}
+            onOpenImport={openImport}
           />
         );
       case "diff":
@@ -2361,6 +2425,7 @@ export function App() {
                   onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
                   onOpenPalette={() => openModal({ kind: "palette" })}
                   onOpenSettings={openSettingsTo}
+                  onOpenImport={openImport}
                 />
               )}
 
@@ -2390,6 +2455,7 @@ export function App() {
           open={settingsOpen}
           activeTab={settingsTab}
           onSelectTab={(tab) => openSettingsTo(tab)}
+          onOpenImport={pairedRemote ? undefined : openImport}
           onClose={closeModal}
           overview={overview}
           buddyId={buddy}
@@ -2416,6 +2482,18 @@ export function App() {
           onChooseLayout={chooseLayout}
           onToggleReduceMotion={toggleReduceMotion}
           onScrubWal={scrubWal}
+          onStatus={setStatus}
+          hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
+          onJumpToHostBar={jumpToHostBar}
+        />
+
+        <ImportWizardModal
+          open={activeModal?.kind === "import" && !pairedRemote}
+          projects={v2Projects}
+          reduceMotion={reduceMotion}
+          onClose={closeModal}
+          onImported={loadV2Workspace}
+          onOpenSession={openImported}
           onStatus={setStatus}
           hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
           onJumpToHostBar={jumpToHostBar}

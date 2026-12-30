@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type {
   M3FleetStatus,
   PingInfo,
@@ -8,6 +8,9 @@ import type {
   V2Session,
 } from "../shared/types";
 import type { SettingsTab } from "./SettingsModal";
+
+/** Conversations of one project shown at first. An import may bring thousands. */
+const SESSION_ROWS = 100;
 
 function relativeTime(ms: number | null | undefined): string {
   if (!ms) return "";
@@ -43,6 +46,7 @@ export function Sidebar({
   onToggleSensitivity,
   onOpenPalette,
   onOpenSettings,
+  onOpenImport,
 }: {
   collapsed: boolean;
   closing?: boolean;
@@ -64,6 +68,7 @@ export function Sidebar({
   onToggleSensitivity: (project: V2Project) => void;
   onOpenPalette: () => void;
   onOpenSettings: (tab: SettingsTab) => void;
+  onOpenImport: () => void;
 }) {
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
 
@@ -96,6 +101,16 @@ export function Sidebar({
   const toggleProject = (projectId: string) => {
     setCollapsedProjects((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
   };
+  const byProject = useMemo(() => {
+    const by = new Map<string, V2Session[]>();
+    for (const s of sessions) {
+      const of = by.get(s.project_id);
+      if (of) of.push(s);
+      else by.set(s.project_id, [s]);
+    }
+    return by;
+  }, [sessions]);
+  const [shownRows, setShownRows] = useState<Record<string, number>>({});
 
   return (
     <aside
@@ -173,7 +188,10 @@ export function Sidebar({
           </div>
         )}
         {projects.map((proj) => {
-          const projSessions = sessions.filter((s) => s.project_id === proj.project_id);
+          const own = byProject.get(proj.project_id) ?? [];
+          const room = shownRows[proj.project_id] ?? SESSION_ROWS;
+          // The one on screen is always there, however far down it is.
+          const projSessions = own.filter((s, i) => i < room || s.session_id === activeSessionId);
           const isHigh = proj.sensitivity === "high_sensitivity";
           const isClosed = Boolean(collapsedProjects[proj.project_id]);
           return (
@@ -246,6 +264,18 @@ export function Sidebar({
                       </button>
                     );
                   })}
+                  {own.length > room && (
+                    <button
+                      type="button"
+                      className="ghost v2-xs-btn"
+                      data-action="sidebar-more-sessions"
+                      onClick={() =>
+                        setShownRows((prev) => ({ ...prev, [proj.project_id]: room + 200 }))
+                      }
+                    >
+                      还有 {(own.length - room).toLocaleString("zh-CN")} 个对话，继续显示
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -265,6 +295,19 @@ export function Sidebar({
           <span className={`sidebar-status-dot ${homeTone}${homeTone === "ok" ? "" : " status-pulse"}`} />
           <span className="sidebar-capsule-text">{homeLabel}</span>
           {m3ModeAlert && <span className="count-badge warn">!</span>}
+        </button>
+
+        <button
+          type="button"
+          className="sidebar-capsule"
+          data-action="open-import"
+          title="导入 Claude Code / Codex / Lody / Cindy 的历史对话"
+          onClick={onOpenImport}
+        >
+          <svg className="sidebar-import-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 2.5v7M5 6.75 8 9.75l3-3M2.75 10.5v1.75c0 .7.55 1.25 1.25 1.25h8c.7 0 1.25-.55 1.25-1.25V10.5" />
+          </svg>
+          <span className="sidebar-capsule-text">导入历史</span>
         </button>
 
         <div className="sidebar-footer-row">

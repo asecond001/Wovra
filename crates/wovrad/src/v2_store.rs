@@ -1230,6 +1230,45 @@ impl V2Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Projects after an ID, in the order of the IDs, in `max` bytes, and where to go on.
+    pub fn projects_page(
+        &self,
+        include_archived: bool,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<(Vec<ProjectRecord>, Option<String>), M1Error> {
+        let conn = self.db();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PROJECT_COLUMNS} FROM v2_projects
+             WHERE (?1 OR archived = 0) AND (?2 IS NULL OR project_id > ?2) ORDER BY project_id"
+        ))?;
+        let rows = stmt.query_map(params![include_archived, after], map_project_row)?;
+        page_of(rows, max, |p| &p.project_id)
+    }
+
+    /// The same of sessions, of all or only of some.
+    pub fn sessions_page(
+        &self,
+        project_id: Option<&str>,
+        include_archived: bool,
+        only: Option<&[String]>,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<(Vec<SessionRecord>, Option<String>), M1Error> {
+        let only = only.map(serde_json::to_string).transpose()?;
+        let conn = self.db();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM v2_sessions
+             WHERE (?1 IS NULL OR project_id = ?1) AND (?2 OR (archived = 0 AND project_id IN
+               (SELECT project_id FROM v2_projects WHERE archived = 0)))
+               AND (?3 IS NULL OR session_id IN (SELECT value FROM json_each(?3)))
+               AND (?4 IS NULL OR session_id > ?4)
+             ORDER BY session_id"
+        ))?;
+        let rows = stmt.query_map(params![project_id, include_archived, only, after], map_session_row)?;
+        page_of(rows, max, |s| &s.session_id)
+    }
+
     pub fn get_session(&self, session_id: &str) -> Result<SessionRecord, M1Error> {
         session_in(&self.db(), session_id)
     }
@@ -2352,6 +2391,25 @@ impl V2Store {
 const PROJECT_COLUMNS: &str = "project_id, name, repo_path, git_root, default_branch, repo_identity,
     sensitivity, subscription_mode, default_harness, default_model, default_effort,
     sort_order, collapsed, archived, created_at_ms, updated_at_ms, version, policy_version";
+
+/// The first rows that fit `max` bytes, but one at least, and the ID of the last if there are more.
+fn page_of<T: Serialize>(
+    rows: impl Iterator<Item = rusqlite::Result<T>>,
+    max: usize,
+    id: impl Fn(&T) -> &String,
+) -> Result<(Vec<T>, Option<String>), M1Error> {
+    let (mut out, mut size): (Vec<T>, usize) = (vec![], 0);
+    for row in rows {
+        let row = row?;
+        size += serde_json::to_string(&row)?.len() + 1;
+        if size > max && !out.is_empty() {
+            let last = out.last().map(|l| id(l).clone());
+            return Ok((out, last));
+        }
+        out.push(row);
+    }
+    Ok((out, None))
+}
 
 const SESSION_COLUMNS: &str = "session_id, project_id, title, harness, model, effort, branch_name,
     worktree_path, status, imported_from, external_session_id, archived,

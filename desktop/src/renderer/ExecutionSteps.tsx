@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { V2Turn } from "../shared/types";
 
 export interface ExecutionStepItem {
@@ -80,6 +80,44 @@ export function buildTurnSteps(turn: V2Turn, changedFiles: string[] = []): Execu
   return steps;
 }
 
+/** The capsule that opens what was done. Its content is only made while it is open. */
+export function StepsDisclosure({
+  id,
+  tone,
+  summary,
+  children,
+}: {
+  id: string;
+  tone: string;
+  summary: string;
+  children: () => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="exec-steps" data-exec-steps={id}>
+      <button
+        type="button"
+        className="exec-steps-toggle"
+        aria-expanded={open}
+        data-action="toggle-exec-steps"
+        onClick={() => setOpen((v) => !v)}
+      >
+        <svg
+          className="motion-chevron"
+          data-open={open ? "true" : "false"}
+          viewBox="0 0 16 16"
+          aria-hidden="true"
+        >
+          <path d="M6 4l4 4-4 4" />
+        </svg>
+        <span className={`exec-steps-dot ${tone}`} />
+        <span className="exec-steps-summary">{summary}</span>
+      </button>
+      {open && <div className="exec-steps-body motion-disclosure-panel">{children()}</div>}
+    </div>
+  );
+}
+
 /**
  * Collapsible execution process group capsule (collapsed by default, GPU-only disclosure motion).
  * Honestly labels its data source (local turn ledger / Git snapshot) without fabricating tool logs.
@@ -97,7 +135,6 @@ export function ExecutionSteps({
   onOpenGraph?: (graphId: string) => void;
   onOpenDiff?: () => void;
 }) {
-  const [open, setOpen] = useState(false);
   const steps = buildTurnSteps(turn, changedFiles);
   if (steps.length === 0) return null;
 
@@ -107,28 +144,13 @@ export function ExecutionSteps({
     : `执行过程 · ${PHASE_LABELS[turn.status]} · ${steps.length} 项记录`;
 
   return (
-    <div className="exec-steps" data-exec-steps={turn.turn_id}>
-      <button
-        type="button"
-        className="exec-steps-toggle"
-        aria-expanded={open}
-        data-action="toggle-exec-steps"
-        onClick={() => setOpen((v) => !v)}
-      >
-        <svg
-          className="motion-chevron"
-          data-open={open ? "true" : "false"}
-          viewBox="0 0 16 16"
-          aria-hidden="true"
-        >
-          <path d="M6 4l4 4-4 4" />
-        </svg>
-        <span className={`exec-steps-dot ${isRunning ? "running status-pulse" : turn.status}`} />
-        <span className="exec-steps-summary">{summaryLabel}</span>
-      </button>
-
-      {open && (
-        <div className="exec-steps-body motion-disclosure-panel">
+    <StepsDisclosure
+      id={turn.turn_id}
+      tone={isRunning ? "running status-pulse" : turn.status}
+      summary={summaryLabel}
+    >
+      {() => (
+        <>
           {steps.map((s, idx) => (
             <div key={idx} className="exec-step-row">
               <span className="exec-step-label">{s.label}</span>
@@ -167,9 +189,9 @@ export function ExecutionSteps({
               </button>
             )}
           </div>
-        </div>
+        </>
       )}
-    </div>
+    </StepsDisclosure>
   );
 }
 

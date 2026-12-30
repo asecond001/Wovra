@@ -30,7 +30,9 @@ export const modelLabel = (m: V2ModelDescriptor): string =>
   `${m.display_name}（${VERIFICATIONS[m.verification].label}）`;
 
 /** Whether tasks of a project go through the broker with an API key, each one approved. */
-export const isStrict = (p: V2Project | null | undefined): boolean =>
+export const isStrict = (
+  p: Pick<V2Project, "sensitivity" | "subscription_mode"> | null | undefined
+): boolean =>
   p?.sensitivity === "high_sensitivity" || p?.subscription_mode === "strict_per_task";
 
 /** The engines that can work through the broker, which a sensitive project requires. */

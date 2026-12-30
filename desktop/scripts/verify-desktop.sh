@@ -56,7 +56,7 @@ if [ ! -f "$sample" ]; then
   "$root/scripts/cargo" run --release -p wovra-sim -- export-replica \
     --output "$sample" --blocks 100000 --gap 99851-99880
 fi
-mkdir -p "$tmp_dir/data" "$tmp_dir/workspace"
+mkdir -p "$tmp_dir/data" "$tmp_dir/workspace" "$tmp_dir/home"
 cp "$sample" "$tmp_dir/data/replica-100k.db"
 
 # Scratch workspace: the terminal and task checks never touch a real repository.
@@ -96,6 +96,9 @@ case " \$* " in
   *" --mode embedded-home "*) ;;
   *) echo "verify-desktop: expected an explicit --mode embedded-home" >&2; exit 1 ;;
 esac
+# Histories of other tools are looked for in the home directory: never in that of the user.
+export HOME="$tmp_dir/home"
+unset XDG_CONFIG_HOME
 exec "$wovrad" "\$@"
 LAUNCHER
 chmod 700 "$launcher"

@@ -1204,6 +1204,243 @@ export interface V2PushEvent {
   instance_id: string;
 }
 
+// ------------------------------------------------------------------ V2 history import (Phase 5)
+
+export type V2ImportSourceApp = "claude_code" | "codex" | "lody" | "cindy";
+
+/** Which fields of a source were understood. Any part is missing if the answer was shortened. */
+export interface V2ImportFieldMapping {
+  schemas?: string[];
+  mapped?: Record<string, string>;
+  ignored?: Record<string, number>;
+  missing?: string[];
+}
+
+/** What is here already of a conversation of another tool. */
+export interface V2ImportState {
+  status: "new" | "has_updates" | "imported";
+  session_id?: string;
+  project_id?: string;
+  stored_turns?: number;
+  new_turns: number;
+  extended_turns?: number;
+  conflicting_turns?: number;
+}
+
+export interface V2ImportSessionSummary {
+  external_id: string;
+  idempotency_key: string;
+  title: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  origin_harness: string;
+  origin_model: string | null;
+  branch: string | null;
+  turn_count: number;
+  estimated_bytes: number;
+  redacted_secrets: number;
+  warnings: string[];
+}
+
+export interface V2ImportScanSession extends V2ImportSessionSummary {
+  import_state: V2ImportState;
+}
+
+export interface V2ImportScanProject {
+  project_path: string | null;
+  name: string;
+  /** Of the whole source, which may be more than `sessions` of this answer. */
+  session_count: number;
+  first_activity_ms: number;
+  last_activity_ms: number;
+  estimated_bytes: number;
+  sessions: V2ImportScanSession[];
+}
+
+export interface V2ImportScanSource {
+  source_app: V2ImportSourceApp;
+  path: string | null;
+  roots: string[];
+  detected: boolean;
+  session_count: number;
+  redacted_secrets: number;
+  field_mapping: V2ImportFieldMapping;
+  warnings: string[];
+  projects: V2ImportScanProject[];
+  is_shortened?: boolean;
+}
+
+export interface V2ImportScanInput {
+  sources?: { source: V2ImportSourceApp; path?: string }[];
+  /** `next_offset` of the answer before; `snapshot` has to come from the same answer. */
+  offset?: number;
+  snapshot?: string;
+}
+
+export interface V2ImportScanResult {
+  sources: V2ImportScanSource[];
+  has_more: boolean;
+  next_offset: number | null;
+  snapshot: string;
+}
+
+/** Where sessions go instead of the directory they name. At most one of the first two. */
+export interface V2ImportWish {
+  project_dir?: string;
+  project_id?: string;
+  /** Sessions that are in another project already stay there. */
+  keep_project?: boolean;
+}
+
+export interface V2ImportPreviewInput extends V2ImportWish {
+  source: V2ImportSourceApp;
+  path?: string;
+  external_id?: string;
+  project_path?: string;
+  idempotency_keys?: string[];
+  limit?: number;
+  offset?: number;
+  snapshot?: string;
+  sample_turns?: number;
+  turn_offset?: number;
+}
+
+export interface V2ImportTarget {
+  action: "existing" | "new";
+  project_id: string | null;
+  project_name: string;
+  project_path: string;
+  sensitivity: V2WorkspaceSensitivity;
+  subscription_mode: V2SubscriptionMode;
+  policy_version: number;
+  worktree_path: string | null;
+  note: string | null;
+}
+
+export type V2ImportedBlock =
+  | { kind: "user"; text: string }
+  | { kind: "assistant"; text: string }
+  | { kind: "thinking"; text: string }
+  | {
+      kind: "tool_call_summary";
+      tool: string;
+      input: string;
+      output: string | null;
+      is_error: boolean | null;
+    }
+  | { kind: "diff_summary"; path: string; added: number; removed: number; excerpt: string };
+
+export interface V2ImportSampleTurn {
+  ordinal: number;
+  created_at_ms: number | null;
+  model: string | null;
+  blocks: V2ImportedBlock[];
+  omitted_blocks: number;
+  truncated_texts: number;
+}
+
+export interface V2ImportPreviewSession {
+  session: V2ImportSessionSummary;
+  project_path: string | null;
+  project_name: string;
+  target: V2ImportTarget | null;
+  target_problem: { code: string; reason: string } | null;
+  /** Names this version of the source. */
+  source_version: string;
+  /** Names all that is agreed to by importing it: the source, the target and its rules. */
+  binding: string | null;
+  import_state: V2ImportState;
+  sample_turns: V2ImportSampleTurn[];
+  next_turn_offset: number | null;
+}
+
+export interface V2ImportPreviewResult {
+  source: V2ImportSourceApp;
+  roots: string[];
+  total_sessions: number;
+  has_more: boolean;
+  next_offset: number | null;
+  snapshot: string;
+  redacted_secrets: number;
+  field_mapping: V2ImportFieldMapping;
+  warnings: string[];
+  /** Parts of the mapping or the warnings had no room and are empty. */
+  is_shortened?: boolean;
+  sessions: V2ImportPreviewSession[];
+}
+
+export interface V2ImportBatch extends V2ImportWish {
+  source: V2ImportSourceApp;
+  path?: string;
+  idempotency_keys: string[];
+}
+
+/** With the `binding` the preview gave for each key. What is not that any more is left out. */
+export interface V2ImportSelection extends V2ImportBatch {
+  bindings: Record<string, string>;
+}
+
+export interface V2ImportSkipped {
+  source: V2ImportSourceApp;
+  external_id?: string;
+  idempotency_key?: string;
+  title: string | null;
+  code: string;
+  reason: string;
+}
+
+export interface V2ImportReceipt {
+  created_projects: number;
+  reused_projects: number;
+  created_sessions: number;
+  updated_sessions: number;
+  appended_turns: number;
+  extended_turns: number;
+  conflicting_turns: number;
+  skipped_turns: number;
+  redacted_secrets: number;
+  projects: { project_id: string; created: boolean }[];
+  sessions: {
+    source: V2ImportSourceApp;
+    external_id: string;
+    session_id: string;
+    project_id: string;
+    action: "created" | "updated" | "unchanged";
+    appended_turns: number;
+  }[];
+  omitted_sessions: number;
+  skipped_sessions: V2ImportSkipped[];
+  omitted_skipped_sessions: number;
+  warnings: string[];
+}
+
+/** Belongs together: a page is only of the history that `import_revision` names. */
+export interface V2ImportCursor {
+  before_ordinal: number;
+  before_block: number;
+  import_revision: number;
+}
+
+export interface V2ImportedTurn {
+  ordinal: number;
+  model: string | null;
+  created_at_ms: number | null;
+  /** Place of the first of `blocks` in the turn: a long turn is spread over several pages. */
+  block_offset: number;
+  omitted_blocks: number;
+  blocks: V2ImportedBlock[];
+}
+
+export interface V2ImportedTurnPage {
+  session_id: string;
+  import_revision: number;
+  turns: V2ImportedTurn[];
+  total_turns: number;
+  has_more: boolean;
+  /** Where the page before this one ends. */
+  previous_cursor: V2ImportCursor | null;
+}
+
 export interface V2PtyAttachment {
   pty: V2PtyInfo;
   scrollback_b64: string;
@@ -1386,7 +1623,11 @@ export interface WovraBridge {
     sessionId?: string
   ): Promise<{ project_id: string; work_dir?: string; git: V2GitSnapshot }>;
 
-  v2ListSessions(projectId?: string, includeArchived?: boolean): Promise<{ sessions: V2Session[] }>;
+  v2ListSessions(
+    projectId?: string,
+    includeArchived?: boolean,
+    sessionIds?: string[]
+  ): Promise<{ sessions: V2Session[] }>;
   v2CreateSession(input: V2CreateSessionInput): Promise<{ session: V2Session }>;
   v2UpdateSession(input: V2UpdateSessionInput): Promise<{ session: V2Session }>;
   v2DeleteSession(sessionId: string): Promise<{ session_id: string; deleted: boolean }>;
@@ -1456,6 +1697,18 @@ export interface WovraBridge {
   ): Promise<{ pty: V2PtyInfo }>;
   v2PtyKill(ptyId: string, projectId: string): Promise<{ pty_id: string; killed: boolean }>;
   v2PtyList(): Promise<{ ptys: V2PtyInfo[] }>;
+
+  // Phase 5: conversations of other tools. Sources are only ever read.
+  v2PickImportPath(kind: "directory" | "file"): Promise<{ path: string | null }>;
+  v2ImportScan(input: V2ImportScanInput): Promise<V2ImportScanResult>;
+  v2ImportPreview(input: V2ImportPreviewInput): Promise<V2ImportPreviewResult>;
+  v2ImportExecute(selections: V2ImportSelection[]): Promise<V2ImportReceipt>;
+  /** The end of the history, or what is right before the cursor. */
+  v2ImportTurns(
+    sessionId: string,
+    limit?: number,
+    cursor?: V2ImportCursor
+  ): Promise<V2ImportedTurnPage>;
 
   /** Subscribes to live push events emitted by wovrad (timeline, projects, sessions, auth, quota, PTY). */
   onV2Event(listener: (event: V2PushEvent) => void): () => void;

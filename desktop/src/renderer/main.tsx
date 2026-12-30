@@ -4,6 +4,7 @@ import { getStyleNonce } from "./cspNonce";
 import { App } from "./App";
 import "./styles.css";
 import "./motion.css";
+import "./import.css";
 
 // Capture the per-response CSP style nonce once at boot and strip its <meta> carrier immediately.
 getStyleNonce();

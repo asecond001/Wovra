@@ -30,6 +30,7 @@ export function SettingsModal({
   open,
   activeTab,
   onSelectTab,
+  onOpenImport,
   onClose,
   overview,
   buddyId,
@@ -63,6 +64,8 @@ export function SettingsModal({
   open: boolean;
   activeTab: SettingsTab;
   onSelectTab: (tab: SettingsTab) => void;
+  /** Missing where histories cannot be imported, i.e. in the copy of another Home. */
+  onOpenImport?: () => void;
   onClose: () => void;
   overview: M1Overview | null;
   buddyId: string;
@@ -163,14 +166,34 @@ export function SettingsModal({
     switch (activeTab) {
       case "accounts":
         return (
-          <AccountsProvidersPanel
-            providers={providers}
-            aliases={catalog?.aliases ?? []}
-            presence={presence}
-            onReload={onReloadProviders}
-            onProviders={onProviders}
-            onStatus={onStatus}
-          />
+          <>
+            {onOpenImport && (
+              <div className="settings-import-entry">
+                <div>
+                  <strong>导入历史对话</strong>
+                  <div className="v2-muted-note">
+                    从 Claude Code / Codex / Lody / Cindy 只读导入，凭据自动脱敏
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="v2-mini-btn"
+                  data-action="open-import-settings"
+                  onClick={onOpenImport}
+                >
+                  打开导入向导
+                </button>
+              </div>
+            )}
+            <AccountsProvidersPanel
+              providers={providers}
+              aliases={catalog?.aliases ?? []}
+              presence={presence}
+              onReload={onReloadProviders}
+              onProviders={onProviders}
+              onStatus={onStatus}
+            />
+          </>
         );
       case "devices":
         return <DevicesPairingPanel onStatus={onStatus} onBadgeCount={setM2PendingCount} />;
@@ -277,18 +300,12 @@ export function SettingsModal({
               </>
             )}
 
-            <div className="pane-title">即将到来（Phase 4 / Phase 5 扩展插槽）</div>
+            <div className="pane-title">即将到来（Phase 4 扩展插槽）</div>
             <div className="settings-slots-grid">
               <div className="sub-card info-card" data-slot="phase4-landing-relay">
                 <strong>账号与 Home 盲中继引导</strong>
                 <div className="v2-muted-note">
                   预留本地 Home / 盲中继 / 跨设备自动发现向导入口（Phase 4）。
-                </div>
-              </div>
-              <div className="sub-card info-card" data-slot="phase5-import-wizard">
-                <strong>多源历史项目与对话导入</strong>
-                <div className="v2-muted-note">
-                  预留 Claude Code / Codex / Lody / Cindy 只读幂等导入向导（Phase 5）。
                 </div>
               </div>
             </div>

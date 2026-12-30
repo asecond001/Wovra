@@ -41,6 +41,8 @@ pub struct Target {
     pub worktree: Option<PathBuf>,
     /// The session itself, if it was imported before.
     pub session_id: Option<String>,
+    /// How far that one went when this was decided. 0 for a new one.
+    pub revision: u64,
     /// Said to the user: it is not where the source says.
     pub note: Option<String>,
     /// The projects there were when this was decided.
@@ -78,6 +80,25 @@ impl Target {
             Owner::Existing(p) => p.project_id.clone(),
             Owner::New(dir) => new_project_id(dir),
         }
+    }
+
+    /// Names everything the user is shown and agrees to: this version of the source, where it goes
+    /// and under which rules, and what is there already. Making a project is no difference, so
+    /// that sessions of one import can go to a project the first of them has made.
+    pub fn binding(&self, source_version: &str) -> String {
+        let (path, level) = match &self.owner {
+            Owner::Existing(p) => {
+                (p.repo_path.clone(), (p.sensitivity, p.subscription_mode, p.policy_version))
+            }
+            Owner::New(dir) => (
+                dir.display().to_string(),
+                (WorkspaceSensitivity::Standard, SubscriptionMode::SmoothAttended, 1),
+            ),
+        };
+        let worktree = self.worktree.as_ref().map(|w| w.display().to_string());
+        let all =
+            json!([source_version, self.project_id(), path, level, worktree, self.session_id, self.revision]);
+        sha256_hex(all.to_string().as_bytes())
     }
 
     pub fn shown(&self) -> Value {
@@ -241,7 +262,7 @@ impl<'a> Targets<'a> {
     pub fn of(&mut self, s: &ImportedSession, wish: &Wish) -> Result<Result<Target, Refusal>, M1Error> {
         let here = find_imported(&self.store.db(), &s.idempotency_key)?;
         let wished = self.wished(s, wish);
-        let Some(Imported { session_id, project_id, worktree }) = here else { return Ok(wished) };
+        let Some(Imported { session_id, project_id, worktree, revision }) = here else { return Ok(wished) };
         let Some(project) = self.projects.iter().find(|p| p.project_id == project_id).cloned() else {
             // Made since the projects were looked at.
             return Err(M1Error::new(ErrorCode::VersionConflict, "the projects were changed; try again"));
@@ -281,6 +302,7 @@ impl<'a> Targets<'a> {
             owner: Owner::Existing(Box::new(project)),
             worktree: worktree.map(PathBuf::from),
             session_id: Some(session_id),
+            revision,
             note: None,
             projects: Rc::clone(&self.known),
         }))
@@ -308,7 +330,14 @@ impl<'a> Targets<'a> {
 
     fn existing(&self, p: ProjectRecord, worktree: Option<PathBuf>, note: Option<String>) -> Target {
         let projects = Rc::clone(&self.known);
-        Target { owner: Owner::Existing(Box::new(p)), worktree, session_id: None, note, projects }
+        Target {
+            owner: Owner::Existing(Box::new(p)),
+            worktree,
+            session_id: None,
+            revision: 0,
+            note,
+            projects,
+        }
     }
 
     /// The directory the source names, or the repository around it if that is all that is left.
@@ -417,6 +446,6 @@ impl<'a> Targets<'a> {
         let dir = self.safe(dir)?;
         let worktree = worktree.map(|w| self.safe(w)).transpose()?;
         let projects = Rc::clone(&self.known);
-        Ok(Target { owner: Owner::New(dir), worktree, session_id: None, note, projects })
+        Ok(Target { owner: Owner::New(dir), worktree, session_id: None, revision: 0, note, projects })
     }
 }

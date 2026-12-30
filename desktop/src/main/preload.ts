@@ -112,8 +112,8 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   v2ProjectGitStatus: (projectId, sessionId) =>
     ipcRenderer.invoke("wovra:v2:projectGitStatus", projectId, sessionId),
 
-  v2ListSessions: (projectId, includeArchived) =>
-    ipcRenderer.invoke("wovra:v2:listSessions", projectId, includeArchived),
+  v2ListSessions: (projectId, includeArchived, sessionIds) =>
+    ipcRenderer.invoke("wovra:v2:listSessions", projectId, includeArchived, sessionIds),
   v2CreateSession: (input) => ipcRenderer.invoke("wovra:v2:createSession", input),
   v2UpdateSession: (input) => ipcRenderer.invoke("wovra:v2:updateSession", input),
   v2DeleteSession: (sessionId) => ipcRenderer.invoke("wovra:v2:deleteSession", sessionId),
@@ -156,6 +156,13 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
     ipcRenderer.invoke("wovra:v2:ptyResize", ptyId, projectId, cols, rows),
   v2PtyKill: (ptyId, projectId) => ipcRenderer.invoke("wovra:v2:ptyKill", ptyId, projectId),
   v2PtyList: () => ipcRenderer.invoke("wovra:v2:ptyList"),
+
+  v2PickImportPath: (kind) => ipcRenderer.invoke("wovra:v2:pickImportPath", kind),
+  v2ImportScan: (input) => ipcRenderer.invoke("wovra:v2:importScan", input),
+  v2ImportPreview: (input) => ipcRenderer.invoke("wovra:v2:importPreview", input),
+  v2ImportExecute: (selections) => ipcRenderer.invoke("wovra:v2:importExecute", selections),
+  v2ImportTurns: (sessionId, limit, cursor) =>
+    ipcRenderer.invoke("wovra:v2:importTurns", sessionId, limit, cursor),
 
   onV2Event: (listener) => {
     v2EventListeners.add(listener);

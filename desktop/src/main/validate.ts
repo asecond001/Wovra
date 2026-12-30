@@ -22,6 +22,12 @@ import type {
   V2CreateSessionInput,
   V2EffortLevel,
   V2HarnessId,
+  V2ImportCursor,
+  V2ImportPreviewInput,
+  V2ImportScanInput,
+  V2ImportSelection,
+  V2ImportSourceApp,
+  V2ImportWish,
   V2ProviderId,
   V2SessionStatus,
   V2SetAliasInput,
@@ -863,4 +869,173 @@ export function v2PtySpawn(v: unknown): { project_id?: string; cols?: number; ro
     ...(o.cols === undefined ? {} : { cols: int(o.cols, "cols", 20, 400) }),
     ...(o.rows === undefined ? {} : { rows: int(o.rows, "rows", 5, 200) }),
   };
+}
+
+// ------------------------------------------------------------------ History import (Phase 5)
+
+const V2_IMPORT_SOURCES: readonly V2ImportSourceApp[] = ["claude_code", "codex", "lody", "cindy"];
+const IMPORT_KEY = /^[0-9a-f]{64}$/;
+const IMPORT_SNAPSHOT = /^([0-9a-f]{32}|empty)$/;
+const MAX_IMPORT_KEYS = 1000;
+
+function v2ImportSource(v: unknown, name: string): V2ImportSourceApp {
+  if (typeof v !== "string" || !(V2_IMPORT_SOURCES as readonly string[]).includes(v)) {
+    throw new InvalidArgError(`${name} must be one of ${V2_IMPORT_SOURCES.join(", ")}`);
+  }
+  return v as V2ImportSourceApp;
+}
+
+export function v2ImportPathKind(v: unknown): "directory" | "file" {
+  if (v !== "directory" && v !== "file") throw new InvalidArgError("kind must be directory or file");
+  return v;
+}
+
+function v2AbsolutePath(v: unknown, name: string): string {
+  const p = text(v, name, 4096);
+  if (hasControlChar(p) || !(/^(\/|~\/)/.test(p) || /^([A-Za-z]:[\\/]|\\\\)/.test(p))) {
+    throw new InvalidArgError(`${name} must be an absolute path`);
+  }
+  return p;
+}
+
+/** `offset` counts in the list `snapshot` names, so one is worth nothing without the other. */
+function v2ImportPage(o: Record<string, unknown>): { offset?: number; snapshot?: string } {
+  const offset = o.offset === undefined ? 0 : int(o.offset, "offset", 0, Number.MAX_SAFE_INTEGER);
+  if (offset > 0 && o.snapshot === undefined) {
+    throw new InvalidArgError("offset needs the snapshot of the answer it is from");
+  }
+  return {
+    ...(offset === 0 ? {} : { offset }),
+    ...(o.snapshot === undefined
+      ? {}
+      : { snapshot: matching(o.snapshot, "snapshot", IMPORT_SNAPSHOT) }),
+  };
+}
+
+export function v2ImportScan(v: unknown): V2ImportScanInput {
+  const o = record(v ?? {}, "importScan", [], ["sources", "offset", "snapshot"]);
+  const out: V2ImportScanInput = v2ImportPage(o);
+  if (o.sources !== undefined) {
+    if (!Array.isArray(o.sources) || o.sources.length === 0 || o.sources.length > 8) {
+      throw new InvalidArgError("sources must list 1..8 sources");
+    }
+    out.sources = o.sources.map((s: unknown, i) => {
+      const e = record(s, `sources[${i}]`, ["source"], ["path"]);
+      return {
+        source: v2ImportSource(e.source, `sources[${i}].source`),
+        ...(e.path === undefined ? {} : { path: v2AbsolutePath(e.path, `sources[${i}].path`) }),
+      };
+    });
+  }
+  return out;
+}
+
+const IMPORT_WISH = ["project_dir", "project_id", "keep_project"] as const;
+
+function v2ImportWish(o: Record<string, unknown>): V2ImportWish {
+  if (o.project_dir !== undefined && o.project_id !== undefined) {
+    throw new InvalidArgError("project_dir and project_id cannot both be given");
+  }
+  return {
+    ...(o.project_dir === undefined ? {} : { project_dir: v2AbsolutePath(o.project_dir, "project_dir") }),
+    ...(o.project_id === undefined ? {} : { project_id: id(o.project_id, "project_id") }),
+    ...(o.keep_project === undefined ? {} : { keep_project: bool(o.keep_project, "keep_project") }),
+  };
+}
+
+function v2ImportKeys(v: unknown): string[] {
+  if (!Array.isArray(v) || v.length === 0 || v.length > MAX_IMPORT_KEYS) {
+    throw new InvalidArgError(`idempotency_keys must list 1..${MAX_IMPORT_KEYS} keys`);
+  }
+  return v.map((k: unknown, i) => matching(k, `idempotency_keys[${i}]`, IMPORT_KEY));
+}
+
+export function v2ImportPreview(v: unknown): V2ImportPreviewInput {
+  const o = record(
+    v,
+    "importPreview",
+    ["source"],
+    [
+      "path",
+      "external_id",
+      "project_path",
+      "idempotency_keys",
+      "limit",
+      "offset",
+      "snapshot",
+      "sample_turns",
+      "turn_offset",
+      ...IMPORT_WISH,
+    ]
+  );
+  const out: V2ImportPreviewInput = {
+    source: v2ImportSource(o.source, "source"),
+    ...v2ImportWish(o),
+    ...v2ImportPage(o),
+  };
+  if (o.path !== undefined) out.path = v2AbsolutePath(o.path, "path");
+  if (o.external_id !== undefined) out.external_id = text(o.external_id, "external_id", 1024);
+  if (o.project_path !== undefined) out.project_path = text(o.project_path, "project_path", 4096);
+  if (o.idempotency_keys !== undefined) out.idempotency_keys = v2ImportKeys(o.idempotency_keys);
+  if (o.limit !== undefined) out.limit = int(o.limit, "limit", 1, 20);
+  if (o.sample_turns !== undefined) out.sample_turns = int(o.sample_turns, "sample_turns", 1, 10);
+  if (o.turn_offset !== undefined) {
+    out.turn_offset = int(o.turn_offset, "turn_offset", 0, Number.MAX_SAFE_INTEGER);
+  }
+  return out;
+}
+
+/**
+ * Only sessions named one by one can be imported, each as the preview has shown it: without its
+ * binding nobody knows what was agreed to.
+ */
+export function v2ImportSelections(v: unknown): V2ImportSelection[] {
+  if (!Array.isArray(v) || v.length === 0 || v.length > 200) {
+    throw new InvalidArgError("selections must list 1..200 selections");
+  }
+  return v.map((s: unknown, i) => {
+    const name = `selections[${i}]`;
+    const o = record(s, name, ["source", "idempotency_keys", "bindings"], ["path", ...IMPORT_WISH]);
+    const keys = v2ImportKeys(o.idempotency_keys);
+    const given = record(o.bindings, `${name}.bindings`, keys);
+    return {
+      source: v2ImportSource(o.source, `${name}.source`),
+      idempotency_keys: keys,
+      bindings: Object.fromEntries(
+        keys.map((k) => [k, matching(given[k], `${name}.bindings`, IMPORT_KEY)])
+      ),
+      ...(o.path === undefined ? {} : { path: v2AbsolutePath(o.path, `${name}.path`) }),
+      ...v2ImportWish(o),
+    };
+  });
+}
+
+/** All of `previous_cursor`, never a part of it: pages of two revisions do not go together. */
+export function v2ImportCursor(v: unknown): V2ImportCursor {
+  const o = record(v, "cursor", ["before_ordinal", "before_block", "import_revision"]);
+  return {
+    before_ordinal: version(o.before_ordinal, "before_ordinal"),
+    before_block: version(o.before_block, "before_block"),
+    import_revision: version(o.import_revision, "import_revision"),
+  };
+}
+
+export function v2SessionIds(v: unknown): string[] {
+  if (!Array.isArray(v) || v.length > 500) throw new InvalidArgError("sessionIds must list 0..500 IDs");
+  return v.map((s: unknown, i) => id(s, `sessionIds[${i}]`));
+}
+
+/** One page of a list. It always gets further than `after`, so that reading it comes to an end. */
+export function v2ListPage(
+  v: unknown,
+  list: "projects" | "sessions",
+  after: string | undefined
+): { items: unknown[]; after: string | undefined } {
+  const o = (v ?? {}) as Record<string, unknown>;
+  const [items, next] = [o[list], o.next_after ?? undefined];
+  const goesOn = typeof next === "string" && (after === undefined || next !== after);
+  if (!Array.isArray(items) || (next !== undefined && (!goesOn || items.length === 0))) {
+    throw new Error(`ERR_INVALID_RESPONSE: wovrad sent no page of ${list}`);
+  }
+  return { items, after: next as string | undefined };
 }
