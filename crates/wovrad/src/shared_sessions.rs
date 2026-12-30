@@ -13,9 +13,9 @@
 
 use crate::{
     role::{RoleBinding, early_bindings, recorded_bindings, try_lock_briefly, write_json},
-    v2_store::{FILE_NAME, V2Store},
+    v2_store::{DEFAULT_ALIASES, FILE_NAME, V2Store},
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, TryLockError},
@@ -164,7 +164,10 @@ pub(crate) fn prepare(root: &Path, binding: &RoleBinding<'_>) -> Result<PathBuf,
         let _lock = lock(root)?;
         note_early(root)?;
     }
-    let dir = own_dir(root, binding)?;
+    let target = binding.workbench_dir(root).join(FILE_NAME);
+    check_leftovers(&shared, &target)?;
+    ensure_private_dir(&root.join("workbench"))?;
+    let dir = ensure_private_dir(&binding.workbench_dir(root))?;
     if shared.is_file() && !taken_path(root).try_exists()? {
         eprintln!(
             "wovrad: {} was shared by all accounts and workspaces, and nothing proves whose it is. It is left untouched and not used. If it belongs to workspace {:?} of account {:?}, stop wovrad and run it once with the same options and --adopt-shared-sessions",
@@ -176,70 +179,29 @@ pub(crate) fn prepare(root: &Path, binding: &RoleBinding<'_>) -> Result<PathBuf,
     Ok(dir)
 }
 
-/// The directory of a binding, without what unreleased builds left there when they were interrupted
-/// while they replaced its database. To be called before that is opened.
-fn own_dir(root: &Path, binding: &RoleBinding<'_>) -> Result<PathBuf, M1Error> {
-    ensure_private_dir(&root.join("workbench"))?;
-    let dir = ensure_private_dir(&binding.workbench_dir(root))?;
-    let (shared, target) = (root.join(FILE_NAME), dir.join(FILE_NAME));
-    let plan = dir.join("adopting.json");
+/// Unreleased builds replaced the database of a binding by a copy of the shared one, and left one of
+/// two files if they were interrupted. Neither proves what the database is now, nor whether another
+/// program has it open. So it is not used, and nothing is moved or removed. To be called before
+/// anything is opened.
+fn check_leftovers(shared: &Path, target: &Path) -> Result<(), M1Error> {
+    let plan = target.with_file_name("adopting.json");
     if plan.try_exists()? {
-        // It does not say which file is which, so none is touched.
         return Err(refuse(format!(
             "an unreleased version was interrupted while it replaced {}. Nothing was changed now. Make sure that the right database has this name: files with .before- in their names are what it was, those with .copy- are copies of the shared one. Then remove {}",
             target.display(),
             plan.display()
         )));
     }
-    let mark = with_suffix(&target, ".adopting");
-    if !mark.try_exists()? {
-        return Ok(dir);
+    let mark = with_suffix(target, ".adopting");
+    if mark.try_exists()? {
+        return Err(refuse(format!(
+            "an unreleased version was interrupted while it copied {} to {}. Nothing was changed now. Stop every program that uses them. If the first one is still there, the copy never became final: move it away together with the files of the same name that end in -wal, -shm or -journal. If the first one was renamed to end in .migrated, the copy is the right database and stays. Then remove {}",
+            shared.display(),
+            target.display(),
+            mark.display()
+        )));
     }
-    if shared.is_file() {
-        // What is there is a copy that never became final.
-        if let Some(aside) = set_aside(&target)? {
-            eprintln!(
-                "wovrad: an earlier launch was interrupted while it took the shared sessions over; its copy is not used and kept as {}",
-                aside.display()
-            );
-        }
-    } else {
-        let archive = format!("{FILE_NAME}.migrated");
-        let mut names = fs::read_dir(root)?;
-        let archived = names.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with(&archive)));
-        if !archived {
-            return Err(refuse(format!(
-                "a launch was interrupted while it took the shared sessions over, and {} is gone. Nothing was changed now. If {} is the right database, remove {}",
-                shared.display(),
-                target.display(),
-                mark.display()
-            )));
-        }
-    }
-    fs::remove_file(&mark)?;
-    Ok(dir)
-}
-
-/// Renames a database together with what belongs to it. If that was interrupted, the rest follows.
-fn set_aside(target: &Path) -> Result<Option<PathBuf>, M1Error> {
-    let name = |n: u32| with_suffix(target, &format!(".unfinished-{n}"));
-    let mut n = 1;
-    while name(n).try_exists()? {
-        n += 1;
-    }
-    if !target.try_exists()? {
-        if n == 1 {
-            return Ok(None);
-        }
-        n -= 1;
-    }
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let (from, to) = (with_suffix(target, suffix), with_suffix(&name(n), suffix));
-        if from.try_exists()? && !to.try_exists()? {
-            fs::rename(from, to)?;
-        }
-    }
-    Ok(Some(name(n)))
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Taking it over
@@ -253,6 +215,8 @@ pub struct AdoptedSessions {
     pub database: PathBuf,
     /// The shared database, which stays where it was and is not used any more.
     pub original: PathBuf,
+    /// Aliases that mean something else in the shared database. The workspace keeps its own.
+    pub aliases_kept: Vec<String>,
 }
 
 /// The tables that make up the projects and conversations, each after those it refers to.
@@ -316,9 +280,17 @@ fn count(conn: &Connection, schema: &str, table: &str) -> Result<i64, M1Error> {
     Ok(conn.query_row(&format!("SELECT COUNT(*) FROM {schema}.{table}"), [], |r| r.get(0))?)
 }
 
+/// Written with the conversations. They may look like those of a new database, and are not to be
+/// replaced a second time.
+const DONE_TABLE: &str = "v2_shared_sessions_added";
+
 /// Adds everything in the attached `copy` to a database that has no conversations of its own yet.
 /// What else a binding has set up stays: its accounts, its devices, its aliases.
-fn import(tx: &Transaction<'_>, dir: &Path) -> Result<(i64, i64), M1Error> {
+fn import(tx: &Transaction<'_>, dir: &Path, workspace: &Path) -> Result<(), M1Error> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = ?1)";
+    if tx.query_row(sql, [DONE_TABLE], |r| r.get(0))? {
+        return Err(refuse("this workspace has the shared sessions already".into()));
+    }
     let deleted: Option<String> = tx
         .query_row(
             "SELECT session_id FROM copy.v2_sessions
@@ -333,13 +305,17 @@ fn import(tx: &Transaction<'_>, dir: &Path) -> Result<(i64, i64), M1Error> {
             "session {id:?} was deleted in this workspace, and the shared database has one of that name; it would continue what was deleted"
         )));
     }
-    if V2Store::was_used(tx)? {
+    if !V2Store::is_untouched(tx, workspace)? {
         return Err(refuse(format!(
             "this workspace already has projects or conversations of its own, which are not replaced; to use the shared ones instead, move {} away first",
             dir.display()
         )));
     }
-    tx.execute_batch("PRAGMA defer_foreign_keys = ON; DELETE FROM main.v2_projects;")?;
+    tx.execute_batch(&format!(
+        "PRAGMA defer_foreign_keys = ON;
+         DELETE FROM main.v2_projects;
+         CREATE TABLE main.{DONE_TABLE} (id INTEGER PRIMARY KEY);"
+    ))?;
     for table in TABLES {
         // By name: a table that was brought up to date has its columns in another order.
         let columns: String = tx.query_row(
@@ -352,16 +328,65 @@ fn import(tx: &Transaction<'_>, dir: &Path) -> Result<(i64, i64), M1Error> {
             return Err(M1Error::new(ErrorCode::Io, format!("{table} could not be added completely")));
         }
     }
-    tx.execute_batch(
-        "INSERT OR IGNORE INTO main.v2_used_session_ids SELECT session_id FROM copy.v2_used_session_ids;
-         DELETE FROM main.v2_model_aliases
-         WHERE builtin = 1 AND alias IN (SELECT alias FROM copy.v2_model_aliases WHERE builtin = 0);
-         INSERT OR IGNORE INTO main.v2_model_aliases
-           (alias, harness, model_id, effort, description, builtin, updated_at_ms)
-         SELECT alias, harness, model_id, effort, description, builtin, updated_at_ms
-         FROM copy.v2_model_aliases WHERE builtin = 0;",
+    tx.execute(
+        "INSERT OR IGNORE INTO main.v2_used_session_ids SELECT session_id FROM copy.v2_used_session_ids",
+        [],
     )?;
-    Ok((count(tx, "main", "v2_projects")?, count(tx, "main", "v2_sessions")?))
+    Ok(())
+}
+
+#[derive(PartialEq)]
+struct Alias {
+    name: String,
+    harness: String,
+    model: String,
+    effort: Option<String>,
+    description: String,
+}
+
+impl Alias {
+    fn all(tx: &Transaction<'_>, schema: &str) -> Result<Vec<Self>, M1Error> {
+        let sql = "SELECT alias, harness, model_id, effort, description FROM";
+        let mut q = tx.prepare(&format!("{sql} {schema}.v2_model_aliases ORDER BY alias"))?;
+        let rows = q.query_map([], |r| {
+            Ok(Self {
+                name: r.get(0)?,
+                harness: r.get(1)?,
+                model: r.get(2)?,
+                effort: r.get(3)?,
+                description: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether every database has it like this. The mark `builtin` stays when one is changed.
+    fn is_default(&self) -> bool {
+        DEFAULT_ALIASES.iter().any(|(name, harness, model, effort, description)| {
+            (*name, *harness, *model, *effort, *description)
+                == (&*self.name, &*self.harness, &*self.model, self.effort.as_deref(), &*self.description)
+        })
+    }
+}
+
+/// Adds the aliases somebody made or changed in the attached `copy`. Those of the binding win, and
+/// are returned if they mean something else.
+fn import_aliases(tx: &Transaction<'_>) -> Result<Vec<String>, M1Error> {
+    let (own, mut kept) = (Alias::all(tx, "main")?, vec![]);
+    for alias in Alias::all(tx, "copy")?.into_iter().filter(|a| !a.is_default()) {
+        if own.iter().any(|o| o.name == alias.name && *o != alias && !o.is_default()) {
+            kept.push(alias.name);
+            continue;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO main.v2_model_aliases
+               (alias, harness, model_id, effort, description, builtin, updated_at_ms)
+             SELECT alias, harness, model_id, effort, description, builtin, updated_at_ms
+             FROM copy.v2_model_aliases WHERE alias = ?1",
+            params![alias.name],
+        )?;
+    }
+    Ok(kept)
 }
 
 /// Takes over the shared database because the user says that it is this binding's. Its daemon must
@@ -395,7 +420,10 @@ fn adopt_stepwise(
         return Err(refuse(format!("there is no {} to take over", shared.display())));
     }
     check_owner(root, binding)?;
-    let dir = own_dir(root, binding)?;
+    // Not created before it is certain that something is written there: a workspace that has it
+    // counts as used.
+    let dir = binding.workbench_dir(root);
+    check_leftovers(&shared, &dir.join(FILE_NAME))?;
 
     // Until the end nobody else can write there, so nothing is left out.
     let source = Alone::open(&shared)?;
@@ -406,22 +434,24 @@ fn adopt_stepwise(
         })
         .optional()?;
     let here = workspace_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
-    match project {
-        Some(p) if here.as_deref() == Some(Path::new(&p)) => {}
+    let here = match project {
+        Some(p) if here.as_deref() == Some(Path::new(&p)) => PathBuf::from(p),
         Some(p) => return Err(refuse(format!("the sessions belong to {p}; name it with --workspace-dir"))),
         None => return Err(refuse(format!("{} holds no project", shared.display()))),
-    }
-    let copy = copy(&source, &dir)?;
+    };
+    let copy = copy(&source, &ensure_private_dir(&root.join("workbench"))?)?;
     step(Step::Copied)?;
 
     // The database the binding has, or a new one, as at any launch.
-    let store = V2Store::open(&dir, None)?;
+    let store = V2Store::open(&ensure_private_dir(&dir)?, None)?;
     let mut conn = store.db();
     conn.execute("ATTACH ?1 AS copy", [copy.path().join(FILE_NAME).display().to_string()])?;
     step(Step::Opened)?;
     // All checks are made in the transaction that writes. It is dropped if anything fails.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (projects, sessions) = import(&tx, &dir)?;
+    import(&tx, &dir, &here)?;
+    let aliases_kept = import_aliases(&tx)?;
+    let (projects, sessions) = (count(&tx, "main", TABLES[0])?, count(&tx, "main", TABLES[1])?);
     step(Step::Imported)?;
     // Before the end, so that nobody else gets them as well if this is interrupted. It can be
     // repeated by this binding.
@@ -436,7 +466,7 @@ fn adopt_stepwise(
     step(Step::Done)?;
     conn.execute_batch("DETACH copy")?;
     drop(source);
-    Ok(AdoptedSessions { projects, sessions, database: dir.join(FILE_NAME), original: shared })
+    Ok(AdoptedSessions { projects, sessions, database: dir.join(FILE_NAME), original: shared, aliases_kept })
 }
 
 #[cfg(test)]
@@ -740,98 +770,176 @@ mod tests {
         }
     }
 
+    /// Whatever stands next to it: only a person can tell which database is the right one.
     #[test]
-    fn a_copy_an_unreleased_build_left_unfinished_is_not_used() {
-        for by_launch in [false, true] {
-            for wal in [false, true] {
-                let f = Fixture::new();
-                drop(f.launch("alice"));
-                let target = f.dir("alice").join(FILE_NAME);
-                fs::copy(f.root.join(FILE_NAME), &target).unwrap();
-                if wal {
-                    let conn = Connection::open(&target).unwrap();
-                    conn.execute_batch(&format!(
-                        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; {}",
-                        insert("in the log")
-                    ))
-                    .unwrap();
-                    let bytes = ["", "-wal"].map(|s| fs::read(with_suffix(&target, s)).unwrap());
-                    drop(conn);
-                    fs::write(&target, &bytes[0]).unwrap();
-                    fs::write(with_suffix(&target, "-wal"), &bytes[1]).unwrap();
-                }
-                let mark = with_suffix(&target, ".adopting");
-                fs::write(&mark, "").unwrap();
-                if by_launch {
-                    assert_eq!(titles(&f.launch("alice").db()), ["主对话"]);
-                }
-                f.adopt("alice").unwrap();
-                assert_eq!(titles(&f.launch("alice").db()), ["of alice", "second"]);
-                assert!(!mark.exists());
-                // It is kept whole.
-                let kept = Connection::open(with_suffix(&target, ".unfinished-1")).unwrap();
-                assert_eq!(titles(&kept).contains(&"in the log".to_owned()), wal);
-            }
-        }
-        // Renaming it may have been interrupted, and an earlier one may be there.
-        let f = Fixture::new();
-        let dir = prepare(&f.root, &f.binding("alice")).unwrap();
-        let target = dir.join(FILE_NAME);
-        fs::write(with_suffix(&target, ".unfinished-1"), "1").unwrap();
-        fs::write(with_suffix(&target, "-wal"), "log of 1").unwrap();
-        assert_eq!(set_aside(&target).unwrap(), Some(with_suffix(&target, ".unfinished-1")));
-        fs::write(&target, "2").unwrap();
-        assert_eq!(set_aside(&target).unwrap(), Some(with_suffix(&target, ".unfinished-2")));
-        let kept = |s: &str| fs::read_to_string(with_suffix(&target, s)).unwrap();
-        assert_eq!(
-            [kept(".unfinished-1"), kept(".unfinished-1-wal"), kept(".unfinished-2")],
-            ["1", "log of 1", "2"]
-        );
-    }
-
-    #[test]
-    fn a_copy_that_had_become_final_is_used() {
-        for archived in [true, false] {
-            let f = Fixture::new();
-            let target = f.dir("alice").join(FILE_NAME);
-            drop(f.launch("alice"));
-            fs::copy(f.root.join(FILE_NAME), &target).unwrap();
-            fs::write(with_suffix(&target, ".adopting"), "").unwrap();
-            let gone = f.root.join(if archived { "workbench_v2.db.migrated" } else { "elsewhere" });
-            fs::rename(f.root.join(FILE_NAME), gone).unwrap();
-            let before = files(&f.dir("alice"));
-            let opened = V2Store::open_bound(&f.root, &f.binding("alice"), Some(&f.project));
-            if archived {
-                assert_eq!(titles(&opened.unwrap().db()), ["of alice", "second"]);
-            } else {
-                // Nothing tells whether it had.
-                assert!(opened.err().unwrap().message().contains("ERR_SHARED_SESSIONS"));
-                assert!(files(&f.dir("alice")) == before);
-            }
-        }
-    }
-
-    #[test]
-    fn a_plan_an_unreleased_build_left_changes_nothing() {
+    fn what_an_unreleased_build_left_unfinished_is_not_touched() {
         let plan = |version: u32, copy: &str| {
             format!(r#"{{"schema_version":{version},"copy":"{copy}","previous":"b","original":"c"}}"#)
         };
-        for plan in [plan(1, "a"), plan(2, FILE_NAME), "{".to_owned(), String::new()] {
-            let f = Fixture::new();
-            let s = f.launch("alice");
-            s.db().execute_batch("UPDATE v2_sessions SET title = 'hers', runtime_version = 1").unwrap();
-            drop(s);
-            let dir = f.dir("alice");
-            fs::write(dir.join("adopting.json"), &plan).unwrap();
-            let before = files(&dir);
-            for _ in 0..2 {
-                let e = V2Store::open_bound(&f.root, &f.binding("alice"), Some(&f.project)).err().unwrap();
-                assert!(e.message().contains("adopting.json"), "{e}");
-                assert!(f.adopt("alice").unwrap_err().message().contains("adopting.json"));
-                assert!(files(&dir) == before, "{plan}");
+        let marks = [
+            (".adopting", String::new()),
+            ("adopting.json", plan(1, "a")),
+            ("adopting.json", plan(2, FILE_NAME)),
+            ("adopting.json", "{".to_owned()),
+            ("adopting.json", String::new()),
+        ];
+        for (mark, body) in marks {
+            for around in ["shared", "archived", "only a log", "a directory", "nothing", "in use"] {
+                let f = Fixture::new();
+                let (dir, shared) = (f.dir("alice"), f.root.join(FILE_NAME));
+                drop(f.launch("alice"));
+                let target = dir.join(FILE_NAME);
+                let conn = Connection::open(&target).unwrap();
+                conn.execute_batch(&format!("PRAGMA wal_autocheckpoint = 0; {}", insert("in the log")))
+                    .unwrap();
+                let archive = with_suffix(&shared, ".migrated");
+                match around {
+                    "shared" | "in use" => {}
+                    "archived" => fs::rename(&shared, &archive).unwrap(),
+                    _ => fs::remove_file(&shared).unwrap(),
+                }
+                match around {
+                    "only a log" => fs::write(with_suffix(&archive, "-wal"), "log").unwrap(),
+                    "a directory" => fs::create_dir(&archive).unwrap(),
+                    _ => {}
+                }
+                fs::write(with_suffix(&target, ".unfinished-1-wal"), "of another").unwrap();
+                let mark = if mark.starts_with('.') { with_suffix(&target, mark) } else { dir.join(mark) };
+                fs::write(&mark, &body).unwrap();
+                let conn = (around == "in use").then_some(conn);
+                let before = files(&dir);
+                for _ in 0..2 {
+                    let e =
+                        V2Store::open_bound(&f.root, &f.binding("alice"), Some(&f.project)).err().unwrap();
+                    assert!(e.message().contains(mark.to_str().unwrap()), "{e}");
+                    assert!(f.adopt("alice").is_err());
+                    assert!(files(&dir) == before, "{around}");
+                }
+                drop(conn);
+                // Once somebody has decided, it goes on.
+                fs::remove_file(mark).unwrap();
+                assert_eq!(titles(&f.launch("alice").db()), ["in the log", "主对话"]);
             }
-            fs::remove_file(dir.join("adopting.json")).unwrap();
-            assert_eq!(titles(&f.launch("alice").db()), ["hers"]);
+        }
+    }
+
+    #[test]
+    fn only_a_database_nobody_has_changed_is_filled() {
+        for change in [
+            "INSERT INTO v2_session_history VALUES ('main', 1, 1, 'summary')",
+            "UPDATE v2_sessions SET title = 'renamed'",
+            "UPDATE v2_sessions SET session_id = 'custom'; UPDATE v2_used_session_ids SET session_id = 'custom'",
+            "UPDATE v2_sessions SET updated_at_ms = updated_at_ms + 1",
+            "UPDATE v2_sessions SET model = 'other'",
+            "UPDATE v2_sessions SET archived = 1",
+            "UPDATE v2_sessions SET worktree_path = '/w'",
+            "UPDATE v2_sessions SET external_session_id = 'x'",
+            "UPDATE v2_projects SET name = 'renamed'",
+            "UPDATE v2_projects SET collapsed = 1",
+            "UPDATE v2_projects SET default_model = NULL",
+            "UPDATE v2_projects SET repo_path = '/elsewhere'",
+            "INSERT INTO v2_session_turns (turn_id, session_id, prompt, status, created_at_ms)
+             VALUES ('t', 'main', 'p', 'done', 1)",
+        ] {
+            // It was there before, appears meanwhile, or is changed by somebody who is not done yet.
+            for when in ["before", "appears", "waits"] {
+                let f = Fixture::new();
+                drop(f.launch("alice"));
+                let target = f.dir("alice").join(FILE_NAME);
+                let mut conn = Connection::open(&target).unwrap();
+                conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA journal_mode = DELETE").unwrap();
+                let dump = |conn: &Connection| {
+                    let sql = "SELECT (SELECT group_concat(s.session_id || title || s.updated_at_ms || ifnull(model, '')
+                                 || s.archived || ifnull(worktree_path, '') || ifnull(external_session_id, '')) FROM v2_sessions s)
+                               || (SELECT name || collapsed || ifnull(default_model, '') || repo_path FROM v2_projects)
+                               || (SELECT COUNT(*) FROM v2_session_history) || (SELECT COUNT(*) FROM v2_session_turns)";
+                    conn.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap()
+                };
+                let (done, expected) = match when {
+                    "waits" => {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+                        tx.execute_batch(change).unwrap();
+                        let expected = dump(&tx);
+                        let done = std::thread::scope(|s| {
+                            let done = s.spawn(|| f.adopt("alice"));
+                            std::thread::sleep(Duration::from_millis(300));
+                            tx.commit().unwrap();
+                            done.join().unwrap()
+                        });
+                        (done, expected)
+                    }
+                    _ => {
+                        conn.execute_batch(change).unwrap();
+                        let (expected, bytes) = (dump(&conn), fs::read(&target).unwrap());
+                        drop(conn);
+                        if when == "appears" {
+                            fs::remove_file(&target).unwrap();
+                        }
+                        let mut step = |step| {
+                            if step == Step::Copied && when == "appears" {
+                                fs::write(&target, &bytes).unwrap();
+                            }
+                            Ok(())
+                        };
+                        (adopt_stepwise(&f.root, &f.binding("alice"), Some(&f.project), &mut step), expected)
+                    }
+                };
+                assert!(done.is_err(), "{when}: {change}");
+                assert_eq!(dump(&Connection::open(&target).unwrap()), expected, "{when}: {change}");
+                assert!(!taken_path(&f.root).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn it_is_not_repeated_even_if_the_result_looks_new() {
+        let f = Fixture::new();
+        fs::remove_file(f.root.join(FILE_NAME)).unwrap();
+        drop(V2Store::open(&f.root, Some(&f.project)).unwrap());
+        f.adopt("alice").unwrap();
+        f.shared().execute_batch("UPDATE v2_sessions SET title = 'changed later'").unwrap();
+        let e = f.adopt("alice").unwrap_err();
+        assert!(e.message().contains("has the shared sessions already"), "{e}");
+        assert_eq!(titles(&f.launch("alice").db()), ["主对话"]);
+        // Into a new database it can be.
+        fs::remove_dir_all(f.dir("alice")).unwrap();
+        f.adopt("alice").unwrap();
+        assert_eq!(titles(&f.launch("alice").db()), ["changed later"]);
+    }
+
+    #[test]
+    fn changed_aliases_are_taken_over_but_replace_none() {
+        let f = Fixture::new();
+        let shared = V2Store::open(&f.root, None).unwrap();
+        let s = f.launch("alice");
+        // Changed on one side only, whether it came with the program or not.
+        shared.set_alias("neon", "codex", "shared-neon", None, None).unwrap();
+        shared.set_alias("extra", "codex", "shared-extra", None, None).unwrap();
+        s.set_alias("opus", "codex", "own-opus", None, None).unwrap();
+        s.set_alias("mine", "codex", "own-mine", None, None).unwrap();
+        // On both sides, once deleted and made anew.
+        shared.delete_alias("astra").unwrap();
+        shared.set_alias("astra", "claude", "shared-astra", None, None).unwrap();
+        s.set_alias("astra", "codex", "own-astra", None, None).unwrap();
+        s.delete_alias("codex").unwrap();
+        s.set_alias("codex", "codex", "own-codex", None, None).unwrap();
+        shared.set_alias("codex", "codex", "shared-codex", None, None).unwrap();
+        shared.set_alias("both", "claude", "same", None, None).unwrap();
+        s.set_alias("both", "claude", "same", None, None).unwrap();
+        drop((shared, s));
+        assert_eq!(f.adopt("alice").unwrap().aliases_kept, ["astra", "codex"]);
+        let s = f.launch("alice");
+        for (alias, model) in [
+            ("neon", "shared-neon"),
+            ("extra", "shared-extra"),
+            ("opus", "own-opus"),
+            ("mine", "own-mine"),
+            ("astra", "own-astra"),
+            ("codex", "own-codex"),
+            ("both", "same"),
+            ("sonnet", "claude-sonnet-4-5"),
+        ] {
+            assert_eq!(s.get_alias(alias).unwrap().unwrap().model_id, model, "{alias}");
         }
     }
 

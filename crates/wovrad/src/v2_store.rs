@@ -585,6 +585,47 @@ pub struct UpdateSessionInput {
     pub touch_turn: bool,
 }
 
+/// Alias, engine, model, effort and description of what every database starts with.
+pub(crate) const DEFAULT_ALIASES: &[(&str, &str, &str, Option<&str>, &str)] = &[
+    ("neon", "antigravity", "gemini-4-neon-high", Some("high"), "Google Antigravity Gemini Neon (High)"),
+    (
+        "neon-xhigh",
+        "antigravity",
+        "gemini-4-neon-xhigh",
+        Some("xhigh"),
+        "Google Antigravity Gemini Neon (XHigh)",
+    ),
+    ("helium", "antigravity", "gemini-helium-high", Some("high"), "Google Antigravity Gemini Helium (High)"),
+    (
+        "carbon",
+        "antigravity",
+        "gemini-4-carbon-high",
+        Some("high"),
+        "Google Antigravity Gemini Carbon (High)",
+    ),
+    (
+        "hydrogen",
+        "antigravity",
+        "gemini-4-hydrogen-high",
+        Some("high"),
+        "Google Antigravity Gemini Hydrogen (High)",
+    ),
+    (
+        "orchestrator",
+        "antigravity",
+        "gemini-pro-orchestrator-neon",
+        Some("high"),
+        "Google Antigravity Orchestrator (Neon)",
+    ),
+    ("astra", "codex", "gpt-6.3-astra", Some("high"), "Codex GPT-6.3-Astra"),
+    ("codex", "codex", "gpt-5.4", Some("high"), "Codex GPT-5.4"),
+    ("opus", "claude", "claude-opus-4-1", Some("high"), "Claude Code Opus"),
+    ("sonnet", "claude", "claude-sonnet-4-5", Some("medium"), "Claude Code Sonnet"),
+];
+
+/// The first conversation of a new database.
+const DEFAULT_TITLE: &str = "主对话";
+
 pub struct V2Store {
     conn: Mutex<Connection>,
 }
@@ -720,18 +761,41 @@ impl V2Store {
         Self::open(&crate::shared_sessions::prepare(&root, binding)?, workspace_dir)
     }
 
-    /// Whether there is anything here but the project and the conversation it was created with.
-    pub(crate) fn was_used(conn: &Connection) -> Result<bool, M1Error> {
+    /// Whether the projects and conversations are certainly none, or what `open` creates for the
+    /// workspace `dir` and nobody has changed since.
+    pub(crate) fn is_untouched(conn: &Connection, dir: &Path) -> Result<bool, M1Error> {
+        let p = default_project(dir);
         Ok(conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM v2_sessions) > 1
-                 OR EXISTS (SELECT 1 FROM v2_sessions
-                            WHERE version > 1 OR runtime_version > 0 OR last_turn_at_ms IS NOT NULL)
-                 OR EXISTS (SELECT 1 FROM v2_projects WHERE project_id <> 'proj-default' OR version > 1)
-                 OR EXISTS (SELECT 1 FROM v2_session_turns)
-                 OR EXISTS (SELECT 1 FROM v2_session_switches)
-                 OR EXISTS (SELECT 1 FROM v2_handoff_packets)
-                 OR EXISTS (SELECT 1 FROM v2_approvals)",
-            [],
+            "SELECT NOT EXISTS (SELECT 1 FROM main.v2_session_turns)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_session_switches)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_session_history)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_handoff_packets)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_approvals)
+                AND (SELECT COUNT(*) FROM main.v2_projects) = (SELECT COUNT(*) FROM main.v2_sessions)
+                AND (SELECT COUNT(*) FROM main.v2_projects) <= 1
+                AND NOT EXISTS (SELECT 1 FROM main.v2_projects WHERE NOT (
+                      project_id = ?1 AND name = ?2 AND repo_path = ?3 AND sensitivity = ?4
+                      AND subscription_mode = ?5 AND default_harness = ?6 AND default_model IS ?7
+                      AND default_effort IS ?8 AND sort_order = 0 AND collapsed = 0 AND archived = 0
+                      AND updated_at_ms = created_at_ms AND version = 1 AND policy_version = 1))
+                AND NOT EXISTS (SELECT 1 FROM main.v2_sessions WHERE NOT (
+                      session_id = 'main' AND project_id = ?1 AND title = ?9 AND harness = ?6
+                      AND model IS ?7 AND effort IS ?8 AND worktree_path IS NULL AND status = 'idle'
+                      AND imported_from IS NULL AND external_session_id IS NULL AND archived = 0
+                      AND updated_at_ms = created_at_ms AND last_turn_at_ms IS NULL
+                      AND version = 1 AND runtime_version = 0
+                      AND branch_name IS (SELECT default_branch FROM main.v2_projects)))",
+            params![
+                p.project_id,
+                p.name,
+                p.repo_path,
+                sensitivity_to_str(p.sensitivity),
+                sub_mode_to_str(p.subscription_mode),
+                p.harness,
+                p.model,
+                p.effort,
+                DEFAULT_TITLE,
+            ],
             |r| r.get(0),
         )?)
     }
@@ -783,56 +847,8 @@ impl V2Store {
 
     fn seed_default_aliases(&self) -> Result<(), M1Error> {
         let now = now_wall_ms();
-        let defaults: &[(&str, &str, &str, Option<&str>, &str)] = &[
-            (
-                "neon",
-                "antigravity",
-                "gemini-4-neon-high",
-                Some("high"),
-                "Google Antigravity Gemini Neon (High)",
-            ),
-            (
-                "neon-xhigh",
-                "antigravity",
-                "gemini-4-neon-xhigh",
-                Some("xhigh"),
-                "Google Antigravity Gemini Neon (XHigh)",
-            ),
-            (
-                "helium",
-                "antigravity",
-                "gemini-helium-high",
-                Some("high"),
-                "Google Antigravity Gemini Helium (High)",
-            ),
-            (
-                "carbon",
-                "antigravity",
-                "gemini-4-carbon-high",
-                Some("high"),
-                "Google Antigravity Gemini Carbon (High)",
-            ),
-            (
-                "hydrogen",
-                "antigravity",
-                "gemini-4-hydrogen-high",
-                Some("high"),
-                "Google Antigravity Gemini Hydrogen (High)",
-            ),
-            (
-                "orchestrator",
-                "antigravity",
-                "gemini-pro-orchestrator-neon",
-                Some("high"),
-                "Google Antigravity Orchestrator (Neon)",
-            ),
-            ("astra", "codex", "gpt-6.3-astra", Some("high"), "Codex GPT-6.3-Astra"),
-            ("codex", "codex", "gpt-5.4", Some("high"), "Codex GPT-5.4"),
-            ("opus", "claude", "claude-opus-4-1", Some("high"), "Claude Code Opus"),
-            ("sonnet", "claude", "claude-sonnet-4-5", Some("medium"), "Claude Code Sonnet"),
-        ];
         let conn = self.db();
-        for (alias, harness, model_id, effort, desc) in defaults {
+        for (alias, harness, model_id, effort, desc) in DEFAULT_ALIASES {
             conn.execute(
                 "INSERT OR IGNORE INTO v2_model_aliases
                  (alias, harness, model_id, effort, description, builtin, updated_at_ms)
@@ -846,16 +862,7 @@ impl V2Store {
     fn ensure_default_project_and_session(&self, ws_dir: &Path) -> Result<(), M1Error> {
         let canon = fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
         let snap = inspect_git_snapshot(&canon);
-        let project = ProjectSeed {
-            project_id: "proj-default".to_owned(),
-            name: dir_name(&canon, "Default Workspace"),
-            repo_path: canon.display().to_string(),
-            sensitivity: WorkspaceSensitivity::Standard,
-            subscription_mode: SubscriptionMode::SmoothAttended,
-            harness: "antigravity".to_owned(),
-            model: Some("gemini-4-neon-high".to_owned()),
-            effort: Some("high".to_owned()),
-        };
+        let project = default_project(&canon);
         self.write(|tx| {
             let count: i64 = tx.query_row("SELECT COUNT(*) FROM v2_projects", [], |r| r.get(0))?;
             if count > 0 {
@@ -863,7 +870,7 @@ impl V2Store {
             }
             // `main` keeps the timelines of earlier versions attached, unless the user deleted it.
             let id = if session_id_used(tx, "main")? { new_session_id() } else { "main".to_owned() };
-            insert_project(tx, &project, &snap, &id, "主对话")
+            insert_project(tx, &project, &snap, &id, DEFAULT_TITLE)
         })
     }
 
@@ -2354,6 +2361,20 @@ struct ProjectSeed {
     harness: String,
     model: Option<String>,
     effort: Option<String>,
+}
+
+/// What `open` creates for a workspace.
+fn default_project(canon: &Path) -> ProjectSeed {
+    ProjectSeed {
+        project_id: "proj-default".to_owned(),
+        name: dir_name(canon, "Default Workspace"),
+        repo_path: canon.display().to_string(),
+        sensitivity: WorkspaceSensitivity::Standard,
+        subscription_mode: SubscriptionMode::SmoothAttended,
+        harness: "antigravity".to_owned(),
+        model: Some("gemini-4-neon-high".to_owned()),
+        effort: Some("high".to_owned()),
+    }
 }
 
 /// A project never exists without a conversation, so both are written here.

@@ -264,6 +264,26 @@ fn whoever_confirms_it_gets_the_shared_database_whole() {
 }
 
 #[test]
+fn a_refused_takeover_does_not_make_a_workspace_look_used() {
+    let it = Shared::new(false);
+    let adopt = |dir: &std::path::Path| {
+        // Neither a role nor a mode is known.
+        let mut c = it.env.command();
+        c.args(["--account", "carol", "--adopt-shared-sessions", "--workspace-dir"]).arg(dir);
+        c.arg("--db").arg(it.env.dir.join("data/carol.db"));
+        c.output().unwrap()
+    };
+    let out = adopt(&it.state);
+    assert!(String::from_utf8(out.stderr).unwrap().contains("--workspace-dir"));
+    let project: String = rusqlite::Connection::open(&it.db)
+        .unwrap()
+        .query_row("SELECT repo_path FROM v2_projects", [], |r| r.get(0))
+        .unwrap();
+    let out = adopt(std::path::Path::new(&project));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
 fn conversations_a_workspace_has_are_never_replaced() {
     let it = Shared::new(false);
     Daemon::spawn(it.of("alice")).stop();
