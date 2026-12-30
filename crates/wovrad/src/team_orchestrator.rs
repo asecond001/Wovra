@@ -2287,13 +2287,19 @@ impl TeamOrchestrator {
         project_id: Option<&str>,
         session_id: Option<&str>,
         statuses: Option<&[TeamRunStatus]>,
+        cursor: Option<&crate::team_store::TeamListCursor>,
         offset: usize,
         limit: usize,
-    ) -> Result<(Vec<TeamRun>, bool, Option<usize>), M1Error> {
-        let (teams, has_more) =
-            self.team_store.list_teams_filtered(project_id, session_id, statuses, offset, limit)?;
-        let next_offset = has_more.then(|| offset.saturating_add(teams.len()));
-        Ok((teams, has_more, next_offset))
+    ) -> Result<crate::team_store::TeamListPage, M1Error> {
+        self.team_store.list_teams_page_budgeted(
+            project_id,
+            session_id,
+            statuses,
+            cursor,
+            offset,
+            limit,
+            crate::team_store::MAX_TEAM_LIST_RESPONSE_BYTES,
+        )
     }
 
     // ------------------------------------------------------------------ Worker Intervention

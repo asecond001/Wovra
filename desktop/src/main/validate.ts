@@ -45,6 +45,7 @@ import type {
   V2TeamCreateInput,
   V2TeamFeatureInput,
   V2TeamIntegrationDiffInput,
+  V2TeamListCursor,
   V2TeamLoopPolicy,
   V2TeamPlanParseInput,
   V2TeamResumeInput,
@@ -1477,15 +1478,22 @@ export function v2TeamListArgs(v: unknown): {
   session_id?: string;
   statuses?: V2TeamRunStatus[];
   offset?: number;
+  cursor?: V2TeamListCursor;
   limit?: number;
 } {
   if (v === undefined || v === null) return {};
-  const o = record(v, "teamList", [], ["project_id", "session_id", "statuses", "offset", "limit"]);
+  const o = record(
+    v,
+    "teamList",
+    [],
+    ["project_id", "session_id", "statuses", "offset", "cursor", "limit"]
+  );
   const out: {
     project_id?: string;
     session_id?: string;
     statuses?: V2TeamRunStatus[];
     offset?: number;
+    cursor?: V2TeamListCursor;
     limit?: number;
   } = {};
   if (o.project_id !== undefined) out.project_id = id(o.project_id, "project_id");
@@ -1504,6 +1512,13 @@ export function v2TeamListArgs(v: unknown): {
     out.statuses = parsed;
   }
   if (o.offset !== undefined) out.offset = int(o.offset, "offset", 0, 1_000_000);
+  if (o.cursor !== undefined) {
+    const c = record(o.cursor, "teamList.cursor", ["created_at_ms", "team_id"], []);
+    out.cursor = {
+      created_at_ms: int(c.created_at_ms, "cursor.created_at_ms", 0, Number.MAX_SAFE_INTEGER),
+      team_id: id(c.team_id, "cursor.team_id"),
+    };
+  }
   if (o.limit !== undefined) out.limit = int(o.limit, "limit", 1, 200);
   return out;
 }

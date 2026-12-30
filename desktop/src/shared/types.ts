@@ -1853,6 +1853,11 @@ export type V2TeamLoopPolicy =
   | "compete_and_select"
   | "parallel_and_verify";
 
+export interface V2TeamListCursor {
+  created_at_ms: number;
+  team_id: string;
+}
+
 export type V2TeamRunStatus =
   | "planning"
   | "awaiting_auth"
@@ -2495,8 +2500,14 @@ export interface WovraBridge {
     session_id?: string;
     statuses?: V2TeamRunStatus[];
     offset?: number;
+    cursor?: V2TeamListCursor;
     limit?: number;
-  }): Promise<{ teams: V2TeamRun[]; has_more?: boolean; next_offset?: number | null }>;
+  }): Promise<{
+    teams: V2TeamRun[];
+    has_more?: boolean;
+    next_offset?: number | null;
+    next_cursor?: V2TeamListCursor | null;
+  }>;
   v2TeamWorkerMessages(
     workerId: string,
     options?: { after_id?: number; limit?: number }

@@ -10,6 +10,7 @@ import type {
   V2TeamFeature,
   V2TeamFeatureStatus,
   V2TeamIntegrationDiffPage,
+  V2TeamListCursor,
   V2TeamLoopPolicy,
   V2TeamRun,
   V2TeamRunStatus,
@@ -391,6 +392,7 @@ export interface TeamStoreState {
   selection: { teamId: string | null; workerId: string | null };
   teamsTruncated: boolean;
   teamsNextOffset: number | null;
+  teamsNextCursor: V2TeamListCursor | null;
 }
 
 export function initialTeamStoreState(projectId: string | null = null): TeamStoreState {
@@ -401,6 +403,7 @@ export function initialTeamStoreState(projectId: string | null = null): TeamStor
     selection: { teamId: null, workerId: null },
     teamsTruncated: false,
     teamsNextOffset: null,
+    teamsNextCursor: null,
   };
 }
 
@@ -415,6 +418,7 @@ export type TeamStoreAction =
       activeSessionId: string;
       truncated: boolean;
       nextOffset?: number | null;
+      nextCursor?: V2TeamListCursor | null;
     }
   | {
       type: "TEAMS_APPEND_PAGE";
@@ -422,6 +426,7 @@ export type TeamStoreAction =
       incoming: V2TeamRun[];
       hasMore: boolean;
       nextOffset: number | null;
+      nextCursor?: V2TeamListCursor | null;
     }
   | {
       type: "TEAM_UPSERT";
@@ -495,6 +500,7 @@ export function teamStoreReducer(
         selection: nextSelection,
         teamsTruncated: action.truncated,
         teamsNextOffset: action.nextOffset !== undefined ? action.nextOffset : null,
+        teamsNextCursor: action.nextCursor !== undefined ? action.nextCursor : null,
       };
     }
 
@@ -519,6 +525,7 @@ export function teamStoreReducer(
         teams: nextTeams,
         teamsTruncated: action.hasMore,
         teamsNextOffset: action.hasMore ? action.nextOffset : null,
+        teamsNextCursor: action.hasMore ? (action.nextCursor ?? null) : null,
       };
     }
 
@@ -695,32 +702,77 @@ export function teamStoreReducer(
   }
 }
 
+export interface TeamListPageRequest {
+  project_id?: string;
+  session_id?: string;
+  statuses?: V2TeamRunStatus[];
+  offset?: number;
+  cursor?: V2TeamListCursor;
+  limit?: number;
+}
+
+export interface TeamListPageResponse {
+  teams: V2TeamRun[];
+  has_more?: boolean;
+  next_offset?: number | null;
+  next_cursor?: V2TeamListCursor | null;
+}
+
 export interface ProjectTeamsFetchResult {
   teams: V2TeamRun[];
   hasMore: boolean;
   nextOffset: number | null;
+  nextCursor: V2TeamListCursor | null;
   supplementFailures: string[];
 }
 
+function isResponseTooLargeError(err: unknown): boolean {
+  return errorText(err).includes("ERR_RESPONSE_TOO_LARGE");
+}
+
+function cursorFromTeam(t: V2TeamRun): V2TeamListCursor {
+  return { created_at_ms: t.created_at_ms, team_id: t.team_id };
+}
+
+function cursorsEqual(a: V2TeamListCursor | null, b: V2TeamListCursor | null): boolean {
+  return Boolean(a && b && a.created_at_ms === b.created_at_ms && a.team_id === b.team_id);
+}
+
 /**
- * Loads the newest project team page AND, whenever the project has more than one page (>200 teams),
- * pages through ALL non-terminal / actionable teams across the entire project (including
- * `awaiting_integration`, `awaiting_auth`, `awaiting_approval`, `awaiting_user`, `running`,
- * `planning`, `stopping`, `paused`), plus active-session history and approval-referenced teams.
- * Guarantees that even the 201st+ team in a single session or a team in the 13th+ sibling session
- * without any `v2_approvals` record is NEVER missed on cold start or session switch!
+ * Calls `v2.team.list` with automatic limit-halving fallback if an older daemon or unexpectedly
+ * large frame ever responds with `ERR_RESPONSE_TOO_LARGE`.
+ */
+export async function listTeamsWithFrameFallback(
+  listTeams: (args: TeamListPageRequest) => Promise<TeamListPageResponse>,
+  args: TeamListPageRequest
+): Promise<TeamListPageResponse & { effectiveLimit: number }> {
+  let limit = Math.max(1, Math.min(200, args.limit ?? 200));
+  while (true) {
+    try {
+      const res = await listTeams({ ...args, limit });
+      return { ...res, effectiveLimit: limit };
+    } catch (err) {
+      if (isResponseTooLargeError(err) && limit > 1) {
+        limit = Math.max(1, Math.floor(limit / 2));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/**
+ * Loads the newest project team page AND, whenever the project has more than one page (either
+ * >200 teams or split by the backend 2 MiB frame budget), pages through ALL non-terminal /
+ * actionable teams across the entire project using stable `(created_at_ms, team_id)` keyset
+ * cursors (so teams completing in earlier pages NEVER skip older awaiting_integration teams at
+ * page boundaries!). Also supplements the active session and any approval-referenced teams.
  */
 export async function fetchProjectTeamsWithSupplement(opts: {
   projectId: string;
   activeSessionId?: string | null;
   pendingApprovalTeamIds?: readonly string[];
-  listTeams: (args: {
-    project_id?: string;
-    session_id?: string;
-    statuses?: V2TeamRunStatus[];
-    offset?: number;
-    limit?: number;
-  }) => Promise<{ teams: V2TeamRun[]; has_more?: boolean; next_offset?: number | null }>;
+  listTeams: (args: TeamListPageRequest) => Promise<TeamListPageResponse>;
   getTeam: (teamId: string) => Promise<{ team: V2TeamRun }>;
   pageSize?: number;
   maxActionablePages?: number;
@@ -728,12 +780,15 @@ export async function fetchProjectTeamsWithSupplement(opts: {
   const pageSize = Math.max(1, Math.min(200, opts.pageSize ?? 200));
   const maxActionablePages = Math.max(1, opts.maxActionablePages ?? 50);
 
-  const page0 = await opts.listTeams({
+  const page0 = await listTeamsWithFrameFallback(opts.listTeams, {
     project_id: opts.projectId,
     offset: 0,
     limit: pageSize,
   });
-  const hasMore = Boolean(page0.has_more ?? page0.teams.length >= pageSize);
+  const hasMore = Boolean(page0.has_more ?? page0.teams.length >= page0.effectiveLimit);
+  const nextCursor: V2TeamListCursor | null = hasMore
+    ? (page0.next_cursor ?? (page0.teams.length > 0 ? cursorFromTeam(page0.teams[page0.teams.length - 1]) : null))
+    : null;
   const nextOffset =
     page0.next_offset !== undefined
       ? page0.next_offset
@@ -755,28 +810,46 @@ export async function fetchProjectTeamsWithSupplement(opts: {
   const extraTasks: Promise<void>[] = [];
 
   if (hasMore) {
-    // 1) Page through ALL non-terminal / actionable teams project-wide by status filter!
+    // 1) Page through ALL non-terminal / actionable teams project-wide by status filter using
+    // stable keyset cursors (`created_at_ms DESC, team_id ASC`) so live completions NEVER shift
+    // offsets and skip the 201st+ awaiting_integration team!
     extraTasks.push(
       (async () => {
-        let offset = 0;
+        let cursor: V2TeamListCursor | null = null;
+        let fallbackOffset = 0;
         let pages = 0;
         while (pages < maxActionablePages) {
           pages += 1;
-          const res = await opts.listTeams({
-            project_id: opts.projectId,
-            statuses: [...NON_TERMINAL_TEAM_STATUSES],
-            offset,
-            limit: pageSize,
-          });
+          const req: TeamListPageRequest = cursor
+            ? {
+                project_id: opts.projectId,
+                statuses: [...NON_TERMINAL_TEAM_STATUSES],
+                cursor,
+                limit: pageSize,
+              }
+            : {
+                project_id: opts.projectId,
+                statuses: [...NON_TERMINAL_TEAM_STATUSES],
+                offset: fallbackOffset,
+                limit: pageSize,
+              };
+          const res = await listTeamsWithFrameFallback(opts.listTeams, req);
           for (const t of res.teams) addTeam(t);
-          const more = Boolean(res.has_more ?? res.teams.length >= pageSize);
+          const more = Boolean(res.has_more ?? res.teams.length >= res.effectiveLimit);
           if (!more || res.teams.length === 0) return;
-          const next = res.next_offset ?? offset + res.teams.length;
-          if (next <= offset) return;
-          offset = next;
+
+          const derivedCursor: V2TeamListCursor | null =
+            res.next_cursor ?? cursorFromTeam(res.teams[res.teams.length - 1]);
+          if (derivedCursor && !cursorsEqual(derivedCursor, cursor)) {
+            cursor = derivedCursor;
+            continue;
+          }
+          const nextOff = res.next_offset ?? fallbackOffset + res.teams.length;
+          if (nextOff <= fallbackOffset) return;
+          fallbackOffset = nextOff;
         }
         supplementFailures.push(
-          `活跃/待处理团队超过 ${maxActionablePages * pageSize} 条自动补查上限`
+          `活跃/待处理团队超过 ${maxActionablePages} 页自动补查上限`
         );
       })().catch((err) => {
         supplementFailures.push(`全项目待处理/待发布团队补查失败：${describeTeamError(err)}`);
@@ -787,13 +860,12 @@ export async function fetchProjectTeamsWithSupplement(opts: {
     if (opts.activeSessionId) {
       const sid = opts.activeSessionId;
       extraTasks.push(
-        opts
-          .listTeams({
-            project_id: opts.projectId,
-            session_id: sid,
-            offset: 0,
-            limit: pageSize,
-          })
+        listTeamsWithFrameFallback(opts.listTeams, {
+          project_id: opts.projectId,
+          session_id: sid,
+          offset: 0,
+          limit: pageSize,
+        })
           .then((sessRes) => {
             for (const t of sessRes.teams) addTeam(t);
           })
@@ -823,7 +895,115 @@ export async function fetchProjectTeamsWithSupplement(opts: {
     await Promise.all(extraTasks);
   }
 
-  return { teams: incoming, hasMore, nextOffset, supplementFailures };
+  return { teams: incoming, hasMore, nextOffset, nextCursor, supplementFailures };
+}
+
+/**
+ * Coordinates `v2.team.get` authoritative detail refreshes with live `team.worker.updated` pushes
+ * and concurrent `v2.team.worker.steer` commands so neither Promise completion order can regress
+ * a worker or suppress a fresh authoritative read:
+ * - Only live `team.worker.updated` pushes add to `activeDetailSeenSets`.
+ * - `executeWorkerSteer` NEVER writes `res.worker` into store and NEVER poisons
+ *   `activeDetailSeenSets`; it confirms the steer message and unconditionally initiates a fresh
+ *   generation of `executeTeamDetailLoad` for the selected team.
+ */
+export interface TeamDetailCoordinatorContext {
+  getScopeEpoch: () => number;
+  getActiveProjectId: () => string | null;
+  getSelectedTeamId: () => string | null;
+  getSelectedWorkerId: () => string | null;
+  isPairedRemote: () => boolean;
+  nextDetailGen: () => number;
+  getLatestDetailGen: () => number;
+  activeDetailSeenSets: Map<string, Set<Set<string>>>;
+  dispatch: (action: TeamStoreAction) => void;
+  onTeamDetailApplied?: (team: V2TeamRun) => void;
+  onSteerMessageConfirmed?: (workerId: string, teamId: string, message: V2TeamWorkerMessage) => void;
+}
+
+export async function executeTeamDetailLoad(
+  ctx: TeamDetailCoordinatorContext,
+  teamId: string | null,
+  getTeam: (teamId: string) => Promise<{ team: V2TeamRun; workers: V2TeamWorker[] }>
+): Promise<boolean> {
+  if (!teamId || ctx.isPairedRemote()) return false;
+  if (ctx.getSelectedTeamId() !== teamId) return false;
+  const gen = ctx.nextDetailGen();
+  const scopeEpoch = ctx.getScopeEpoch();
+  const expectedProject = ctx.getActiveProjectId() ?? "";
+  const seenWorkers = new Set<string>();
+  let bucket = ctx.activeDetailSeenSets.get(teamId);
+  if (!bucket) {
+    bucket = new Set();
+    ctx.activeDetailSeenSets.set(teamId, bucket);
+  }
+  bucket.add(seenWorkers);
+  try {
+    const res = await getTeam(teamId);
+    if (
+      scopeEpoch !== ctx.getScopeEpoch() ||
+      !isScopedResponseFresh({
+        expectedScope: `${expectedProject}:${teamId}`,
+        liveScope: `${ctx.getActiveProjectId() ?? ""}:${ctx.getSelectedTeamId() ?? ""}`,
+        requestGen: gen,
+        latestGen: ctx.getLatestDetailGen(),
+      })
+    ) {
+      return false;
+    }
+    if (res.team.project_id !== expectedProject) return false;
+    ctx.dispatch({
+      type: "TEAM_DETAIL_SNAPSHOT",
+      projectId: expectedProject,
+      team: res.team,
+      workers: res.workers,
+      seenSinceReqStart: seenWorkers,
+    });
+    ctx.onTeamDetailApplied?.(res.team);
+    return true;
+  } finally {
+    const b = ctx.activeDetailSeenSets.get(teamId);
+    if (b) {
+      b.delete(seenWorkers);
+      if (b.size === 0) ctx.activeDetailSeenSets.delete(teamId);
+    }
+  }
+}
+
+export async function executeWorkerSteer(
+  ctx: TeamDetailCoordinatorContext,
+  workerId: string,
+  message: string,
+  steerWorker: (
+    workerId: string,
+    message: string
+  ) => Promise<{
+    message: V2TeamWorkerMessage;
+    worker: V2TeamWorker;
+    reapproval_triggered: boolean;
+  }>,
+  refreshTeamDetail: (teamId: string) => Promise<void> | void
+): Promise<{ ok: boolean; reapprovalTriggered: boolean }> {
+  const scopeEpoch = ctx.getScopeEpoch();
+  const projId = ctx.getActiveProjectId();
+  if (!projId || ctx.isPairedRemote()) return { ok: false, reapprovalTriggered: false };
+  const res = await steerWorker(workerId, message);
+  if (scopeEpoch !== ctx.getScopeEpoch() || ctx.getActiveProjectId() !== projId) {
+    return { ok: true, reapprovalTriggered: false };
+  }
+  // Confirm the steer message WITHOUT writing `res.worker` as a live worker event and WITHOUT
+  // poisoning any in-flight `v2.team.get` seen-set; then unconditionally issue a fresh-generation
+  // detail refresh for the active team so worker state converges to server ground truth!
+  if (
+    workerId === ctx.getSelectedWorkerId() &&
+    res.worker.team_id === ctx.getSelectedTeamId()
+  ) {
+    ctx.onSteerMessageConfirmed?.(workerId, res.worker.team_id, res.message);
+  }
+  if (ctx.getSelectedTeamId() === res.worker.team_id) {
+    void refreshTeamDetail(res.worker.team_id);
+  }
+  return { ok: true, reapprovalTriggered: res.reapproval_triggered };
 }
 
 /**

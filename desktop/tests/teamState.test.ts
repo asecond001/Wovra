@@ -26,6 +26,8 @@ import {
   countReviewFindings,
   defaultTemplateEditorDraft,
   describeTeamError,
+  executeTeamDetailLoad,
+  executeWorkerSteer,
   fetchProjectTeamsWithSupplement,
   filterMessagesForWorker,
   formatResolvedTargetKey,
@@ -35,6 +37,7 @@ import {
   isPendingInputActionRequiredError,
   isScopedResponseFresh,
   isWorkerEventForActiveProject,
+  listTeamsWithFrameFallback,
   MAX_REVIEW_FINDINGS_DISPLAY,
   MAX_TEAM_INTEGRATION_DIFF_BYTES,
   mergeTeamsSnapshot,
@@ -684,17 +687,19 @@ test("Round 4 P2 #2: status-filtered pagination discovers 201st single-session &
   assert.equal(store.teamsNextOffset, null);
   assert.equal(store.teams.length, allTeams.length);
 
-  // IPC validator accepts statuses & offset and rejects invalid inputs
+  // IPC validator accepts statuses, cursor & offset and rejects invalid inputs
   assert.deepEqual(
     validate.v2TeamListArgs({
       project_id: "proj-1",
       statuses: ["awaiting_integration", "running"],
+      cursor: { created_at_ms: 12345, team_id: "team-1" },
       offset: 200,
       limit: 200,
     }),
     {
       project_id: "proj-1",
       statuses: ["awaiting_integration", "running"],
+      cursor: { created_at_ms: 12345, team_id: "team-1" },
       offset: 200,
       limit: 200,
     }
@@ -702,6 +707,344 @@ test("Round 4 P2 #2: status-filtered pagination discovers 201st single-session &
   assert.throws(() => validate.v2TeamListArgs({ statuses: [] }));
   assert.throws(() => validate.v2TeamListArgs({ statuses: ["bogus_status"] }));
   assert.throws(() => validate.v2TeamListArgs({ offset: -1 }));
+  assert.throws(() => validate.v2TeamListArgs({ cursor: { created_at_ms: -1, team_id: "team-1" } }));
+  assert.throws(() => validate.v2TeamListArgs({ cursor: { created_at_ms: 100 } }));
+  assert.throws(() => validate.v2TeamListArgs({ cursor: { created_at_ms: 100, team_id: "team-1", extra: 1 } }));
+});
+
+test("Round 5 P1 #1: concurrent steer and team.get NEVER regress worker under either Promise completion order", async () => {
+  type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void };
+  const defer = <T,>(): Deferred<T> => {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  const team = mockTeam({ team_id: "team-r5", project_id: "proj-1", version: 3 });
+  const wRunningLive = mockWorker({
+    worker_id: "w-1",
+    team_id: "team-r5",
+    status: "running",
+    active_graph_id: "g-live",
+    stop_gen: 1,
+    current_round: 1,
+    updated_at_ms: 9000,
+  });
+  const wStaleWaiting = mockWorker({
+    worker_id: "w-1",
+    team_id: "team-r5",
+    status: "waiting",
+    active_graph_id: null,
+    stop_gen: 1,
+    current_round: 1,
+    updated_at_ms: 9000,
+  });
+  const steerMsg: V2TeamWorkerMessage = {
+    id: 42,
+    worker_id: "w-1",
+    team_id: "team-r5",
+    direction: "user_steer",
+    sender: "user",
+    content: "focus on auth",
+    consumed: false,
+    created_at_ms: 9000,
+  };
+
+  for (const order of ["get-first", "steer-first"] as const) {
+    let store = initialTeamStoreState("proj-1");
+    store = teamStoreReducer(store, {
+      type: "TEAM_UPSERT",
+      projectId: "proj-1",
+      team,
+      selectTeam: true,
+      selectWorkerId: "w-1",
+    });
+    let detailGen = 0;
+    const detailSeen = new Map<string, Set<Set<string>>>();
+    const confirmedMsgs: number[] = [];
+    const getDeferreds: Deferred<{ team: V2TeamRun; workers: V2TeamWorker[] }>[] = [];
+    const steerDef = defer<{
+      message: V2TeamWorkerMessage;
+      worker: V2TeamWorker;
+      reapproval_triggered: boolean;
+    }>();
+
+    const ctx = {
+      getScopeEpoch: () => 1,
+      getActiveProjectId: () => "proj-1",
+      getSelectedTeamId: () => store.selection.teamId,
+      getSelectedWorkerId: () => store.selection.workerId,
+      isPairedRemote: () => false,
+      nextDetailGen: () => ++detailGen,
+      getLatestDetailGen: () => detailGen,
+      activeDetailSeenSets: detailSeen,
+      dispatch: (action: Parameters<typeof teamStoreReducer>[1]) => {
+        store = teamStoreReducer(store, action);
+      },
+      onSteerMessageConfirmed: (_wid: string, _tid: string, msg: V2TeamWorkerMessage) => {
+        confirmedMsgs.push(msg.id);
+      },
+    };
+
+    const getTeam = () => {
+      const d = defer<{ team: V2TeamRun; workers: V2TeamWorker[] }>();
+      getDeferreds.push(d);
+      return d.promise;
+    };
+    const refreshDetail = (tid: string) => {
+      void executeTeamDetailLoad(ctx, tid, getTeam);
+    };
+
+    // Start steer FIRST, then start get#1 concurrently (zero live pushes!)
+    const steerPromise = executeWorkerSteer(
+      ctx,
+      "w-1",
+      "focus on auth",
+      () => steerDef.promise,
+      refreshDetail
+    );
+    const get1Promise = executeTeamDetailLoad(ctx, "team-r5", getTeam);
+    assert.equal(getDeferreds.length, 1);
+
+    if (order === "get-first") {
+      // Order A: get#1 resolves first with running/g-live, then stale steer resolves with waiting/null
+      getDeferreds[0].resolve({ team, workers: [wRunningLive] });
+      await get1Promise;
+      assert.equal(store.workersByTeam["team-r5"]?.[0]?.status, "running");
+      assert.equal(store.workersByTeam["team-r5"]?.[0]?.active_graph_id, "g-live");
+
+      steerDef.resolve({ message: steerMsg, worker: wStaleWaiting, reapproval_triggered: false });
+      await steerPromise;
+      // Steer MUST NOT regress worker to waiting/null even before get#2 finishes!
+      assert.equal(store.workersByTeam["team-r5"]?.[0]?.status, "running");
+      assert.equal(store.workersByTeam["team-r5"]?.[0]?.active_graph_id, "g-live");
+      // Unconditional fresh get#2 issued!
+      assert.equal(getDeferreds.length, 2);
+      getDeferreds[1].resolve({ team, workers: [wRunningLive] });
+      await Promise.resolve();
+      await Promise.resolve();
+    } else {
+      // Order B: stale steer resolves first with waiting/null, then get#1 resolves, then get#2 resolves
+      steerDef.resolve({ message: steerMsg, worker: wStaleWaiting, reapproval_triggered: false });
+      await steerPromise;
+      // Steer MUST NOT write waiting/null and MUST issue fresh get#2
+      assert.notEqual(store.workersByTeam["team-r5"]?.[0]?.status, "waiting");
+      assert.equal(getDeferreds.length, 2);
+
+      getDeferreds[0].resolve({ team, workers: [wRunningLive] });
+      await get1Promise;
+      getDeferreds[1].resolve({ team, workers: [wRunningLive] });
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    assert.deepEqual(confirmedMsgs, [42], `${order}: steer message must be confirmed`);
+    assert.equal(getDeferreds.length, 2, `${order}: steer must trigger authoritative refresh get#2`);
+    assert.equal(store.workersByTeam["team-r5"]?.[0]?.status, "running", `${order}: final status`);
+    assert.equal(
+      store.workersByTeam["team-r5"]?.[0]?.active_graph_id,
+      "g-live",
+      `${order}: final active_graph_id`
+    );
+  }
+});
+
+test("Round 5 P1 #2 & P2: keyset cursor survives shrinking non-terminal set AND frame-limit fallback reaches older awaiting_integration team", async () => {
+  // 1) Shrinking non-terminal set (P2): 201 non-terminal teams where oldest (#201) is
+  // `awaiting_integration`. After page 1 (200 rows), team #1 completes (set shrinks to 200).
+  // Keyset cursor continuation MUST still reach team #201 with zero errors!
+  const shrinkDb: V2TeamRun[] = [
+    mockTeam({
+      team_id: "team-shrink-201-awaiting",
+      project_id: "proj-shrink",
+      session_id: "sess-1",
+      status: "awaiting_integration",
+      created_at_ms: 1000,
+    }),
+  ];
+  for (let i = 1; i <= 200; i++) {
+    shrinkDb.push(
+      mockTeam({
+        team_id: `team-shrink-${String(i).padStart(3, "0")}`,
+        project_id: "proj-shrink",
+        session_id: "sess-1",
+        status: "running",
+        created_at_ms: 2000 + i * 10,
+      })
+    );
+  }
+  let statusQueryCalls = 0;
+  const shrinkingList = async (args: {
+    project_id?: string;
+    session_id?: string;
+    statuses?: V2TeamRun["status"][];
+    offset?: number;
+    cursor?: { created_at_ms: number; team_id: string };
+    limit?: number;
+  }) => {
+    const sorted = [...shrinkDb].sort(
+      (a, b) => b.created_at_ms - a.created_at_ms || a.team_id.localeCompare(b.team_id)
+    );
+    let filtered = sorted.filter((t) => {
+      if (args.project_id && t.project_id !== args.project_id) return false;
+      if (args.session_id && t.session_id !== args.session_id) return false;
+      if (args.statuses && !args.statuses.includes(t.status)) return false;
+      return true;
+    });
+    if (args.cursor) {
+      const c = args.cursor;
+      filtered = filtered.filter(
+        (t) =>
+          t.created_at_ms < c.created_at_ms ||
+          (t.created_at_ms === c.created_at_ms && t.team_id > c.team_id)
+      );
+    } else if (args.offset) {
+      filtered = filtered.slice(args.offset);
+    }
+    const lim = Math.min(200, Math.max(1, args.limit ?? 50));
+    const slice = filtered.slice(0, lim);
+    const has_more = filtered.length > slice.length;
+    const next_cursor =
+      has_more && slice.length > 0
+        ? {
+            created_at_ms: slice[slice.length - 1].created_at_ms,
+            team_id: slice[slice.length - 1].team_id,
+          }
+        : null;
+    // Right after page 1 of status-filtered query, complete the newest team so OFFSET 200 would fail!
+    if (args.statuses && ++statusQueryCalls === 1) {
+      const newest = shrinkDb.find((t) => t.team_id === "team-shrink-200");
+      if (newest) newest.status = "completed";
+    }
+    return {
+      teams: slice,
+      has_more,
+      next_offset: has_more && !args.cursor ? (args.offset ?? 0) + slice.length : null,
+      next_cursor,
+    };
+  };
+
+  const shrinkRes = await fetchProjectTeamsWithSupplement({
+    projectId: "proj-shrink",
+    activeSessionId: "sess-1",
+    pendingApprovalTeamIds: [],
+    listTeams: shrinkingList,
+    getTeam: async () => {
+      throw new Error("unused");
+    },
+    pageSize: 200,
+  });
+  assert.equal(shrinkRes.supplementFailures.length, 0);
+  assert.ok(
+    shrinkRes.teams.some((t) => t.team_id === "team-shrink-201-awaiting"),
+    "keyset cursor MUST still discover 201st awaiting_integration team even when earlier page shrinks"
+  );
+
+  // 2) Frame-limit fallback (P1 #2): simulate a strict 4 MiB frame cap returning
+  // ERR_RESPONSE_TOO_LARGE whenever >25 large teams (~75 KiB each) are requested at once.
+  const bigGoal = `12 features ${"x".repeat(6000)}`;
+  const bigDb: V2TeamRun[] = [
+    mockTeam({
+      team_id: "team-big-000-awaiting",
+      project_id: "proj-big",
+      session_id: "sess-big",
+      goal: bigGoal,
+      status: "awaiting_integration",
+      created_at_ms: 1000,
+    }),
+  ];
+  for (let i = 1; i <= 60; i++) {
+    bigDb.push(
+      mockTeam({
+        team_id: `team-big-${String(i).padStart(3, "0")}`,
+        project_id: "proj-big",
+        session_id: "sess-big",
+        goal: bigGoal,
+        status: "completed",
+        created_at_ms: 1000 + i * 10,
+      })
+    );
+  }
+  const frameCappedList = async (args: {
+    project_id?: string;
+    session_id?: string;
+    statuses?: V2TeamRun["status"][];
+    offset?: number;
+    cursor?: { created_at_ms: number; team_id: string };
+    limit?: number;
+  }) => {
+    const lim = args.limit ?? 200;
+    const sorted = [...bigDb].sort(
+      (a, b) => b.created_at_ms - a.created_at_ms || a.team_id.localeCompare(b.team_id)
+    );
+    let filtered = sorted.filter((t) => {
+      if (args.project_id && t.project_id !== args.project_id) return false;
+      if (args.session_id && t.session_id !== args.session_id) return false;
+      if (args.statuses && !args.statuses.includes(t.status)) return false;
+      return true;
+    });
+    if (args.cursor) {
+      const c = args.cursor;
+      filtered = filtered.filter(
+        (t) =>
+          t.created_at_ms < c.created_at_ms ||
+          (t.created_at_ms === c.created_at_ms && t.team_id > c.team_id)
+      );
+    } else if (args.offset) {
+      filtered = filtered.slice(args.offset);
+    }
+    const slice = filtered.slice(0, lim);
+    if (slice.length > 25) {
+      throw new Error("ERR_RESPONSE_TOO_LARGE: the reply has 4500000 bytes, the limit is 4194304");
+    }
+    const has_more = filtered.length > slice.length;
+    return {
+      teams: slice,
+      has_more,
+      next_offset: has_more && !args.cursor ? (args.offset ?? 0) + slice.length : null,
+      next_cursor:
+        has_more && slice.length > 0
+          ? {
+              created_at_ms: slice[slice.length - 1].created_at_ms,
+              team_id: slice[slice.length - 1].team_id,
+            }
+          : null,
+    };
+  };
+
+  const bigFetched = await fetchProjectTeamsWithSupplement({
+    projectId: "proj-big",
+    activeSessionId: "sess-big",
+    pendingApprovalTeamIds: [],
+    listTeams: frameCappedList,
+    getTeam: async () => {
+      throw new Error("unused");
+    },
+    pageSize: 200,
+  });
+  assert.equal(bigFetched.supplementFailures.length, 0);
+  assert.equal(bigFetched.hasMore, true);
+  assert.ok(bigFetched.nextCursor, "must return nextCursor for manual history paging");
+  assert.ok(
+    bigFetched.teams.some((t) => t.team_id === "team-big-000-awaiting"),
+    "frame-limit fallback MUST keep cold start working and discover awaiting_integration team"
+  );
+
+  // Manual history paging via listTeamsWithFrameFallback + nextCursor walks all remaining large teams
+  let cursor = bigFetched.nextCursor;
+  const walked = new Set(bigFetched.teams.map((t) => t.team_id));
+  while (cursor) {
+    const p = await listTeamsWithFrameFallback(frameCappedList, {
+      project_id: "proj-big",
+      cursor,
+      limit: 200,
+    });
+    for (const t of p.teams) walked.add(t.team_id);
+    cursor = p.has_more ? (p.next_cursor ?? null) : null;
+  }
+  assert.equal(walked.size, 61, "manual keyset paging with frame fallback reaches all 61 large teams");
 });
 
 test("P1 #7 & P1 #8: preserves manual old-team selection and isolates worker steer drafts & messages", () => {

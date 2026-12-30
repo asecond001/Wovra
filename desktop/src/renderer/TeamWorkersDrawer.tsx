@@ -385,7 +385,9 @@ export function TeamWorkersDrawer({
         {teamsTruncated && (
           <div className="v2-muted-note" data-team-list-truncated="true">
             <span>
-              已加载最新历史及全项目全部进行中 / 待处理（含待批准发布）团队，仍有更早的已结束历史记录。
+              {teamsSupplementError
+                ? "当前仅加载了部分历史记录，待处理/待发布团队补查未完成；请先重试补查或手动加载更多历史。"
+                : "已加载最新历史及全项目全部进行中 / 待处理（含待批准发布）团队，仍有更早的已结束历史记录。"}
             </span>{" "}
             <button
               type="button"

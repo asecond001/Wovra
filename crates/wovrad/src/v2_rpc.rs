@@ -1360,17 +1360,19 @@ impl V2Manager {
                 let orch = self.team_orchestrator(method)?;
                 let offset = a.offset.unwrap_or(0);
                 let limit = a.limit.unwrap_or(50);
-                let (teams, has_more, next_offset) = orch.list_teams_page(
+                let page = orch.list_teams_page(
                     a.project_id.as_deref(),
                     a.session_id.as_deref(),
                     a.statuses.as_deref(),
+                    a.cursor.as_ref(),
                     offset,
                     limit,
                 )?;
                 Ok(json!({
-                    "teams": teams,
-                    "has_more": has_more,
-                    "next_offset": next_offset,
+                    "teams": page.teams,
+                    "has_more": page.has_more,
+                    "next_offset": page.next_offset,
+                    "next_cursor": page.next_cursor,
                 }))
             }
             "v2.team.worker.messages" => {
@@ -1861,6 +1863,8 @@ struct TeamListArgs {
     statuses: Option<Vec<crate::team_store::TeamRunStatus>>,
     #[serde(default)]
     offset: Option<usize>,
+    #[serde(default)]
+    cursor: Option<crate::team_store::TeamListCursor>,
     #[serde(default)]
     limit: Option<usize>,
 }
