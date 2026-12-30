@@ -3060,7 +3060,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wovra-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3076,7 +3076,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tempfile",
  "thiserror 2.0.24",
@@ -3088,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "sha2",
@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-import"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cap",
  "loro",
@@ -3131,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-m1"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ring",
  "rusqlite",
@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "futures-util",
@@ -3177,7 +3177,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pbjson",
  "pbjson-build",
@@ -3192,7 +3192,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-proxy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "bytes",
@@ -3214,7 +3214,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-push"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "http",
@@ -3231,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-relay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "bytes",
@@ -3255,7 +3255,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-runner"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "futures-util",
@@ -3275,7 +3275,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-sim"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3287,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "wovra-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ring",
  "rusqlite",
@@ -3301,7 +3301,7 @@ dependencies = [
 
 [[package]]
 name = "wovrad"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "futures-util",

@@ -4301,7 +4301,7 @@ async function checkAutoUpdater(): Promise<void> {
   }
 
   // 4. Full live local HTTP update feed + redirect downgrade rejection + 5-step install order
-  const artifactBody = Buffer.from("wovra-e2e-update-zip-payload-0.2.0-" + "x".repeat(4096));
+  const artifactBody = Buffer.from("wovra-e2e-update-zip-payload-0.3.1-" + "x".repeat(4096));
   const goodSha512 = createHash("sha512").update(artifactBody).digest("base64");
   let serveTampered = false;
   const manifestFile = process.platform === "darwin" ? "/latest-mac.yml" : "/latest.yml";
@@ -4313,8 +4313,8 @@ async function checkAutoUpdater(): Promise<void> {
     }
     if (req.url === manifestFile) {
       const yml = [
-        "version: 0.2.0",
-        "path: Wovra-0.2.0-arm64-mac.zip",
+        "version: 0.3.1",
+        "path: Wovra-0.3.1-arm64-mac.zip",
         `sha512: ${serveTampered ? "badsha512==" : goodSha512}`,
         "releaseDate: '2026-12-27T00:00:00.000Z'",
         "releaseNotes: 'Auto-updater E2E release'",
@@ -4323,7 +4323,7 @@ async function checkAutoUpdater(): Promise<void> {
       res.end(yml);
       return;
     }
-    if (req.url === "/Wovra-0.2.0-arm64-mac.zip") {
+    if (req.url === "/Wovra-0.3.1-arm64-mac.zip") {
       res.writeHead(200, {
         "content-type": "application/zip",
         "content-length": String(artifactBody.length),
@@ -4363,7 +4363,8 @@ async function checkAutoUpdater(): Promise<void> {
   let shutdownOk = true;
   let quitThrows = false;
   updaterTestHooks.feedUrl = `http://127.0.0.1:${port}`;
-  updaterTestHooks.currentVersion = "0.1.0";
+  // The version of this build, so that the feed really has to offer a newer one.
+  updaterTestHooks.currentVersion = undefined;
   updaterTestHooks.ownsDaemon = true;
   updaterTestHooks.preflight = async (params) => {
     const tag =
@@ -4410,7 +4411,7 @@ async function checkAutoUpdater(): Promise<void> {
   const page = await Page.open();
   try {
     await page.until(`document.querySelector('[data-host="update-bar"]')`, "host update bar");
-    equal("updater ui: displays current app version badge", await page.text('[data-host="app-version"]'), "v0.1.0");
+    equal("updater ui: displays current app version badge", await page.text('[data-host="app-version"]'), "v0.3.0");
 
     // Check for updates against real local HTTP server
     await page.click('[data-action="update-check"]');
@@ -4419,8 +4420,8 @@ async function checkAutoUpdater(): Promise<void> {
       "update available"
     );
     check(
-      "updater ui: check finds v0.2.0 from local HTTP feed",
-      (await page.text('[data-host="update-status"]')).includes("0.2.0")
+      "updater ui: check finds v0.3.1 from local HTTP feed",
+      (await page.text('[data-host="update-status"]')).includes("0.3.1")
     );
 
     // Download update & verify SHA-512
