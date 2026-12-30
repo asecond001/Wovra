@@ -1273,6 +1273,296 @@ export interface V2SetAliasInput {
   description?: string;
 }
 
+// ------------------------------------------------------------------ Phase 4: Onboarding & Home Relay
+
+export type V2OnboardingAuthMode = "uninitialized" | "signed_in" | "offline_local";
+
+export type V2HomeMode =
+  | "local_embedded_home"
+  | "remote_self_hosted_home"
+  | "cloud_managed_home";
+
+export type V2HomeConnectionState =
+  | "relay_connected"
+  | "lan_ready"
+  | "relay_unconfigured"
+  | "relay_error";
+
+export type V2AccountServiceConfig =
+  | { kind: "http"; url: string; allow_insecure_loopback?: boolean }
+  | { kind: "local_directory"; path?: string };
+
+export interface V2OnboardingAccount {
+  account_id: string;
+  email: string | null;
+  display_name: string | null;
+  service: V2AccountServiceConfig;
+  signed_in_at_ms: number;
+  session: "active" | "expired";
+}
+
+export interface V2OnboardingAccountServiceInfo {
+  configured: boolean;
+  service: V2AccountServiceConfig | null;
+  methods: ("email" | "oauth")[];
+}
+
+export interface V2CloudTrustBoundary {
+  configured: boolean;
+  operator: string | null;
+  endpoint: string | null;
+  decides_about_tasks: string;
+  operator_can_read_content: boolean;
+  operator_holds_device_keys: boolean;
+}
+
+export interface V2HomeModeChoice {
+  home_mode: V2HomeMode;
+  recommended: boolean;
+  available: boolean;
+  needs_relaunch?: boolean;
+  decides_about_tasks?: string;
+  relay_can_read_content?: boolean;
+  unavailable_reason?: string | null;
+  trust_boundary?: V2CloudTrustBoundary;
+}
+
+export interface V2HomeActivation {
+  state:
+    | "not_chosen"
+    | "active"
+    | "needs_relaunch"
+    | "needs_pairing"
+    | "connecting"
+    | "revoked"
+    | "unavailable";
+  error?: string | null;
+  message?: string | null;
+  requires?: {
+    daemon_role_mode?: string;
+    separate_state_dir?: boolean;
+    remote_home_identity?: boolean;
+  } | null;
+}
+
+export interface V2OnboardingProviderProbe {
+  provider: V2ProviderId;
+  display_name: string;
+  installed: boolean;
+  version: string | null;
+  authenticated: boolean;
+  plan_tier: string | null;
+  needs_refresh: boolean;
+}
+
+export interface V2OnboardingImportSource {
+  source_app: "claude_code" | "codex" | "lody" | "cindy" | string;
+  path: string;
+  entries: number;
+}
+
+export interface V2OnboardingStatus {
+  completed: boolean;
+  current_step: number;
+  auth_mode: V2OnboardingAuthMode;
+  mode: "account" | "local_only" | null;
+  account: V2OnboardingAccount | null;
+  account_service: V2OnboardingAccountServiceInfo;
+  session_cleanup_pending: boolean;
+  sign_in: {
+    attempt_id: string;
+    method: "email" | "oauth";
+    expires_at_ms: number;
+  } | null;
+  home_mode: V2HomeMode | null;
+  home_activation: V2HomeActivation;
+  home_modes: V2HomeModeChoice[];
+  device: {
+    device_id: string;
+    display_name: string;
+    platform: string;
+    role: string;
+  };
+  providers?: V2OnboardingProviderProbe[];
+  import_sources?: {
+    count: number;
+    sources: V2OnboardingImportSource[];
+  };
+  device_registered?: boolean;
+  device_error?: string | null;
+}
+
+export interface V2OnboardingSignInStartInput {
+  method: "email" | "oauth";
+  email?: string;
+  provider?: string;
+  service?:
+    | { kind: "http"; url: string; allow_insecure_loopback?: boolean }
+    | { kind: "local_directory" };
+}
+
+export interface V2OnboardingSignInStartResult {
+  attempt_id: string;
+  method: "email" | "oauth";
+  code_challenge_method: string;
+  expires_at_ms: number;
+  delivery?: Record<string, unknown>;
+  authorize_url?: string;
+  redirect_uri?: string;
+}
+
+export interface V2OnboardingSignInCompleteInput {
+  attempt_id?: string;
+  callback_url?: string;
+  code?: string;
+}
+
+export interface V2RemoteHomeTarget {
+  device_id: string;
+  display_name?: string | null;
+  lan_addr?: string | null;
+  relay_url?: string | null;
+  relay_ca_pem?: string | null;
+  allow_insecure_loopback?: boolean;
+  home_cert_fp: string;
+}
+
+export interface V2OnboardingSetHomeModeInput {
+  home_mode: V2HomeMode;
+  lan_access?: boolean;
+  remote?: V2RemoteHomeTarget;
+  accept_trust_boundary?: boolean;
+}
+
+export interface V2HomeRelayLink {
+  state: "connected" | "connecting" | "error" | string;
+  last_error?: string | null;
+  connected_at_ms?: number | null;
+}
+
+export interface V2HomeRemoteLink {
+  state: "inactive" | "pairing_required" | "connecting" | "connected" | "error" | "revoked" | string;
+  route: "lan" | "relay" | null;
+  error: string | null;
+}
+
+export interface V2HomeStatus {
+  connection_state: V2HomeConnectionState;
+  error: string | null;
+  home_mode: V2HomeMode | null;
+  home_activation: V2HomeActivation;
+  daemon_role_mode: DaemonRoleMode;
+  lan_access: boolean;
+  autostart: boolean;
+  home: {
+    running: boolean;
+    home_id?: string;
+    sync_addr?: string;
+    pairing_addr?: string;
+    lan_ready: boolean;
+    home_cert_fp?: string;
+    security_code?: string;
+    policy_generation?: number;
+    pending_pairings: M2PendingPairing[];
+  };
+  relay: {
+    url: string;
+    enabled: boolean;
+    own_ca: boolean;
+    allow_insecure_loopback: boolean;
+    home_route_id: string | null;
+    link: V2HomeRelayLink | null;
+    can_read_content: boolean;
+  } | null;
+  remote: {
+    target: V2RemoteHomeTarget;
+    routes: { lan: string | null; relay: string | null } | null;
+    security_code: string;
+    link: V2HomeRemoteLink;
+  } | null;
+  cloud: V2CloudTrustBoundary;
+}
+
+export interface V2HomeConfigureRelayInput {
+  relay_url?: string | null;
+  relay_ca_pem?: string | null;
+  allow_insecure_loopback?: boolean;
+  enabled?: boolean;
+  start_home?: boolean;
+}
+
+export interface V2HomePairingPayload {
+  payload: string;
+  qr_payload: string;
+  invite_id: string;
+  expires_at_ms: number;
+  home_cert_fp: string;
+  security_code: string;
+  reach: {
+    lan: boolean;
+    relay: boolean;
+    loopback_only: boolean;
+  };
+  relay_error: string | null;
+  approve_with: string;
+}
+
+export interface V2DeviceDirectoryEntry {
+  device_id: string;
+  display_name: string;
+  platform: string;
+  role: string;
+  online: boolean;
+  last_seen_ms?: number | null;
+  lan_addrs?: string[];
+  relay_ticket_id?: string | null;
+  ed25519_pubkey?: string | null;
+  revoked: boolean;
+}
+
+export interface V2HomeDevicesPage {
+  v: number;
+  devices: V2DeviceDirectoryEntry[];
+  total: number;
+  next_offset: number | null;
+  this_device_id: string;
+  known_from: Record<string, string[]>;
+  account_error: string | null;
+}
+
+export type V2RevocationStep =
+  | "revoked"
+  | "pending"
+  | "not_paired"
+  | "decided_elsewhere"
+  | "not_used"
+  | "not_listed"
+  | "not_signed_in";
+
+export interface V2TicketRelayRecord {
+  relay_url: string | null;
+  confirmed_generation?: number | null;
+}
+
+export interface V2HomeRevokeDeviceResult {
+  device_id: string;
+  revoked: boolean;
+  complete: boolean;
+  pending: ("home" | "relay" | "account")[];
+  home: V2RevocationStep;
+  relay: V2RevocationStep;
+  account: V2RevocationStep;
+  home_revoked: boolean;
+  account_revoked: boolean;
+  relay_route_revoked: boolean | null;
+  home_error?: string | null;
+  relay_error?: string | null;
+  account_error?: string | null;
+  policy_generation?: number | null;
+  relay_ticket_id?: string | null;
+  relays?: V2TicketRelayRecord[];
+}
+
 /** Fixed bridge exposed via Electron contextBridge (preload). */
 export interface WovraBridge {
   ping(): Promise<PingInfo>;
@@ -1456,6 +1746,28 @@ export interface WovraBridge {
   ): Promise<{ pty: V2PtyInfo }>;
   v2PtyKill(ptyId: string, projectId: string): Promise<{ pty_id: string; killed: boolean }>;
   v2PtyList(): Promise<{ ptys: V2PtyInfo[] }>;
+
+  // Phase 4: Onboarding & Home / Blind Relay management
+  v2OnboardingStatus(options?: { include_probes?: boolean }): Promise<V2OnboardingStatus>;
+  v2OnboardingSignInStart(
+    input: V2OnboardingSignInStartInput
+  ): Promise<V2OnboardingSignInStartResult>;
+  v2OnboardingSignInComplete(
+    input: V2OnboardingSignInCompleteInput
+  ): Promise<V2OnboardingStatus>;
+  v2OnboardingOpenAuthorizeUrl(url: string): Promise<{ opened: boolean }>;
+  v2OnboardingSkipLocal(options?: { continue_setup?: boolean }): Promise<V2OnboardingStatus>;
+  v2OnboardingSetHomeMode(input: V2OnboardingSetHomeModeInput): Promise<V2OnboardingStatus>;
+  v2OnboardingComplete(): Promise<V2OnboardingStatus>;
+  v2OnboardingReset(): Promise<V2OnboardingStatus>;
+  v2HomeStatus(): Promise<V2HomeStatus>;
+  v2HomeConfigureRelay(input: V2HomeConfigureRelayInput): Promise<V2HomeStatus>;
+  v2HomePairingPayload(options?: {
+    ttl_secs?: number;
+    start_home?: boolean;
+  }): Promise<V2HomePairingPayload>;
+  v2HomeDevices(options?: { offset?: number }): Promise<V2HomeDevicesPage>;
+  v2HomeRevokeDevice(deviceId: string): Promise<V2HomeRevokeDeviceResult>;
 
   /** Subscribes to live push events emitted by wovrad (timeline, projects, sessions, auth, quota, PTY). */
   onV2Event(listener: (event: V2PushEvent) => void): () => void;

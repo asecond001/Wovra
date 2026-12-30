@@ -20,7 +20,9 @@ import type {
   UpdaterState,
   V2Approval,
   V2ApprovalDecision,
+  V2HomeStatus,
   V2ModelAlias,
+  V2OnboardingStatus,
   V2PresenceStatus,
   V2Project,
   V2ProviderStatus,
@@ -65,9 +67,11 @@ import {
   type DiffReview,
 } from "./HostBar";
 import { useIme } from "./ime";
+import { LandingFlow } from "./LandingFlow";
 import { LayoutTree } from "./LayoutTree";
 import { EMPTY_MEMORY_FORM, MemoryPanel, type MemoryForm } from "./MemoryPanel";
 import { useReducedMotion } from "./motion";
+import { shouldAutoShowLanding } from "./onboardingState";
 import { usePages } from "./pages";
 import { outdatedReason, type DiffSource } from "./plugins";
 import { PtyStore } from "./ptyStore";
@@ -116,6 +120,7 @@ const MIN_CANVAS_PX = 380;
 type ActiveModal =
   | { kind: "settings"; tab: SettingsTab }
   | { kind: "palette" }
+  | { kind: "landing"; canDismiss: boolean }
   | null;
 
 interface StatusNotice {
@@ -203,6 +208,8 @@ export function App() {
   const settingsOpen = activeModal?.kind === "settings";
   const settingsTab: SettingsTab = activeModal?.kind === "settings" ? activeModal.tab : "accounts";
   const paletteOpen = activeModal?.kind === "palette";
+  const landingOpen = activeModal?.kind === "landing";
+  const landingCanDismiss = activeModal?.kind === "landing" ? activeModal.canDismiss : true;
   const modalOpen = activeModal !== null;
   const lastFocusRef = useRef<HTMLElement | null>(null);
   const modalReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -238,6 +245,10 @@ export function App() {
   const [v2Catalog, setV2Catalog] = useState<V2RuntimeCatalog | null>(null);
   const [v2Providers, setV2Providers] = useState<V2ProviderStatus[]>([]);
   const [v2Presence, setV2Presence] = useState<V2PresenceStatus | null>(null);
+  // Phase 4: Onboarding & Home / Blind Relay state
+  const [v2Onboarding, setV2Onboarding] = useState<V2OnboardingStatus | null>(null);
+  const [v2HomeStatus, setV2HomeStatus] = useState<V2HomeStatus | null>(null);
+  const landingAutoCheckedRef = useRef(false);
 
   const draftsRef = useRef<Map<string, DraftStore>>(new Map());
   const getOrCreateDraft = useCallback((sid: string) => {
@@ -665,6 +676,18 @@ export function App() {
       // Non-fatal if CLI probing fails transiently.
     }
   }, []);
+
+  const onboardingReads = useRef(0);
+  const loadOnboardingAndHome = useCallback(async () => {
+    const read = ++onboardingReads.current;
+    const [obRes, homeRes] = await Promise.all([
+      window.wovra.v2OnboardingStatus({ include_probes: false }).catch(() => null),
+      window.wovra.v2HomeStatus().catch(() => null),
+    ]);
+    if (read !== onboardingReads.current) return;
+    if (obRes) setV2Onboarding(obRes);
+    if (homeRes) setV2HomeStatus(homeRes);
+  }, []);
   const mergeProviders = useCallback((changed: V2ProviderStatus[]) => {
     catalogReads.current++;
     setV2Providers((prev) => {
@@ -868,6 +891,12 @@ export function App() {
             setV2Presence(ev.payload as unknown as V2PresenceStatus);
           }
           break;
+        case "onboarding.changed":
+        case "home.relay_changed":
+        case "home.remote_link":
+        case "home.devices_changed":
+          void loadOnboardingAndHome();
+          break;
         default:
           break;
       }
@@ -881,6 +910,7 @@ export function App() {
     loadApprovals,
     loadV2Workspace,
     loadV2ProvidersAndCatalog,
+    loadOnboardingAndHome,
   ]);
 
   useEffect(() => {
@@ -933,6 +963,7 @@ export function App() {
         setBuddyId((prev) => prev ?? ov?.buddies[0]?.id ?? null);
         setConnectionError(null);
         void loadV2ProvidersAndCatalog();
+        void loadOnboardingAndHome();
         void ptys.sync().catch(() => undefined);
         setStatus(
           `${resumed ? `${resumed} · ` : ""}已连接 wovrad (PID ${p.pid}) · 工作区 ${p.workspace} · 首屏 60 块 ${(
@@ -951,7 +982,25 @@ export function App() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [loadDraft, loadTimeline, pollOverview, pollFleet, readV2Workspace, loadV2ProvidersAndCatalog, ptys]);
+  }, [
+    loadDraft,
+    loadTimeline,
+    pollOverview,
+    pollFleet,
+    readV2Workspace,
+    loadV2ProvidersAndCatalog,
+    loadOnboardingAndHome,
+    ptys,
+  ]);
+
+  // Phase 4: Auto-show 3-step Landing ONLY on genuine fresh install (`!completed && projects.length === 0`).
+  useEffect(() => {
+    if (landingAutoCheckedRef.current || !workspaceKnown || !v2Onboarding) return;
+    landingAutoCheckedRef.current = true;
+    if (shouldAutoShowLanding(v2Onboarding, v2Projects, pairedRemote)) {
+      openModal({ kind: "landing", canDismiss: false });
+    }
+  }, [workspaceKnown, v2Onboarding, v2Projects, pairedRemote, openModal]);
 
   useEffect(() => {
     if (!ping || activeSessionId === NO_SESSION) return;
@@ -2352,6 +2401,8 @@ export function App() {
                   presence={v2Presence}
                   fleet={fleet}
                   ping={ping}
+                  homeStatus={v2HomeStatus}
+                  onboarding={v2Onboarding}
                   connected={connected}
                   connectionError={connectionError}
                   pendingProposals={pendingProposals}
@@ -2400,6 +2451,11 @@ export function App() {
           presence={v2Presence}
           fleet={fleet}
           fleetError={fleetError}
+          homeStatus={v2HomeStatus}
+          onboarding={v2Onboarding}
+          onHomeStatusChange={setV2HomeStatus}
+          onOnboardingChange={setV2Onboarding}
+          onOpenLanding={() => openModal({ kind: "landing", canDismiss: true })}
           updaterState={updaterState}
           theme={theme}
           layout={layout}
@@ -2437,6 +2493,22 @@ export function App() {
           onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
           hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
           onJumpToHostBar={jumpToHostBar}
+        />
+
+        <LandingFlow
+          open={landingOpen}
+          canDismiss={landingCanDismiss}
+          onboarding={v2Onboarding}
+          homeStatus={v2HomeStatus}
+          reduceMotion={reduceMotion}
+          hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
+          onJumpToHostBar={jumpToHostBar}
+          onOnboardingChange={setV2Onboarding}
+          onHomeStatusChange={setV2HomeStatus}
+          onAddProject={addProjectFolder}
+          onComplete={closeModal}
+          onDismiss={closeModal}
+          onStatus={setStatus}
         />
       </div>
 

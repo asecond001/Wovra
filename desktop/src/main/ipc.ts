@@ -665,4 +665,43 @@ export function registerIpcHandlers(): void {
     )
   );
   handle("wovra:v2:ptyList", 0, () => withDaemon((s) => s.exec.m1Call("v2.pty.list")));
+
+  // -------------------------------------------------------------- Phase 4: Onboarding & Home Relay
+  handle("wovra:v2:onboardingStatus", 1, (options) =>
+    callV2("v2.onboarding.status", v.v2OnboardingStatusArgs(options))
+  );
+  handle("wovra:v2:onboardingSignInStart", 1, (input) =>
+    callV2("v2.onboarding.sign_in_start", { ...v.v2OnboardingSignInStart(input) })
+  );
+  handle("wovra:v2:onboardingSignInComplete", 1, (input) =>
+    callV2("v2.onboarding.sign_in_complete", { ...v.v2OnboardingSignInComplete(input) })
+  );
+  handle("wovra:v2:onboardingOpenAuthorizeUrl", 1, async (rawUrl) => {
+    const url = v.v2AuthorizeUrl(rawUrl);
+    if (testHooks.openLoginPage) testHooks.openLoginPage(url);
+    else await shell.openExternal(url);
+    return { opened: true };
+  });
+  handle("wovra:v2:onboardingSkipLocal", 1, (options) =>
+    callV2("v2.onboarding.skip_local", v.v2OnboardingSkipLocal(options))
+  );
+  handle("wovra:v2:onboardingSetHomeMode", 1, (input) =>
+    callV2("v2.onboarding.set_home_mode", { ...v.v2OnboardingSetHomeMode(input) })
+  );
+  handle("wovra:v2:onboardingComplete", 0, () => callV2("v2.onboarding.complete", {}));
+  handle("wovra:v2:onboardingReset", 0, () => callV2("v2.onboarding.reset", {}));
+
+  handle("wovra:v2:homeStatus", 0, () => callV2("v2.home.status", {}));
+  handle("wovra:v2:homeConfigureRelay", 1, (input) =>
+    callV2("v2.home.configure_relay", { ...v.v2HomeConfigureRelay(input) })
+  );
+  handle("wovra:v2:homePairingPayload", 1, (options) =>
+    callV2("v2.home.pairing_payload", v.v2HomePairingPayloadArgs(options))
+  );
+  handle("wovra:v2:homeDevices", 1, (options) =>
+    callV2("v2.home.devices", v.v2HomeDevicesArgs(options))
+  );
+  handle("wovra:v2:homeRevokeDevice", 1, (deviceId) =>
+    callV2("v2.home.revoke_device", { device_id: v.id(deviceId, "deviceId") })
+  );
 }

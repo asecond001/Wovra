@@ -22,7 +22,13 @@ import type {
   V2CreateSessionInput,
   V2EffortLevel,
   V2HarnessId,
+  V2HomeConfigureRelayInput,
+  V2HomeMode,
+  V2OnboardingSetHomeModeInput,
+  V2OnboardingSignInCompleteInput,
+  V2OnboardingSignInStartInput,
   V2ProviderId,
+  V2RemoteHomeTarget,
   V2SessionStatus,
   V2SetAliasInput,
   V2SubscriptionMode,
@@ -698,7 +704,8 @@ function v2Status(v: unknown, name = "status"): V2SessionStatus {
 }
 
 function v2DirPath(v: unknown, name = "repo_path"): string {
-  const p = text(v, name, 2048).trim();
+  // Reject empty/whitespace-only via `text()`, but preserve real trailing spaces in POSIX paths.
+  const p = text(v, name, 2048);
   if (p.includes("\0") || hasControlChar(p)) {
     throw new InvalidArgError(`${name} contains invalid control characters`);
   }
@@ -863,4 +870,191 @@ export function v2PtySpawn(v: unknown): { project_id?: string; cols?: number; ro
     ...(o.cols === undefined ? {} : { cols: int(o.cols, "cols", 20, 400) }),
     ...(o.rows === undefined ? {} : { rows: int(o.rows, "rows", 5, 200) }),
   };
+}
+
+// ------------------------------------------------------------------ Phase 4: Onboarding & Home Relay
+
+const V2_HOME_MODES: readonly V2HomeMode[] = [
+  "local_embedded_home",
+  "remote_self_hosted_home",
+  "cloud_managed_home",
+];
+const HEX_64 = /^[0-9a-fA-F]{64}$/;
+const MAX_CA_PEM_BYTES = 64 * 1024;
+
+function v2HomeMode(v: unknown, name = "home_mode"): V2HomeMode {
+  if (typeof v !== "string" || !(V2_HOME_MODES as readonly string[]).includes(v)) {
+    throw new InvalidArgError(
+      `${name} must be local_embedded_home, remote_self_hosted_home or cloud_managed_home`
+    );
+  }
+  return v as V2HomeMode;
+}
+
+function v2AccountService(
+  v: unknown
+): { kind: "http"; url: string; allow_insecure_loopback?: boolean } | { kind: "local_directory" } {
+  const o = record(v, "service", ["kind"], ["url", "allow_insecure_loopback"]);
+  if (o.kind === "local_directory") {
+    if (o.url !== undefined || o.allow_insecure_loopback !== undefined) {
+      throw new InvalidArgError("local_directory service does not accept url or allow_insecure_loopback");
+    }
+    return { kind: "local_directory" };
+  }
+  if (o.kind === "http") {
+    const out: { kind: "http"; url: string; allow_insecure_loopback?: boolean } = {
+      kind: "http",
+      url: text(o.url, "service.url", 2048),
+    };
+    if (o.allow_insecure_loopback !== undefined) {
+      out.allow_insecure_loopback = bool(o.allow_insecure_loopback, "service.allow_insecure_loopback");
+    }
+    return out;
+  }
+  throw new InvalidArgError("service.kind must be http or local_directory");
+}
+
+export function v2OnboardingStatusArgs(v: unknown): { include_probes?: boolean } {
+  if (v === undefined) return {};
+  const o = record(v, "onboardingStatus", [], ["include_probes"]);
+  const out: { include_probes?: boolean } = {};
+  if (o.include_probes !== undefined) out.include_probes = bool(o.include_probes, "include_probes");
+  return out;
+}
+
+export function v2OnboardingSignInStart(v: unknown): V2OnboardingSignInStartInput {
+  const o = record(v, "signInStart", ["method"], ["email", "provider", "service"]);
+  if (o.method !== "email" && o.method !== "oauth") {
+    throw new InvalidArgError("method must be email or oauth");
+  }
+  const out: V2OnboardingSignInStartInput = { method: o.method };
+  if (o.email !== undefined) out.email = text(o.email, "email", 320);
+  if (o.provider !== undefined) out.provider = text(o.provider, "provider", 64);
+  if (o.service !== undefined) out.service = v2AccountService(o.service);
+  return out;
+}
+
+export function v2OnboardingSignInComplete(v: unknown): V2OnboardingSignInCompleteInput {
+  const o = record(v, "signInComplete", [], ["attempt_id", "callback_url", "code"]);
+  const out: V2OnboardingSignInCompleteInput = {};
+  if (o.attempt_id !== undefined) out.attempt_id = id(o.attempt_id, "attempt_id");
+  if (o.callback_url !== undefined) out.callback_url = text(o.callback_url, "callback_url", 4096);
+  if (o.code !== undefined) out.code = text(o.code, "code", 64);
+  if (out.attempt_id === undefined && out.callback_url === undefined && out.code === undefined) {
+    throw new InvalidArgError("signInComplete requires attempt_id/code or callback_url");
+  }
+  return out;
+}
+
+export function v2OnboardingSkipLocal(v: unknown): { continue_setup?: boolean } {
+  if (v === undefined) return {};
+  const o = record(v, "skipLocal", [], ["continue_setup"]);
+  const out: { continue_setup?: boolean } = {};
+  if (o.continue_setup !== undefined) out.continue_setup = bool(o.continue_setup, "continue_setup");
+  return out;
+}
+
+function v2RemoteHomeTarget(v: unknown): V2RemoteHomeTarget {
+  const o = record(
+    v,
+    "remote",
+    ["device_id", "home_cert_fp"],
+    ["display_name", "lan_addr", "relay_url", "relay_ca_pem", "allow_insecure_loopback"]
+  );
+  const out: V2RemoteHomeTarget = {
+    device_id: id(o.device_id, "remote.device_id"),
+    home_cert_fp: matching(
+      typeof o.home_cert_fp === "string" ? o.home_cert_fp.trim() : o.home_cert_fp,
+      "remote.home_cert_fp",
+      HEX_64
+    ).toLowerCase(),
+  };
+  if (o.display_name !== undefined && o.display_name !== null) {
+    out.display_name = text(o.display_name, "remote.display_name", 160);
+  }
+  if (o.lan_addr !== undefined && o.lan_addr !== null) {
+    out.lan_addr = text(o.lan_addr, "remote.lan_addr", 256);
+  }
+  if (o.relay_url !== undefined && o.relay_url !== null) {
+    out.relay_url = text(o.relay_url, "remote.relay_url", 2048);
+  }
+  if (o.relay_ca_pem !== undefined && o.relay_ca_pem !== null) {
+    out.relay_ca_pem = text(o.relay_ca_pem, "remote.relay_ca_pem", MAX_CA_PEM_BYTES);
+  }
+  if (o.allow_insecure_loopback !== undefined) {
+    out.allow_insecure_loopback = bool(o.allow_insecure_loopback, "remote.allow_insecure_loopback");
+  }
+  return out;
+}
+
+export function v2OnboardingSetHomeMode(v: unknown): V2OnboardingSetHomeModeInput {
+  const o = record(
+    v,
+    "setHomeMode",
+    ["home_mode"],
+    ["lan_access", "remote", "accept_trust_boundary"]
+  );
+  const out: V2OnboardingSetHomeModeInput = { home_mode: v2HomeMode(o.home_mode) };
+  if (o.lan_access !== undefined) out.lan_access = bool(o.lan_access, "lan_access");
+  if (o.remote !== undefined) out.remote = v2RemoteHomeTarget(o.remote);
+  if (o.accept_trust_boundary !== undefined) {
+    out.accept_trust_boundary = bool(o.accept_trust_boundary, "accept_trust_boundary");
+  }
+  return out;
+}
+
+export function v2HomeConfigureRelay(v: unknown): V2HomeConfigureRelayInput {
+  const o = record(
+    v,
+    "configureRelay",
+    [],
+    ["relay_url", "relay_ca_pem", "allow_insecure_loopback", "enabled", "start_home"]
+  );
+  const out: V2HomeConfigureRelayInput = {};
+  if (o.relay_url !== undefined) {
+    out.relay_url = o.relay_url === null ? null : text(o.relay_url, "relay_url", 2048);
+  }
+  if (o.relay_ca_pem !== undefined) {
+    out.relay_ca_pem =
+      o.relay_ca_pem === null ? null : text(o.relay_ca_pem, "relay_ca_pem", MAX_CA_PEM_BYTES);
+  }
+  if (o.allow_insecure_loopback !== undefined) {
+    out.allow_insecure_loopback = bool(o.allow_insecure_loopback, "allow_insecure_loopback");
+  }
+  if (o.enabled !== undefined) out.enabled = bool(o.enabled, "enabled");
+  if (o.start_home !== undefined) out.start_home = bool(o.start_home, "start_home");
+  return out;
+}
+
+export function v2HomePairingPayloadArgs(v: unknown): { ttl_secs?: number; start_home?: boolean } {
+  if (v === undefined) return {};
+  const o = record(v, "pairingPayload", [], ["ttl_secs", "start_home"]);
+  const out: { ttl_secs?: number; start_home?: boolean } = {};
+  if (o.ttl_secs !== undefined) out.ttl_secs = int(o.ttl_secs, "ttl_secs", 10, 120);
+  if (o.start_home !== undefined) out.start_home = bool(o.start_home, "start_home");
+  return out;
+}
+
+export function v2HomeDevicesArgs(v: unknown): { offset?: number } {
+  if (v === undefined) return {};
+  const o = record(v, "homeDevices", [], ["offset"]);
+  const out: { offset?: number } = {};
+  if (o.offset !== undefined) out.offset = int(o.offset, "offset", 0, 100_000);
+  return out;
+}
+
+export function v2AuthorizeUrl(v: unknown): string {
+  const raw = text(v, "authorizeUrl", 4096).trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new InvalidArgError("authorizeUrl must be a valid URL");
+  }
+  const isLoopback =
+    parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+    throw new InvalidArgError("authorizeUrl must use https:// (or loopback http://)");
+  }
+  return parsed.toString();
 }

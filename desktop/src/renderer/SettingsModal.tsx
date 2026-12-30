@@ -5,6 +5,8 @@ import type {
   M3FleetStatus,
   ThemeConfig,
   UpdaterState,
+  V2HomeStatus,
+  V2OnboardingStatus,
   V2PresenceStatus,
   V2Project,
   V2ProviderStatus,
@@ -13,6 +15,7 @@ import type {
 import { AccountsProvidersPanel } from "./AccountsProvidersPanel";
 import { DevicesPairingPanel } from "./DevicesPairingPanel";
 import { FleetPanel } from "./FleetPanel";
+import { HomeRelayPanel } from "./HomeRelayPanel";
 import { MemoryPanel, type MemoryForm } from "./MemoryPanel";
 import type { Timeline } from "./SessionPanel";
 
@@ -40,6 +43,11 @@ export function SettingsModal({
   presence,
   fleet,
   fleetError,
+  homeStatus = null,
+  onboarding = null,
+  onHomeStatusChange,
+  onOnboardingChange,
+  onOpenLanding,
   updaterState,
   theme,
   layout,
@@ -73,6 +81,11 @@ export function SettingsModal({
   presence: V2PresenceStatus | null;
   fleet: M3FleetStatus | null;
   fleetError: string | null;
+  homeStatus?: V2HomeStatus | null;
+  onboarding?: V2OnboardingStatus | null;
+  onHomeStatusChange?: (next: V2HomeStatus) => void;
+  onOnboardingChange?: (next: V2OnboardingStatus) => void;
+  onOpenLanding?: () => void;
   updaterState: UpdaterState | null;
   theme: ThemeConfig | undefined;
   layout: LayoutConfig;
@@ -173,7 +186,19 @@ export function SettingsModal({
           />
         );
       case "devices":
-        return <DevicesPairingPanel onStatus={onStatus} onBadgeCount={setM2PendingCount} />;
+        return (
+          <div className="scroll-pane settings-devices-stack" data-panel="devices-home">
+            <HomeRelayPanel
+              homeStatus={homeStatus}
+              onboarding={onboarding}
+              onHomeStatusChange={onHomeStatusChange}
+              onOnboardingChange={onOnboardingChange}
+              onOpenLanding={onOpenLanding}
+              onStatus={onStatus}
+            />
+            <DevicesPairingPanel onStatus={onStatus} onBadgeCount={setM2PendingCount} />
+          </div>
+        );
       case "fleet":
         return (
           <FleetPanel
@@ -277,13 +302,23 @@ export function SettingsModal({
               </>
             )}
 
-            <div className="pane-title">即将到来（Phase 4 / Phase 5 扩展插槽）</div>
+            <div className="pane-title">引导与扩展入口</div>
             <div className="settings-slots-grid">
               <div className="sub-card info-card" data-slot="phase4-landing-relay">
                 <strong>账号与 Home 盲中继引导</strong>
                 <div className="v2-muted-note">
-                  预留本地 Home / 盲中继 / 跨设备自动发现向导入口（Phase 4）。
+                  随时重新查看 3 步引导、账号登录、本地/远程 Home 模式与盲中继信任边界。
                 </div>
+                {onOpenLanding && (
+                  <button
+                    type="button"
+                    className="ghost v2-xs-btn"
+                    data-action="appearance-open-landing"
+                    onClick={onOpenLanding}
+                  >
+                    打开引导向导
+                  </button>
+                )}
               </div>
               <div className="sub-card info-card" data-slot="phase5-import-wizard">
                 <strong>多源历史项目与对话导入</strong>

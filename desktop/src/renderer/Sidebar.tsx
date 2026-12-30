@@ -2,11 +2,14 @@ import { useState } from "react";
 import type {
   M3FleetStatus,
   PingInfo,
+  V2HomeStatus,
+  V2OnboardingStatus,
   V2PresenceStatus,
   V2Project,
   V2ProviderStatus,
   V2Session,
 } from "../shared/types";
+import { deriveSidebarHomePill } from "./onboardingState";
 import type { SettingsTab } from "./SettingsModal";
 
 function relativeTime(ms: number | null | undefined): string {
@@ -34,6 +37,8 @@ export function Sidebar({
   presence,
   fleet,
   ping,
+  homeStatus = null,
+  onboarding = null,
   connected,
   connectionError,
   pendingProposals,
@@ -55,6 +60,8 @@ export function Sidebar({
   presence: V2PresenceStatus | null;
   fleet: M3FleetStatus | null;
   ping: PingInfo | null;
+  homeStatus?: V2HomeStatus | null;
+  onboarding?: V2OnboardingStatus | null;
   connected: boolean;
   connectionError: string | null;
   pendingProposals: number;
@@ -68,30 +75,20 @@ export function Sidebar({
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
 
   const authedCount = providers.filter((p) => p.authenticated).length;
-  const onlineRunners = fleet?.runners.filter((r) => r.online).length ?? 0;
   const m3ModeAlert =
     fleet?.home_mode === "restored_read_only" || fleet?.home_mode === "sealed";
   const defaultProjectId = activeProjectId ?? projects[0]?.project_id ?? null;
 
-  const homeTone = connectionError
-    ? "danger"
-    : m3ModeAlert
-      ? "warn"
-      : connected
-        ? "ok"
-        : "idle";
-  const homeLabel =
-    ping?.daemonRoleMode === "paired-remote"
-      ? "远端 Home 副本"
-      : m3ModeAlert
-        ? fleet?.home_mode === "sealed"
-          ? "Home 已封存"
-          : "Home 恢复只读"
-        : connected
-          ? onlineRunners > 0
-            ? `本机 Home · ${onlineRunners} 节点在线`
-            : "本机 Home · 在线"
-          : "正在连接 Home…";
+  const homePill = deriveSidebarHomePill({
+    homeStatus,
+    onboarding,
+    fleet,
+    ping,
+    connected,
+    connectionError,
+  });
+  const homeTone = homePill.tone;
+  const homeLabel = homePill.label;
 
   const toggleProject = (projectId: string) => {
     setCollapsedProjects((prev) => ({ ...prev, [projectId]: !prev[projectId] }));
@@ -259,12 +256,13 @@ export function Sidebar({
           className="sidebar-capsule"
           data-action="open-settings-devices"
           data-left-tab="devices"
-          title="查看本机 Home、设备配对与多机状态"
+          data-home-pill-tone={homeTone}
+          title={homePill.detail}
           onClick={() => onOpenSettings(m3ModeAlert ? "fleet" : "devices")}
         >
           <span className={`sidebar-status-dot ${homeTone}${homeTone === "ok" ? "" : " status-pulse"}`} />
           <span className="sidebar-capsule-text">{homeLabel}</span>
-          {m3ModeAlert && <span className="count-badge warn">!</span>}
+          {homePill.showAlertBadge && <span className="count-badge warn">!</span>}
         </button>
 
         <div className="sidebar-footer-row">

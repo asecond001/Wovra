@@ -157,6 +157,22 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   v2PtyKill: (ptyId, projectId) => ipcRenderer.invoke("wovra:v2:ptyKill", ptyId, projectId),
   v2PtyList: () => ipcRenderer.invoke("wovra:v2:ptyList"),
 
+  v2OnboardingStatus: (options) => ipcRenderer.invoke("wovra:v2:onboardingStatus", options),
+  v2OnboardingSignInStart: (input) => ipcRenderer.invoke("wovra:v2:onboardingSignInStart", input),
+  v2OnboardingSignInComplete: (input) =>
+    ipcRenderer.invoke("wovra:v2:onboardingSignInComplete", input),
+  v2OnboardingOpenAuthorizeUrl: (url) =>
+    ipcRenderer.invoke("wovra:v2:onboardingOpenAuthorizeUrl", url),
+  v2OnboardingSkipLocal: (options) => ipcRenderer.invoke("wovra:v2:onboardingSkipLocal", options),
+  v2OnboardingSetHomeMode: (input) => ipcRenderer.invoke("wovra:v2:onboardingSetHomeMode", input),
+  v2OnboardingComplete: () => ipcRenderer.invoke("wovra:v2:onboardingComplete"),
+  v2OnboardingReset: () => ipcRenderer.invoke("wovra:v2:onboardingReset"),
+  v2HomeStatus: () => ipcRenderer.invoke("wovra:v2:homeStatus"),
+  v2HomeConfigureRelay: (input) => ipcRenderer.invoke("wovra:v2:homeConfigureRelay", input),
+  v2HomePairingPayload: (options) => ipcRenderer.invoke("wovra:v2:homePairingPayload", options),
+  v2HomeDevices: (options) => ipcRenderer.invoke("wovra:v2:homeDevices", options),
+  v2HomeRevokeDevice: (deviceId) => ipcRenderer.invoke("wovra:v2:homeRevokeDevice", deviceId),
+
   onV2Event: (listener) => {
     v2EventListeners.add(listener);
     return () => {

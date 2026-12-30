@@ -5667,6 +5667,300 @@ async function shot(page: Page, name: string): Promise<void> {
   fs.writeFileSync(path.join(dir, `${name}.png`), Buffer.from(data, "base64"));
 }
 
+async function phase4Shot(page: Page, filename: string): Promise<void> {
+  const dir = process.env.WOVRA_PHASE4_SHOTS_DIR;
+  if (!dir) return;
+  fs.mkdirSync(dir, { recursive: true });
+  await page.js(`(async () => {
+    const anims = document.getAnimations ? document.getAnimations() : [];
+    await Promise.race([
+      Promise.allSettled(anims.map((a) => a.finished)),
+      new Promise((r) => setTimeout(r, 420)),
+    ]);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  })()`);
+  const { data } = (await page.cdp("Page.captureScreenshot", { format: "png" })) as { data: string };
+  fs.writeFileSync(path.join(dir, filename), Buffer.from(data, "base64"));
+}
+
+/** Phase 4: 3-step Landing flow, Home & Zero-Trust Blind Relay management, devices & revocation. */
+async function checkPhase4OnboardingAndHome(): Promise<void> {
+  const page = await Page.open();
+  await page.until(`document.querySelector('[data-action="open-settings-devices"]')`, "sidebar home capsule ready");
+  page.win.setContentSize(1440, 900);
+  await page.until(`window.innerWidth >= 1400`, "resized to 1440x900 for Phase 4 verification");
+
+  // Capture theme presets so we can test dark + light cleanly and restore dark afterward.
+  const presets = await page.js<{ id: string; mode: string }[]>(
+    `window.wovra.m1Overview().then((o) => o.theme_presets.map((p) => ({ id: p.id, mode: p.mode })))`
+  );
+  const darkPreset = presets.find((p) => p.mode === "dark") ?? presets[0];
+  const lightPreset = presets.find((p) => p.mode === "light");
+  if (darkPreset) {
+    await page.js(`window.wovra.m1Overview().then((o) => {
+      const p = o.theme_presets.find((x) => x.id === ${JSON.stringify(darkPreset.id)});
+      if (p) return window.wovra.m1SetTheme(JSON.stringify(p));
+    })`);
+  }
+
+  // 1. Open Settings -> Devices & Home Relay management panel
+  await page.click('[data-action="open-settings-devices"]');
+  await page.until(`document.querySelector('[data-panel="home-relay"]')`, "home-relay panel mounted");
+
+  // 2. Blind relay error path: non-loopback plain ws:// MUST be refused with ERR_ENDPOINT_NOT_ALLOWED
+  await page.click('[data-input="home-relay-url"]');
+  await page.type("ws://evil.example.com:8080");
+  await page.click('[data-action="home-save-relay"]');
+  await page.until(
+    `document.querySelector('[data-home-relay-error="true"]')?.innerText.includes("ERR_ENDPOINT_NOT_ALLOWED")`,
+    "invalid relay URL refused with ERR_ENDPOINT_NOT_ALLOWED"
+  );
+  check("phase4: blind relay refuses plain non-loopback ws:// with ERR_ENDPOINT_NOT_ALLOWED", true);
+
+  // 3. Blind relay valid path (explicit loopback debug): configure, verify zero-knowledge flag, then remove
+  await page.js(`(() => {
+    const inp = document.querySelector('[data-input="home-relay-url"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(inp, "ws://127.0.0.1:18443");
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await page.click('[data-input="home-relay-loopback"]');
+  await page.click('[data-action="home-save-relay"]');
+  await page.until(
+    `document.querySelector('[data-panel="home-relay"]')?.innerText.includes("ws://127.0.0.1:18443")`,
+    "loopback relay saved in Home status"
+  );
+  const relayStatus = await page.js<{
+    relay: { url: string; enabled: boolean; can_read_content: boolean } | null;
+  }>(`window.wovra.v2HomeStatus()`);
+  equal("phase4: configured relay preserves url, enabled, and zero-knowledge can_read_content=false", [
+    relayStatus.relay?.url,
+    relayStatus.relay?.enabled,
+    relayStatus.relay?.can_read_content,
+  ], ["ws://127.0.0.1:18443", true, false]);
+
+  await page.click('[data-action="home-remove-relay"]');
+  await page.until(
+    `!document.querySelector('[data-action="home-remove-relay"]')`,
+    "relay removed cleanly"
+  );
+  equal("phase4: removing relay clears relay config", (await page.js<{ relay: unknown }>(`window.wovra.v2HomeStatus()`)).relay, null);
+
+  // 4. Generate cross-network pairing payload (QR + security_code + payload JSON)
+  await page.click('[data-action="home-generate-pairing-payload"]');
+  await page.until(
+    `document.querySelector('[data-home-pairing-payload="true"] svg') &&
+     document.querySelector('[data-pairing-security-code]')?.dataset.pairingSecurityCode?.length === 24`,
+    "pairing payload QR & 20-hex security_code rendered"
+  );
+  const generatedOffer = await page.js<{ securityCode: string; payload: string }>(`({
+    securityCode: document.querySelector('[data-pairing-security-code]')?.dataset.pairingSecurityCode ?? "",
+    payload: document.querySelector('.home-payload-text')?.value ?? ""
+  })`);
+  check("phase4: v2.home.pairing_payload renders QR SVG, security_code and payload JSON", generatedOffer.payload.includes("wovra.pairing_offer"), generatedOffer.securityCode);
+
+  // 5. Paginated device directory & self-revoke refusal
+  const devPage = await page.js<{ devices: { device_id: string }[]; total: number; this_device_id: string; next_offset: number | null }>(
+    `window.wovra.v2HomeDevices({ offset: 0 })`
+  );
+  check("phase4: v2.home.devices returns paginated directory including this_device_id",
+    devPage.total >= 1 && devPage.devices.some((d) => d.device_id === devPage.this_device_id),
+    devPage
+  );
+  const selfRevokeErr = await page.js<string>(
+    `window.wovra.v2HomeRevokeDevice(${JSON.stringify(devPage.this_device_id)}).then(() => "OK", (e) => String(e && e.message || e))`
+  );
+  check("phase4: v2.home.revoke_device refuses revoking self with ERR_CANNOT_REVOKE_SELF",
+    selfRevokeErr.includes("ERR_CANNOT_REVOKE_SELF"),
+    selfRevokeErr
+  );
+
+  // Capture screenshot 04: Settings Home & Blind Relay panel with QR + devices
+  await page.js(`const s = document.querySelector(".settings-devices-stack"); if (s) s.scrollTop = 0;`);
+  await phase4Shot(page, "04-settings-home-relay.png");
+
+  // 6. Reset onboarding -> opens 3-step Landing at Step 1 (with background inert & HostBar outside inert)
+  await page.click('[data-action="home-reset-onboarding"]');
+  await page.click('[data-action="confirm-reset-onboarding"]');
+  await page.until(
+    `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`,
+    "Landing opened at Step 1 after onboarding reset"
+  );
+  const landingInert = await page.js<{ bgInert: boolean; hostInert: boolean; hostAbove: boolean }>(`(() => {
+    const bg = document.querySelector(".workbench-stage-bg");
+    const host = document.querySelector(".host-stack");
+    const land = document.querySelector('[data-modal="landing"]');
+    return {
+      bgInert: Boolean(bg && bg.inert),
+      hostInert: Boolean(host && host.closest("[inert]")),
+      hostAbove: Boolean(host && land && host.compareDocumentPosition(land) & Node.DOCUMENT_POSITION_FOLLOWING),
+    };
+  })()`);
+  equal("phase4: Landing isolates background via inert while keeping .host-stack un-inert and above", landingInert, {
+    bgInert: true,
+    hostInert: false,
+    hostAbove: true,
+  });
+
+  // Verify Landing overlay is opaque and body does not collapse in flexbox
+  const landingLayout = await page.js<{ bodyHeight: number; overlayBg: string }>(`(() => {
+    const ov = document.querySelector(".landing-overlay");
+    const body = document.querySelector(".landing-body");
+    return {
+      bodyHeight: body ? Math.round(body.getBoundingClientRect().height) : 0,
+      overlayBg: ov ? getComputedStyle(ov).backgroundColor : "",
+    };
+  })()`);
+  check(
+    "phase4: Landing overlay has opaque canvas background and expanded body height",
+    landingLayout.bodyHeight >= 220 &&
+      landingLayout.overlayBg !== "" &&
+      landingLayout.overlayBg !== "rgba(0, 0, 0, 0)" &&
+      landingLayout.overlayBg !== "transparent",
+    landingLayout
+  );
+
+  // Capture screenshot 01: Landing Step 1 (1440x900 dark)
+  await phase4Shot(page, "01-landing-step1-dark.png");
+
+  // 7. Step 1 -> Step 2 via local offline skip (`v2.onboarding.skip_local`)
+  await page.click('[data-action="landing-skip-local"]');
+  await page.until(
+    `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`,
+    "Landing advanced to Step 2 after local offline skip"
+  );
+  equal(
+    "phase4: skip_local sets auth_mode to offline_local",
+    await page.js(`window.wovra.v2OnboardingStatus({ include_probes: false }).then((s) => s.auth_mode)`),
+    "offline_local"
+  );
+
+  // Verify cloud_managed_home is honestly disabled & refused by backend
+  const cloudCardDisabled = await page.js<boolean>(
+    `Boolean(document.querySelector('[data-home-mode-card="cloud_managed_home"]')?.disabled)`
+  );
+  equal("phase4: unconfigured cloud_managed_home card is disabled", cloudCardDisabled, true);
+  const cloudErr = await page.js<string>(
+    `window.wovra.v2OnboardingSetHomeMode({ home_mode: "cloud_managed_home", accept_trust_boundary: true }).then(() => "OK", (e) => String(e && e.message || e))`
+  );
+  check("phase4: cloud_managed_home is refused with ERR_CLOUD_HOME_NOT_CONFIGURED", cloudErr.includes("ERR_CLOUD_HOME_NOT_CONFIGURED"), cloudErr);
+
+  // Capture screenshot 02: Landing Step 2 Home & Zero-Trust Blind Relay (1440x900 dark)
+  await phase4Shot(page, "02-landing-step2-home-relay.png");
+
+  // Verify pasting the generated pairing offer into Remote Home parses and shows matching security_code!
+  await page.click('[data-home-mode-card="remote_self_hosted_home"]');
+  await page.until(`document.querySelector('[data-input="landing-remote-offer"]')`, "remote home offer input visible");
+  await page.js(`(() => {
+    const inp = document.querySelector('[data-input="landing-remote-offer"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(inp, ${JSON.stringify(generatedOffer.payload)});
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await page.click('[data-action="landing-parse-offer"]');
+  await page.until(
+    `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === ${JSON.stringify(generatedOffer.securityCode)}`,
+    "remote pairing offer parsed with matching security_code"
+  );
+  check("phase4: pasting pairing offer extracts remote Home target and matching security_code", true);
+
+  // Switch back to recommended local_embedded_home and save -> Step 3
+  await page.click('[data-home-mode-card="local_embedded_home"]');
+  await page.until(
+    `document.querySelector('[data-home-mode-card="local_embedded_home"]')?.getAttribute("aria-checked") === "true"`,
+    "local_embedded_home mode selected"
+  );
+  await page.click('[data-action="landing-save-home-mode"]');
+  await page.until(
+    `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`,
+    "Landing advanced to Step 3 after saving local_embedded_home"
+  );
+  await page.until(
+    `document.querySelectorAll('[data-landing-providers="true"] .landing-probe-row').length >= 1`,
+    "Step 3 local CLI probes rendered"
+  );
+  check("phase4: Step 3 probes local CLI providers and import sources", true);
+
+  // Capture screenshot 03: Landing Step 3 Ready & Probes (1440x900 dark)
+  await phase4Shot(page, "03-landing-step3-ready.png");
+
+  // Complete Step 3 -> Workbench transition (verified before switching to light theme for shot 05)
+  await page.until(`document.querySelector('[data-action="landing-complete"]')`, "Step 3 complete button ready");
+  await page.click('[data-action="landing-complete"]');
+  await page.until(`!document.querySelector('[data-modal="landing"]')`, "Landing transitioned out to Workbench");
+  const finalStatus = await page.js<{ completed: boolean; auth_mode: string; home_mode: string | null }>(
+    `window.wovra.v2OnboardingStatus({ include_probes: false })`
+  );
+  equal("phase4: onboarding completes cleanly into Workbench", [finalStatus.completed, finalStatus.auth_mode, finalStatus.home_mode], [
+    true,
+    "offline_local",
+    "local_embedded_home",
+  ]);
+  const pillText = await page.text('[data-action="open-settings-devices"]');
+  check("phase4: Sidebar status capsule reflects live local Home/offline state",
+    pillText.includes("离线") || pillText.includes("本机 Home"),
+    pillText
+  );
+
+  // 8. Narrow 900x560 Light theme Landing verification + screenshot 05 (using real Settings UI theme switch & reopen)
+  if (lightPreset) {
+    await openSettings(page, "appearance");
+    await page.click(`[data-theme-preset="${lightPreset.id}"]`);
+    await page.until(`(() => {
+      const bg = getComputedStyle(document.querySelector(".workbench")).backgroundColor;
+      const m = bg.match(/\\d+/g);
+      return Boolean(m && Number(m[0]) > 200 && Number(m[1]) > 200 && Number(m[2]) > 200);
+    })()`, "light theme preset applied in UI");
+    await page.click('[data-settings-tab="devices"]');
+    await page.until(`document.querySelector('[data-action="open-landing-from-settings"]')`, "devices tab ready");
+    await page.click('[data-action="open-landing-from-settings"]');
+  } else {
+    await openSettings(page, "devices");
+    await page.click('[data-action="open-landing-from-settings"]');
+  }
+  await page.until(`document.querySelector('[data-modal="landing"]')`, "Landing reopened from Settings");
+  await page.click('[data-landing-step-tab="2"]');
+  await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`, "switched to Step 2 for narrow light check");
+  page.win.setContentSize(900, 560);
+  await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for narrow light Landing check");
+  const narrowFit = await page.js<{ noOverflowX: boolean; footVisible: boolean; isLightSurface: boolean }>(`(async () => {
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const card = document.querySelector(".landing-card");
+    const foot = document.querySelector(".landing-foot");
+    const ov = document.querySelector(".landing-overlay");
+    const cr = card ? card.getBoundingClientRect() : null;
+    const fr = foot ? foot.getBoundingClientRect() : null;
+    const bg = ov ? getComputedStyle(ov).backgroundColor : "";
+    const m = bg.match(/\\d+/g);
+    return {
+      noOverflowX: Boolean(card && card.scrollWidth <= card.clientWidth + 2),
+      footVisible: Boolean(cr && fr && fr.bottom <= window.innerHeight + 2 && fr.height > 20),
+      isLightSurface: Boolean(m && Number(m[0]) > 200 && Number(m[1]) > 200 && Number(m[2]) > 200),
+    };
+  })()`);
+  equal("phase4 (900x560 light): Landing fits narrow viewport with no horizontal overflow, visible footer and light surface", narrowFit, {
+    noOverflowX: true,
+    footVisible: true,
+    isLightSurface: Boolean(lightPreset),
+  });
+  await phase4Shot(page, "05-landing-narrow-light.png");
+
+  // Dismiss reopened Landing & restore dark theme + standard viewport
+  await page.click('[data-action="close-landing"]');
+  await page.until(`!document.querySelector('[data-modal="landing"]')`, "reopened Landing dismissed");
+  page.win.setContentSize(1360, 860);
+  await page.until(`window.innerWidth >= 1300`, "restored window size");
+  if (darkPreset) {
+    await openSettings(page, "appearance");
+    await page.click(`[data-theme-preset="${darkPreset.id}"]`);
+    await closeSettings(page);
+  }
+  equal("phase4: zero CSP violations across Landing, Home/Relay, QR SVG & Settings", await page.getCspViolations(), []);
+
+  await page.js(`window.wovra.m2HomeStop().catch(() => undefined)`);
+  await page.close();
+}
+
 async function scenario(): Promise<number> {
   const first = await Page.open();
   const { pid } = await withDaemon((s) => s.data.ping());
@@ -5745,6 +6039,7 @@ async function scenario(): Promise<number> {
   await checkCrossPlatformIpcAndPaths();
   await checkAutoUpdater();
   await checkWorkbenchSessions();
+  await checkPhase4OnboardingAndHome();
   return pid;
 }
 

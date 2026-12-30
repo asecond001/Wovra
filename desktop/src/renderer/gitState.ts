@@ -5,8 +5,17 @@ export const WORKSPACE_FILE_INDEX_DEPTH = 4;
 
 export function normalizeWorkDir(dir: string): string {
   if (dir.trim().length === 0) return "";
-  const stripped = dir.replace(/[/\\]+$/, "");
-  return stripped || dir[0];
+  // Windows drive root (`C:\...` / `C:/...`) or UNC path (`\\server\share`)
+  if (/^[A-Za-z]:[\\/]/.test(dir)) {
+    const root = dir.slice(0, 3);
+    const rest = dir.slice(3).replace(/[\\/]+$/, "");
+    return rest ? `${root}${rest}` : root;
+  }
+  if (dir.startsWith("\\\\")) {
+    return dir.replace(/[\\/]+$/, "") || "\\\\";
+  }
+  // POSIX path: strip trailing `/` ONLY, preserving literal trailing `\` and spaces!
+  return dir.replace(/\/+$/, "") || "/";
 }
 
 /**

@@ -140,4 +140,11 @@ test("verifyV2ResponseWorkDir rejects missing/empty work_dir and mid-request wor
   assert.equal(verifyV2ResponseWorkDir({ work_dir: "/repo/a " }, "/repo/a").ok, false);
   assert.equal(verifyV2ResponseWorkDir({ work_dir: "/repo/a" }, "/repo/a ").ok, false);
   assert.equal(matchesExpectedWorkDir("/repo/a /", "/repo/a "), true);
+
+  // 7. POSIX literal trailing backslash is preserved; Windows drive paths normalize trailing `\` (Phase 3 P2 #1)
+  assert.equal(matchesExpectedWorkDir("/repo/a\\", "/repo/a"), false);
+  assert.equal(matchesExpectedWorkDir("/repo/a", "/repo/a\\"), false);
+  assert.equal(matchesExpectedWorkDir("/repo/a\\/", "/repo/a\\"), true);
+  assert.equal(matchesExpectedWorkDir("C:\\Users\\demo\\", "C:\\Users\\demo"), true);
+  assert.equal(matchesExpectedWorkDir("C:\\", "C:\\"), true);
 });
