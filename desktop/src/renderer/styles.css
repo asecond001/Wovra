@@ -3336,15 +3336,18 @@ summary {
 }
 
 .diff-untracked-inline {
-  padding: 6px 10px;
-  margin: 0 8px 6px;
+  padding: 4px 8px;
+  margin: 0 10px 4px;
   border-radius: var(--radius-md);
   background: var(--surface-subtle);
   border: 1px solid var(--border-soft);
   font-size: 11.5px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
+  flex-shrink: 0;
+  max-height: clamp(72px, 17vh, 136px);
+  overflow: hidden;
 }
 
 .diff-untracked-inline-head {
@@ -3353,6 +3356,7 @@ summary {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .diff-untracked-chips {
@@ -3360,6 +3364,10 @@ summary {
   flex-wrap: wrap;
   gap: 4px 6px;
   align-items: center;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .diff-untracked-chips code {
@@ -3367,6 +3375,17 @@ summary {
   padding: 1px 5px;
   border-radius: 4px;
   background: var(--surface-raised);
+}
+
+.diff-untracked-list {
+  max-height: 200px;
+  overflow-y: auto;
+  width: 100%;
+  padding-right: 6px;
+}
+
+.cm-diff-mount-wrap {
+  min-height: 140px;
 }
 
 .timeline-inner {
@@ -3816,23 +3835,45 @@ summary {
   flex-direction: column;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
+}
+
+.cm-diff-shell .diff-header {
+  padding: 6px 10px;
+  gap: 4px 8px;
+}
+
+.cm-diff-shell .diff-files {
+  padding: 5px 10px;
+}
+
+.cm-diff-shell > .host-note {
+  flex-shrink: 0;
+  margin: 4px 10px;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  max-height: 48px;
+  overflow-y: auto;
 }
 
 .diff-search-bar {
   flex-shrink: 0;
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
+  gap: 4px;
+  padding: 4px 10px;
   background: var(--surface-sidebar);
   border-bottom: 1px solid var(--border-soft);
+  overflow-x: auto;
 }
 
 .diff-search-input {
   flex: 1;
-  min-width: 120px;
-  height: 28px;
-  padding: 2px 9px;
+  min-width: 72px;
+  height: 26px;
+  padding: 2px 8px;
   font-size: 12px;
 }
 
@@ -3852,10 +3893,11 @@ summary {
 }
 
 .cm-diff-mount-wrap {
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   background: var(--editor-bg);
 }
 
@@ -4348,12 +4390,15 @@ summary {
 
 .diff-untracked-list {
   margin: 8px 0 0;
-  padding: 0;
+  padding: 0 4px 0 0;
   list-style: none;
   display: flex;
   flex-direction: column;
   gap: 4px;
+  width: 100%;
   max-width: 360px;
+  max-height: 160px;
+  overflow-y: auto;
 }
 
 .diff-untracked-list li {

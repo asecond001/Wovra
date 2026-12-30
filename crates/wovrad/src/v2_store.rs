@@ -12,12 +12,15 @@ use crate::role::RoleBinding;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
-    process::Command,
-    sync::{Mutex, MutexGuard},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    process::{Command, Stdio},
+    sync::{Mutex, MutexGuard, mpsc},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use wovra_m1::{
     ErrorCode, M1Error,
@@ -916,7 +919,7 @@ impl V2Store {
 
     fn ensure_default_project_and_session(&self, ws_dir: &Path) -> Result<(), M1Error> {
         let canon = fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
-        let snap = inspect_git_snapshot(&canon);
+        let snap = inspect_git_summary(&canon);
         let project = ProjectSeed {
             project_id: "proj-default".to_owned(),
             name: dir_name(&canon, "Default Workspace"),
@@ -975,7 +978,7 @@ impl V2Store {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| dir_name(&canon, "Project"));
-        let snap = inspect_git_snapshot(&canon);
+        let snap = inspect_git_summary(&canon);
         let default_model = input.default_model.or_else(|| default_model_for_harness(&harness));
         let default_effort = input.default_effort.or_else(|| Some("high".to_owned()));
         self.write(|tx| {
@@ -2554,36 +2557,226 @@ fn git_common_dir(dir: &Path) -> Option<PathBuf> {
     fs::canonicalize(String::from_utf8(out.stdout).ok()?.trim_end()).ok()
 }
 
-/// Inspects live Git workspace state without spawning a shell.
-///
-/// Explicitly separates unborn repos from read errors, preserves `status_ok`/`status_error`
-/// instead of silently collapsing failures into empty arrays, reports exact pre-truncation counts
-/// (`total_changed_count`, `total_untracked_count`, `truncated`), and computes a `status_digest`
-/// over HEAD + status + staged/unstaged diffs so callers can detect snapshot drift.
-pub fn inspect_git_snapshot(dir: &Path) -> GitWorkspaceSnapshot {
-    const STATUS_LIMIT: usize = 200;
+/// Resource bounds for bounded streaming Git inspection (P1 #2).
+#[derive(Debug, Clone, Copy)]
+pub struct GitInspectBudget {
+    pub timeout: Duration,
+    pub status_max_bytes: usize,
+    pub diff_max_bytes: usize,
+}
 
-    let run_git = |args: &[&str]| -> Result<Vec<u8>, String> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .map_err(|e| format!("git spawn failed: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            return Err(if err.is_empty() {
-                format!("git {} exited with {}", args.join(" "), out.status)
-            } else {
-                err
-            });
+impl Default for GitInspectBudget {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(5),
+            status_max_bytes: 4 * 1024 * 1024,
+            diff_max_bytes: 16 * 1024 * 1024,
         }
-        Ok(out.stdout)
-    };
-    let run_git_str = |args: &[&str]| -> Result<String, String> {
-        run_git(args).map(|b| String::from_utf8_lossy(&b).trim_end().to_owned())
-    };
+    }
+}
 
-    let git_root = match run_git_str(&["rev-parse", "--show-toplevel"]) {
+#[derive(Debug)]
+enum GitStreamError {
+    Spawn(String),
+    Exit(String),
+    TimedOut(Duration),
+    ByteLimit { limit: usize },
+}
+
+impl GitStreamError {
+    fn is_limit_or_timeout(&self) -> bool {
+        matches!(self, Self::TimedOut(_) | Self::ByteLimit { .. })
+    }
+
+    fn describe(&self, label: &str) -> String {
+        match self {
+            Self::Spawn(e) => format!("{label} spawn failed: {e}"),
+            Self::Exit(e) => e.clone(),
+            Self::TimedOut(d) => format!("{label} timed out after {}ms", d.as_millis()),
+            Self::ByteLimit { limit } => {
+                format!("{label} exceeded streaming byte limit ({limit} bytes)")
+            }
+        }
+    }
+}
+
+fn hex_of_sha256(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Runs `program` in `dir` with a strict wall-clock timeout and stdout byte cap, streaming
+/// chunks into `on_chunk` without buffering unbounded output in RAM. Kills the child immediately
+/// on timeout or byte-budget overflow.
+fn run_command_streamed(
+    program: &str,
+    dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+    mut on_chunk: impl FnMut(&[u8]),
+) -> Result<(), GitStreamError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| GitStreamError::Spawn(e.to_string()))?;
+
+    let mut stdout =
+        child.stdout.take().ok_or_else(|| GitStreamError::Spawn("missing stdout pipe".into()))?;
+    let mut stderr =
+        child.stderr.take().ok_or_else(|| GitStreamError::Spawn("missing stderr pipe".into()))?;
+
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut scratch = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut scratch) {
+            if n == 0 {
+                break;
+            }
+            if buf.len() < 16 * 1024 {
+                let take = (16 * 1024 - buf.len()).min(n);
+                buf.extend_from_slice(&scratch[..take]);
+            }
+        }
+        String::from_utf8_lossy(&buf).trim().to_owned()
+    });
+
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+    let stdout_handle = thread::spawn(move || {
+        let mut scratch = [0u8; 8192];
+        while let Ok(n) = stdout.read(&mut scratch) {
+            if n == 0 {
+                break;
+            }
+            if tx.send(scratch[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut total_bytes: usize = 0;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(rx);
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(GitStreamError::TimedOut(timeout));
+        }
+        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+            Ok(chunk) => {
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                if total_bytes > max_bytes {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(rx);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(GitStreamError::ByteLimit { limit: max_bytes });
+                }
+                on_chunk(&chunk);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(rx);
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(GitStreamError::TimedOut(timeout));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let _ = stdout_handle.join();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_handle.join();
+                    return Err(GitStreamError::TimedOut(timeout));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                return Err(GitStreamError::Spawn(e.to_string()));
+            }
+        }
+    };
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err(GitStreamError::Exit(if stderr_text.is_empty() {
+            format!("{program} {} exited with {status}", args.join(" "))
+        } else {
+            stderr_text
+        }));
+    }
+    Ok(())
+}
+
+fn run_git_small_str(
+    dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<String, GitStreamError> {
+    let mut buf = Vec::new();
+    run_command_streamed("git", dir, args, timeout, max_bytes, |chunk| buf.extend_from_slice(chunk))?;
+    Ok(String::from_utf8_lossy(&buf).trim_end().to_owned())
+}
+
+/// Lightweight HEAD-only lookup (2s timeout, zero status/diff reads) for turn resume boundary checks.
+pub fn inspect_git_head(dir: &Path) -> Option<String> {
+    run_git_small_str(dir, &["rev-parse", "--verify", "HEAD"], Duration::from_secs(2), 4096)
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+/// Lightweight Git summary (branch, HEAD, bounded status lines, bounded diff_stat) without
+/// streaming full working-tree/staged diffs. Suitable for project seeding and handoff packets.
+pub fn inspect_git_summary(dir: &Path) -> GitWorkspaceSnapshot {
+    inspect_git_snapshot_inner(dir, GitInspectBudget::default(), false)
+}
+
+/// Full live Git workspace snapshot with bounded streaming status + diff SHA-256 `status_digest`
+/// for before/after Diff drift verification (`v2.project.git_status`).
+pub fn inspect_git_snapshot(dir: &Path) -> GitWorkspaceSnapshot {
+    inspect_git_snapshot_inner(dir, GitInspectBudget::default(), true)
+}
+
+/// Parameterized entry point allowing explicit timeout/byte-budget testing.
+#[cfg(test)]
+fn inspect_git_snapshot_with_budget(dir: &Path, budget: GitInspectBudget) -> GitWorkspaceSnapshot {
+    inspect_git_snapshot_inner(dir, budget, true)
+}
+
+fn inspect_git_snapshot_inner(
+    dir: &Path,
+    budget: GitInspectBudget,
+    include_diff_digest: bool,
+) -> GitWorkspaceSnapshot {
+    const STATUS_LIMIT: usize = 200;
+    let small_timeout = budget.timeout.min(Duration::from_secs(3));
+
+    let git_root = match run_git_small_str(dir, &["rev-parse", "--show-toplevel"], small_timeout, 16 * 1024) {
         Ok(root) if !root.is_empty() => root,
         Ok(_) => {
             return GitWorkspaceSnapshot {
@@ -2606,7 +2799,8 @@ pub fn inspect_git_snapshot(dir: &Path) -> GitWorkspaceSnapshot {
             };
         }
         Err(err) => {
-            let not_repo = err.to_ascii_lowercase().contains("not a git repository");
+            let desc = err.describe("git rev-parse");
+            let not_repo = desc.to_ascii_lowercase().contains("not a git repository");
             return GitWorkspaceSnapshot {
                 is_git_repo: false,
                 git_root: None,
@@ -2615,7 +2809,7 @@ pub fn inspect_git_snapshot(dir: &Path) -> GitWorkspaceSnapshot {
                 unborn_head: false,
                 repo_identity: None,
                 status_ok: not_repo,
-                status_error: if not_repo { None } else { Some(err) },
+                status_error: if not_repo { None } else { Some(desc) },
                 status_digest: None,
                 status_short: Vec::new(),
                 diff_stat: String::new(),
@@ -2623,94 +2817,168 @@ pub fn inspect_git_snapshot(dir: &Path) -> GitWorkspaceSnapshot {
                 untracked_files: Vec::new(),
                 total_changed_count: 0,
                 total_untracked_count: 0,
-                truncated: false,
+                truncated: err.is_limit_or_timeout(),
             };
         }
     };
 
     let mut errors: Vec<String> = Vec::new();
-    let (head_sha, unborn_head, branch) = match run_git_str(&["rev-parse", "--verify", "HEAD"]) {
-        Ok(sha) if !sha.is_empty() => {
-            let b = run_git_str(&["rev-parse", "--abbrev-ref", "HEAD"]).ok().filter(|s| !s.is_empty());
-            (Some(sha), false, b)
-        }
-        Ok(_) => {
-            (None, true, run_git_str(&["symbolic-ref", "--short", "HEAD"]).ok().filter(|s| !s.is_empty()))
-        }
-        Err(head_err) => match run_git_str(&["symbolic-ref", "--short", "HEAD"]) {
-            Ok(sym) if !sym.is_empty() => (None, true, Some(sym)),
-            _ => {
-                errors.push(format!("HEAD: {head_err}"));
-                (None, false, None)
-            }
-        },
-    };
+    let mut truncated = false;
 
-    let remote = run_git_str(&["config", "--get", "remote.origin.url"]).ok().filter(|s| !s.is_empty());
+    let (head_sha, unborn_head, branch) =
+        match run_git_small_str(dir, &["rev-parse", "--verify", "HEAD"], small_timeout, 4096) {
+            Ok(sha) if !sha.is_empty() => {
+                let b = run_git_small_str(dir, &["rev-parse", "--abbrev-ref", "HEAD"], small_timeout, 4096)
+                    .ok()
+                    .filter(|s| !s.is_empty());
+                (Some(sha), false, b)
+            }
+            Ok(_) => (
+                None,
+                true,
+                run_git_small_str(dir, &["symbolic-ref", "--short", "HEAD"], small_timeout, 4096)
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+            ),
+            Err(head_err) => {
+                match run_git_small_str(dir, &["symbolic-ref", "--short", "HEAD"], small_timeout, 4096) {
+                    Ok(sym) if !sym.is_empty() => (None, true, Some(sym)),
+                    _ => {
+                        if head_err.is_limit_or_timeout() {
+                            truncated = true;
+                        }
+                        errors.push(format!("HEAD: {}", head_err.describe("git rev-parse HEAD")));
+                        (None, false, None)
+                    }
+                }
+            }
+        };
+
+    let remote = run_git_small_str(dir, &["config", "--get", "remote.origin.url"], small_timeout, 4096)
+        .ok()
+        .filter(|s| !s.is_empty());
     let repo_identity = Some(
         remote
             .map(|r| format!("git:{}", &sha256_hex(r.as_bytes())[..16]))
             .unwrap_or_else(|| format!("local:{}", &sha256_hex(git_root.as_bytes())[..16])),
     );
 
-    let (
-        status_raw_opt,
-        status_short,
-        changed_files,
-        untracked_files,
-        total_changed_count,
-        total_untracked_count,
-        truncated,
-    ) = match run_git_str(&["status", "--porcelain=v1", "-uall"]) {
-        Ok(raw) => {
-            let all_lines: Vec<String> =
-                raw.lines().map(str::trim_end).filter(|l| !l.is_empty()).map(str::to_owned).collect();
-            let total_changed = all_lines.len();
-            let all_untracked: Vec<String> = all_lines
-                .iter()
-                .filter(|l| l.starts_with("?? "))
-                .filter_map(|l| l.get(3..).map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned))
-                .collect();
-            let total_untracked = all_untracked.len();
-            let is_truncated = total_changed > STATUS_LIMIT || total_untracked > STATUS_LIMIT;
-            let short: Vec<String> = all_lines.into_iter().take(STATUS_LIMIT).collect();
-            let changed: Vec<String> = short
-                .iter()
-                .filter_map(|l| l.get(3..).map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned))
-                .collect();
-            let untracked: Vec<String> = all_untracked.into_iter().take(STATUS_LIMIT).collect();
-            (Some(raw), short, changed, untracked, total_changed, total_untracked, is_truncated)
+    // Stream `git status --porcelain=v1 -uall`: hash all bytes incrementally while keeping only
+    // the first 200 status/untracked lines in RAM and counting exact totals.
+    let mut status_hasher = Sha256::new();
+    let mut status_short: Vec<String> = Vec::new();
+    let mut changed_files: Vec<String> = Vec::new();
+    let mut untracked_files: Vec<String> = Vec::new();
+    let mut total_changed_count: usize = 0;
+    let mut total_untracked_count: usize = 0;
+    let mut pending_line: Vec<u8> = Vec::new();
+
+    let mut consume_line = |raw_line: &[u8]| {
+        let trimmed_end = String::from_utf8_lossy(raw_line).trim_end().to_owned();
+        if trimmed_end.is_empty() {
+            return;
         }
-        Err(err) => {
-            errors.push(format!("git status: {err}"));
-            (None, Vec::new(), Vec::new(), Vec::new(), 0, 0, false)
+        total_changed_count += 1;
+        if status_short.len() < STATUS_LIMIT {
+            if let Some(p) = trimmed_end.get(3..).map(str::trim).filter(|p| !p.is_empty()) {
+                changed_files.push(p.to_owned());
+            }
+            status_short.push(trimmed_end.clone());
+        }
+        if trimmed_end.starts_with("?? ") {
+            total_untracked_count += 1;
+            if untracked_files.len() < STATUS_LIMIT
+                && let Some(p) = trimmed_end.get(3..).map(str::trim).filter(|p| !p.is_empty())
+            {
+                untracked_files.push(p.to_owned());
+            }
         }
     };
 
-    let diff_stat = run_git_str(&["diff", "--stat"]).unwrap_or_default();
+    let status_res = run_command_streamed(
+        "git",
+        dir,
+        &["status", "--porcelain=v1", "-uall"],
+        budget.timeout,
+        budget.status_max_bytes,
+        |chunk| {
+            status_hasher.update(chunk);
+            for &b in chunk {
+                if b == b'\n' {
+                    consume_line(&pending_line);
+                    pending_line.clear();
+                } else if pending_line.len() < 4096 {
+                    pending_line.push(b);
+                }
+            }
+        },
+    );
+    match status_res {
+        Ok(()) => {
+            if !pending_line.is_empty() {
+                consume_line(&pending_line);
+            }
+            if total_changed_count > STATUS_LIMIT || total_untracked_count > STATUS_LIMIT {
+                truncated = true;
+            }
+        }
+        Err(err) => {
+            if err.is_limit_or_timeout() {
+                truncated = true;
+            }
+            errors.push(format!("git status: {}", err.describe("git status")));
+        }
+    }
+    let status_stream_hex = hex_of_sha256(status_hasher);
 
-    let status_digest = if errors.is_empty() {
-        let mut fingerprint = Vec::new();
-        fingerprint.extend_from_slice(
-            head_sha.as_deref().unwrap_or(if unborn_head { "UNBORN" } else { "NONE" }).as_bytes(),
-        );
-        fingerprint.push(0);
-        if let Some(raw) = &status_raw_opt {
-            fingerprint.extend_from_slice(raw.as_bytes());
+    let diff_stat = run_git_small_str(dir, &["diff", "--stat"], small_timeout, 64 * 1024).unwrap_or_default();
+
+    let status_digest = if include_diff_digest && errors.is_empty() {
+        let mut combined_hasher = Sha256::new();
+        combined_hasher
+            .update(head_sha.as_deref().unwrap_or(if unborn_head { "UNBORN" } else { "NONE" }).as_bytes());
+        combined_hasher.update([0]);
+        combined_hasher.update(status_stream_hex.as_bytes());
+        combined_hasher.update([0]);
+
+        let mut unstaged_hasher = Sha256::new();
+        match run_command_streamed(
+            "git",
+            dir,
+            &["diff", "--no-ext-diff"],
+            budget.timeout,
+            budget.diff_max_bytes,
+            |chunk| unstaged_hasher.update(chunk),
+        ) {
+            Ok(()) => combined_hasher.update(hex_of_sha256(unstaged_hasher).as_bytes()),
+            Err(err) => {
+                if err.is_limit_or_timeout() {
+                    truncated = true;
+                }
+                errors.push(err.describe("git diff fingerprint"));
+            }
         }
-        fingerprint.push(0);
-        if let Ok(unstaged_bytes) = run_git(&["diff", "--no-ext-diff"]) {
-            fingerprint.extend_from_slice(sha256_hex(&unstaged_bytes).as_bytes());
-        } else {
-            errors.push("git diff fingerprint failed".into());
+
+        combined_hasher.update([0]);
+        let mut staged_hasher = Sha256::new();
+        match run_command_streamed(
+            "git",
+            dir,
+            &["diff", "--staged", "--no-ext-diff"],
+            budget.timeout,
+            budget.diff_max_bytes,
+            |chunk| staged_hasher.update(chunk),
+        ) {
+            Ok(()) => combined_hasher.update(hex_of_sha256(staged_hasher).as_bytes()),
+            Err(err) => {
+                if err.is_limit_or_timeout() {
+                    truncated = true;
+                }
+                errors.push(err.describe("git diff --staged fingerprint"));
+            }
         }
-        fingerprint.push(0);
-        if let Ok(staged_bytes) = run_git(&["diff", "--staged", "--no-ext-diff"]) {
-            fingerprint.extend_from_slice(sha256_hex(&staged_bytes).as_bytes());
-        } else {
-            errors.push("git diff --staged fingerprint failed".into());
-        }
-        if errors.is_empty() { Some(sha256_hex(&fingerprint)) } else { None }
+
+        if errors.is_empty() { Some(hex_of_sha256(combined_hasher)) } else { None }
     } else {
         None
     };
@@ -3826,5 +4094,77 @@ mod tests {
         assert_eq!(many.total_untracked_count, 215);
         assert_eq!(many.untracked_files.len(), 200);
         assert!(many.total_changed_count >= 215);
+
+        // 5. Lightweight HEAD & summary queries skip full diff hashing
+        assert_eq!(inspect_git_head(&dir), base.head_sha);
+        let summary = inspect_git_summary(&dir);
+        assert!(summary.is_git_repo && summary.status_ok && summary.status_digest.is_none());
+
+        // 6. Byte-budget overflow on diff and status terminates child and returns truncated + error
+        fs::write(dir.join("README.md"), "x".repeat(4096)).unwrap();
+        let diff_over = inspect_git_snapshot_with_budget(
+            &dir,
+            GitInspectBudget {
+                timeout: Duration::from_secs(5),
+                status_max_bytes: 4 * 1024 * 1024,
+                diff_max_bytes: 128,
+            },
+        );
+        assert!(diff_over.truncated);
+        assert!(!diff_over.status_ok);
+        assert!(diff_over.status_digest.is_none());
+        assert!(diff_over.status_error.as_deref().unwrap_or("").contains("byte limit"));
+
+        let status_over = inspect_git_snapshot_with_budget(
+            &dir,
+            GitInspectBudget {
+                timeout: Duration::from_secs(5),
+                status_max_bytes: 64,
+                diff_max_bytes: 1024 * 1024,
+            },
+        );
+        assert!(status_over.truncated);
+        assert!(!status_over.status_ok);
+        assert!(status_over.status_error.as_deref().unwrap_or("").contains("byte limit"));
+
+        // 7. Streaming timeout kills hanging child cleanly without blocking
+        let started = Instant::now();
+        let timed =
+            run_command_streamed("sh", &dir, &["-c", "sleep 5"], Duration::from_millis(60), 1024, |_| {});
+        assert!(matches!(timed, Err(GitStreamError::TimedOut(_))));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // 8. Modified git submodule (gitlink change) is reported as a tracked change with total_changed_count=1
+        // and total_untracked_count=0 so the frontend never mislabels it as clean or untracked-only.
+        let sub_origin = repo(&tmp.path().join("sub-origin"));
+        let parent = repo(&tmp.path().join("parent-with-sub"));
+        git(
+            &parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub_origin.to_str().unwrap(),
+                "libs/sub",
+            ],
+        );
+        git(&parent, &["commit", "-q", "-m", "add submodule"]);
+        let clean_parent = inspect_git_snapshot(&parent);
+        assert!(
+            clean_parent.status_ok
+                && clean_parent.total_changed_count == 0
+                && clean_parent.total_untracked_count == 0
+        );
+        let sub_checkout = parent.join("libs/sub");
+        fs::write(sub_checkout.join("README.md"), "submodule bump\n").unwrap();
+        git(&sub_checkout, &["add", "README.md"]);
+        git(&sub_checkout, &["commit", "-q", "-m", "bump sub"]);
+        let dirty_sub = inspect_git_snapshot(&parent);
+        assert!(dirty_sub.status_ok);
+        assert_eq!(dirty_sub.total_changed_count, 1);
+        assert_eq!(dirty_sub.total_untracked_count, 0);
+        assert!(dirty_sub.status_short.iter().any(|l| l.contains("libs/sub")));
     }
 }

@@ -238,3 +238,54 @@ test("diffState enforces structured status_digest drift, unborn head, status_err
   assert.equal(bigDiff.source.state, "incomplete");
   assert.match(bigDiff.warning ?? "", /1 MiB/);
 });
+
+test("diffState strictly gates cleanVerified and preserves tracked non-unified/submodule changes (Round 4 P1 #1)", () => {
+  // 1. Initial & loading states MUST NEVER claim cleanVerified
+  const init = initialDiffState("p1", "/r");
+  assert.equal(init.cleanVerified, false);
+  const loading = beginWorkspaceDiffState(init, "p1", 1, "/r");
+  assert.equal(loading.loading, true);
+  assert.equal(loading.cleanVerified, false);
+
+  // 2. Clean repo with status_ok=true, truncated=false, 0 changed, 0 untracked -> cleanVerified=true
+  const cleanSnap = gitSnap({ total_changed_count: 0, total_untracked_count: 0 });
+  const verifiedClean = resolveWorkspaceDiffState(loading, {
+    projectId: "p1",
+    worktreeDir: "/r",
+    generation: 1,
+    projectName: "Demo",
+    unstaged: { exit_code: 0, stdout: "", stderr: "" },
+    staged: { exit_code: 0, stdout: "", stderr: "" },
+    beforeStatus: cleanSnap,
+    afterStatus: cleanSnap,
+  });
+  assert.equal(verifiedClean.origin, "empty");
+  assert.equal(verifiedClean.loading, false);
+  assert.equal(verifiedClean.cleanVerified, true);
+
+  // 3. Modified git submodule (empty unified diff, but total_changed_count=1 & status_short=[" M libs/sub"])
+  // MUST NOT be marked clean or untracked-only!
+  const subLoading = beginWorkspaceDiffState(verifiedClean, "p1", 2, "/r");
+  const subSnap = gitSnap({
+    status_short: [" M libs/sub"],
+    changed_files: ["libs/sub"],
+    total_changed_count: 1,
+    total_untracked_count: 0,
+  });
+  const subRes = resolveWorkspaceDiffState(subLoading, {
+    projectId: "p1",
+    worktreeDir: "/r",
+    generation: 2,
+    projectName: "Demo",
+    unstaged: { exit_code: 0, stdout: "", stderr: "" },
+    staged: { exit_code: 0, stdout: "", stderr: "" },
+    beforeStatus: subSnap,
+    afterStatus: subSnap,
+  });
+  assert.equal(subRes.origin, "workspace");
+  assert.equal(subRes.cleanVerified, false);
+  assert.deepEqual(subRes.trackedStatusShort, [" M libs/sub"]);
+  assert.equal(subRes.totalChangedCount, 1);
+  assert.equal(subRes.untrackedFiles.length, 0);
+  assert.match(subRes.source.title, /跟踪变更/);
+});

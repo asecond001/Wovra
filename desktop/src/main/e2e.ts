@@ -890,6 +890,54 @@ async function checkDiff(page: Page): Promise<void> {
       "untracked list expanded to all 200 returned entries"
     );
     check("diff: expand toggle reveals all returned untracked entries cleanly", true);
+
+    // Round 4 P2 #3: At narrow 900x560 viewport, expanded 200 untracked items stay in an
+    // independently scrollable box (can scroll to last item & collapse) while CM6 stays visible!
+    page.win.setContentSize(900, 560);
+    await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for diff scroll check");
+    const untrackedLayout = await page.js<{
+      scrollable: boolean;
+      scrolledToLast: boolean;
+      cmVisible: boolean;
+      cmHeight: number;
+    }>(`(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const box = document.querySelector(".diff-untracked-chips");
+      const cm = document.querySelector(".cm-diff-host");
+      if (!box || !cm) return { scrollable: false, scrolledToLast: false, cmVisible: false, cmHeight: 0 };
+      const scrollable = box.scrollHeight > box.clientHeight + 20;
+      box.scrollTop = box.scrollHeight;
+      await new Promise((r) => requestAnimationFrame(r));
+      const chips = box.querySelectorAll("code");
+      const last = chips[chips.length - 1];
+      const br = box.getBoundingClientRect();
+      const lr = last ? last.getBoundingClientRect() : null;
+      const scrolledToLast = !!lr && lr.bottom <= br.bottom + 4 && lr.top >= br.top - 4;
+      const cr = cm.getBoundingClientRect();
+      const cmVisible = cr.height >= 100 && cr.top < window.innerHeight && cr.bottom <= window.innerHeight + 4;
+      return {
+        scrollable,
+        scrolledToLast,
+        cmVisible,
+        cmHeight: Math.round(cr.height),
+        cmTop: Math.round(cr.top),
+        cmBottom: Math.round(cr.bottom),
+        winH: window.innerHeight,
+      };
+    })()`);
+    check(
+      "diff (900x560): expanded 200 untracked list scrolls to last item while CM6 stays visible",
+      untrackedLayout.scrollable && untrackedLayout.scrolledToLast && untrackedLayout.cmVisible,
+      untrackedLayout
+    );
+    await page.click('[data-action="toggle-untracked-all"]');
+    await page.until(
+      `document.querySelectorAll(".diff-untracked-chips code").length === 12`,
+      "untracked list collapsed cleanly back to 12 items"
+    );
+    check("diff (900x560): untracked list collapses cleanly", true);
+    page.win.setContentSize(1360, 860);
+    await page.until(`window.innerWidth >= 1300`, "restored window size after 900x560 diff check");
   } finally {
     fs.rmSync(manyDir, { recursive: true, force: true });
     fs.writeFileSync(libFile, origLib);
@@ -4997,12 +5045,38 @@ async function checkWorkbenchSessions(): Promise<void> {
     "diff drawer shows side worktree's own diff"
   );
   check("worktree: same-project dual worktrees isolate branch, @file, and workspace Diff", true);
-  // Switch back to main worktree session `sid` -> branch returns to `main` and side-wt diff is gone!
+
+  // Round 4 P2 #5: Read-only terminal isolates title/cwd and output history per worktree!
+  const canonicalSideWt = fs.realpathSync(sideWt);
+  const canonicalSecond = fs.realpathSync(second);
+  await openDrawer(page, "terminal");
+  await page.click('[data-action="terminal-safe-tab"]');
+  await page.until(
+    `document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSideWt)}`,
+    "safe terminal shows side worktree cwd"
+  );
+  await page.click('[data-input="terminal"]');
+  await page.type("ls");
+  await page.enter();
+  await page.until(
+    `document.querySelector(".terminal-out")?.innerText.includes("side_only.py")`,
+    "safe terminal ran ls inside side worktree"
+  );
+
+  // Switch back to main worktree session `sid` -> safe terminal cwd & history isolate cleanly,
+  // branch returns to `main`, and side-wt diff is gone!
   await open(sid);
   await page.until(
     `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main"`,
     "topbar branch returned to main worktree"
   );
+  await page.until(
+    `document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSecond)} &&
+     !(document.querySelector(".terminal-out")?.innerText ?? "").includes("side_only.py")`,
+    "safe terminal cwd & history isolated on returning to main worktree"
+  );
+  check("worktree: safe terminal isolates cwd and command history per worktree", true);
+  await openDrawer(page, "diff");
   await page.until(
     `!(document.querySelector(".diff-shell")?.innerText ?? "").includes("edited inside side worktree")`,
     "side worktree diff cleared on returning to main worktree"

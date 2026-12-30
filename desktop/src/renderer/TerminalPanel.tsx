@@ -52,27 +52,28 @@ export interface TerminalState {
 }
 
 /**
- * Read-only commands of the project on screen. Each project has its own output, kept above
- * the layout tree so hiding the terminal does not lose it.
+ * Read-only commands of the active `(projectId, worktreeDir)` on screen. Isolates output
+ * history per worktree so switching worktrees inside the same project never mixes command output (P2 #5).
  */
 export function useTerminal(
   projectId: string | null,
   sessionId: string | null,
+  worktreeDir: string | null,
   onDenied: () => void
 ): TerminalState {
   const [running, setRunning] = useState(false);
-  const [byProject, setByProject] = useState<Record<string, string[]>>({});
-  const shown = projectId ?? NO_PROJECT;
+  const [byScope, setByScope] = useState<Record<string, string[]>>({});
+  const shown = `${projectId ?? NO_PROJECT}::${worktreeDir ?? ""}`;
 
   return {
-    lines: byProject[shown] ?? [WELCOME],
+    lines: byScope[shown] ?? [WELCOME],
     running,
-    clear: () => setByProject((prev) => ({ ...prev, [shown]: [] })),
+    clear: () => setByScope((prev) => ({ ...prev, [shown]: [] })),
     run: async (command) => {
       const cmd = command.trim();
       if (!cmd || running) return false;
       const append = (more: string[]) =>
-        setByProject((prev) => ({
+        setByScope((prev) => ({
           ...prev,
           [shown]: [...(prev[shown] ?? [WELCOME]), ...more].slice(-MAX_LINES),
         }));
@@ -144,12 +145,15 @@ export function TerminalPanel({
   terminal,
   ptys,
   workspaceDir,
+  worktreeDir,
   projectId,
   projectName,
 }: {
   terminal: TerminalState;
   ptys: PtyStore;
   workspaceDir: string;
+  /** Active session's worktree directory where read-only safe commands execute (P2 #5). */
+  worktreeDir?: string | null;
   projectId: string | null;
   projectName: string | null;
 }) {
@@ -418,6 +422,9 @@ export function TerminalPanel({
     }
   };
 
+  const safeDir = worktreeDir || workspaceDir;
+  const displayedCwd = mode === "safe" ? safeDir : (pty?.cwd || workspaceDir);
+
   return (
     <div className="wv terminal-pane" data-terminal-engine="xterm">
       <div className="terminal-bar">
@@ -425,8 +432,8 @@ export function TerminalPanel({
           <span className="wv-term-name" title={projectName ?? "工作区"}>
             {projectName ?? "工作区"}
           </span>
-          <span className="wv-tag wv-code" title={workspaceDir}>
-            {workspaceDir}
+          <span className="wv-tag wv-code" data-terminal-cwd={displayedCwd} title={displayedCwd}>
+            {displayedCwd}
           </span>
         </div>
         <div className="terminal-bar-controls">

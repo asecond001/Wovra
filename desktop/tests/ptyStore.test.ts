@@ -328,3 +328,58 @@ test("gap banner stays until resync succeeds and clampPtySize matches IPC bounds
   assert.deepEqual(clampPtySize(999, 500), { cols: 400, rows: 200 });
   assert.deepEqual(clampPtySize(120, 32), { cols: 120, rows: 32 });
 });
+
+test("ptyStore preserves contiguous prefix TextDecoder across multi-byte UTF-8 gap recovery (Round 4 P2 #6)", async () => {
+  // `"你x"` in UTF-8 is 4 bytes: [0xE4, 0xBD, 0xA0, 0x78].
+  // Byte 0 arrives -> bytes 1..2 are missed -> byte 3 arrives while attach fails ->
+  // subsequent sync returns full bytes -> exact `"你x"` with ZERO U+FFFD replacement char!
+  const fullBytes = Buffer.from("你x", "utf8");
+  assert.equal(fullBytes.length, 4);
+  const ptyU = { pty_id: "p-utf8", project_id: "utf8proj", alive: true, shell: "sh", cwd: "/u" } as unknown as V2PtyInfo;
+  let scrollback = Buffer.alloc(0);
+  let failAttach = false;
+  const store = new PtyStore({
+    list: async () => ({ ptys: [ptyU] }),
+    attach: async () => {
+      if (failAttach) throw new Error("ERR_TEMP_UTF8_ATTACH");
+      return { pty: ptyU, scrollback_b64: scrollback.toString("base64"), end_offset: scrollback.length };
+    },
+  });
+  await store.opened("utf8proj", ptyU);
+  store.clear("utf8proj");
+
+  // Deliver byte 0 (`0xE4`, incomplete leading byte of `你`)
+  scrollback = fullBytes.subarray(0, 1);
+  store.handle(
+    event("pty.output", {
+      pty_id: "p-utf8",
+      project_id: "utf8proj",
+      offset: 0,
+      data_b64: fullBytes.subarray(0, 1).toString("base64"),
+    })
+  );
+  assert.equal(store.view("utf8proj")?.text, "");
+
+  // Miss bytes 1..2, deliver byte 3 (`0x78` = `'x'`) at offset 3 while attach fails
+  failAttach = true;
+  scrollback = fullBytes;
+  store.handle(
+    event("pty.output", {
+      pty_id: "p-utf8",
+      project_id: "utf8proj",
+      offset: 3,
+      data_b64: fullBytes.subarray(3, 4).toString("base64"),
+    })
+  );
+  await settle();
+  await settle();
+  assert.ok(store.view("utf8proj")?.gapBanner);
+  assert.equal(store.view("utf8proj")?.text.includes("\uFFFD"), false);
+
+  // Now sync succeeds -> appends bytes 1..3 onto the preserved decoder state -> exact `"你x"`!
+  failAttach = false;
+  await store.sync();
+  assert.equal(store.view("utf8proj")?.gapBanner, null);
+  assert.equal(store.view("utf8proj")?.text, "你x");
+  assert.equal(store.view("utf8proj")?.text.includes("\uFFFD"), false);
+});

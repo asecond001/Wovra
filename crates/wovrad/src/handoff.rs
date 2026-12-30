@@ -14,7 +14,7 @@ use crate::{
     redaction::{scrub, scrub_value},
     v2_store::{
         GitWorkspaceSnapshot, HandoffBasis, HistorySummary, NewHandoff, PendingHandoff, ProjectRecord,
-        SessionRecord, TurnRecord, V2Store, inspect_git_snapshot,
+        SessionRecord, TurnRecord, V2Store, inspect_git_summary,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -457,7 +457,7 @@ pub fn build_packet(
     let talk = read_conversation(s, &session.session_id, current_turn, &mut incomplete);
 
     let dir = session.work_dir(project);
-    let mut workspace = inspect_git_snapshot(&dir);
+    let mut workspace = inspect_git_summary(&dir);
     if !dir.is_dir() {
         incomplete.push("workspace: the directory of this session is gone".into());
     } else if !workspace.is_git_repo {

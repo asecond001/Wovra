@@ -11,11 +11,11 @@ import {
 import { getStyleNonce } from "./cspNonce";
 import {
   buildDiffIndex,
-  findAdjacentMatch,
   lineIndexAtOffset,
   lowerBoundOffset,
   searchDiffIndex,
   sliceFileDiff,
+  stepDiffMatch,
   type DiffMatchRange,
   type DiffSearchResult,
 } from "./diffIndex";
@@ -34,6 +34,12 @@ export interface CodeMirrorDiffViewerProps {
   untrackedFiles?: string[];
   /** Total untracked files count before capping display at 200. */
   untrackedTotalCount?: number;
+  /** Tracked non-untracked `status_short` lines when unified diff is empty (e.g. modified git submodule). */
+  trackedStatusShort?: string[];
+  /** Total changed entries reported by git status before truncation. */
+  totalChangedCount?: number;
+  /** True ONLY when workspace inspection verified 0 changed & 0 untracked with status_ok & !truncated. */
+  cleanVerified?: boolean;
   /** Explicit warning when workspace diff failed, drifted, or hit truncation limits (P1 #2). */
   warning?: string | null;
   onLoadFull?: () => void;
@@ -197,6 +203,9 @@ export function CodeMirrorDiffViewer({
   outdated = null,
   untrackedFiles = [],
   untrackedTotalCount = untrackedFiles.length,
+  trackedStatusShort = [],
+  totalChangedCount = trackedStatusShort.length + untrackedTotalCount,
+  cleanVerified = false,
   warning = null,
   onLoadFull,
   onLoadSample,
@@ -245,7 +254,7 @@ export function CodeMirrorDiffViewer({
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [searchResult, setSearchResult] = useState<DiffSearchResult | null>(null);
   const [searchSeq, setSearchSeq] = useState(0);
-  const [activeMatchIdx, setActiveMatchIdx] = useState(-1);
+  const [activeMatchIdx, setActiveMatchIdx] = useState<number | null>(null);
   const [activeRange, setActiveRange] = useState<DiffMatchRange | null>(null);
   const [currentFileLine, setCurrentFileLine] = useState<number | undefined>(undefined);
   const jumpLockRef = useRef<{ lineIndex: number; scrollTop: number } | null>(null);
@@ -363,7 +372,7 @@ export function CodeMirrorDiffViewer({
   useEffect(() => {
     if (!query || activeIndex.lineCount === 0) {
       setSearchResult(null);
-      setActiveMatchIdx(-1);
+      setActiveMatchIdx(null);
       setActiveRange(null);
       setSearchSeq((s) => s + 1);
       viewRef.current?.dispatch({ effects: setSearchOverlay.of(EMPTY_SEARCH_OVERLAY) });
@@ -372,9 +381,9 @@ export function CodeMirrorDiffViewer({
 
     const res = searchDiffIndex(activeIndex, query, { caseSensitive });
     setSearchResult(res);
-    const nextIdx = res.count > 0 ? 0 : -1;
+    const nextIdx: number | null = res.count > 0 ? 0 : null;
     const nextRange: DiffMatchRange | null =
-      nextIdx >= 0 ? { from: res.froms[0], to: res.tos[0] } : null;
+      nextIdx !== null ? { from: res.froms[0], to: res.tos[0] } : null;
     setActiveMatchIdx(nextIdx);
     setActiveRange(nextRange);
 
@@ -403,53 +412,28 @@ export function CodeMirrorDiffViewer({
     (direction: "next" | "prev") => {
       if (!searchResult || searchResult.totalMatches === 0) return;
       const view = viewRef.current;
-      const delta = direction === "next" ? 1 : -1;
-      const useAdjacent = !searchResult.totalExact || searchResult.truncated;
-      let wrapped =
-        ((activeMatchIdx + delta) % searchResult.totalMatches + searchResult.totalMatches) %
-        searchResult.totalMatches;
-
-      let nextRange: DiffMatchRange | null = null;
-      if (!useAdjacent || (direction === "next" && wrapped < searchResult.count && activeMatchIdx + 1 < searchResult.count) || (direction === "prev" && activeMatchIdx > 0 && activeMatchIdx <= searchResult.count)) {
-        nextRange = { from: searchResult.froms[wrapped], to: searchResult.tos[wrapped] };
-      } else {
-        // High-frequency non-overlapping continuation beyond the 50k cached array (P2 #8, P2 #11).
-        nextRange = findAdjacentMatch(
-          activeIndex,
-          searchResult.query,
-          activeRange ?? { from: 0, to: 0 },
-          direction,
-          searchResult.caseSensitive,
-          { froms: searchResult.froms, tos: searchResult.tos }
-        );
-        if (!searchResult.totalExact && nextRange) {
-          if (direction === "next" && activeRange && nextRange.from <= activeRange.from) {
-            wrapped = 0;
-          } else if (direction === "next") {
-            wrapped = activeMatchIdx + 1;
-          } else if (direction === "prev" && activeMatchIdx > 0) {
-            wrapped = activeMatchIdx - 1;
-          } else {
-            wrapped = searchResult.totalMatches - 1;
-          }
-        }
-      }
-
-      setActiveMatchIdx(wrapped);
-      setActiveRange(nextRange);
-      if (view && nextRange) {
-        const pos = Math.min(view.state.doc.length, nextRange.from);
+      // P2 #7: Step via `activeRange` adjacency without fabricating fake ordinals when `totalExact=false`.
+      const next = stepDiffMatch(
+        activeIndex,
+        searchResult,
+        { idx: activeMatchIdx, range: activeRange },
+        direction
+      );
+      setActiveMatchIdx(next.idx);
+      setActiveRange(next.range);
+      if (view && next.range) {
+        const pos = Math.min(view.state.doc.length, next.range.from);
         view.dispatch({
           effects: [
             setSearchOverlay.of({
               froms: searchResult.froms,
               tos: searchResult.tos,
-              activeRange: nextRange,
+              activeRange: next.range,
             }),
             EditorView.scrollIntoView(pos, { y: "center" }),
           ],
         });
-        syncFileForOffset(nextRange.from, view);
+        syncFileForOffset(next.range.from, view);
       }
       setSearchSeq((s) => s + 1);
     },
@@ -617,11 +601,13 @@ export function CodeMirrorDiffViewer({
               >
                 {searchResult.totalMatches === 0
                   ? "0 / 0"
-                  : `${activeMatchIdx + 1} / ${
-                      searchResult.totalExact
-                        ? searchResult.totalMatches.toLocaleString()
-                        : `${searchResult.count.toLocaleString()}+`
-                    }`}
+                  : activeMatchIdx !== null
+                    ? `${activeMatchIdx + 1} / ${
+                        searchResult.totalExact
+                          ? searchResult.totalMatches.toLocaleString()
+                          : `${searchResult.count.toLocaleString()}+`
+                      }`
+                    : `>${searchResult.count.toLocaleString()} 处 · 偏移 #${(activeRange?.from ?? 0).toLocaleString()}`}
               </span>
               <span
                 className="diff-search-ms"
@@ -660,19 +646,18 @@ export function CodeMirrorDiffViewer({
           {outdated}
         </div>
       )}
-      {!outdated && warning && (
-        <div className="host-note" role="alert" data-diff-warning="true">
-          {warning}
-        </div>
-      )}
-      {!outdated && state !== "complete" && (
-        <div className="host-note" role="alert">
-          {state === "not_ready"
-            ? DIFF_NOT_READY
-            : state === "preview"
-              ? `这里只显示了开头部分，完整 Diff 共 ${(totalBytes / 1024).toFixed(1)} KiB。`
-              : "Diff 不完整：内容缺失或可能被截断，不能仅据此完成审阅。"}{" "}
-          {onLoadFull && (
+      {!outdated && (warning || state !== "complete") && (
+        <div className="host-note" role="alert" data-diff-warning={warning ? "true" : undefined}>
+          {warning
+            ? state === "incomplete"
+              ? `Diff 不完整（不能仅据此完成审阅）：${warning}`
+              : warning
+            : state === "not_ready"
+              ? DIFF_NOT_READY
+              : state === "preview"
+                ? `这里只显示了开头部分，完整 Diff 共 ${(totalBytes / 1024).toFixed(1)} KiB。`
+                : "Diff 不完整：内容缺失或可能被截断，不能仅据此完成审阅。"}{" "}
+          {onLoadFull && state !== "complete" && (
             <button data-action="load-full-diff" onClick={onLoadFull}>
               {state === "preview" ? "加载完整 Diff" : "重新加载"}
             </button>
@@ -738,12 +723,51 @@ export function CodeMirrorDiffViewer({
 
       <div className="cm-diff-mount-wrap">
         {outdated || state === "not_ready" ? null : activeIndex.lineCount === 0 ? (
-          untrackedFiles.length > 0 ? (
+          loadingWorkspaceDiff ? (
+            <div className="wv-diff-empty" data-diff-loading="true">
+              <strong>正在读取工作区变更…</strong>
+              <span>正在校验 Git 状态指纹与工作区 Diff，请稍候。</span>
+            </div>
+          ) : trackedStatusShort.length > 0 || totalChangedCount > untrackedTotalCount ? (
+            <div className="wv-diff-empty" data-diff-tracked-summary="true">
+              <strong>
+                存在 {Math.max(trackedStatusShort.length, totalChangedCount - untrackedTotalCount)} 项跟踪变更未在 unified diff 中展示
+              </strong>
+              <span>
+                例如已修改的 Git 子模块、模式变更或二进制文件；以下为 `git status` 原始状态条目：
+              </span>
+              <ul className="diff-untracked-list">
+                {trackedStatusShort.map((line) => (
+                  <li key={line}>
+                    <code>{line}</code>
+                  </li>
+                ))}
+              </ul>
+              {untrackedFiles.length > 0 && (
+                <>
+                  <span>
+                    另有 {untrackedTotalCount} 个未跟踪新文件
+                    {untrackedTotalCount > untrackedFiles.length
+                      ? `（仅展示前 ${untrackedFiles.length} 个）`
+                      : ""}
+                    ：
+                  </span>
+                  <ul className="diff-untracked-list">
+                    {untrackedFiles.map((f) => (
+                      <li key={f}>
+                        <code>{f}</code>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+            </div>
+          ) : untrackedFiles.length > 0 ? (
             <div className="wv-diff-empty" data-diff-untracked="true">
               <strong>
                 当前仅有 {untrackedTotalCount} 个未跟踪新文件
                 {untrackedTotalCount > untrackedFiles.length
-                  ? `（仅展示前 ${untrackedFiles.length} 个）`
+                  ? `（仅展示前 ${untrackedFiles.length} 个，剩余 ${untrackedTotalCount - untrackedFiles.length} 个）`
                   : ""}
               </strong>
               <span>Git 未跟踪文件不直接输出 unified diff，以下为受控工作区探测到的新增文件：</span>
@@ -760,10 +784,15 @@ export function CodeMirrorDiffViewer({
               <strong>无法确认工作区是否干净</strong>
               <span>{warning ?? "工作区 Diff 或 Git 状态读取不完整，请重试刷新。"}</span>
             </div>
+          ) : cleanVerified ? (
+            <div className="wv-diff-empty" data-diff-clean="true">
+              <strong>工作区当前干净</strong>
+              <span>未检测到未暂存、已暂存或未跟踪改动；可在任务图点「看 Diff」或加载长 Diff 样本。</span>
+            </div>
           ) : (
-            <div className="wv-diff-empty">
+            <div className="wv-diff-empty" data-diff-idle="true">
               <strong>还没有打开 Diff</strong>
-              <span>工作区当前干净，可在 Worker 任务图里点「看 Diff」或加载长 Diff 样本。</span>
+              <span>点击「工作区 Diff」读取当前工作区变更，或在 Worker 任务图里查看候选 Diff。</span>
             </div>
           )
         ) : (

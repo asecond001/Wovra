@@ -314,6 +314,25 @@ export function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  // P2 #4: Verify backend-resolved `work_dir` matches the requested session scope; on drift,
+  // discard stale snapshots and trigger a rate-limited workspace metadata resync.
+  const loadV2WorkspaceRef = useRef<(() => Promise<void>) | null>(null);
+  const workDirSyncRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
+  const matchesWorkDir = useCallback(
+    (returned: string | null | undefined, expected: string | null | undefined): boolean => {
+      if (!returned || !expected) return true;
+      const norm = (p: string) => p.replace(/\/+$/, "") || "/";
+      return norm(returned) === norm(expected);
+    },
+    []
+  );
+  const resyncOnWorkDirMismatch = useCallback((key: string) => {
+    const now = Date.now();
+    if (workDirSyncRef.current.key === key && now - workDirSyncRef.current.at < 1500) return;
+    workDirSyncRef.current = { key, at: now };
+    void loadV2WorkspaceRef.current?.();
+  }, []);
+
   // Fetch atomic `(projectId, worktreeDir, seq)` Git snapshot + controlled `@file` index (P1 #4 & P1 #5).
   // Passes `sessionId` so the host validates ownership and runs inside the session's `worktree_path`.
   const refreshProjectGit = useCallback(
@@ -338,6 +357,11 @@ export function App() {
           .m1ExecTerminal("find . -type f -maxdepth 4", projectId, sessionId)
           .catch(() => null),
       ]);
+      // P2 #4: Reject snapshot when backend's canonical `work_dir` diverges from the requested scope.
+      if (gitRes?.work_dir && !matchesWorkDir(gitRes.work_dir, worktreeDir)) {
+        resyncOnWorkDirMismatch(`${projectId}:${worktreeDir ?? ""}->${gitRes.work_dir}`);
+        return;
+      }
       setGitState((prev) =>
         resolveProjectGitRefresh(prev, {
           projectId,
@@ -349,7 +373,7 @@ export function App() {
         })
       );
     },
-    []
+    [matchesWorkDir, resyncOnWorkDirMismatch]
   );
 
   useEffect(() => {
@@ -541,6 +565,7 @@ export function App() {
       setStatus(`读取项目与对话失败: ${errorText(err)}`);
     }
   }, [readV2Workspace]);
+  loadV2WorkspaceRef.current = loadV2Workspace;
 
   const recordsRef = useRef(records);
   recordsRef.current = records;
@@ -1471,6 +1496,16 @@ export function App() {
           return null;
         });
       if (generation !== diffGenRef.current) return;
+      // P2 #4: Discard & refresh session metadata if backend `work_dir` diverges from requested scope.
+      if (beforeRes?.work_dir && !matchesWorkDir(beforeRes.work_dir, worktreeDir)) {
+        setDiffState((prev) => {
+          const next = cancelWorkspaceDiffState(prev, ++diffGenRef.current);
+          diffStateRef.current = next;
+          return next;
+        });
+        resyncOnWorkDirMismatch(`${projId}:${worktreeDir ?? ""}->${beforeRes.work_dir}`);
+        return;
+      }
 
       const [unstaged, staged, findRes] = await Promise.all([
         window.wovra
@@ -1494,6 +1529,22 @@ export function App() {
           return null;
         });
       if (generation !== diffGenRef.current) return;
+      if (
+        (afterRes?.work_dir && !matchesWorkDir(afterRes.work_dir, worktreeDir)) ||
+        (beforeRes?.work_dir &&
+          afterRes?.work_dir &&
+          !matchesWorkDir(beforeRes.work_dir, afterRes.work_dir))
+      ) {
+        setDiffState((prev) => {
+          const next = cancelWorkspaceDiffState(prev, ++diffGenRef.current);
+          diffStateRef.current = next;
+          return next;
+        });
+        resyncOnWorkDirMismatch(
+          `${projId}:${worktreeDir ?? ""}->${afterRes?.work_dir ?? beforeRes?.work_dir ?? ""}`
+        );
+        return;
+      }
 
       setGitState((prev) =>
         resolveProjectGitRefresh(prev, {
@@ -1521,7 +1572,7 @@ export function App() {
         })
       );
     },
-    [activeProjectId, activeProjectMeta?.name]
+    [activeProjectId, activeProjectMeta?.name, matchesWorkDir, resyncOnWorkDirMismatch]
   );
 
   // P1 #1 / #3 / #4: Single coordinated project & worktree switch + drawer lifecycle effect.
@@ -1623,6 +1674,7 @@ export function App() {
   const terminal = useTerminal(
     activeProjectId,
     activeSessionIdForProject ?? null,
+    activeWorktreeDir,
     () => void refresh().catch(() => undefined)
   );
 
@@ -1788,6 +1840,9 @@ export function App() {
             outdated={diffOutdated}
             untrackedFiles={diffState.origin === "workspace" ? diffState.untrackedFiles : []}
             untrackedTotalCount={diffState.origin === "workspace" ? diffState.untrackedTotalCount : 0}
+            trackedStatusShort={diffState.origin === "workspace" ? diffState.trackedStatusShort : []}
+            totalChangedCount={diffState.origin === "workspace" ? diffState.totalChangedCount : 0}
+            cleanVerified={diffState.origin === "empty" && diffState.cleanVerified}
             warning={diffState.origin === "workspace" ? diffState.warning : null}
             onLoadFull={diff.target ? () => void loadFullDiff(diff) : undefined}
             onRefreshWorkspaceDiff={
@@ -1856,6 +1911,7 @@ export function App() {
             terminal={terminal}
             ptys={ptys}
             workspaceDir={activeProjectMeta?.repo_path ?? overview.workspace_dir}
+            worktreeDir={activeWorktreeDir}
             projectId={activeProjectId}
             projectName={activeProjectMeta?.name ?? null}
           />

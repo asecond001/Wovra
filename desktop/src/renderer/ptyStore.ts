@@ -282,9 +282,10 @@ export class PtyStore {
         gapBanner: missing ? "更早的终端输出已不可用，以下为最新缓冲" : null,
       });
     } catch {
-      // Preserve explicit gap state and last contiguous offset `entry.end`, and reset decoder.
+      // P2 #6: Preserve explicit gap state, last contiguous offset `entry.end`, AND the contiguous
+      // prefix `TextDecoder` (do NOT reset `entry.decoder`, because `entry.end` did not move and
+      // any leading byte of a split UTF-8 character at `entry.end` still belongs to the next sync!).
       entry.gapDirty = true;
-      entry.decoder = new TextDecoder();
       if (this.byProject.get(projectId) === entry && entry.view.pty.alive) {
         this.show(entry, { gapBanner: "终端滚动缓冲同步失败，存在未补齐的输出缺口" });
       }
@@ -292,11 +293,10 @@ export class PtyStore {
     entry.waiting = null;
     for (const w of waiting) {
       if (w.offset > entry.end) {
-        // P2 #6: NEVER render an out-of-order chunk past `entry.end` (which would cause `acbc`
-        // duplication when `sync()` later backfills `bc`). Keep `entry.end` at the last contiguous
-        // offset and retain an explicit gap banner until resync backfills cleanly.
+        // P2 #6: NEVER render an out-of-order chunk past `entry.end` (prevents `acbc` duplication),
+        // and preserve `entry.decoder` so split multi-byte UTF-8 chars at `entry.end` decode intact
+        // once resync backfills the missing bytes!
         entry.gapDirty = true;
-        entry.decoder = new TextDecoder();
         if (this.byProject.get(projectId) === entry && entry.view.pty.alive) {
           this.show(entry, {
             gapBanner: attachSucceeded

@@ -20,8 +20,18 @@ export interface DiffDrawerState {
   untrackedFiles: string[];
   /** Total untracked files reported before response/display truncation. */
   untrackedTotalCount: number;
-  /** True when git status itself hit the 200-entry truncation cap. */
+  /** Tracked non-untracked `status_short` lines when unified diff is empty (e.g. modified submodule). */
+  trackedStatusShort: string[];
+  /** Total entries reported by `git status` before truncation. */
+  totalChangedCount: number;
+  /** True when git status itself hit the 200-entry truncation cap or streaming byte/time budget. */
   statusTruncated: boolean;
+  /**
+   * True ONLY when a completed workspace inspection verified:
+   * `!loading && status_ok && !truncated && !drifted && total_changed_count === 0 && total_untracked_count === 0`.
+   * Only when `cleanVerified === true` may the UI display「工作区当前干净」.
+   */
+  cleanVerified: boolean;
   warning: string | null;
 }
 
@@ -45,7 +55,10 @@ export function initialDiffState(
     source: EMPTY_DIFF,
     untrackedFiles: [],
     untrackedTotalCount: 0,
+    trackedStatusShort: [],
+    totalChangedCount: 0,
     statusTruncated: false,
+    cleanVerified: false,
     warning: null,
   };
 }
@@ -71,7 +84,10 @@ export function setExplicitDiffState(
     source,
     untrackedFiles: [],
     untrackedTotalCount: 0,
+    trackedStatusShort: [],
+    totalChangedCount: 0,
     statusTruncated: false,
+    cleanVerified: false,
     warning: null,
   };
 }
@@ -97,15 +113,17 @@ export function switchDiffProjectState(
     source: EMPTY_DIFF,
     untrackedFiles: [],
     untrackedTotalCount: 0,
+    trackedStatusShort: [],
+    totalChangedCount: 0,
     statusTruncated: false,
+    cleanVerified: false,
     warning: null,
   };
 }
 
 /**
  * Unified request start transition for ALL diff loaders (workspace, sample, and full candidate diff).
- * Allocates/records a shared `(projectId, worktreeDir, generation)` token so out-of-order responses
- * or cross-project responses are strictly rejected.
+ * Clears `cleanVerified` immediately so loading never displays「工作区当前干净」.
  */
 export function beginDiffRequestState(
   prev: DiffDrawerState,
@@ -119,6 +137,7 @@ export function beginDiffRequestState(
     worktreeDir,
     generation: explicitGeneration ?? prev.generation + 1,
     loading: true,
+    cleanVerified: false,
     warning: null,
   };
 }
@@ -159,7 +178,10 @@ export function resolveExplicitDiffState(
     source: params.source,
     untrackedFiles: [],
     untrackedTotalCount: 0,
+    trackedStatusShort: [],
+    totalChangedCount: 0,
     statusTruncated: false,
+    cleanVerified: false,
     warning: null,
   };
 }
@@ -197,11 +219,11 @@ function extractUntracked(snap: V2GitSnapshot): { files: string[]; total: number
 
 /**
  * Evaluates raw `git diff` + `git diff --staged` + structured before/after `v2.project.git_status`
- * snapshots honestly (P1 #1 & P1 #2):
- * - Uses structured `head_sha`, `unborn_head`, `status_ok`, `status_error`, `status_digest`,
- *   `total_untracked_count`, and `truncated` (never relies on blocked `git rev-parse HEAD`).
- * - Detects BOTH HEAD movement AND in-place staging/working-tree drift between before/after snapshots.
- * - Never falls back to stale cache or claims "workspace clean" when status failed, drifted, or truncated.
+ * snapshots honestly:
+ * - Strictly gates `cleanVerified`: ONLY true when status succeeded, untruncated, undrifted, and
+ *   both `total_changed_count === 0` AND `total_untracked_count === 0`.
+ * - Surfaces tracked non-unified changes (e.g. modified git submodules or binary/ignored diffs)
+ *   explicitly instead of mislabeling them "clean" or "untracked only".
  * - Preserves real trailing spaces on unified diff lines (never calls `.trimEnd()`).
  * - Segments unstaged (Working Tree) vs staged (Staged) hunks with explicit headers.
  */
@@ -291,6 +313,12 @@ export function resolveWorkspaceDiffState(
   const untrackedInfo = after && afterOk ? extractUntracked(after) : { files: [], total: 0 };
   const untrackedFiles = untrackedInfo.files;
   const untrackedTotalCount = untrackedInfo.total;
+  const trackedStatusShort =
+    after && afterOk ? after.status_short.filter((line) => !line.startsWith("?? ")) : [];
+  const totalChangedCount =
+    after && afterOk
+      ? Math.max(after.total_changed_count ?? 0, trackedStatusShort.length + untrackedTotalCount)
+      : 0;
   const statusTruncated = Boolean(after?.truncated || untrackedTotalCount > untrackedFiles.length);
 
   // Join without `.trimEnd()` so real trailing spaces on unified diff lines are never destroyed.
@@ -327,7 +355,7 @@ export function resolveWorkspaceDiffState(
     warnings.push("读取期间工作区 HEAD 或暂存/改动快照已变化，请刷新获取一致的工作区 Diff。");
   }
   if (statusTruncated) {
-    const totalChanged = after?.total_changed_count ?? untrackedTotalCount;
+    const totalChanged = Math.max(after?.total_changed_count ?? 0, untrackedTotalCount);
     const shownCount = Math.max(after?.status_short.length ?? 0, untrackedFiles.length);
     const remaining = Math.max(0, totalChanged - shownCount);
     warnings.push(
@@ -338,25 +366,8 @@ export function resolveWorkspaceDiffState(
   }
 
   const incomplete = diffTruncated || errors.length > 0 || snapshotDrifted || statusTruncated;
-
-  // Both diff streams empty, but an error, drift, or status truncation occurred: NEVER claim clean!
-  if ((errors.length > 0 || snapshotDrifted || statusTruncated) && !combined && untrackedFiles.length === 0) {
-    return {
-      ...prev,
-      origin: "workspace",
-      loading: false,
-      untrackedFiles,
-      untrackedTotalCount,
-      statusTruncated,
-      warning: warnings.join("；"),
-      source: {
-        title: `工作区变更 · ${params.projectName}（读取不完整）`,
-        text: "",
-        state: "incomplete",
-        totalBytes: 0,
-      },
-    };
-  }
+  const hasTrackedNonUnified =
+    !combined && (trackedStatusShort.length > 0 || totalChangedCount > untrackedTotalCount);
 
   if (combined) {
     return {
@@ -365,7 +376,10 @@ export function resolveWorkspaceDiffState(
       loading: false,
       untrackedFiles,
       untrackedTotalCount,
+      trackedStatusShort,
+      totalChangedCount,
       statusTruncated,
+      cleanVerified: false,
       warning: warnings.length > 0 ? warnings.join("；") : null,
       source: {
         title: `工作区变更 · ${params.projectName}${scopeLabel ? ` (${scopeLabel})` : ""}`,
@@ -376,7 +390,52 @@ export function resolveWorkspaceDiffState(
     };
   }
 
-  // No tracked unified diff, but untracked files exist
+  // Tracked non-unified changes (e.g. modified git submodule or binary/ignored diff):
+  // NEVER claim clean or untracked-only!
+  if (hasTrackedNonUnified) {
+    return {
+      ...prev,
+      origin: "workspace",
+      loading: false,
+      untrackedFiles,
+      untrackedTotalCount,
+      trackedStatusShort,
+      totalChangedCount,
+      statusTruncated,
+      cleanVerified: false,
+      warning: warnings.length > 0 ? warnings.join("；") : null,
+      source: {
+        title: `工作区变更 · ${params.projectName}（跟踪变更未在 unified diff 展示）`,
+        text: "",
+        state: incomplete ? "incomplete" : "complete",
+        totalBytes: 0,
+      },
+    };
+  }
+
+  // Both diff streams empty, but an error, drift, or status truncation occurred: NEVER claim clean!
+  if ((errors.length > 0 || snapshotDrifted || statusTruncated) && untrackedFiles.length === 0) {
+    return {
+      ...prev,
+      origin: "workspace",
+      loading: false,
+      untrackedFiles,
+      untrackedTotalCount,
+      trackedStatusShort: [],
+      totalChangedCount,
+      statusTruncated,
+      cleanVerified: false,
+      warning: warnings.join("；"),
+      source: {
+        title: `工作区变更 · ${params.projectName}（读取不完整）`,
+        text: "",
+        state: "incomplete",
+        totalBytes: 0,
+      },
+    };
+  }
+
+  // No tracked unified diff and no tracked status entries, only untracked files exist
   if (untrackedFiles.length > 0) {
     return {
       ...prev,
@@ -384,7 +443,10 @@ export function resolveWorkspaceDiffState(
       loading: false,
       untrackedFiles,
       untrackedTotalCount,
+      trackedStatusShort: [],
+      totalChangedCount,
       statusTruncated,
+      cleanVerified: false,
       warning: warnings.length > 0 ? warnings.join("；") : null,
       source: {
         title: `工作区变更 · ${params.projectName}（仅未跟踪文件）`,
@@ -395,13 +457,24 @@ export function resolveWorkspaceDiffState(
     };
   }
 
+  // Strictly verified clean: status_ok, not truncated, not drifted, 0 changed, 0 untracked!
+  const cleanVerified =
+    beforeOk &&
+    afterOk &&
+    !incomplete &&
+    totalChangedCount === 0 &&
+    untrackedTotalCount === 0;
+
   return {
     ...prev,
     origin: "empty",
     loading: false,
     untrackedFiles: [],
     untrackedTotalCount: 0,
+    trackedStatusShort: [],
+    totalChangedCount: 0,
     statusTruncated: false,
+    cleanVerified,
     warning: warnings.length > 0 ? warnings.join("；") : null,
     source: EMPTY_DIFF,
   };

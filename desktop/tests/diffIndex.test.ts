@@ -8,6 +8,7 @@ import {
   lowerBoundOffset,
   searchDiffIndex,
   sliceFileDiff,
+  stepDiffMatch,
   WORKSPACE_SECTION_STAGED,
   WORKSPACE_SECTION_UNSTAGED,
 } from "../src/renderer/diffIndex";
@@ -218,4 +219,42 @@ test("diffIndex supports high-frequency non-overlapping bidirectional navigation
   const f2Slice = sliceFileDiff(segmented, 1);
   assert.match(f2Slice, /\+staged/);
   assert.doesNotMatch(f2Slice, /\+unstaged/);
+});
+
+test("stepDiffMatch navigates honestly by activeRange when totalExact=false without fabricating indices (Round 4 P2 #7)", () => {
+  const index = buildDiffIndex("a".repeat(100_000));
+  const res = searchDiffIndex(index, "a", { caseSensitive: false, maxMatches: 50_000 });
+  assert.equal(res.count, 50_000);
+  assert.equal(res.truncated, true);
+  assert.equal(res.totalExact, false);
+
+  let state: { idx: number | null; range: { from: number; to: number } | null } = {
+    idx: 0,
+    range: { from: res.froms[0], to: res.tos[0] },
+  };
+
+  // Step backward 1,001 times from offset 0 -> wraps to 99,999, then steps strictly by adjacency to 98,999!
+  for (let i = 0; i < 1_001; i++) {
+    state = stepDiffMatch(index, res, state, "prev");
+    assert.equal(state.idx, null, `step ${i}: must never fabricate an index when outside cached prefix`);
+  }
+  assert.deepEqual(state.range, { from: 98_999, to: 99_000 });
+  assert.equal(state.idx, null);
+
+  // Step forward 1,001 times -> returns cleanly to offset 0 with exact idx=0 restored!
+  for (let i = 0; i < 1_001; i++) {
+    state = stepDiffMatch(index, res, state, "next");
+  }
+  assert.deepEqual(state.range, { from: 0, to: 1 });
+  assert.equal(state.idx, 0);
+
+  // Re-entering the cached prefix from offset 50,000 restores exact idx=49,999
+  const backIntoPrefix = stepDiffMatch(
+    index,
+    res,
+    { idx: null, range: { from: 50_000, to: 50_001 } },
+    "prev"
+  );
+  assert.deepEqual(backIntoPrefix.range, { from: 49_999, to: 50_000 });
+  assert.equal(backIntoPrefix.idx, 49_999);
 });

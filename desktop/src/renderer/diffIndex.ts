@@ -528,3 +528,77 @@ export function lowerBoundOffset(offsets: Int32Array | number[], from: number): 
   }
   return lo;
 }
+
+export interface MatchStepState {
+  /** Exact 0-based ordinal inside `[0, totalMatches)` when known, or `null` when `totalExact=false` past cached window. */
+  idx: number | null;
+  range: DiffMatchRange | null;
+}
+
+/**
+ * Steps forward or backward across `searchResult` without ever fabricating a fake ordinal
+ * when `totalExact === false` (P2 #7):
+ * - Inside the cached `[0, count)` window, uses O(1) typed-array indexing.
+ * - Past the cached window (or wrapping backward from 0 when `!totalExact`), strictly advances
+ *   via `findAdjacentMatch` from `state.range`, returning `idx: null` until the match offset
+ *   re-enters the cached window (where binary search restores the exact 0-based ordinal!).
+ */
+export function stepDiffMatch(
+  index: DiffIndex,
+  result: DiffSearchResult,
+  state: MatchStepState,
+  direction: "next" | "prev"
+): MatchStepState {
+  if (result.totalMatches === 0 || result.count === 0) {
+    return { idx: null, range: null };
+  }
+
+  // Fast exact path: every match lives inside `result.froms`.
+  if (result.totalExact && !result.truncated) {
+    const cur = state.idx ?? 0;
+    const delta = direction === "next" ? 1 : -1;
+    const nextIdx = ((cur + delta) % result.count + result.count) % result.count;
+    return { idx: nextIdx, range: { from: result.froms[nextIdx], to: result.tos[nextIdx] } };
+  }
+
+  // Fast O(1) cached-window step when staying strictly inside `[0, result.count)`.
+  if (state.idx !== null) {
+    if (direction === "next" && state.idx + 1 < result.count) {
+      const nextIdx = state.idx + 1;
+      return { idx: nextIdx, range: { from: result.froms[nextIdx], to: result.tos[nextIdx] } };
+    }
+    if (direction === "prev" && state.idx > 0 && state.idx <= result.count) {
+      const nextIdx = state.idx - 1;
+      return { idx: nextIdx, range: { from: result.froms[nextIdx], to: result.tos[nextIdx] } };
+    }
+  }
+
+  const anchor = state.range ?? { from: result.froms[0], to: result.tos[0] };
+  const nextRange = findAdjacentMatch(
+    index,
+    result.query,
+    anchor,
+    direction,
+    result.caseSensitive,
+    { froms: result.froms, tos: result.tos }
+  );
+  if (!nextRange) {
+    return { idx: null, range: null };
+  }
+
+  // Check in O(log count) whether `nextRange` landed back inside the cached `[0, count)` window.
+  const k = lowerBoundOffset(result.froms, nextRange.from);
+  if (k < result.count && result.froms[k] === nextRange.from && result.tos[k] === nextRange.to) {
+    return { idx: k, range: nextRange };
+  }
+
+  // If total is exact (`totalExact === true`, e.g. 50,001 matches with 50,000 cached), compute exact ordinal;
+  // otherwise keep `idx: null` so UI never fabricates an internal ordinal like `50,999`.
+  if (result.totalExact && state.idx !== null) {
+    const delta = direction === "next" ? 1 : -1;
+    const nextIdx =
+      ((state.idx + delta) % result.totalMatches + result.totalMatches) % result.totalMatches;
+    return { idx: nextIdx, range: nextRange };
+  }
+  return { idx: null, range: nextRange };
+}
