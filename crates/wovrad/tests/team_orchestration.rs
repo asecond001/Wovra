@@ -9736,6 +9736,99 @@ async fn an_entry_for_the_branch_of_another_project_does_not_delete_it() {
     }
 }
 
+/// Something that has happened, or may go on, in another thread. Nobody waits for it forever, and
+/// nobody at all once the test is over, however it ended.
+#[derive(Clone, Default)]
+struct Signal(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl Signal {
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    fn set(&self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+
+    fn is_set(&self) -> bool {
+        *self.0.0.lock().unwrap()
+    }
+
+    /// For the threads of the daemon. Whether it happened in time.
+    fn hold(&self) -> bool {
+        let guard = self.0.0.lock().unwrap();
+        *self.0.1.wait_timeout_while(guard, Self::LIMIT, |set| !*set).unwrap().0
+    }
+
+    async fn wait(&self, what: &str) {
+        let this = self.clone();
+        assert!(tokio::task::spawn_blocking(move || this.hold()).await.unwrap(), "{what} did not happen");
+    }
+}
+
+/// Sets a signal at the end, also of a test that fails.
+struct SetOnDrop(Signal);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.set();
+    }
+}
+
+/// Holds the driver when it is at `stage` for the `nth` time after `after` has been reached.
+/// `exited` is when a driver has ended since it went on.
+struct Held {
+    there: Signal,
+    go_on: SetOnDrop,
+    exited: Signal,
+}
+
+fn hold_driver(d: &Running, after: Option<&'static str>, stage: &'static str, nth: usize) -> Held {
+    let (there, go_on, exited) = (Signal::default(), Signal::default(), Signal::default());
+    let held = Held { there: there.clone(), go_on: SetOnDrop(go_on.clone()), exited: exited.clone() };
+    let count = std::sync::Mutex::new((after.is_none(), 0));
+    d.state.set_team_stage_hook_for_test(Some(Arc::new(move |at: &str| {
+        let is_it = {
+            let mut c = count.lock().unwrap();
+            if c.0 && at == stage {
+                c.1 += 1;
+            }
+            c.0 |= Some(at) == after;
+            at == stage && c.1 == nth && !there.is_set()
+        };
+        if is_it {
+            there.set();
+            go_on.hold();
+        } else if at == "after_driver_exit" && go_on.is_set() {
+            exited.set();
+        }
+    })));
+    held
+}
+
+async fn create_team(d: &mut Running, goal: &str, features: &[&str], policy: &str) -> String {
+    let features: Vec<Value> = features.iter().map(|f| json!({ "feature_id": f, "title": f })).collect();
+    let create = json!({
+        "project_id": "proj-default", "goal": goal, "features": features, "loop_policy": policy
+    });
+    d.ok("v2.team.create", create).await["team"]["team_id"].as_str().unwrap().to_owned()
+}
+
+async fn change_policy_twice(d: &mut Running) {
+    for change in [
+        json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }),
+        json!({ "project_id": "proj-default", "sensitivity": "standard", "subscription_mode": "smooth_attended" }),
+    ] {
+        d.ok("v2.project.update", change).await;
+    }
+}
+
+fn find<'a>(team: &'a Value, list: &str, key: &str, value: &str) -> &'a Value {
+    let list = if list == "workers" { &team["workers"] } else { &team["team"][list] };
+    list.as_array().unwrap().iter().find(|x| x[key] == value).unwrap_or_else(|| panic!("{value}: {team}"))
+}
+
+const PLAIN_GOAL: &str = "用 neon 实现 one，用 astra 审查";
+
 /// Whoever drives a team may have been at its worktree while the policy of the project changed
 /// twice. What it writes then is not to reach the team that waits for the user, nor is the older
 /// policy to come back.
@@ -9743,87 +9836,202 @@ async fn an_entry_for_the_branch_of_another_project_does_not_delete_it() {
 async fn a_driver_that_comes_late_does_not_change_a_paused_team() {
     let w = World::new();
     let mut d = w.start().await;
-    let (at_work, go_on) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-    let (held, released) = (Arc::clone(&at_work), Arc::clone(&go_on));
-    d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
-        if stage == "after_worktree_ready" && !held.swap(true, Ordering::SeqCst) {
-            while !released.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-    })));
-    let create = json!({
-        "project_id": "proj-default",
-        "goal": "用 neon 实现 one，用 astra 审查",
-        "features": [{ "feature_id": "one", "title": "One" }]
-    });
-    let team = d.ok("v2.team.create", create).await;
-    let id = team["team"]["team_id"].as_str().unwrap().to_owned();
-    while !at_work.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    for change in [
-        json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }),
-        json!({ "project_id": "proj-default", "sensitivity": "standard", "subscription_mode": "smooth_attended" }),
-    ] {
-        d.ok("v2.project.update", change).await;
-    }
+    let held = hold_driver(&d, None, "after_worktree_ready", 1);
+    let id = create_team(&mut d, PLAIN_GOAL, &["one"], "per_feature_review").await;
+    held.there.wait("the worktree").await;
+    change_policy_twice(&mut d).await;
     let paused = d.ok("v2.team.get", json!({ "team_id": id })).await;
     assert_eq!(paused["team"]["status"], "paused", "{paused}");
-    go_on.store(true, Ordering::SeqCst);
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
-        assert_eq!(now["team"], paused["team"]);
-    }
-    d.state.set_team_stage_hook_for_test(None);
+    held.go_on.0.set();
+    held.exited.wait("the end of the driver").await;
+    let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+    assert_eq!(now["team"], paused["team"]);
     let resumed = d.ok("v2.team.resume", json!({ "team_id": id })).await;
     assert_eq!(resumed["preflight_ok"], true, "{resumed}");
     d.wait_team_status(&id, &["awaiting_integration"]).await;
     d.stop().await;
 }
 
-/// A worker that is being stopped is not given anything to do, however long that takes.
+/// The same if the team has been resumed before the driver goes on: what goes wrong for it then
+/// says nothing about the team as it is now, wherever it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_driver_that_comes_late_does_not_fail_a_resumed_team() {
+    let w = World::new();
+    let mut d = w.start().await;
+    d.state.enable_team_start_graph_tracking_for_test(true);
+    for (after, stage, nth) in [
+        // Of the lead and of the implementer, before a graph is claimed; before one is chosen.
+        (None, "before_steer_bind", 1),
+        (Some("after_worktree_ready"), "before_steer_bind", 1),
+        (None, "after_worktree_ready", 1),
+        (None, "before_bind_worker_worktree", 1),
+        (None, "before_driver_step", 2),
+    ] {
+        let held = hold_driver(&d, after, stage, nth);
+        let id = create_team(&mut d, PLAIN_GOAL, &["one"], "per_feature_review").await;
+        held.there.wait(stage).await;
+        let teams = rusqlite::Connection::open(find_db(&w.dir().join("state"), "teams_v2.db")).unwrap();
+        let sql = "SELECT graph_id FROM team_graphs WHERE team_id = ?1 AND graph_id NOT IN
+                     (SELECT graph_id FROM team_executions)";
+        let unclaimed: Vec<String> = {
+            let mut st = teams.prepare(sql).unwrap();
+            st.query_map([&id], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(unclaimed.len(), usize::from(stage == "before_steer_bind"), "{stage}");
+        change_policy_twice(&mut d).await;
+        let resumed = d.ok("v2.team.resume", json!({ "team_id": id })).await;
+        assert_eq!(resumed["preflight_ok"], true, "{stage}: {resumed}");
+        held.go_on.0.set();
+        let done = d.wait_team_status(&id, &["awaiting_integration"]).await;
+        assert_eq!(done["team"]["features"][0]["status"], "passed", "{stage}: {done}");
+        for graph in unclaimed {
+            assert_eq!(d.state.team_start_graph_count_for_test(&graph), 0, "{stage}");
+        }
+        d.ok("v2.team.cancel", json!({ "team_id": id })).await;
+    }
+    d.stop().await;
+}
+
+/// A worker is paused or discarded while the driver is about to give it something. It does not get
+/// that, its feature stays as it was left, and the others go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_stopped_before_it_starts_does_not_come_back() {
+    let w = World::new();
+    let mut d = w.start().await;
+    let two = "用 neon 实现 2 个 feature，用 astra 审查 SCENARIO_TWO_RECOVER";
+    let parallel = "用 neon 实现 2 个 feature，用 astra 审查 SCENARIO_PARALLEL_STRICT";
+    d.state.enable_team_start_graph_tracking_for_test(true);
+    for (after, stage) in [
+        (None, "before_bind_worker_worktree"),
+        (None, "after_worktree_ready"),
+        (Some("after_worktree_ready"), "before_steer_bind"),
+    ] {
+        for how in ["discard", "pause", "pause and resume"] {
+            let context = format!("{how} at {stage}");
+            let held = hold_driver(&d, after, stage, 1);
+            let id = create_team(&mut d, two, &["recover-1", "recover-2"], "per_feature_review").await;
+            held.there.wait(&context).await;
+            let before = d.ok("v2.team.get", json!({ "team_id": id })).await;
+            let worker = find(&before, "workers", "role", "implementer")["worker_id"].clone();
+            let teams = rusqlite::Connection::open(find_db(&w.dir().join("state"), "teams_v2.db")).unwrap();
+            let last = "SELECT graph_id FROM team_graphs WHERE team_id = ?1 ORDER BY rowid DESC LIMIT 1";
+            let graph: String = teams.query_row(last, [&id], |r| r.get(0)).unwrap();
+            let method = if how == "discard" { "v2.team.worker.discard" } else { "v2.team.worker.pause" };
+            d.ok(method, json!({ "worker_id": worker })).await;
+            let resume = json!({ "worker_id": worker, "resume": true });
+            if how == "pause and resume" {
+                d.ok("v2.team.worker.pause", resume.clone()).await;
+            }
+            let stopped = d.ok("v2.team.get", json!({ "team_id": id })).await;
+            held.go_on.0.set();
+            if how == "pause" {
+                held.exited.wait(&context).await;
+                let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+                assert_eq!(now["team"]["status"], "running", "{context}: {now}");
+                assert_eq!(now["team"]["features"], stopped["team"]["features"], "{context}");
+                assert_eq!(find(&now, "workers", "role", "implementer")["status"], "paused", "{context}");
+                d.ok("v2.team.worker.pause", resume).await;
+            }
+            let done = d.wait_team_status(&id, &["awaiting_integration"]).await;
+            let one = find(&done, "features", "feature_id", "recover-1");
+            assert_eq!(
+                find(&done, "features", "feature_id", "recover-2")["status"],
+                "passed",
+                "{context}: {done}"
+            );
+            if how == "discard" {
+                assert_eq!(one, find(&stopped, "features", "feature_id", "recover-1"), "{context}");
+                assert_eq!(one["status"], "cancelled", "{context}");
+                assert!(one["error"].as_str().unwrap().contains("discarded"), "{context}: {one}");
+            } else {
+                assert_eq!(one["status"], "passed", "{context}: {one}");
+            }
+            if stage == "before_steer_bind" {
+                assert_eq!(d.state.team_start_graph_count_for_test(&graph), 0, "{context}");
+            }
+            d.ok("v2.team.cancel", json!({ "team_id": id })).await;
+        }
+    }
+
+    // Those that are worked on at the same time do not even wait for it.
+    let held = hold_driver(&d, None, "after_worktree_ready", 1);
+    let id = create_team(&mut d, parallel, &["ps-1", "ps-2"], "parallel_and_verify").await;
+    held.there.wait("a parallel worker").await;
+    let team = d.ok("v2.team.get", json!({ "team_id": id })).await;
+    let features = team["team"]["features"].as_array().unwrap();
+    // Only the one that is held is not further than that.
+    let mut other = None;
+    for _ in 0..200 {
+        let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+        let done = |f: &&Value| f["status"] == "reviewing";
+        if let Some(f) = now["team"]["features"].as_array().unwrap().iter().find(done) {
+            other = Some(f["feature_id"].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let other = other.expect("the other feature went on");
+    let one = features.iter().find(|f| f["feature_id"] != other).unwrap()["feature_id"].as_str().unwrap();
+    let worker = find(&team, "workers", "feature_id", one)["worker_id"].clone();
+    d.ok("v2.team.worker.discard", json!({ "worker_id": worker })).await;
+    held.go_on.0.set();
+    let done = d.wait_team_status(&id, &["awaiting_integration"]).await;
+    assert_eq!(find(&done, "features", "feature_id", one)["status"], "cancelled", "{done}");
+    d.stop().await;
+}
+
+/// A worker that is being stopped is not given anything to do, however long that takes, although
+/// its team is still running and driven.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_is_being_stopped_is_not_dispatched_again() {
     let w = World::new();
     let mut d = w.start().await;
-    for (method, stopping, then) in [
-        ("v2.team.worker.pause", "after_begin_pause_stop", "paused"),
-        ("v2.team.worker.discard", "after_begin_discard_stop", "discarded"),
+    for (role, slow, skipped) in [
+        ("implementer", "SLOW_WORKER", "implementer_not_dispatched"),
+        ("reviewer", "SLOW_REVIEWER", "reviewer_not_dispatched"),
     ] {
-        let create = json!({
-            "project_id": "proj-default",
-            "goal": "用 neon 实现 one，用 astra 审查 SLOW_WORKER",
-            "features": [{ "feature_id": "one", "title": "One" }]
-        });
-        let team = d.ok("v2.team.create", create).await;
-        let id = team["team"]["team_id"].as_str().unwrap().to_owned();
-        let worker = loop {
+        // The team has something else to do when the first one is discarded.
+        let goal = format!("用 neon 实现 2 个 feature，用 astra 审查 SCENARIO_TWO_RECOVER {slow}");
+        for (method, stopping, then) in [
+            ("v2.team.worker.pause", "after_begin_pause_stop", "paused"),
+            ("v2.team.worker.discard", "after_begin_discard_stop", "discarded"),
+        ] {
+            let id = create_team(&mut d, &goal, &["recover-1", "recover-2"], "per_feature_review").await;
+            let mut worker = None;
+            for _ in 0..1000 {
+                let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+                let running = |x: &&Value| x["role"] == role && x["status"] == "running";
+                if let Some(x) = now["workers"].as_array().unwrap().iter().find(running) {
+                    worker = Some(x["worker_id"].as_str().unwrap().to_owned());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let worker = worker.unwrap_or_else(|| panic!("no {role} is running"));
+            // It stays in the middle of being stopped until the driver has been there and gone.
+            let (was_skipped, in_time, dispatched) =
+                (Signal::default(), Signal::default(), Signal::default());
+            let (skip, ok, again) = (was_skipped.clone(), in_time.clone(), dispatched.clone());
+            d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+                if stage == stopping && skip.hold() {
+                    ok.set();
+                } else if stage == skipped {
+                    skip.set();
+                } else if !ok.is_set()
+                    && matches!(stage, "after_worktree_ready" | "before_register_team_graph")
+                {
+                    again.set();
+                }
+            })));
+            d.ok(method, json!({ "worker_id": worker })).await;
             let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
-            let running = |x: &&Value| x["role"] == "implementer" && x["status"] == "running";
-            if let Some(x) = now["workers"].as_array().unwrap().iter().find(running) {
-                break x["worker_id"].as_str().unwrap().to_owned();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        let again = Arc::new(AtomicBool::new(false));
-        let seen = Arc::clone(&again);
-        d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
-            if stage == stopping {
-                std::thread::sleep(Duration::from_secs(1));
-            } else if stage == "after_worktree_ready" {
-                seen.store(true, Ordering::SeqCst);
-            }
-        })));
-        d.ok(method, json!({ "worker_id": worker })).await;
-        let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
-        let found = now["workers"].as_array().unwrap().iter().find(|x| x["worker_id"] == worker).unwrap();
-        assert_eq!(found["status"], then, "{now}");
-        assert!(!again.load(Ordering::SeqCst), "{method}: {now}");
-        assert_ne!(now["team"]["status"], "failed", "{now}");
-        d.state.set_team_stage_hook_for_test(None);
-        let _ = d.call("v2.team.cancel", json!({ "team_id": id })).await;
+            assert!(in_time.is_set(), "{method} {role}: the driver did not come: {now}");
+            assert!(!dispatched.is_set(), "{method} {role}: {now}");
+            assert_eq!(find(&now, "workers", "worker_id", &worker)["status"], then, "{now}");
+            assert_ne!(now["team"]["status"], "failed", "{now}");
+            d.state.set_team_stage_hook_for_test(None);
+            let _ = d.call("v2.team.cancel", json!({ "team_id": id })).await;
+        }
     }
     d.stop().await;
 }

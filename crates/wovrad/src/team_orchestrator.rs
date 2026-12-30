@@ -67,6 +67,9 @@ use wovra_m1::{
 };
 
 const NODE: &str = "worker-1";
+/// What a team may be in while it is driven, also with an approval that has just been asked for.
+const DRIVEN: [TeamRunStatus; 3] =
+    [TeamRunStatus::Planning, TeamRunStatus::Running, TeamRunStatus::AwaitingApproval];
 const POLL_INTERVAL: Duration = Duration::from_millis(60);
 const READONLY_SENTINEL: &str = ".wovra-readonly-sentinel";
 const MAX_DIFF_IN_PROMPT: usize = 32 * 1024;
@@ -3973,62 +3976,112 @@ impl TeamOrchestrator {
         thread::spawn(move || {
             loop {
                 let _ = this.team_store.take_needs_resume(&tid);
-                let res = this.drive_team(&tid);
-                if let Err(e) = res {
-                    let current = this.team_store.get_team(&tid).ok();
-                    if current.as_ref().is_some_and(|t| t.status.is_active()) {
-                        let err_str = e.to_string();
-                        if is_auth_or_quota_error(&err_str) {
-                            if let Some(t) = current {
-                                let missing = vec![MissingProviderDetail {
-                                    role: "runtime".into(),
-                                    alias: None,
-                                    harness: "provider".into(),
-                                    model: String::new(),
-                                    effort: None,
-                                    reason: err_str.clone(),
-                                    required_action: action_for_error(&err_str, "provider"),
-                                }];
-                                if let Ok(auth_wait) = this.team_store.suspend_for_auth_cas(
-                                    &tid,
-                                    Some(t.version),
-                                    &missing,
-                                    &err_str,
-                                ) {
-                                    this.emit_team_updated(&auth_wait, "awaiting_auth");
-                                }
-                            }
-                        } else if let Ok(failed) = this.team_store.transition_team_status_cas(
-                            &tid,
-                            None,
-                            &[TeamRunStatus::Planning, TeamRunStatus::Running],
-                            TeamRunStatus::Failed,
-                            Some(&err_str),
-                        ) {
-                            this.emit_team_updated(&failed, "failed");
-                        }
-                    }
-                }
+                let mut seen = None;
+                let superseded = match this.drive_team(&tid, &mut seen) {
+                    Ok(()) => false,
+                    Err(e) => this.settle_driver_error(&tid, seen, &e),
+                };
                 // Atomic exit check under `driver_state` lock: re-loop if a wakeup arrived during exit!
                 let mut st = this.driver_state.lock().unwrap_or_else(|e| e.into_inner());
                 let woken = st.wake_again.remove(&tid);
                 let persisted_wake = !this.closing.load(Ordering::SeqCst)
                     && this.team_store.take_needs_resume(&tid).unwrap_or(false);
-                if (woken || persisted_wake) && !this.closing.load(Ordering::SeqCst) {
+                if (woken || persisted_wake || superseded) && !this.closing.load(Ordering::SeqCst) {
                     continue;
                 }
                 st.running.remove(&tid);
                 this.ended.notify_all();
+                drop(st);
+                this.fire_stage_hook("after_driver_exit");
                 break;
             }
         });
     }
 
-    fn drive_team(self: &Arc<Self>, team_id: &str) -> Result<(), M1Error> {
+    /// Fails or suspends a team for what went wrong when it was driven at the generation `seen`.
+    /// Returns whether it is of another one by now: then this says nothing about the team, which has
+    /// to be driven again.
+    fn settle_driver_error(&self, team_id: &str, seen: Option<(u64, u64)>, e: &M1Error) -> bool {
+        let why = e.to_string();
+        loop {
+            // The generation is read after the version, so nothing can come in between unnoticed.
+            let Ok(team) = self.team_store.get_team(team_id) else { return false };
+            if !team.status.is_active() {
+                return false;
+            }
+            if let (Some(seen), Ok(now)) = (seen, self.team_store.team_generation(team_id))
+                && seen != now
+            {
+                eprintln!("wovrad: ignored what went wrong before team {team_id} was resumed: {why}");
+                return true;
+            }
+            let (settled, action) = if is_auth_or_quota_error(&why) {
+                let missing = vec![MissingProviderDetail {
+                    role: "runtime".into(),
+                    alias: None,
+                    harness: "provider".into(),
+                    model: String::new(),
+                    effort: None,
+                    reason: why.clone(),
+                    required_action: action_for_error(&why, "provider"),
+                }];
+                let version = Some(team.version);
+                (self.team_store.suspend_for_auth_cas(team_id, version, &missing, &why), "awaiting_auth")
+            } else {
+                let failed = self.team_store.transition_team_status_cas(
+                    team_id,
+                    Some(team.version),
+                    &[TeamRunStatus::Planning, TeamRunStatus::Running],
+                    TeamRunStatus::Failed,
+                    Some(&why),
+                );
+                (failed, "failed")
+            };
+            match settled {
+                Ok(team) => self.emit_team_updated(&team, action),
+                Err(e) if e.code() == ErrorCode::VersionConflict => continue,
+                Err(_) => {}
+            }
+            return false;
+        }
+    }
+
+    /// Whether what `worker` was given for `team`, both as they were then, does not count any more:
+    /// one of them was stopped, even if it goes on by now, or the policy changed. Whoever did that
+    /// also has the team driven again if it goes on.
+    fn is_superseded(&self, team: &TeamRun, worker: &TeamWorker) -> bool {
+        let now = (self.team_store.get_team(&team.team_id), self.team_store.get_worker(&worker.worker_id));
+        let (Ok(team_now), Ok(worker_now)) = now else { return false };
+        !team_now.status.is_active()
+            || team_now.policy_version != team.policy_version
+            || !worker_now.is_dispatchable()
+            || worker_now.stop_gen != worker.stop_gen
+    }
+
+    /// The result of what `worker` was given, unless that failed only because it was superseded.
+    fn unless_superseded(
+        &self,
+        team: &TeamRun,
+        worker: &TeamWorker,
+        res: Result<bool, M1Error>,
+    ) -> Result<bool, M1Error> {
+        match res {
+            // That a reviewer has changed something is reported in any case.
+            Err(e) if !e.message().contains("ERR_READONLY_VIOLATION") && self.is_superseded(team, worker) => {
+                eprintln!("wovrad: worker {} was stopped meanwhile: {e}", worker.worker_id);
+                Ok(false)
+            }
+            res => res,
+        }
+    }
+
+    /// Sets `seen` to the generation of the team that is driven, for what may go wrong.
+    fn drive_team(self: &Arc<Self>, team_id: &str, seen: &mut Option<(u64, u64)>) -> Result<(), M1Error> {
         loop {
             if self.closing.load(Ordering::SeqCst) {
                 return Ok(());
             }
+            *seen = Some(self.team_store.team_generation(team_id)?);
             let team = self.team_store.get_team(team_id)?;
             if !team.status.is_active() {
                 return Ok(());
@@ -4042,6 +4095,7 @@ impl TeamOrchestrator {
                 );
                 return Ok(());
             }
+            self.fire_stage_hook("before_driver_step");
 
             if team.status == TeamRunStatus::Planning {
                 if !self.run_planning_phase(&team, &project)? {
@@ -4408,7 +4462,7 @@ impl TeamOrchestrator {
                         attempt += 1;
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return self.unless_superseded(team, &lead_worker, Err(e)),
                 }
             }
         };
@@ -4725,7 +4779,7 @@ impl TeamOrchestrator {
                         attempt += 1;
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return self.unless_superseded(team, &lead_worker, Err(e)),
                 }
             }
         };
@@ -5167,10 +5221,6 @@ impl TeamOrchestrator {
             return Ok(false);
         }
 
-        let repo_dir = PathBuf::from(&project.repo_path);
-        let is_fix = feature.status == TeamFeatureStatus::Fixing;
-        let next_round = feature.current_round + 1;
-
         // #1, #3 & #6: Atomically get or create+bind the Implementer worker with policy_version + active gate!
         let (worker, spawned_now) = self.team_store.spawn_or_get_feature_worker(
             &team.team_id,
@@ -5192,9 +5242,26 @@ impl TeamOrchestrator {
             },
         )?;
         // Not one that is being stopped either: the team is still running then.
-        if !is_dispatchable(&worker) {
+        if !worker.is_dispatchable() {
+            self.fire_stage_hook("implementer_not_dispatched");
             return Ok(false);
         }
+        let res = self.run_implementer(team, project, feature, worker.clone(), spawned_now);
+        self.unless_superseded(team, &worker, res)
+    }
+
+    /// What the implementer that [`Self::run_implement_or_fix`] has chosen does.
+    fn run_implementer(
+        &self,
+        team: &TeamRun,
+        project: &ProjectRecord,
+        feature: &TeamFeature,
+        worker: TeamWorker,
+        spawned_now: bool,
+    ) -> Result<bool, M1Error> {
+        let repo_dir = PathBuf::from(&project.repo_path);
+        let is_fix = feature.status == TeamFeatureStatus::Fixing;
+        let next_round = feature.current_round + 1;
         if spawned_now {
             let _ = self.team_store.record_tool_call(
                 &team.team_id,
@@ -5219,15 +5286,20 @@ impl TeamOrchestrator {
         let (worktree_path, _branch_name, base_sha, expected_head) =
             self.ensure_worker_worktree(&repo_dir, project, team, feature, &worker)?;
         self.fire_stage_hook("after_worktree_ready");
-        let worker = self.team_store.get_worker(&worker.worker_id)?;
+        let given = (worker.worker_id.as_str(), worker.stop_gen);
+        let worker_now = self.team_store.get_worker(&worker.worker_id)?;
 
         let next_feat_status =
             if is_fix { TeamFeatureStatus::Fixing } else { TeamFeatureStatus::Implementing };
-        // Git took a while. If the team has been paused or its policy changed, this is over, and
-        // whoever resumes it has it driven again.
+        // Git took a while. If the team or the worker has been stopped, this is over, and whoever
+        // resumes it has it driven again.
         let team = match self.team_store.update_feature_cas(
             &team.team_id,
-            ExpectedTeam::RunningUnder(project.policy_version),
+            ExpectedTeam::Running {
+                policy_version: project.policy_version,
+                feature: feature.status,
+                worker: Some(given),
+            },
             &feature.feature_id,
             next_feat_status,
             None,
@@ -5246,6 +5318,8 @@ impl TeamOrchestrator {
             Err(e) if is_team_superseded_error(&e) => return Ok(false),
             Err(e) => return Err(e),
         };
+        // Not stopped since it was read, so it is as it was then.
+        let worker = worker_now;
         self.emit_team_updated(&team, next_feat_status.as_str());
 
         // #6: Persistent spawn role briefs (`lead_brief`) have no 100-row cap; per-turn
@@ -5493,7 +5567,11 @@ impl TeamOrchestrator {
             }
             let updated = match self.team_store.update_feature_cas(
                 &team.team_id,
-                ExpectedTeam::RunningUnder(project.policy_version),
+                ExpectedTeam::Running {
+                    policy_version: project.policy_version,
+                    feature: feature.status,
+                    worker: None,
+                },
                 &feature.feature_id,
                 TeamFeatureStatus::Passed,
                 None,
@@ -5527,7 +5605,6 @@ impl TeamOrchestrator {
             PathBuf::from(impl_worker.worktree_path.as_deref().ok_or_else(|| {
                 M1Error::new(ErrorCode::Internal, "implementer worker has no worktree_path")
             })?);
-        let repo_dir = PathBuf::from(&project.repo_path);
 
         // #1 & #6: Atomically bind Reviewer worker to `(team_id, feature_id)` in ONE transaction!
         let (reviewer_worker, spawned_now) = self.team_store.spawn_or_get_feature_worker(
@@ -5553,9 +5630,35 @@ impl TeamOrchestrator {
                 status: TeamWorkerStatus::Pending,
             },
         )?;
-        if !is_dispatchable(&reviewer_worker) {
+        if !reviewer_worker.is_dispatchable() {
+            self.fire_stage_hook("reviewer_not_dispatched");
             return Ok(false);
         }
+        let res = self.run_reviewer(
+            team,
+            project,
+            feature,
+            impl_wid,
+            worktree_path,
+            reviewer_worker.clone(),
+            spawned_now,
+        );
+        self.unless_superseded(team, &reviewer_worker, res)
+    }
+
+    /// What the reviewer that [`Self::run_review_gate`] has chosen does.
+    #[allow(clippy::too_many_arguments)]
+    fn run_reviewer(
+        &self,
+        team: &TeamRun,
+        project: &ProjectRecord,
+        feature: &TeamFeature,
+        impl_wid: &str,
+        worktree_path: PathBuf,
+        reviewer_worker: TeamWorker,
+        spawned_now: bool,
+    ) -> Result<bool, M1Error> {
+        let repo_dir = PathBuf::from(&project.repo_path);
         if spawned_now {
             let _ = self.team_store.record_tool_call(
                 &team.team_id,
@@ -6590,7 +6693,7 @@ impl TeamOrchestrator {
                                 let awaiting = self.team_store.set_team_approval_cas(
                                     &team.team_id,
                                     None,
-                                    &[],
+                                    &DRIVEN,
                                     TeamRunStatus::AwaitingApproval,
                                     Some(&a.approval_id),
                                 )?;
@@ -6639,7 +6742,7 @@ impl TeamOrchestrator {
                                 let paused = self.team_store.transition_team_status_cas(
                                     &team.team_id,
                                     None,
-                                    &[],
+                                    &DRIVEN,
                                     TeamRunStatus::Paused,
                                     Some("ERR_APPROVAL_OUTDATED: pending approval invalidated"),
                                 )?;
@@ -6693,7 +6796,8 @@ impl TeamOrchestrator {
             if cur_worker.status == TeamWorkerStatus::Paused {
                 return Ok(WorkerTurnOutcome::Paused);
             }
-            if cur_worker.status.is_terminal() || cur_worker.status == TeamWorkerStatus::Stopping {
+            // Perhaps stopped and resumed since the last look: this graph is not what it does now.
+            if !cur_worker.is_dispatchable() || cur_worker.stop_gen != worker.stop_gen {
                 return Ok(WorkerTurnOutcome::Stopped);
             }
             let cur_proj = self.v2_store.get_project(&team.project_id)?;
@@ -6740,17 +6844,7 @@ impl TeamOrchestrator {
                     NodeStatus::Discarded => {
                         // #2: If the worker/team is still active (external discard, not our pause/cancel),
                         // freeze into `awaiting_user` reconciling instead of cancelling and re-looping!
-                        let cw = self.team_store.get_worker(&worker.worker_id).ok();
-                        let ct = self.team_store.get_team(&team.team_id).ok();
-                        let still_active = ct.as_ref().is_some_and(|t| t.status.is_active())
-                            && cw.as_ref().is_some_and(|w| {
-                                !w.status.is_terminal()
-                                    && !matches!(
-                                        w.status,
-                                        TeamWorkerStatus::Paused | TeamWorkerStatus::Stopping
-                                    )
-                            });
-                        if still_active {
+                        if !self.is_superseded(team, worker) {
                             let why = format!(
                                 "ERR_GRAPH_DISCARDED_RECONCILING: worker graph {} was discarded while active; manual reconciliation required",
                                 exec.graph_id
@@ -6877,6 +6971,7 @@ impl TeamOrchestrator {
             phase: phase.to_owned(),
             round,
             graph_id: graph.id.clone(),
+            expected_stop_gen: worker.stop_gen,
             prompt_digest: prompt_digest.to_owned(),
             steer_ids: steer_ids.to_vec(),
             expected_max_steer_id,
@@ -7134,7 +7229,7 @@ impl TeamOrchestrator {
 
         let fresh_proj = self.open_project(&team.project_id)?;
         let fresh_team = self.team_store.get_team(&team.team_id)?;
-        if !fresh_team.status.is_active()
+        if self.is_superseded(team, worker)
             || fresh_proj.policy_version != project.policy_version
             || fresh_proj.is_strict()
         {
@@ -11095,14 +11190,14 @@ fn is_steer_cas_conflict(e: &M1Error) -> bool {
 
 /// The team was paused, stopped or put under another policy meanwhile.
 fn is_team_superseded_error(e: &M1Error) -> bool {
-    let codes = ["ERR_TEAM_STATE_CONFLICT", "ERR_TEAM_STOPPING", "ERR_TEAM_TERMINAL", "ERR_POLICY_CHANGED"];
+    let codes = [
+        "ERR_DISPATCH_SUPERSEDED",
+        "ERR_TEAM_STATE_CONFLICT",
+        "ERR_TEAM_STOPPING",
+        "ERR_TEAM_TERMINAL",
+        "ERR_POLICY_CHANGED",
+    ];
     e.code() == ErrorCode::VersionConflict && codes.iter().any(|c| e.message().contains(c))
-}
-
-/// Whether a worker may be given something to do.
-fn is_dispatchable(worker: &TeamWorker) -> bool {
-    !worker.status.is_terminal()
-        && !matches!(worker.status, TeamWorkerStatus::Paused | TeamWorkerStatus::Stopping)
 }
 
 fn is_execution_stale_error(e: &M1Error) -> bool {

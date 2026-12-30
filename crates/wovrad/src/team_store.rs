@@ -343,11 +343,12 @@ CREATE TABLE IF NOT EXISTS team_used_ids (
 
 /// What a change of a feature was decided on.
 #[derive(Debug, Clone, Copy)]
-pub enum ExpectedTeam {
+pub enum ExpectedTeam<'a> {
     /// Just this version of the team.
     Version(u64),
-    /// A team that is running under this policy. Others may change it meanwhile, but not pause it.
-    RunningUnder(u64),
+    /// A team that is running under this policy, with the feature still in this phase and its
+    /// worker, if given, not stopped since it had this `stop_gen`. Anything else may have changed.
+    Running { policy_version: u64, feature: TeamFeatureStatus, worker: Option<(&'a str, u64)> },
 }
 
 pub fn validate_loop_policy(policy: &str) -> Result<(), M1Error> {
@@ -1064,6 +1065,14 @@ pub struct TeamWorker {
     pub updated_at_ms: u64,
 }
 
+impl TeamWorker {
+    /// Whether it may be given something to do.
+    pub fn is_dispatchable(&self) -> bool {
+        !self.status.is_terminal()
+            && !matches!(self.status, TeamWorkerStatus::Paused | TeamWorkerStatus::Stopping)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeamExecutionRecord {
     pub execution_id: String,
@@ -1179,6 +1188,8 @@ pub struct NewExecutionIntentInput {
     pub phase: String,
     pub round: u32,
     pub graph_id: String,
+    /// `stop_gen` of the worker when it was given this. It has been stopped since if that changed.
+    pub expected_stop_gen: u64,
     pub prompt_digest: String,
     pub steer_ids: Vec<i64>,
     pub expected_max_steer_id: i64,
@@ -1981,6 +1992,16 @@ impl TeamStore {
             .query_row("SELECT combo_test_cmd FROM team_runs WHERE team_id = ?1", [team_id], |r| r.get(0))
             .optional()?;
         Ok(cmd.flatten())
+    }
+
+    /// What changes whenever a team as a whole is stopped, and so before it can be resumed: its
+    /// policy and how often its lead was stopped.
+    pub fn team_generation(&self, team_id: &str) -> Result<(u64, u64), M1Error> {
+        let sql = "SELECT policy_version, (SELECT COALESCE(SUM(stop_gen), 0) FROM team_workers w
+                      WHERE w.team_id = t.team_id AND w.role = 'lead')
+                   FROM team_runs t WHERE team_id = ?1";
+        let row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64));
+        Ok(self.db().query_row(sql, [team_id], row)?)
     }
 
     pub fn set_needs_resume(&self, team_id: &str, needs: bool) -> Result<(), M1Error> {
@@ -3624,7 +3645,7 @@ impl TeamStore {
     pub fn update_feature_cas(
         &self,
         team_id: &str,
-        expected: ExpectedTeam,
+        expected: ExpectedTeam<'_>,
         feature_id: &str,
         status: TeamFeatureStatus,
         current_round: Option<u32>,
@@ -3648,7 +3669,7 @@ impl TeamStore {
             let cur = load_team_in(tx, team_id)?;
             match expected {
                 ExpectedTeam::Version(v) => require_cas_and_non_terminal(&cur, Some(v), &[])?,
-                ExpectedTeam::RunningUnder(policy_version) => {
+                ExpectedTeam::Running { policy_version, feature, worker } => {
                     require_cas_and_non_terminal(&cur, None, &[TeamRunStatus::Running])?;
                     if cur.policy_version != policy_version {
                         return Err(M1Error::new(
@@ -3658,6 +3679,28 @@ impl TeamStore {
                                 cur.policy_version
                             ),
                         ));
+                    }
+                    let is_now = cur.features.iter().find(|f| f.feature_id == feature_id);
+                    if is_now.is_none_or(|f| f.status != feature) {
+                        return Err(M1Error::new(
+                            ErrorCode::VersionConflict,
+                            format!(
+                                "ERR_DISPATCH_SUPERSEDED: feature {feature_id:?} is {:?}, expected {feature:?}",
+                                is_now.map(|f| f.status)
+                            ),
+                        ));
+                    }
+                    if let Some((worker_id, stop_gen)) = worker {
+                        require_dispatchable(&load_worker_in(tx, worker_id)?, stop_gen)?;
+                        let slot = is_now.and_then(|f| f.implementer_worker_id.as_deref());
+                        if slot != Some(worker_id) {
+                            return Err(M1Error::new(
+                                ErrorCode::VersionConflict,
+                                format!(
+                                    "ERR_DISPATCH_SUPERSEDED: feature {feature_id:?} is of worker {slot:?}, not {worker_id:?}"
+                                ),
+                            ));
+                        }
                     }
                 }
             }
@@ -4943,17 +4986,7 @@ impl TeamStore {
                 ));
             }
             let worker = load_worker_in(tx, &input.worker_id)?;
-            if worker.status.is_terminal()
-                || matches!(worker.status, TeamWorkerStatus::Paused | TeamWorkerStatus::Stopping)
-            {
-                return Err(M1Error::new(
-                    ErrorCode::VersionConflict,
-                    format!(
-                        "worker {:?} is {:?} and cannot start a new execution",
-                        worker.worker_id, worker.status
-                    ),
-                ));
-            }
+            require_dispatchable(&worker, input.expected_stop_gen)?;
             let actual_max_steer: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(id), 0) FROM team_worker_messages
                  WHERE worker_id = ?1 AND direction IN ('user_steer', 'lead_to_worker') AND consumed = 0",
@@ -6817,6 +6850,20 @@ pub struct FeatureAdvance<'a> {
     pub error: Option<&'a str>,
 }
 
+/// That a worker may be given something to do and has not been stopped since `stop_gen`.
+fn require_dispatchable(worker: &TeamWorker, stop_gen: u64) -> Result<(), M1Error> {
+    if worker.is_dispatchable() && worker.stop_gen == stop_gen {
+        return Ok(());
+    }
+    Err(M1Error::new(
+        ErrorCode::VersionConflict,
+        format!(
+            "ERR_DISPATCH_SUPERSEDED: worker {:?} is {:?}@gen={} and cannot start a new execution of gen={stop_gen}",
+            worker.worker_id, worker.status, worker.stop_gen
+        ),
+    ))
+}
+
 fn require_cas_and_non_terminal(
     cur: &TeamRun,
     expected_version: Option<u64>,
@@ -7908,6 +7955,7 @@ mod tests {
                 phase: "implement".into(),
                 round: 1,
                 graph_id: "g-1".into(),
+                expected_stop_gen: 0,
                 prompt_digest: "d1".into(),
                 steer_ids: vec![],
                 expected_max_steer_id: 0,
@@ -8336,6 +8384,7 @@ mod tests {
                 phase: "review".into(),
                 round: 1,
                 graph_id: "g-rev-1".into(),
+                expected_stop_gen: 0,
                 prompt_digest: "d-rev".into(),
                 steer_ids: vec![],
                 expected_max_steer_id: 0,
@@ -8454,6 +8503,7 @@ mod tests {
                 phase: "implement".into(),
                 round: 1,
                 graph_id: "g-claim-1".into(),
+                expected_stop_gen: 0,
                 prompt_digest: "d1".into(),
                 steer_ids: vec![],
                 expected_max_steer_id: 0,
@@ -8598,6 +8648,7 @@ mod tests {
                 phase: "implement".into(),
                 round: 1,
                 graph_id: "g-r6-1".into(),
+                expected_stop_gen: 0,
                 prompt_digest: "d1".into(),
                 steer_ids: vec![],
                 expected_max_steer_id: 0,
@@ -8949,6 +9000,7 @@ mod tests {
                 phase: "implement".into(),
                 round: 1,
                 graph_id: "g-r7-1".into(),
+                expected_stop_gen: 0,
                 prompt_digest: "d1".into(),
                 steer_ids: vec![],
                 expected_max_steer_id: 0,
@@ -8983,6 +9035,54 @@ mod tests {
             )
             .unwrap();
         store.register_team_graph("g-r7-2", &team.team_id).unwrap();
+
+        // What was decided before the worker was stopped, or for another phase, is over, although the
+        // worker is free again and the policy the same.
+        let resumed = store.get_team(&team.team_id).unwrap();
+        let stale = store.begin_execution_intent(&NewExecutionIntentInput {
+            team_id: team.team_id.clone(),
+            expected_policy_version: 2,
+            worker_id: w.worker_id.clone(),
+            feature_id: Some("f1".into()),
+            phase: "implement".into(),
+            round: 1,
+            graph_id: "g-r7-stale".into(),
+            expected_stop_gen: 1,
+            prompt_digest: "d1".into(),
+            steer_ids: vec![],
+            expected_max_steer_id: 0,
+        });
+        assert!(stale.unwrap_err().message().contains("ERR_DISPATCH_SUPERSEDED"));
+        let phase = resumed.features[0].status;
+        let start = |feature, stop_gen| {
+            let worker = Some((w.worker_id.as_str(), stop_gen));
+            let expected = ExpectedTeam::Running { policy_version: 2, feature, worker };
+            let next = TeamFeatureStatus::Implementing;
+            store.update_feature_cas(
+                &team.team_id,
+                expected,
+                "f1",
+                next,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        for (feature, stop_gen) in [(phase, 1), (TeamFeatureStatus::Cancelled, 2)] {
+            let e = start(feature, stop_gen).unwrap_err();
+            assert!(e.message().contains("ERR_DISPATCH_SUPERSEDED"), "{e}");
+        }
+        assert_eq!(store.get_team(&team.team_id).unwrap(), resumed);
+        start(phase, 2).unwrap();
+
         let exec2 = store
             .begin_execution_intent(&NewExecutionIntentInput {
                 team_id: team.team_id.clone(),
@@ -8992,6 +9092,7 @@ mod tests {
                 phase: "implement".into(),
                 round: 1,
                 graph_id: "g-r7-2".into(),
+                expected_stop_gen: 2,
                 prompt_digest: "d2".into(),
                 steer_ids: vec![],
                 expected_max_steer_id: 0,
