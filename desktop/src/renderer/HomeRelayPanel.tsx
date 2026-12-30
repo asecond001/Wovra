@@ -427,13 +427,7 @@ export function HomeRelayPanel({
       setRevocationReport(res);
       setConfirmRevoke(null);
       await loadDevicesPage(0, false);
-      onStatus(
-        res.revoked
-          ? `设备 ${confirm.deviceId} 已在 Home 确认吊销`
-          : res.complete && res.home === "not_paired" && res.account === "revoked"
-            ? `设备 ${confirm.deviceId} 已完成账号目录吊销（本机 Home 未配对）`
-            : `设备 ${confirm.deviceId} 吊销请求已记录，等待 Home 确认`
-      );
+      onStatus(formatRevocationBreakdown(res).statusBarText);
     } catch (err) {
       if (!mountedRef.current) return;
       const msg = describeOnboardingError(err);

@@ -941,6 +941,9 @@ test("validate.ts preserves trailing spaces in POSIX project/worktree paths (Pha
   assert.throws(() => validate.v2HomeRevokeDeviceOptions({ expected_device_key: "" }));
   assert.throws(() => validate.v2HomeRevokeDeviceOptions({ expected_device_key: "   " }));
   assert.throws(() => validate.v2HomeRevokeDeviceOptions({ target_source: "other" }));
+  assert.throws(() =>
+    validate.v2HomeRevokeDeviceOptions({ expected_device_key: null, target_source: "both" })
+  );
 });
 
 test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate conflicting keys across same-page, cross-page & refresh", () => {
@@ -1260,4 +1263,51 @@ test("Round 4 P1 #3: per-row device_sources, keyed receipts & badges isolate con
   assert.equal(realPendingBreakdown.confirmedRevoked, false);
   assert.equal(realPendingBreakdown.statusKind, "pending");
   assert.match(realPendingBreakdown.badgeText, /待 Home 确认吊销/);
+  assert.match(realPendingBreakdown.statusBarText, /等待 Home 确认/);
+
+  // Round 7 P2 #4: Account-only pending (`home=not_paired, pending=["account"]`) MUST NOT say "等待 Home"!
+  const acctPendingBreakdown = formatRevocationBreakdown({
+    ...reportK2,
+    complete: false,
+    pending: ["account"],
+    home: "not_paired",
+    account: "pending",
+    account_revoked: false,
+  });
+  assert.equal(acctPendingBreakdown.confirmedRevoked, false);
+  assert.equal(acctPendingBreakdown.statusKind, "pending");
+  assert.match(acctPendingBreakdown.badgeText, /等待账号目录同步/);
+  assert.match(acctPendingBreakdown.statusBarText, /等待账号目录同步/);
+  assert.doesNotMatch(acctPendingBreakdown.badgeText, /等待 Home|待 Home/);
+  assert.doesNotMatch(acctPendingBreakdown.statusBarText, /等待 Home|待 Home/);
+
+  // Round 7 P2 #5: Consumes `pending_relays` (filtering confirmed items and counting unconfirmed
+  // historical unknown-URL items even when current `relays` is empty/confirmed)!
+  const historicalRelaysBreakdown = formatRevocationBreakdown({
+    ...reportK1,
+    complete: false,
+    pending: ["relay"],
+    relay: "pending",
+    relay_route_revoked: false,
+    relays: [{ relay_url: "wss://relay.example", confirmed_generation: 7 }],
+    policy_generation: 7,
+    pending_relays: [
+      {
+        relay_url: "wss://relay.example",
+        ticket_id: "t-new",
+        revoked_generation: 7,
+        confirmed_generation: 7,
+      },
+      {
+        relay_url: null,
+        ticket_id: "t-old",
+        revoked_generation: 3,
+        confirmed_generation: null,
+      },
+    ],
+  });
+  assert.equal(historicalRelaysBreakdown.unconfirmedRelayCount, 1);
+  assert.equal(historicalRelaysBreakdown.unknownRelayCount, 1);
+  const relayRow = historicalRelaysBreakdown.rows.find((r) => r.key === "relay")!;
+  assert.match(relayRow.statusText, /1 条未确认.*1 条未知地址旧中继/);
 });

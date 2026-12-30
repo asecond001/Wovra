@@ -1080,6 +1080,9 @@ export function v2HomeRevokeDeviceOptions(v: unknown): {
     if (o.target_source !== "home" && o.target_source !== "account" && o.target_source !== "both") {
       throw new Error("target_source must be 'home', 'account', or 'both'");
     }
+    if (out.expected_device_key === null && o.target_source === "both") {
+      throw new Error("keyless device revocation cannot use target_source 'both'");
+    }
     out.target_source = o.target_source;
   }
   return out;

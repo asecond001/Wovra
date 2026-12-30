@@ -1163,6 +1163,8 @@ export interface RevocationBreakdown {
   statusKind: "home_revoked" | "account_only_complete" | "pending";
   badgeText: string;
   summaryText: string;
+  statusBarText: string;
+  unconfirmedRelayCount: number;
   unknownRelayCount: number;
   rows: RevocationPartyRow[];
 }
@@ -1189,17 +1191,51 @@ function describeRevocationStep(step: V2RevocationStep): {
   }
 }
 
+const PENDING_PARTY_LABEL: Record<string, string> = {
+  home: "Home 权威端",
+  relay: "盲中继票据",
+  account: "账号目录",
+};
+
 /**
  * Formats the 3-party revocation result (`home` / `relay` / `account`) honestly:
- * `confirmedRevoked` is ONLY true when `home === "revoked"` AND `result.revoked === true`.
+ * - `confirmedRevoked` is ONLY true when `home === "revoked"` AND `result.revoked === true`.
+ * - Counts unconfirmed relay obligations from `pending_relays` (falling back to legacy `relays`).
+ * - Shares `badgeText`, `summaryText`, and `statusBarText` across the receipt card and status bar.
  */
 export function formatRevocationBreakdown(result: V2HomeRevokeDeviceResult): RevocationBreakdown {
   const confirmedRevoked = result.revoked === true && result.home === "revoked";
-  const unknownRelayCount = (result.relays ?? []).filter((r) => r.relay_url === null).length;
+  const unconfirmedRelays = Array.isArray(result.pending_relays)
+    ? result.pending_relays.filter(
+        (o) =>
+          o.revoked_generation === null ||
+          o.confirmed_generation === undefined ||
+          o.confirmed_generation === null ||
+          o.confirmed_generation < o.revoked_generation
+      )
+    : (result.relays ?? []).filter(
+        (r) =>
+          result.policy_generation === undefined ||
+          result.policy_generation === null ||
+          r.confirmed_generation === undefined ||
+          r.confirmed_generation === null ||
+          r.confirmed_generation < result.policy_generation
+      );
+  const unconfirmedRelayCount = unconfirmedRelays.length;
+  const unknownRelayCount = unconfirmedRelays.filter((r) => r.relay_url === null).length;
 
   const homeStep = describeRevocationStep(result.home);
   const relayStep = describeRevocationStep(result.relay);
   const accountStep = describeRevocationStep(result.account);
+
+  const relayStatusText =
+    result.relay === "pending"
+      ? unknownRelayCount > 0
+        ? `待确认（${unconfirmedRelayCount} 条未确认，含 ${unknownRelayCount} 条未知地址旧中继）`
+        : unconfirmedRelayCount > 0
+          ? `待确认（${unconfirmedRelayCount} 条中继票据待确认，后台自动重试）`
+          : relayStep.text
+      : relayStep.text;
 
   const rows: RevocationPartyRow[] = [
     {
@@ -1214,10 +1250,7 @@ export function formatRevocationBreakdown(result: V2HomeRevokeDeviceResult): Rev
       key: "relay",
       label: "盲中继路由票据",
       step: result.relay,
-      statusText:
-        unknownRelayCount > 0 && result.relay === "pending"
-          ? `待确认（含 ${unknownRelayCount} 条未知地址旧中继）`
-          : relayStep.text,
+      statusText: relayStatusText,
       tone: result.relay_error ? "danger" : relayStep.tone,
       error: result.relay_error ?? null,
     },
@@ -1231,32 +1264,58 @@ export function formatRevocationBreakdown(result: V2HomeRevokeDeviceResult): Rev
     },
   ];
 
+  const pendingLabels = result.pending.map((p) => PENDING_PARTY_LABEL[p] ?? p);
+  const hasHomePending = result.pending.includes("home");
+  const hasAccountPending = result.pending.includes("account");
+  const hasRelayPending = result.pending.includes("relay");
+
   let statusKind: "home_revoked" | "account_only_complete" | "pending";
   let badgeText: string;
   let summaryText: string;
+  let statusBarText: string;
   if (confirmedRevoked && result.complete) {
     statusKind = "home_revoked";
     badgeText = "Home 已确认吊销 (revoked=true)";
     summaryText = "设备已在 Home 确认吊销，全部相关方已同步完成。";
+    statusBarText = `设备 ${result.device_id} 已在 Home 确认吊销`;
   } else if (confirmedRevoked) {
     statusKind = "home_revoked";
     badgeText = "Home 已确认吊销 (revoked=true)";
-    summaryText = `设备已在 Home 确认吊销（不可再接入），但仍有待同步项：${result.pending.join("、")}（后台自动重试）。`;
+    summaryText = `设备已在 Home 确认吊销（不可再接入），但仍有待同步项：${pendingLabels.join("、")}（后台自动重试）。`;
+    statusBarText = `设备 ${result.device_id} 已在 Home 确认吊销（待同步：${pendingLabels.join("、")}）`;
   } else if (result.complete && result.home === "not_paired" && result.account === "revoked") {
     statusKind = "account_only_complete";
     badgeText = "仅账号目录已吊销（本机 Home 未配对，revoked=false）";
     summaryText =
       "已完成账号目录吊销；该设备未在本机 Home 配对，因此未产生 Home 权威吊销裁决（revoked = false）。";
+    statusBarText = `设备 ${result.device_id} 已完成账号目录吊销（本机 Home 未配对）`;
   } else if (result.complete && result.home === "decided_elsewhere") {
     statusKind = "account_only_complete";
     badgeText = "本端已同步（由远端 Home 裁决，revoked=false）";
     summaryText =
       "当前为远端受控节点，需由所属 Home 权威端确认吊销（revoked = false）。";
+    statusBarText = `设备 ${result.device_id} 本端已同步（由远端 Home 裁决）`;
+  } else if (!hasHomePending && hasAccountPending && !hasRelayPending) {
+    statusKind = "pending";
+    badgeText = "等待账号目录同步 (revoked=false)";
+    summaryText =
+      result.home === "not_paired"
+        ? "该设备未在本机 Home 配对，当前等待账号目录同步吊销（后台自动重试，revoked = false）。"
+        : "当前等待账号目录同步吊销（后台自动重试，revoked = false）。";
+    statusBarText = `设备 ${result.device_id} 吊销请求已记录，等待账号目录同步`;
+  } else if (!hasHomePending && hasRelayPending) {
+    statusKind = "pending";
+    badgeText = hasAccountPending
+      ? "等待盲中继与账号目录同步 (revoked=false)"
+      : "等待盲中继票据确认 (revoked=false)";
+    summaryText = `仍有待同步项：${pendingLabels.join("、")}（后台自动重试，revoked = false）。`;
+    statusBarText = `设备 ${result.device_id} 吊销请求已记录，等待${pendingLabels.join("与")}同步`;
   } else {
     statusKind = "pending";
     badgeText = "待 Home 确认吊销 (revoked=false)";
     summaryText =
       "Home 尚未确认吊销，因此设备目前仍视为未完成吊销（revoked = false，后台自动重试）。";
+    statusBarText = `设备 ${result.device_id} 吊销请求已记录，等待 Home 确认`;
   }
 
   return {
@@ -1265,6 +1324,8 @@ export function formatRevocationBreakdown(result: V2HomeRevokeDeviceResult): Rev
     statusKind,
     badgeText,
     summaryText,
+    statusBarText,
+    unconfirmedRelayCount,
     unknownRelayCount,
     rows,
   };

@@ -1551,6 +1551,13 @@ export interface V2TicketRelayRecord {
   confirmed_generation?: number | null;
 }
 
+export interface V2PendingRelayTicket {
+  relay_url: string | null;
+  ticket_id: string | null;
+  revoked_generation: number | null;
+  confirmed_generation?: number | null;
+}
+
 export type V2RevokeTargetSource = "home" | "account" | "both";
 
 export interface V2HomeRevokeDeviceInput {
@@ -1579,6 +1586,7 @@ export interface V2HomeRevokeDeviceResult {
   policy_generation?: number | null;
   relay_ticket_id?: string | null;
   relays?: V2TicketRelayRecord[];
+  pending_relays?: V2PendingRelayTicket[];
 }
 
 /** Fixed bridge exposed via Electron contextBridge (preload). */
