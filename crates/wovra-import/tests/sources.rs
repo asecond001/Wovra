@@ -1490,6 +1490,82 @@ fn a_change_of_a_file_counts_once_it_is_known_to_have_happened() {
         assert!(shown(&s, 0)[1].starts_with("one.rs") && s.warnings.is_empty(), "{s:?}");
     }
 
+    // The next turn may begin with nothing but a message of the user, that names no turn.
+    let typed = |text: &str| codex_row("event_msg", json!({ "type": "user_message", "message": text }));
+    let q2 = [
+        vec![said("user", "q2")],
+        vec![typed("q2")],
+        vec![said("user", "q2"), typed("q2")],
+        vec![typed("q2"), said("user", "q2")],
+    ];
+    for q2 in &q2 {
+        for has_call in [true, false] {
+            let rows = |q1: &[Value], end: Value| {
+                let call = has_call.then(|| shell("c1", "one.rs"));
+                let first = said("assistant", "first");
+                [
+                    &[begin(Value::Null)],
+                    q1,
+                    call.as_slice(),
+                    &[first],
+                    &q2[..],
+                    &[end, said("assistant", "second")],
+                ]
+                .concat()
+            };
+            for end in late("T1") {
+                // Also if the first turn has the message in both places.
+                for q1 in
+                    [vec![of("T1", said("user", "q1"))], vec![of("T1", said("user", "q1")), typed("q1")]]
+                {
+                    if q1.len() == 2 && q2.len() == 1 && q2[0] == said("user", "q2") {
+                        // What only the model got is by the program then.
+                        continue;
+                    }
+                    let s = read(&rows(&q1, end.clone()));
+                    assert!(shown(&s, 0).iter().any(|b| b.starts_with("one.rs")), "{s:?}");
+                    assert_eq!((s.turns.len(), shown(&s, 0).len()), (2, 3), "{s:?}");
+                    assert_eq!(shown(&s, 1), ["user: q2", "assistant: second"]);
+                    assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+                }
+            }
+            for end in late("T0") {
+                let s = read(&rows(&[said("user", "q1")], end));
+                assert_eq!(shown(&s, 0), ["user: q1", "assistant: first"]);
+                assert_eq!(shown(&s, 1), ["user: q2", "assistant: second"]);
+                assert!(lost(&s), "{:?}", s.warnings);
+            }
+        }
+    }
+    // The program may put something in the user's place, and the user may say something while the
+    // engine is at work. The turn goes on after either, and nothing in it changes its place.
+    let named = |v: Value| of("T1", v);
+    let s = read(&[
+        turn("T1"),
+        typed("q1"),
+        said("user", "q1"),
+        shell("c1", "one.rs"),
+        said("user", "by the program"),
+        output("c1", code(0)),
+        said("assistant", "first"),
+    ]);
+    assert_eq!(
+        (s.turns.len(), shown(&s, 0)),
+        (1, vec!["user: q1".into(), "one.rs +1 -1".into(), "assistant: first".into()])
+    );
+    let s = read(&[
+        turn("T1"),
+        named(said("user", "q1")),
+        named(said("assistant", "first")),
+        typed("and"),
+        named(said("user", "and")),
+        named(shell("c1", "one.rs")),
+        named(output("c1", code(0))),
+        named(said("assistant", "second")),
+    ]);
+    assert_eq!(shown(&s, 0), ["user: q1", "assistant: first"]);
+    assert_eq!(shown(&s, 1), ["user: and", "one.rs +1 -1", "assistant: second"]);
+
     // A command of which only the end is written down is kept, and is not taken for an old one
     // with the same ID that never ended.
     let list = |id: &str| {
@@ -1518,6 +1594,12 @@ fn a_change_of_a_file_counts_once_it_is_known_to_have_happened() {
             let s = read(&rows);
             assert_eq!(shown(&s, 0), ["user: q1", "shell(ls old) = ? None", "assistant: first"]);
             assert_eq!(shown(&s, 1), ["user: q2", "shell(ls new) = x Some(false)", "assistant: second"]);
+            if first.is_empty() && second.is_empty() {
+                // The same if nothing but the message of the user begins the second turn.
+                let s = read(&[&rows[1..4], &rows[5..]].concat());
+                assert_eq!(shown(&s, 0), ["user: q1", "shell(ls old) = ? None", "assistant: first"]);
+                assert_eq!(shown(&s, 1), ["user: q2", "shell(ls new) = x Some(false)", "assistant: second"]);
+            }
             // With its beginning in the same part it is there once.
             rows.insert(6, list("c1"));
             let s = read(&rows);

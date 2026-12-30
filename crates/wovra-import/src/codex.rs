@@ -160,6 +160,8 @@ struct Log<'a> {
     section: usize,
     /// The turns there were, and the parts of the log that began with them.
     turns: HashMap<String, usize>,
+    /// The turn there was until the user said something that names none.
+    left: Option<String>,
     /// The turn that the line which is read names itself, and its part of the log if it is known.
     own: Option<(String, Option<usize>)>,
     at: Option<u64>,
@@ -181,22 +183,61 @@ impl Log<'_> {
     fn begin(&mut self, turn: &str, p: &Value, is_mark: bool) {
         let starts = starts(p);
         // Something late of an earlier turn says nothing about where the log is now.
-        let begins = is_mark || !self.turns.contains_key(turn) && starts.is_some();
+        // It only goes on if nothing but a message of the user came in between.
+        let goes_on = self.turn.is_none() && self.left.as_deref() == Some(turn);
+        let begins = is_mark || (goes_on || !self.turns.contains_key(turn)) && starts.is_some();
         if !begins || self.turn.as_deref() == Some(turn) {
             return;
         }
         // The lines before may have been of this turn without saying so. A message of the user
         // after what an engine did begins another one.
-        let has_begun = self.entries[self.turn_from..]
-            .iter()
-            .any(|e| !matches!(e.what, What::Model(_)) && !e.is_text(Kind::User));
+        let has_begun = self.has_begun(self.entries.len());
         let is_same = !is_mark && self.turn.is_none() && !(starts == Some(Kind::User) && has_begun);
         if !is_same {
             self.turn_from = self.entries.len();
             self.section += 1;
         }
+        self.left = None;
         self.turn = Some(turn.to_owned());
         self.turns.insert(turn.to_owned(), self.section);
+    }
+
+    /// Whether the engine did something in this part of the log, before the entry `to`.
+    fn has_begun(&self, to: usize) -> bool {
+        let is_done = |e: &Entry| !matches!(e.what, What::Model(_)) && !e.is_text(Kind::User);
+        self.entries[self.turn_from..to].iter().any(is_done)
+    }
+
+    /// The user says something in a line that names no turn. After what the engine did that is
+    /// another turn, also if nothing else says so. The turns before keep their parts.
+    fn asks(&mut self, from: From, text: &str) {
+        let text = &words(text);
+        let here = &self.entries[self.turn_from..];
+        let same = |f: From| {
+            let is_same = move |e: &Entry| match &e.what {
+                What::Text(Kind::User, parts) => e.from == f && words(&parts.join("\n")) == *text,
+                _ => false,
+            };
+            here.iter().enumerate().filter(move |(_, e)| is_same(e)).map(|(i, _)| self.turn_from + i)
+        };
+        // The same message may be there already, from another place.
+        let mine = same(from).count();
+        let others = [From::Item, From::Event, From::Response].into_iter().filter(|f| *f != from);
+        let copy = others.filter_map(|f| same(f).nth(mine)).min();
+        // If the turn has what the user typed, then what only the model got is by the program. If
+        // it is not, what was typed follows, and says so for both.
+        let is_typed = |e: &Entry| e.from != From::Response && e.is_text(Kind::User);
+        let may_be_program = from == From::Response && self.turn.is_some() && here.iter().any(is_typed);
+        let at = copy.unwrap_or(self.entries.len());
+        if may_be_program || !self.has_begun(at) {
+            return;
+        }
+        self.section += 1;
+        self.turn_from = at;
+        self.left = self.turn.take();
+        for e in self.entries[at..].iter_mut().filter(|e| !e.is_sure) {
+            (e.turn, e.section) = (None, self.section);
+        }
     }
 
     /// Whether the call that ends now was written down when it began: in the same turn, or beside
@@ -229,6 +270,9 @@ impl Log<'_> {
     fn say(&mut self, from: From, kind: Kind, id: Option<&str>, text: Vec<String>) {
         let text: Vec<_> = text.into_iter().filter(|t| !t.trim().is_empty()).collect();
         if !text.is_empty() {
+            if kind == Kind::User && self.own.is_none() {
+                self.asks(from, &text.join("\n"));
+            }
             self.add(from, id, What::Text(kind, text));
         }
     }
@@ -592,6 +636,7 @@ fn session(
         turn_from: 0,
         section: 0,
         turns: HashMap::new(),
+        left: None,
         own: None,
         at: None,
         called: HashMap::new(),
@@ -623,7 +668,7 @@ fn session(
                     || kind == "turn_context" && log.entries.len() > log.turn_from
                 {
                     // Another turn, by a version that gives them no names.
-                    log.turn = None;
+                    (log.turn, log.left) = (None, None);
                     log.turn_from = log.entries.len();
                     log.section += 1;
                 }

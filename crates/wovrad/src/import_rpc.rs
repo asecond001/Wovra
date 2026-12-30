@@ -2778,6 +2778,33 @@ mod tests {
             let history = json!(crate::handoff::imported_history(&w.store, id).unwrap()).to_string();
             assert!(history.contains("one.rs") && !history.contains("two.rs"), "{history}");
         }
+        // The same if the second turn begins with nothing but what the user says. One of a turn
+        // that nobody knows is of neither.
+        for (late, name, files) in [
+            (&event, Some("T1"), "\n(files changed: one.rs)"),
+            (&item, Some("T1"), "\n(files changed: one.rs)"),
+            (&event, None, ""),
+            (&item, None, ""),
+        ] {
+            let w = world();
+            let first = said("user", "first");
+            let mut begin = turn("");
+            begin["payload"]["turn_id"] = Value::Null;
+            let mut late = late.clone();
+            late["turn_id"] = json!(name.unwrap_or("T0"));
+            let out = w.codex(&[
+                begin,
+                name.map_or(first.clone(), |t| of(t, first)),
+                said("assistant", "one"),
+                said("user", "second"),
+                json!({ "type": "event_msg", "payload": late }),
+                said("assistant", "two"),
+            ]);
+            let id = out["sessions"][0]["session_id"].as_str().unwrap();
+            assert_eq!(w.texts(id), ["first", format!("one{files}").as_str(), "second", "two"]);
+            let warned = out["warnings"].to_string().contains("belong to no call");
+            assert_eq!(warned, name.is_none(), "{out}");
+        }
         // The same if only a message has said which turn it was, with the call and without it.
         for (late, has_call) in [(&event, true), (&event, false), (&item, true), (&item, false)] {
             let w = world();
