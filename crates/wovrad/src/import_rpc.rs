@@ -2805,6 +2805,7 @@ mod tests {
             let warned = out["warnings"].to_string().contains("belong to no call");
             assert_eq!(warned, name.is_none(), "{out}");
         }
+        let (change_event, change_item) = (event.clone(), item.clone());
         // The same words once more from another place are another turn, with nothing in it that
         // nobody knows the turn of.
         for late in [&event, &item] {
@@ -2822,6 +2823,30 @@ mod tests {
             let id = out["sessions"][0]["session_id"].as_str().unwrap();
             assert_eq!(w.texts(id), ["go on", "one", "go on", "two"]);
             assert!(out["warnings"].to_string().contains("belong to no call"), "{out}");
+        }
+        // The same words again after a turn without an answer are a turn of their own too.
+        let of_event = |v: Value| json!({ "type": "event_msg", "payload": v });
+        let typed = of_event(json!({ "type": "user_message", "message": "go on" }));
+        for (one, two) in [(said("user", "go on"), typed.clone()), (typed.clone(), said("user", "go on"))] {
+            for late in [&change_event, &change_item] {
+                for is_aborted in [true, false] {
+                    let w = world();
+                    let mut late = late.clone();
+                    late["turn_id"] = json!("T2");
+                    let mut rows = vec![turn("T1"), one.clone()];
+                    rows.extend(
+                        is_aborted.then(|| of_event(json!({ "type": "turn_aborted", "turn_id": "T1" }))),
+                    );
+                    rows.extend([turn("T2"), two.clone(), of_event(late), said("assistant", "two")]);
+                    let out = w.codex(&rows);
+                    let id = out["sessions"][0]["session_id"].as_str().unwrap();
+                    let history = crate::handoff::imported_history(&w.store, id).unwrap();
+                    let got: Vec<_> =
+                        history.latest.iter().map(|m| (m.ord, m.author.as_str(), m.text.as_str())).collect();
+                    let done = "two\n(files changed: one.rs)";
+                    assert_eq!(got, [(0, "user", "go on"), (1, "user", "go on"), (1, "assistant", done)]);
+                }
+            }
         }
         // The same if only a message has said which turn it was, with the call and without it.
         for (late, has_call) in [(&event, true), (&event, false), (&item, true), (&item, false)] {

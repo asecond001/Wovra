@@ -1575,6 +1575,61 @@ fn a_change_of_a_file_counts_once_it_is_known_to_have_happened() {
         assert_eq!((s.turns.len(), shown(&s, 0)), (2, vec!["user: go on".into(), "assistant: first".into()]));
         assert_eq!(shown(&s, 1), ["user: go on", "assistant: second"]);
     }
+    // A turn that ended without any answer, and the same words again in the next one.
+    let aborted = |t: Value| codex_row("event_msg", json!({ "type": "turn_aborted", "turn_id": t }));
+    for (one, two) in [(said("user", "go on"), typed("go on")), (typed("go on"), said("user", "go on"))] {
+        for (first, second) in [
+            (json!("T1"), json!("T2")),
+            (Value::Null, json!("T2")),
+            (json!("T1"), Value::Null),
+            (Value::Null, Value::Null),
+        ] {
+            for is_aborted in [true, false] {
+                for end in late("T2") {
+                    // One that names no turn is of the one it is in.
+                    let mut end = end;
+                    end["payload"]["turn_id"] = second.clone();
+                    let mut rows = vec![begin(first.clone()), one.clone()];
+                    rows.extend(is_aborted.then(|| aborted(first.clone())));
+                    rows.extend([begin(second.clone()), two.clone(), end, said("assistant", "second")]);
+                    let s = read(&rows);
+                    assert_eq!((s.turns.len(), shown(&s, 0)), (2, vec!["user: go on".into()]), "{rows:?}");
+                    let got = shown(&s, 1);
+                    assert!(
+                        got.len() == 3 && got[0] == "user: go on" && got[1].starts_with("one.rs"),
+                        "{got:?}"
+                    );
+                    assert_eq!(got[2], "assistant: second");
+                    assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+                }
+            }
+        }
+        // Within a turn it is still one message, also if the turn gets its name in between.
+        let context = codex_row("turn_context", json!({ "turn_id": "T1", "model": "gpt-6.3-astra" }));
+        for rows in [
+            vec![begin(json!("T1")), context.clone(), one.clone(), two.clone()],
+            vec![begin(json!("T1")), one.clone(), context.clone(), two.clone()],
+            vec![one.clone(), context, two.clone()],
+        ] {
+            let s = read(&[&rows[..], &[said("assistant", "a")]].concat());
+            assert_eq!(
+                (s.turns.len(), shown(&s, 0)),
+                (1, vec!["user: go on".into(), "assistant: a".into()]),
+                "{rows:?}"
+            );
+        }
+    }
+    // The end of a turn that comes after the next message does not part the copies of that.
+    let s = read(&[
+        turn("T1"),
+        said("user", "q1"),
+        said("assistant", "first"),
+        typed("q2"),
+        aborted(json!("T1")),
+        said("user", "q2"),
+        said("assistant", "second"),
+    ]);
+    assert_eq!((s.turns.len(), shown(&s, 1)), (2, vec!["user: q2".into(), "assistant: second".into()]));
     // The program may put something in the user's place, and the user may say something while the
     // engine is at work. The turn goes on after either, and nothing in it changes its place.
     let named = |v: Value| of("T1", v);

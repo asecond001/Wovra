@@ -228,6 +228,9 @@ impl Log<'_> {
         // after what an engine did begins another one.
         let is_same = !is_mark && self.turn.is_none() && !(starts == Some(Kind::User) && self.has_begun);
         if !is_same {
+            // What was said in another turn was said for that one. A message that is there before
+            // any turn has a name may be the first one of this.
+            self.group.is_open &= self.turn.is_none();
             self.next_part(self.entries.len());
         }
         self.left = None;
@@ -706,15 +709,25 @@ fn session(
         let nested = &p["internal_chat_message_metadata_passthrough"]["turn_id"];
         let named = [&p["turn_id"], nested].into_iter().find_map(|t| t.as_str().filter(|t| !t.is_empty()));
         log.own = None;
+        if matches!(mark, "task_started" | "turn_started")
+            && named.is_none_or(|t| log.turn.as_deref() != Some(t))
+        {
+            log.group.is_open = false;
+        }
         match named.filter(|_| !ended) {
             Some(turn) => log.begin(turn, p, is_mark),
             None => {
-                let is_other = named.is_some() && log.turn.is_some() && log.turn.as_deref() != named;
+                // The end of a turn that is not the current one, or not any more, ends nothing.
+                let is_other = named.is_some_and(|n| match &log.turn {
+                    Some(turn) => turn != n,
+                    None => log.turns.get(n).is_some_and(|section| *section != log.section),
+                });
                 if ended && !is_other
                     || matches!(mark, "task_started" | "turn_started")
                     || kind == "turn_context" && log.entries.len() > log.turn_from
                 {
                     // Another turn, by a version that gives them no names.
+                    log.group.is_open &= !ended;
                     (log.turn, log.left) = (None, None);
                     log.next_part(log.entries.len());
                 }
