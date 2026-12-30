@@ -33,6 +33,9 @@ mkdir -p "$out_swift" "$out_headers" "$root/ios/Frameworks"
   --language swift \
   --out-dir "$out_swift"
 
+# The generator leaves spaces at the end of lines, which `git diff --check` refuses.
+sed -i '' -e 's/[[:space:]]*$//' "$out_swift/wovra_ffi.swift"
+
 cp "$out_swift/wovra_ffiFFI.h" "$out_headers/wovra_ffiFFI.h"
 cp "$out_swift/wovra_ffiFFI.modulemap" "$out_headers/module.modulemap"
 rm -f "$out_swift/wovra_ffiFFI.h" "$out_swift/wovra_ffiFFI.modulemap"
