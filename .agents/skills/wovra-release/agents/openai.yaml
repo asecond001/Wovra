@@ -1,0 +1,4 @@
+interface:
+  display_name: "Wovra Release"
+  short_description: "Standard version bump, QA gates, and GitHub release for Wovra"
+  default_prompt: "Use $wovra-release to prepare, verify, and publish the next Wovra release."
