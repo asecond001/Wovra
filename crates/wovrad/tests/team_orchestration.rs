@@ -9047,3 +9047,199 @@ async fn round16_subject_auxiliaries_modifiers_and_doc_standard_phrase() {
 
     d.stop().await;
 }
+
+/// Round-17 regression test covering `use <X>` with English adverbs, mixed-language verbs,
+/// bare vs `@` symmetry, before/after alias registration, and prose `use SQLite`/`use @main.go` guards:
+/// - Known bare & `@` (`use astra to independently implement...`, `use @astra to independently implement...`,
+///   `use astra 实现，@neon审查`, `use @astra 实现，@neon审查`) MUST dispatch actual Astra Implementer!
+/// - Unknown bare & `@` (`use @missing to independently implement...`, `use missing to independently implement...`,
+///   `use @missing 实现，@neon审查`, `use missing 实现，@neon审查`, plus unregistered `build` variants)
+///   MUST block in `awaiting_auth` with ZERO workers / ZERO executions / ZERO M1 attempts on BOTH
+///   `v2.team.create` AND empty `v2.team.resume`!
+/// - Registering `build -> Astra` makes BOTH `use build to independently implement...` and
+///   `use @build 实现，@neon审查` dispatch actual Astra Implementer!
+/// - Registering `sqlite -> Astra` and `main.go -> Astra` MUST NEVER hijack prose `use SQLite` /
+///   `use @main.go as input` / `use SQLite to store data`!
+#[tokio::test(flavor = "multi_thread")]
+async fn round17_use_adverbs_mixed_language_registration_and_prose_guard() {
+    let w = World::new();
+    write_verify_json(&w.alpha, "true");
+    let mut d = w.start().await;
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let m1_db = find_db(&w.dir().join("state"), "m1.db");
+
+    // ------------------------------------------------------------------ 1. Known bare & `@` -> actual Astra!
+    for (label, goal) in [
+        ("en_adv_bare_astra", "use astra to independently implement the feature; verifier @neon"),
+        ("en_adv_at_astra", "use @astra to independently implement the feature; verifier @neon"),
+        ("mixed_bare_astra", "use astra 实现，@neon审查"),
+        ("mixed_at_astra", "use @astra 实现，@neon审查"),
+    ] {
+        let c = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": goal,
+                    "features": [{ "feature_id": format!("f-r17-{label}"), "title": label }]
+                }),
+            )
+            .await;
+        assert_eq!(c["preflight_ok"], true, "R17 known ({label}): must pass preflight: {c}");
+        assert!(
+            c["team"]["unresolved_roles"].as_array().is_some_and(|u| u.is_empty()),
+            "R17 known ({label}): zero unresolved expected: {c}"
+        );
+        assert_eq!(
+            c["team"]["role_bindings"]["implementer"]["model"], "gpt-6.3-astra",
+            "R17 known ({label}): implementer MUST be Astra: {c}"
+        );
+        assert_eq!(
+            c["team"]["role_bindings"]["reviewer"]["model"], "gemini-4-neon-high",
+            "R17 known ({label}): reviewer MUST be Neon: {c}"
+        );
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let done = d.wait_team_status(&tid, &["awaiting_integration"]).await;
+        let workers = done["workers"].as_array().unwrap();
+        assert!(
+            workers.iter().any(|wk| wk["role"] == "implementer" && wk["model"] == "gpt-6.3-astra"),
+            "R17 known ({label}): actual implementer worker MUST be Astra, got: {workers:?}"
+        );
+        assert!(
+            workers.iter().any(|wk| wk["role"] == "reviewer" && wk["model"] == "gemini-4-neon-high"),
+            "R17 known ({label}): actual reviewer worker MUST be Neon, got: {workers:?}"
+        );
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    // ------------------------------------------------------------------ 2. Unknown bare & `@` + unreg `build` -> ZERO dispatch!
+    let attempts_before: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    for (label, goal, expected_tok) in [
+        (
+            "en_adv_at_missing",
+            "use @missing to independently implement the feature; verifier @neon",
+            "@missing",
+        ),
+        (
+            "en_adv_bare_missing",
+            "use missing to independently implement the feature; verifier @neon",
+            "missing",
+        ),
+        ("mixed_at_missing", "use @missing 实现，@neon审查", "@missing"),
+        ("mixed_bare_missing", "use missing 实现，@neon审查", "missing"),
+        ("mixed_mod_at_missing", "use @missing 独立实现，@neon 逐项审查", "@missing"),
+        ("en_adv_unreg_build", "use build to independently implement the feature; verifier @neon", "build"),
+        ("mixed_unreg_at_build", "use @build 实现，@neon审查", "@build"),
+    ] {
+        let c = d.ok("v2.team.create", json!({ "project_id": "proj-default", "goal": goal })).await;
+        assert_eq!(c["preflight_ok"], false, "R17 unknown ({label}): create MUST block: {c}");
+        assert_eq!(c["team"]["status"], "awaiting_auth", "R17 unknown ({label}): MUST await auth: {c}");
+        assert!(c["workers"].as_array().is_some_and(|w| w.is_empty()));
+        assert!(
+            c["team"]["role_bindings"].get("implementer").is_none(),
+            "R17 unknown ({label}): MUST NOT silently inject default implementer: {c}"
+        );
+        assert!(
+            c["team"]["unresolved_roles"].as_array().is_some_and(|u| u.iter().any(|slot| {
+                slot["role"] == "implementer" && slot["token"].as_str() == Some(expected_tok)
+            })),
+            "R17 unknown ({label}): expected (implementer, {expected_tok}) in {c}"
+        );
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let res = d.ok("v2.team.resume", json!({ "team_id": tid })).await;
+        assert_eq!(res["preflight_ok"], false, "R17 unknown ({label}): empty resume MUST stay blocked");
+        assert_eq!(res["team"]["status"], "awaiting_auth");
+        let exec_cnt: i64 = {
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            tc.query_row("SELECT COUNT(*) FROM team_executions WHERE team_id = ?1", [&tid], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(exec_cnt, 0, "R17 unknown ({label}): ZERO executions allowed!");
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+    let attempts_after: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(
+        attempts_after, attempts_before,
+        "R17 unknown `use` adverb/mixed-language slots MUST cause ZERO M1 attempts!"
+    );
+
+    // ------------------------------------------------------------------ 3. Register `build -> Astra` -> actual Astra!
+    d.ok(
+        "v2.aliases.set",
+        json!({ "alias": "build", "harness": "codex", "model_id": "gpt-6.3-astra", "effort": "high" }),
+    )
+    .await;
+    for (label, goal) in [
+        ("en_adv_reg_build", "use build to independently implement the feature; verifier @neon"),
+        ("mixed_reg_at_build", "use @build 实现，@neon审查"),
+    ] {
+        let c = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": goal,
+                    "features": [{ "feature_id": format!("f-r17-{label}"), "title": label }]
+                }),
+            )
+            .await;
+        assert_eq!(c["preflight_ok"], true, "R17 reg ({label}): must pass preflight: {c}");
+        assert_eq!(c["team"]["role_bindings"]["implementer"]["model"], "gpt-6.3-astra");
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let done = d.wait_team_status(&tid, &["awaiting_integration"]).await;
+        assert!(
+            done["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|wk| wk["role"] == "implementer" && wk["model"] == "gpt-6.3-astra"),
+            "R17 reg ({label}): actual implementer worker MUST be Astra: {done}"
+        );
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    // ------------------------------------------------------------------ 4. Prose `use SQLite` / `use @main.go` guard!
+    for alias in ["sqlite", "main.go"] {
+        d.ok(
+            "v2.aliases.set",
+            json!({ "alias": alias, "harness": "codex", "model_id": "gpt-6.3-astra", "effort": "high" }),
+        )
+        .await;
+    }
+    for (label, goal) in [
+        ("prose_use_sqlite", "use @neon to implement a parser that can use SQLite"),
+        ("prose_use_maingo_input", "use @neon to implement a parser that can use @main.go as input"),
+        ("prose_use_maingo_store", "use @neon to implement a parser that can use @main.go to store data"),
+        ("prose_default_sqlite_store", "implement a parser that can use SQLite to store data"),
+    ] {
+        let c = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": goal,
+                    "features": [{ "feature_id": format!("f-r17-{label}"), "title": label }]
+                }),
+            )
+            .await;
+        assert_eq!(c["preflight_ok"], true, "R17 prose ({label}): MUST NOT falsely block: {c}");
+        assert!(
+            c["team"]["unresolved_roles"].as_array().is_some_and(|u| u.is_empty()),
+            "R17 prose ({label}): zero unresolved expected: {c}"
+        );
+        assert_eq!(
+            c["team"]["role_bindings"]["implementer"]["model"], "gemini-4-neon-high",
+            "R17 prose ({label}): registered sqlite/main.go MUST NOT hijack implementer: {c}"
+        );
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    d.stop().await;
+}

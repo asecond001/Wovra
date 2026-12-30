@@ -9274,44 +9274,37 @@ fn read_coordinated_model_list(
     (out, last_end_pos)
 }
 
-/// Resolves an adjacent role phrase immediately following `use <candidates>` (Round-14 P2, Round-15 P1):
-/// ONLY `to <Verb>`, `as <RoleCue>`, or `for <RoleCue>` (`use @astra for implementation`,
-/// `use @missing to review.`, `use build as implementer`, `use @missing.go as implementer`) bind
-/// `use` to a model role — ordinary technical prose (`that can use SQLite`,
-/// `that can use @main.go as input`) returns `None` regardless of whether `sqlite`/`main.go` are aliases!
+/// Resolves an adjacent role phrase immediately following `use <candidates>` (Round-14–17):
+/// - `as <RoleCue>` / `for <RoleCue>` (with optional local modifier: `use @astra for implementation`,
+///   `use @missing for independent implementation`, `use build as implementer`, `use @missing for 逐项审查`)
+/// - `to [<aux/adverb>...] <RoleVerb>` (`use @missing to independently implement`,
+///   `use astra to independently implement`, `use @astra to review.`)
+/// - Direct local role verb / CJK modifier (`use @missing 实现`, `use astra 实现`,
+///   `use @missing 独立实现`, `use astra 逐项审查`)
+///
+/// Ordinary technical prose (`that can use SQLite`, `that can use @main.go as input`,
+/// `use SQLite to store data`) STILL returns `None` even when `sqlite`/`main.go` are registered aliases!
 fn resolve_use_following_role(after_cands: &str) -> Option<&'static str> {
     if let Some(role) = resolve_post_as_role(after_cands) {
         return Some(role);
     }
     let trimmed = after_cands.trim_start();
     if let Some(rest) = trimmed.strip_prefix("to ") {
-        let r = rest.trim_start();
-        return ROLE_CUES
-            .iter()
-            .filter(|c| c.kind == RoleCueKind::Verb)
-            .filter_map(|c| {
-                if !r.starts_with(c.text) {
-                    return None;
-                }
-                if c.text.is_ascii() && !is_ascii_role_cue_right_boundary(&r[c.text.len()..]) {
-                    return None;
-                }
-                Some((c.role, c.text.len()))
-            })
-            .max_by_key(|&(_, len)| len)
-            .map(|(role, _)| role);
+        return resolve_immediate_following_verb(rest);
     }
-    None
+    resolve_immediate_following_verb(trimmed)
 }
 
-/// Slot 2: Role-scoped `use <cands> to/as/for <Role>` extractor (Round-14 P2, Round-15 P1 #1/#2 & P2):
-/// - Handles BOTH known & unknown models symmetrically (`use @astra for implementation`,
-///   `use build as implementer`, `use @missing.go as implementer`, `use @astra to review.`).
+/// Slot 2: Role-scoped `use <cands> ...` extractor (Round-14–17):
+/// - Handles BOTH known & unknown models, bare & `@`-prefixed symmetrically
+///   (`use @astra for implementation`, `use astra to independently implement`,
+///   `use @missing to independently implement`, `use @missing 实现`, `use astra 实现`,
+///   `use build as implementer`, `use @missing.go as implementer`).
 /// - Allows colliding bare tokens like `build`/`code` (`is_explicit_assignment = true`) while
 ///   excluding bare English pronouns (`use it to implement`).
-/// - Produces ZERO slots when `use` is NOT immediately followed by `to/as/for <Role>`, so
-///   `that can use SQLite` and `that can use @main.go as input` NEVER hijack roles even if `sqlite`
-///   or `main.go` are registered aliases!
+/// - Preserves clause-initial explicit `@` agents whose verb isn't in `ROLE_CUES`
+///   (`use @missing to handle the feature; verifier @neon`), while STILL producing ZERO slots for
+///   technical prose (`that can use SQLite`, `that can use @main.go as input`, `use SQLite to store data`)!
 fn extract_use_role_slots(
     full: &str,
     cstart: usize,
@@ -9344,7 +9337,33 @@ fn extract_use_role_slots(
         if items.is_empty() {
             continue;
         }
-        if let Some(role) = resolve_use_following_role(&clause[end_pos..]) {
+        let after_cands = &clause[end_pos..];
+        let mut role = resolve_use_following_role(after_cands);
+        if role.is_none() {
+            let before_use = clause[..match_pos].trim();
+            let is_clause_start_use = before_use.is_empty()
+                || before_use.ends_with('+')
+                || matches!(before_use, "please" | "请" | "先" | "再" | "然后");
+            let all_explicit_at_non_file =
+                items.iter().all(|(_, _, tok, has_at)| *has_at && !is_likely_file_ref(tok));
+            if is_clause_start_use && all_explicit_at_non_file {
+                let mut own_tail_end = after_cands.len();
+                if let Some(next_at) = after_cands.find('@') {
+                    own_tail_end = own_tail_end.min(next_at);
+                }
+                for (rel_s, _, known_tok) in lex_model_tokens(after_cands, alias_set, known_models) {
+                    if alias_set.contains(known_tok) || is_explicit_harness_model_spec(known_tok) {
+                        own_tail_end = own_tail_end.min(rel_s);
+                        break;
+                    }
+                }
+                role = Some(
+                    find_earliest_role_cue(&after_cands[..own_tail_end], None)
+                        .map_or("implementer", |(r, _)| r),
+                );
+            }
+        }
+        if let Some(role) = role {
             for (abs_start, abs_end, tok, has_at) in items {
                 if !found.iter().any(|s| abs_start < s.abs_end && abs_end > s.abs_start) {
                     found.push(ExtractedSlot { abs_start, abs_end, tok, has_at, explicit_role: Some(role) });
@@ -9587,27 +9606,65 @@ fn extract_post_as_role_model_tokens(
 }
 
 /// Resolves an explicit post-positioned role phrase after a token such as `as implementer`,
-/// `for review.`, `作为实现者`, `担任审查者` (Round-13 P1 #2).
+/// `as primary implementer`, `for review.`, `for independent implementation`, `for 逐项审查`,
+/// `作为实现者`, `作为独立实现者`, `担任审查者` (Round-13 P1 #2, Round-17 P1) — while rejecting
+/// prose like `as input` or `as input to build AST`!
 fn resolve_post_as_role(after: &str) -> Option<&'static str> {
+    const POST_MOD_STOPS: &[&str] =
+        &["to", "in", "on", "of", "at", "by", "with", "from", "as", "for", "and", "or"];
+    let match_cue_at = |s: &str, kind_filter: Option<RoleCueKind>| -> Option<&'static str> {
+        ROLE_CUES
+            .iter()
+            .filter(|c| kind_filter.is_none_or(|k| c.kind == k))
+            .filter_map(|c| {
+                if !s.starts_with(c.text) {
+                    return None;
+                }
+                if c.text.is_ascii() && !is_ascii_role_cue_right_boundary(&s[c.text.len()..]) {
+                    return None;
+                }
+                Some((c.role, c.text.len()))
+            })
+            .max_by_key(|&(_, len)| len)
+            .map(|(role, _)| role)
+    };
     let trimmed = after.trim_start();
     for marker in ["as ", "for ", "作为", "担任", "充当"] {
         if let Some(rest) = trimmed.strip_prefix(marker) {
             let r = rest.trim_start();
-            if let Some(role) = ROLE_CUES
-                .iter()
-                .filter_map(|c| {
-                    if !r.starts_with(c.text) {
-                        return None;
-                    }
-                    if c.text.is_ascii() && !is_ascii_role_cue_right_boundary(&r[c.text.len()..]) {
-                        return None;
-                    }
-                    Some((c.role, c.text.len()))
-                })
-                .max_by_key(|&(_, len)| len)
-                .map(|(role, _)| role)
-            {
+            if let Some(role) = match_cue_at(r, None) {
                 return Some(role);
+            }
+            // Allow one English adjective/article modifier immediately before a role cue
+            // (e.g. `for independent implementation`, `as primary implementer`, `for thorough review`),
+            // NEVER crossing multi-word prose like `as input to build AST`!
+            if r.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                let word_len: usize =
+                    r.chars().take_while(|c| c.is_ascii_alphabetic()).map(char::len_utf8).sum();
+                let word = &r[..word_len];
+                let after_word = &r[word_len..];
+                if word_len > 0
+                    && !POST_MOD_STOPS.contains(&word)
+                    && after_word.chars().next().is_some_and(char::is_whitespace)
+                    && let Some(role) = match_cue_at(after_word.trim_start(), None)
+                {
+                    return Some(role);
+                }
+            }
+            // Allow up to 4 CJK modifier characters before any role cue (e.g. `for 逐项审查`,
+            // `作为独立实现者`).
+            let mut cjk_cur = r;
+            for _ in 0..4 {
+                let Some(ch) = cjk_cur.chars().next() else {
+                    break;
+                };
+                if !('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                    break;
+                }
+                cjk_cur = &cjk_cur[ch.len_utf8()..];
+                if let Some(role) = match_cue_at(cjk_cur.trim_start(), None) {
+                    return Some(role);
+                }
             }
         }
     }
@@ -9727,9 +9784,16 @@ fn extract_local_subject_slots(
 
     // 5b. Bare known aliases / explicit `harness/model` directly in local agent-before-verb or
     //     coordinated-model position (`Neon 实现 + Astra 逐项审查`, `neon实现，astra审查`).
-    //     Strictly requires a local role relationship and skips prose `use <X>` objects!
+    //     Strictly excludes `@`-prefixed tokens (handled exclusively by Slot 5a using the full
+    //     `@token` span so `"use @astra"` and `"use astra"` NEVER diverge!) and skips prose `use <X>`!
     for (rel_start, rel_end, tok) in lex_model_tokens(clause, alias_set, known_models) {
         if !alias_set.contains(tok) && !is_explicit_harness_model_spec(tok) {
+            continue;
+        }
+        let has_leading_at = rel_start > 0
+            && clause.as_bytes()[rel_start - 1] == b'@'
+            && clause[..rel_start - 1].chars().next_back().is_none_or(|c| !is_model_token_char(c));
+        if has_leading_at {
             continue;
         }
         let abs_start = cstart + rel_start;
@@ -11515,6 +11579,91 @@ mod tests {
                 "R16 unknown goal={goal:?}: {:?}",
                 r.unresolved
             );
+        }
+
+        // Round-17 P1: `use <X> to <adverb> <verb>`, mixed-language `use <X> 实现/独立实现`,
+        // `use <X> for <adj> <Role>`, and symmetric bare vs `@` + registered vs unregistered!
+        for (goal, exp_impl, exp_rev) in [
+            (
+                "use @astra to independently implement the feature; verifier @neon",
+                Some("astra"),
+                Some("neon"),
+            ),
+            ("use astra to independently implement the feature; verifier @neon", Some("astra"), Some("neon")),
+            ("use @astra 实现，@neon审查", Some("astra"), Some("neon")),
+            ("use astra 实现，@neon审查", Some("astra"), Some("neon")),
+            ("use @astra 独立实现，@neon 逐项审查", Some("astra"), Some("neon")),
+            ("use astra for independent implementation; verifier @neon", Some("astra"), Some("neon")),
+            ("use @astra to handle the feature; verifier @neon", Some("astra"), Some("neon")),
+        ] {
+            let r = parse_nl_roles_strict(goal, &aliases);
+            assert_eq!(
+                r.bindings.get("implementer").map(String::as_str),
+                exp_impl,
+                "R17 known goal={goal:?}"
+            );
+            assert_eq!(r.bindings.get("reviewer").map(String::as_str), exp_rev, "R17 known goal={goal:?}");
+            assert!(r.unresolved.is_empty(), "R17 known goal={goal:?}: {:?}", r.unresolved);
+        }
+        for (goal, expected_tok) in [
+            ("use @missing to independently implement the feature; verifier @neon", "@missing"),
+            ("use missing to independently implement the feature; verifier @neon", "missing"),
+            ("use @missing 实现，@neon审查", "@missing"),
+            ("use missing 实现，@neon审查", "missing"),
+            ("use @missing 独立实现，@neon 逐项审查", "@missing"),
+            ("use @missing for independent implementation; verifier @neon", "@missing"),
+            ("use @missing to handle the feature; verifier @neon", "@missing"),
+            ("use build to independently implement the feature; verifier @neon", "build"),
+            ("use @build 实现，@neon审查", "@build"),
+        ] {
+            let r = parse_nl_roles_strict(goal, &aliases);
+            assert!(
+                !r.bindings.contains_key("implementer"),
+                "R17 unknown goal={goal:?} MUST block implementer: {:?}",
+                r.bindings
+            );
+            assert_eq!(r.bindings.get("reviewer").map(String::as_str), Some("neon"), "R17 goal={goal:?}");
+            assert!(
+                r.unresolved.iter().any(|(role, tok, _)| role == "implementer" && tok == expected_tok),
+                "R17 unknown goal={goal:?} expected ({expected_tok}): {:?}",
+                r.unresolved
+            );
+        }
+        for goal in [
+            "use build to independently implement the feature; verifier @neon",
+            "use @build to independently implement the feature; verifier @neon",
+            "use build 实现，@neon审查",
+            "use @build 实现，@neon审查",
+        ] {
+            let r_reg = parse_nl_roles_strict(goal, &aliases_with_build);
+            assert_eq!(
+                r_reg.bindings.get("implementer").map(String::as_str),
+                Some("build"),
+                "R17 reg goal={goal:?}"
+            );
+            assert_eq!(
+                r_reg.bindings.get("reviewer").map(String::as_str),
+                Some("neon"),
+                "R17 reg goal={goal:?}"
+            );
+            assert!(r_reg.unresolved.is_empty(), "R17 reg goal={goal:?}: {:?}", r_reg.unresolved);
+        }
+        for (goal, exp_impl) in [
+            ("use @neon to implement a parser that can use SQLite", Some("neon")),
+            ("use @neon to implement a parser that can use @main.go as input", Some("neon")),
+            ("use @neon to implement a parser that can use @main.go as input to build AST", Some("neon")),
+            ("implement a parser that can use SQLite", None),
+            ("implement a parser that can use SQLite to store data", None),
+            ("use @neon to implement a parser that can use @main.go to store data", Some("neon")),
+        ] {
+            let r = parse_nl_roles_strict(goal, &aliases_with_prose);
+            assert_eq!(
+                r.bindings.get("implementer").map(String::as_str),
+                exp_impl,
+                "R17 prose goal={goal:?}: {:?}",
+                r.bindings
+            );
+            assert!(r.unresolved.is_empty(), "R17 prose goal={goal:?} MUST stay clean: {:?}", r.unresolved);
         }
     }
 
