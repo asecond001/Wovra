@@ -6744,6 +6744,37 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         `getComputedStyle(document.querySelector('.workbench')).getPropertyValue('--bg-base').trim() !== ${JSON.stringify(bgBefore)}`,
         "light theme CSS variables applied"
       );
+      // P2 #6: Verify WCAG AA (>= 4.5:1) contrast on green success pills & pipe nodes in Light theme!
+      const lightContrast = await page.js<{ pillRatio: number; nodeRatio: number }>(`(() => {
+        const parseRgb = (s) => {
+          const m = s.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+          return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+        };
+        const lum = ([r, g, b]) => {
+          const c = [r, g, b].map((v) => {
+            const x = v / 255;
+            return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        };
+        const ratio = (el) => {
+          if (!el) return 0;
+          const st = getComputedStyle(el);
+          const fg = parseRgb(st.color);
+          const bg = parseRgb(st.backgroundColor);
+          const [hi, lo] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+          return (hi + 0.05) / (lo + 0.05);
+        };
+        return {
+          pillRatio: ratio(document.querySelector('.team-status-pill.ok')),
+          nodeRatio: ratio(document.querySelector('.team-pipe-node.done')),
+        };
+      })()`);
+      check(
+        "phase6 (P2 #6): light theme success pill & pipeline node contrast >= 4.5:1",
+        lightContrast.pillRatio >= 4.5 && lightContrast.nodeRatio >= 4.5,
+        lightContrast
+      );
       await phase6Shot(page, "04-team-review-findings-light.png");
       if (darkPreset) {
         await applyThemePreset(darkPreset.id);
@@ -6754,22 +6785,138 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       }
     }
 
-    // Screenshot 05: 900x560 narrow viewport check (no horizontal overflow!)
+    // Screenshot 05: 900x560 narrow viewport check — real geometry, overlap, hit-test & message height!
     page.win.setContentSize(900, 560);
-    await page.until(`window.innerWidth <= 920`, "resized to 900x560 narrow viewport");
-    const narrowOverflow = await page.js<boolean>(
-      `document.documentElement.scrollWidth > window.innerWidth + 2`
+    await page.until(
+      `window.innerWidth <= 920 && window.innerHeight <= 580 && document.querySelector('[data-right-drawer]')?.dataset.overlay === "false"`,
+      "resized to 900x560 narrow viewport and settled non-overlay layout"
     );
-    equal("phase6 (900x560): zero horizontal overflow with Team overview + drawer", narrowOverflow, false);
+    const narrowAudit = await page.js<{
+      overflowX: boolean;
+      composerOverlap: boolean;
+      composerClipped: boolean;
+      hostInspectHit: boolean;
+      hostApproveVisible: boolean;
+      teamModeHit: boolean;
+      sendHit: boolean;
+      steerHit: boolean;
+      workerMsgHeight: number;
+      workerMsgVisibleCount: number;
+      timelineHeight: number;
+    }>(`(() => {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const overlaps = (a, b) =>
+        !(a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1);
+      const hitSelf = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || r.bottom > vh + 1 || r.right > vw + 1 || r.top < -1 || r.left < -1) return false;
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return Boolean(hit && (hit === el || el.contains(hit) || hit.contains(el)));
+      };
+
+      const modeGroup = document.querySelector('.mode-pill-group');
+      const sendBtn = document.querySelector('[data-action="send"]');
+      const runtimeDock = document.querySelector('[data-runtime-dock]');
+      const composerRow = document.querySelector('.composer-row');
+      let composerOverlap = false;
+      let composerClipped = false;
+      if (modeGroup && sendBtn) {
+        const mr = modeGroup.getBoundingClientRect();
+        const sr = sendBtn.getBoundingClientRect();
+        if (overlaps(mr, sr)) composerOverlap = true;
+        if (mr.bottom > vh + 1 || sr.bottom > vh + 1 || sr.right > vw + 1) composerClipped = true;
+        if (runtimeDock) {
+          const dr = runtimeDock.getBoundingClientRect();
+          if (dr.width > 0 && dr.height > 0 && overlaps(mr, dr)) composerOverlap = true;
+        }
+      } else if (composerRow) {
+        composerClipped = true;
+      }
+
+      const hostInspect = document.querySelector('[data-host="team-inspect-diff"]');
+      const hostApprove = document.querySelector('[data-host="team-approve-integration"]');
+      const teamModeBtn = document.querySelector('[data-work-mode="team"]');
+      const steerInput = document.querySelector('[data-input="worker-steer"]');
+      const msgBox = document.querySelector('.team-worker-messages');
+      const msgRect = msgBox ? msgBox.getBoundingClientRect() : { height: 0, top: 0, bottom: 0 };
+      const msgCards = Array.from(document.querySelectorAll('.team-worker-messages .team-msg-card'));
+      const workerMsgVisibleCount = msgCards.filter((c) => {
+        const r = c.getBoundingClientRect();
+        return r.height > 0 && r.bottom > msgRect.top + 4 && r.top < msgRect.bottom - 4;
+      }).length;
+      const timelineEl = document.querySelector('.session-scroll') || document.querySelector('.timeline');
+      const timelineRect = timelineEl ? timelineEl.getBoundingClientRect() : { height: 0 };
+      const haRect = hostApprove ? hostApprove.getBoundingClientRect() : null;
+      const hostApproveVisible = Boolean(haRect && haRect.width > 0 && haRect.height > 0 && haRect.bottom <= vh + 1 && haRect.right <= vw + 1);
+
+      return {
+        overflowX: document.documentElement.scrollWidth > vw + 2,
+        composerOverlap,
+        composerClipped,
+        hostInspectHit: hitSelf(hostInspect),
+        hostApproveVisible,
+        teamModeHit: hitSelf(teamModeBtn),
+        sendHit: hitSelf(sendBtn),
+        steerHit: hitSelf(steerInput),
+        workerMsgHeight: Math.round(msgRect.height),
+        workerMsgVisibleCount,
+        timelineHeight: Math.round(timelineRect.height),
+      };
+    })()`);
+    check(
+      "phase6 (P1 #11 @ 900x560): zero overflow/overlap/clipping, HostBar/Composer/Steer reachable, readable timeline & worker messages",
+      !narrowAudit.overflowX &&
+        !narrowAudit.composerOverlap &&
+        !narrowAudit.composerClipped &&
+        narrowAudit.hostInspectHit &&
+        narrowAudit.hostApproveVisible &&
+        narrowAudit.teamModeHit &&
+        narrowAudit.sendHit &&
+        narrowAudit.steerHit &&
+        narrowAudit.workerMsgHeight >= 80 &&
+        narrowAudit.workerMsgVisibleCount >= 1 &&
+        narrowAudit.timelineHeight >= 100,
+      narrowAudit
+    );
     await phase6Shot(page, "05-team-narrow-900x560.png");
     page.win.setContentSize(1440, 900);
     await page.until(`window.innerWidth >= 1400`, "restored 1440x900");
 
-    // 6. Host-Owned Integration CAS Approval + Paginated CM6 Diff!
+    // 6. Host-Owned Integration CAS Approval + Paginated CM6 Diff + Honest Publish Copy + F6 Navigation!
     await page.until(
       `document.querySelector('[data-host="team-integration-approval"]')`,
       "HostBar team integration approval card visible"
     );
+    const approveBtnText = await page.js<string>(
+      `document.querySelector('[data-host="team-approve-integration"]')?.textContent?.trim() || ""`
+    );
+    equal(
+      "phase6 (P1 #4): HostBar approve button honestly states independent candidate branch publish",
+      approveBtnText,
+      "批准发布独立候选分支"
+    );
+
+    // P2 #1: Global F6 from main workbench focuses HostBar Team action & second F6 returns focus!
+    await page.click('[data-input="composer"]');
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+    const focusedHostAfterF6 = await page.js<string | null>(
+      `document.activeElement?.getAttribute('data-host') || null`
+    );
+    equal(
+      "phase6 (P2 #1): F6 from workbench focuses HostBar team-inspect-diff",
+      focusedHostAfterF6,
+      "team-inspect-diff"
+    );
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+    const returnedToComposer = await page.js<boolean>(
+      `document.activeElement?.getAttribute('data-input') === 'composer'`
+    );
+    equal("phase6 (P2 #1): second F6 returns focus back to workbench composer", returnedToComposer, true);
+
     const approveDisabledBeforeDiff = await page.js<boolean>(
       `Boolean(document.querySelector('[data-host="team-approve-integration"]')?.disabled)`
     );
@@ -6791,9 +6938,26 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       `!document.querySelector('[data-host="team-approve-integration"]')?.disabled`
     );
     equal(
-      "phase6: HostBar approve button enables once complete diff matching digest is reviewed",
+      "phase6: HostBar approve button enables once complete diff matching digest is reviewed & visible in CM6",
       approveEnabledAfterDiff,
       true
+    );
+
+    // P1 #1: Switching drawer away from CM6 immediately blocks approval until CM6 is visible again!
+    await page.click('[data-right-drawer] [data-tab="team"]');
+    await page.until(`document.querySelector('[data-team-drawer]')`, "switched drawer to team tab");
+    const disabledWhenCm6Hidden = await page.js<boolean>(
+      `Boolean(document.querySelector('[data-host="team-approve-integration"]')?.disabled)`
+    );
+    equal(
+      "phase6 (P1 #1): HostBar approve disables while CM6 diff view is hidden behind another tab",
+      disabledWhenCm6Hidden,
+      true
+    );
+    await page.click('[data-right-drawer] [data-tab="diff"]');
+    await page.until(
+      `!document.querySelector('[data-host="team-approve-integration"]')?.disabled`,
+      "HostBar approve re-enables when same reviewed CM6 diff returns to view"
     );
 
     // Screenshot 03: 1440x900 dark — HostBar CAS approval card + right-drawer CM6 complete integration diff
@@ -6871,9 +7035,18 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
     check("phase6: Landing Step 3 '前往导入历史对话' opens ImportWizardModal directly", true);
     await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-    await page.until(`!document.querySelector('[data-modal="import"]')`, "ImportWizardModal closed");
-    // Restore onboarding completed so daemon state stays clean
-    await page.js(`window.wovra.v2OnboardingComplete()`);
+    // P2 #5: Esc from ImportWizardModal while onboarding is incomplete MUST return to Landing Step 3!
+    await page.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`,
+      "cancelling ImportWizardModal returns to Landing Step 3 when onboarding is incomplete"
+    );
+    check("phase6 (P2 #5): Escape from ImportWizardModal returns to Landing Step 3 without bypassing onboarding", true);
+    await page.click('[data-action="landing-complete"]');
+    await page.until(`!document.querySelector('[data-modal="landing"]')`, "Landing completed via explicit button");
+    const obAfterComplete = await page.js<{ completed: boolean }>(
+      `window.wovra.v2OnboardingStatus({ include_probes: false })`
+    );
+    equal("phase6 (P2 #5): onboarding genuinely completed after clicking Landing complete", obAfterComplete.completed, true);
 
     // 9. Assert ZERO CSP violations across all Phase 6 flows
     const cspViolations = await page.js<string[]>(`window.__phase6CspViolations || []`);

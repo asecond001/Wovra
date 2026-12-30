@@ -1780,8 +1780,12 @@ function Composer({
           </div>
         )}
 
-        <div className="composer-row">
-          {catalog && onSwitchRuntime ? (
+        <div className={`composer-row ${isTeamMode ? "team-mode" : ""}`}>
+          {isTeamMode ? (
+            <span className="composer-hint team-composer-hint">
+              多 Agent 协同按预设/角色绑定执行，回车启动
+            </span>
+          ) : catalog && onSwitchRuntime ? (
             <div className="v2-runtime-dock" data-runtime-dock="true">
               <select
                 aria-label="切换 Harness"

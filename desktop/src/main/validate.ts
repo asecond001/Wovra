@@ -1515,6 +1515,8 @@ export function v2TeamUserDecision(v: unknown): V2TeamUserDecisionInput {
   return out;
 }
 
+export const MAX_TEAM_INTEGRATION_DIFF_BYTES = 64 * 1024 * 1024;
+
 export function v2TeamIntegrationDiff(v: unknown): V2TeamIntegrationDiffInput {
   const o = record(
     v,
@@ -1526,7 +1528,7 @@ export function v2TeamIntegrationDiff(v: unknown): V2TeamIntegrationDiffInput {
     team_id: id(o.team_id, "team_id"),
     candidate_sha: matching(o.candidate_sha, "candidate_sha", GIT_SHA),
   };
-  if (o.offset !== undefined) out.offset = int(o.offset, "offset", 0, 50 * 1024 * 1024);
+  if (o.offset !== undefined) out.offset = int(o.offset, "offset", 0, MAX_TEAM_INTEGRATION_DIFF_BYTES);
   if (o.limit !== undefined) out.limit = int(o.limit, "limit", 1, 256 * 1024);
   return out;
 }

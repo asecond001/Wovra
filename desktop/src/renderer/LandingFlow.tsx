@@ -22,6 +22,8 @@ export interface LandingFlowProps {
   modalSessionId: number;
   /** Whether the user can dismiss Landing back to the workbench without completing (e.g. reopened from Settings). */
   canDismiss: boolean;
+  /** Optional explicit starting step when returning to Landing (e.g. from Import Wizard). */
+  initialStep?: 1 | 2 | 3;
   onboarding: V2OnboardingStatus | null;
   homeStatus: V2HomeStatus | null;
   reduceMotion: boolean;
@@ -127,6 +129,7 @@ export function LandingFlow({
   open,
   modalSessionId,
   canDismiss,
+  initialStep,
   onboarding,
   homeStatus,
   reduceMotion,
@@ -152,6 +155,7 @@ export function LandingFlow({
   );
 
   const [step, setStep] = useState<1 | 2 | 3>(() => {
+    if (initialStep) return initialStep;
     const raw = onboarding?.current_step ?? 1;
     return raw >= 3 ? 3 : raw === 2 ? 2 : 1;
   });
@@ -1607,17 +1611,16 @@ export function LandingFlow({
                     >
                       打开本地项目
                     </button>
-                    <button
-                      type="button"
-                      className="ghost"
-                      data-action="landing-open-import"
-                      onClick={() => {
-                        if (onOpenImportWizard) onOpenImportWizard();
-                        else onStatus("导入向导入口已预留，进入工作台后可在 Phase 5 导入面板使用");
-                      }}
-                    >
-                      前往导入历史对话
-                    </button>
+                    {onOpenImportWizard && (
+                      <button
+                        type="button"
+                        className="ghost"
+                        data-action="landing-open-import"
+                        onClick={() => onOpenImportWizard()}
+                      >
+                        前往导入历史对话
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>

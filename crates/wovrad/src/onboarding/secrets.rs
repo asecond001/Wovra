@@ -66,7 +66,7 @@ pub struct OsSecretStore {
 impl Default for OsSecretStore {
     fn default() -> Self {
         #[cfg(target_os = "macos")]
-        let items = Keychain { file: None };
+        let items = Keychain::from_env();
         #[cfg(windows)]
         let items = CredentialManager;
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -164,18 +164,82 @@ fn run(program: &str, args: &[&str], input: &str) -> Result<Answer, M1Error> {
 // -------------------------------------------------------------------------------------- macOS
 
 #[cfg(target_os = "macos")]
+const ENV_KEYCHAIN_FILE: &str = "WOVRA_KEYCHAIN_FILE";
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+enum KeychainTarget {
+    Default,
+    Explicit(PathBuf),
+    Invalid(&'static str),
+}
+
+#[cfg(target_os = "macos")]
+fn validate_explicit_keychain_path(path: &std::path::Path) -> Result<&str, &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let raw = path.to_str().ok_or("explicit keychain path is not valid UTF-8")?;
+    if raw.is_empty() || !path.is_absolute() {
+        return Err("explicit keychain path must be absolute");
+    }
+    if raw.chars().any(|c| c.is_control() || matches!(c, '"' | '\'' | '\\')) {
+        return Err("explicit keychain path contains forbidden characters");
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !name.ends_with(".keychain-db") && !name.ends_with(".keychain") {
+        return Err("explicit keychain path must end with .keychain-db or .keychain");
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "explicit keychain file is missing")?;
+    if !meta.file_type().is_file() {
+        return Err("explicit keychain path must be a regular file");
+    }
+    let uid = rustix::process::getuid().as_raw();
+    if meta.uid() != uid {
+        return Err("explicit keychain file is not owned by the current user");
+    }
+    let parent = path.parent().ok_or("explicit keychain path has no parent directory")?;
+    let pmeta = std::fs::symlink_metadata(parent).map_err(|_| "explicit keychain parent is missing")?;
+    if !pmeta.file_type().is_dir() || pmeta.uid() != uid || (pmeta.mode() & 0o022) != 0 {
+        return Err("explicit keychain parent directory must be private to the current user");
+    }
+    Ok(raw)
+}
+
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct Keychain {
     /// Another keychain than the default one.
-    file: Option<PathBuf>,
+    target: KeychainTarget,
 }
 
 #[cfg(target_os = "macos")]
 impl Keychain {
     const PROGRAM: &str = "/usr/bin/security";
 
+    fn from_env() -> Self {
+        match std::env::var_os(ENV_KEYCHAIN_FILE) {
+            None => Self { target: KeychainTarget::Default },
+            Some(v) if v.is_empty() => Self { target: KeychainTarget::Default },
+            Some(v) => {
+                let path = PathBuf::from(v);
+                match validate_explicit_keychain_path(&path) {
+                    Ok(_) => Self { target: KeychainTarget::Explicit(path) },
+                    // Fail closed: never silently fall back to the host user's default keychain.
+                    Err(why) => Self { target: KeychainTarget::Invalid(why) },
+                }
+            }
+        }
+    }
+
+    fn explicit_path(&self) -> Result<Option<&str>, M1Error> {
+        match &self.target {
+            KeychainTarget::Default => Ok(None),
+            KeychainTarget::Explicit(p) => validate_explicit_keychain_path(p).map(Some).map_err(unavailable),
+            KeychainTarget::Invalid(why) => Err(unavailable(why)),
+        }
+    }
+
     fn ask(&self, args: &[&str]) -> Result<Option<String>, M1Error> {
-        let file = self.file.as_deref().and_then(std::path::Path::to_str);
+        let file = self.explicit_path()?;
         let args: Vec<&str> = args.iter().copied().chain(file).collect();
         let a = run(Self::PROGRAM, &args, "")?;
         let found = Self::judge(a.code)?;
@@ -188,11 +252,15 @@ impl Keychain {
 
     /// Looks for its file only, which never asks the user to unlock it.
     fn exists(&self) -> Result<bool, M1Error> {
-        let file = match &self.file {
-            Some(f) => f.clone(),
-            None => run(Self::PROGRAM, &["default-keychain"], "")?.stdout.trim().trim_matches('"').into(),
-        };
-        Ok(file.is_file())
+        match &self.target {
+            KeychainTarget::Explicit(f) => Ok(validate_explicit_keychain_path(f).is_ok()),
+            KeychainTarget::Invalid(why) => Err(unavailable(why)),
+            KeychainTarget::Default => {
+                let file: PathBuf =
+                    run(Self::PROGRAM, &["default-keychain"], "")?.stdout.trim().trim_matches('"').into();
+                Ok(file.is_file())
+            }
+        }
     }
 
     /// Whether the entry was found. The program exits with the last byte of the error number.
@@ -211,7 +279,7 @@ impl Keychain {
 #[cfg(target_os = "macos")]
 impl Items for Keychain {
     fn write(&self, key: &str, value: &str) -> Result<(), M1Error> {
-        let file = self.file.as_ref().map(|k| format!(" \"{}\"", k.display())).unwrap_or_default();
+        let file = self.explicit_path()?.map(|k| format!(" \"{k}\"")).unwrap_or_default();
         let line = format!("add-generic-password -U -a {key} -s {SERVICE} -w {value}{file}\n");
         run(Self::PROGRAM, &["-i"], &line)?;
         // In this mode the exit code says nothing about the command.
@@ -461,12 +529,16 @@ esac
     #[cfg(target_os = "macos")]
     #[test]
     fn the_keychain_keeps_and_forgets_and_says_when_it_cannot() {
+        let before_default = run(Keychain::PROGRAM, &["default-keychain", "-d", "user"], "").unwrap().stdout;
+        let before_list = run(Keychain::PROGRAM, &["list-keychains", "-d", "user"], "").unwrap().stdout;
+
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("test.keychain-db");
         let path = file.to_str().unwrap();
         let security = |args: &[&str]| run(Keychain::PROGRAM, args, "").unwrap().code;
         assert_eq!(security(&["create-keychain", "-p", "test", path]), Some(0));
-        let store = OsSecretStore { items: Box::new(Keychain { file: Some(file.clone()) }) };
+        let store =
+            OsSecretStore { items: Box::new(Keychain { target: KeychainTarget::Explicit(file.clone()) }) };
         assert!(store.get("k").unwrap().is_none());
         store.delete("k").unwrap();
         let long = "\"quoted\" $(x) ü\n".repeat(600);
@@ -481,11 +553,27 @@ esac
         for r in [store.put("k", "x"), store.delete("k2"), store.get("k2").map(|_| ())] {
             assert_eq!(code(r), "ERR_SECURE_STORAGE_UNAVAILABLE");
         }
-        assert!(Keychain { file: None }.exists().is_ok());
+
+        // Reject unsafe explicit paths fail-closed (never fall back to user default keychain).
+        assert!(validate_explicit_keychain_path(std::path::Path::new("rel.keychain-db")).is_err());
+        assert!(validate_explicit_keychain_path(&tmp.path().join("bad\"quote.keychain-db")).is_err());
+        assert!(validate_explicit_keychain_path(&tmp.path().join("wrong-ext.txt")).is_err());
+        let invalid_store =
+            OsSecretStore { items: Box::new(Keychain { target: KeychainTarget::Invalid("bad test path") }) };
+        assert_eq!(code(invalid_store.put("k", "x")), "ERR_SECURE_STORAGE_UNAVAILABLE");
+        assert_eq!(code(invalid_store.get("k").map(|_| ())), "ERR_SECURE_STORAGE_UNAVAILABLE");
+        assert_eq!(code(invalid_store.delete("k")), "ERR_SECURE_STORAGE_UNAVAILABLE");
+
+        assert!(Keychain { target: KeychainTarget::Default }.exists().is_ok());
         assert!(Keychain::judge(Some(0)).unwrap() && !Keychain::judge(Some(44)).unwrap());
         for refused in [36, 51, 128] {
             assert_eq!(code(Keychain::judge(Some(refused))), "ERR_SECURE_STORAGE_DENIED");
         }
         assert_eq!(code(Keychain::judge(None)), "ERR_SECURE_STORAGE_UNAVAILABLE");
+
+        let after_default = run(Keychain::PROGRAM, &["default-keychain", "-d", "user"], "").unwrap().stdout;
+        let after_list = run(Keychain::PROGRAM, &["list-keychains", "-d", "user"], "").unwrap().stdout;
+        assert_eq!(before_default, after_default);
+        assert_eq!(before_list, after_list);
     }
 }

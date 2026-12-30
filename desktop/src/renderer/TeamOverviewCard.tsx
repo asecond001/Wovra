@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   V2PendingInputAction,
   V2RoleBindingInput,
@@ -11,12 +11,14 @@ import { useIme } from "./ime";
 import { canChoose } from "./runtime";
 import {
   availableUserDecisions,
-  buildPendingInputActionHint,
+  buildTeamResumePayload,
   countReviewFindings,
   FEATURE_STATUS_META,
   featureRoundLabel,
+  isPendingInputActionRequiredError,
   isTeamTerminalStatus,
   loopPolicyLabel,
+  parseWorkerReviewReport,
   planNeedsLoginAction,
   roleLabel,
   TEAM_STATUS_META,
@@ -74,11 +76,18 @@ export function TeamOverviewCard({
   const [decisionNote, setDecisionNote] = useState("");
   const [expandedReviewFeat, setExpandedReviewFeat] = useState<string | null>(null);
   const [rebindMap, setRebindMap] = useState<Record<string, string>>({});
-  const pendingHint = useMemo(() => buildPendingInputActionHint(team), [team]);
-  const [pendingAction, setPendingAction] = useState<V2PendingInputAction>(
-    pendingHint.defaultAction
-  );
+  const [pendingAction, setPendingAction] = useState<V2PendingInputAction | "">("");
+  const [localResumeError, setLocalResumeError] = useState<string | null>(null);
   const noteIme = useIme();
+
+  // P1 #9: Bind rebind selections and `pending_input_action` strictly to the current recovery generation.
+  const recoveryGenKey = `${team.team_id}:${team.version}:${team.status}`;
+  useEffect(() => {
+    setRebindMap({});
+    setPendingAction("");
+    setLocalResumeError(null);
+    setConfirmCancel(false);
+  }, [recoveryGenKey]);
 
   const teamWorkers = useMemo(
     () => workers.filter((w) => w.team_id === team.team_id),
@@ -122,24 +131,28 @@ export function TeamOverviewCard({
   }, [catalog, strict]);
 
   const decisions = useMemo(() => availableUserDecisions(team), [team]);
+  const pendingActionRequired =
+    team.status === "awaiting_auth" &&
+    (isPendingInputActionRequiredError(error) || isPendingInputActionRequiredError(team.error));
+  const hasVisibleRebindChoice = missingRoles.some((r) => Boolean(rebindMap[r]));
   const showPendingInputSelector =
-    pendingHint.showSelector ||
-    Boolean(team.error && team.error.includes("ERR_PENDING_INPUT_REQUIRES_DECISION")) ||
-    Object.keys(rebindMap).some((k) => Boolean(rebindMap[k]));
+    pendingActionRequired ||
+    (hasVisibleRebindChoice && Boolean(team.planning_completed || team.needs_resume));
 
   const handleResumeClick = async () => {
-    const overrides: Record<string, V2RoleBindingInput> = {};
-    for (const [role, val] of Object.entries(rebindMap)) {
-      if (!val) continue;
-      const opt = substituteOptions.find((o) => o.value === val);
-      if (opt) overrides[role] = opt.binding;
+    const built = buildTeamResumePayload({
+      visibleMissingRoles: missingRoles,
+      rebindSelections: rebindMap,
+      substituteOptions,
+      pendingInputAction: pendingAction,
+      requirePendingInputAction: pendingActionRequired,
+    });
+    if (!built.ok) {
+      setLocalResumeError(built.error);
+      return;
     }
-    const hasOverrides = Object.keys(overrides).length > 0;
-    await onResumeTeam(
-      team.team_id,
-      hasOverrides ? overrides : undefined,
-      showPendingInputSelector ? pendingAction : undefined
-    );
+    setLocalResumeError(null);
+    await onResumeTeam(team.team_id, built.roleBindings, built.pendingInputAction);
   };
 
   const roleEntries = Object.entries(team.role_bindings ?? {});
@@ -241,7 +254,9 @@ export function TeamOverviewCard({
               label: feat.status,
               tone: "idle" as const,
             };
-            const review = feat.latest_review;
+            const review = feat.latest_review
+              ? (parseWorkerReviewReport(feat.latest_review) ?? feat.latest_review)
+              : null;
             const counts = countReviewFindings(review);
             const implRb = team.role_bindings[feat.role] ?? team.role_bindings.implementer;
             const revRb = team.role_bindings.reviewer;
@@ -457,17 +472,33 @@ export function TeamOverviewCard({
 
           {showPendingInputSelector && (
             <div className="team-rebind-row">
-              <label htmlFor={`pending-action-${team.team_id}`}>待处理输入策略</label>
+              <label htmlFor={`pending-action-${team.team_id}`}>
+                待处理输入策略{pendingActionRequired ? "（必选）" : ""}
+              </label>
               <select
                 id={`pending-action-${team.team_id}`}
                 className="v2-compact-select"
                 data-select="pending-input-action"
                 value={pendingAction}
-                onChange={(e) => setPendingAction(e.target.value as V2PendingInputAction)}
+                onChange={(e) => {
+                  setLocalResumeError(null);
+                  setPendingAction(e.target.value as V2PendingInputAction | "");
+                }}
               >
+                <option value="">
+                  {pendingActionRequired
+                    ? "请选择：迁移或丢弃未消费输入…"
+                    : "默认不提交策略（存在未消费输入时将提示确认）"}
+                </option>
                 <option value="migrate">migrate（将未消费输入迁移到新绑定）</option>
                 <option value="discard">discard（丢弃未消费旧输入）</option>
               </select>
+            </div>
+          )}
+
+          {localResumeError && (
+            <div className="v2-warn-line" role="alert" data-team-resume-error="true">
+              {localResumeError}
             </div>
           )}
 
@@ -567,11 +598,12 @@ export function TeamOverviewCard({
       {team.status === "awaiting_integration" && proposal && (
         <div className="team-guide-box integration" data-team-guide="awaiting_integration">
           <div className="team-guide-title">
-            候选集成就绪，待通过顶部 HostBar CAS 审批合入
+            候选集成就绪，待通过顶部 HostBar CAS 审批发布独立候选分支（目标分支与工作树保持不变）
           </div>
           <div className="team-overview-meta">
             <span>
-              分支：<code>{proposal.candidate_branch}</code> → <code>{proposal.target_branch}</code>
+              基线 <code>{proposal.target_branch}</code>（不变） ← 候选{" "}
+              <code>{proposal.candidate_branch}</code>
             </span>
             <span>
               候选 SHA：<code>{proposal.candidate_sha.slice(0, 12)}</code>
@@ -608,14 +640,16 @@ export function TeamOverviewCard({
       {/* Completed publish receipt */}
       {team.status === "completed" && (team.publish_receipt || proposal?.publish_ref) && (
         <div className="team-guide-box completed" data-team-guide="completed">
-          <div className="team-guide-title">多 Agent 协同已发布完成</div>
+          <div className="team-guide-title">
+            独立候选分支已发布完成（目标分支与工作树保持不变）
+          </div>
           <div className="team-overview-meta">
             <span>
               发布引用：
               <code>{team.publish_receipt?.publish_ref ?? proposal?.publish_ref}</code>
             </span>
             <span>
-              目标分支：
+              校验基线分支：
               <code>{team.publish_receipt?.target_branch ?? proposal?.target_branch}</code>
             </span>
             <span>

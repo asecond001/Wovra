@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { errorText } from "./errors";
-import { checkTeamIntegrationApproval } from "./teamState";
+import { checkTeamIntegrationApproval, type TeamIntegrationReviewedDiff } from "./teamState";
 import type {
   ApprovalBinding,
   GraphDetail,
@@ -412,45 +412,93 @@ export function HostStrictApprovalBar({
  */
 export function HostTeamIntegrationBar({
   teams,
+  activeProjectId,
+  activeSessionId,
   preferredTeamId,
   projects,
   reviewedDiff,
+  diffVisible,
+  currentDiffGen,
   busy,
   error,
+  onSelectTeam,
   onInspectDiff,
   onApprove,
 }: {
   teams: V2TeamRun[];
+  activeProjectId: string | null;
+  activeSessionId: string | null;
   preferredTeamId: string | null;
   projects: V2Project[];
-  reviewedDiff: {
-    teamId: string;
-    candidateSha: string;
-    diffObjectSha256: string;
-    complete: boolean;
-  } | null;
+  reviewedDiff: TeamIntegrationReviewedDiff | null;
+  diffVisible: boolean;
+  currentDiffGen: number;
   busy: boolean;
   error: string | null;
+  onSelectTeam: (teamId: string) => void;
   onInspectDiff: (team: V2TeamRun) => void;
   onApprove: (team: V2TeamRun, binding: V2TeamApproveIntegrationInput) => void;
 }) {
-  const awaiting = teams.filter((t) => t.status === "awaiting_integration" && t.integration_proposal);
+  if (!activeProjectId) return null;
+  const awaiting = teams.filter(
+    (t) =>
+      t.project_id === activeProjectId &&
+      t.status === "awaiting_integration" &&
+      Boolean(t.integration_proposal)
+  );
   if (awaiting.length === 0) return null;
-  const team = awaiting.find((t) => t.team_id === preferredTeamId) ?? awaiting[0];
+  const team = preferredTeamId
+    ? (awaiting.find((t) => t.team_id === preferredTeamId) ?? null)
+    : null;
+
+  if (!team) {
+    const first = awaiting[0];
+    return (
+      <HostAlert tone="pending" name="team-integration-approval">
+        <div className="host-approval-head">
+          <strong>
+            当前项目有 {awaiting.length} 个多 Agent 协同候选待发布审批（{first.team_id}）
+          </strong>
+          <span className="host-dim">
+            请先切换到该团队并在 CM6 审阅完整 Diff 后再批准发布独立候选分支
+          </span>
+        </div>
+        <div className="host-actions">
+          <button
+            type="button"
+            className="host-secondary"
+            data-host="team-select-awaiting"
+            onClick={() => onSelectTeam(first.team_id)}
+          >
+            切换到待审批团队 ({first.team_id})
+          </button>
+        </div>
+      </HostAlert>
+    );
+  }
+
   const proposal = team.integration_proposal!;
   const project = projects.find((p) => p.project_id === team.project_id) ?? null;
-  const check = checkTeamIntegrationApproval({ team, project, reviewedDiff });
+  const check = checkTeamIntegrationApproval({
+    team,
+    project,
+    activeProjectId,
+    activeSessionId,
+    reviewedDiff,
+    diffVisible,
+    currentDiffGen,
+  });
 
   return (
     <>
       <HostAlert tone="pending" name="team-integration-approval">
         <div className="host-approval-head">
           <strong>
-            多 Agent 候选分支合入审批：{team.team_id}
-            {awaiting.length > 1 ? `（另有 ${awaiting.length - 1} 个团队待合入）` : ""}
+            多 Agent 候选发布审批：{team.team_id}
+            {awaiting.length > 1 ? `（另有 ${awaiting.length - 1} 个团队待发布）` : ""}
           </strong>
           <span className="host-dim">
-            批准严格绑定下方 CAS 元组；目标分支或策略变更将拒绝发布
+            校验下方 CAS 元组后发布为独立 refs/heads/wovra/* 分支；目标分支与工作树保持不变
           </span>
         </div>
         <dl className="host-binding" data-team-integration-binding={team.team_id}>
@@ -459,9 +507,9 @@ export function HostTeamIntegrationBar({
             <span data-binding="team_id">{team.team_id}</span> ·{" "}
             <span>{project ? project.name : team.project_id}</span>
           </dd>
-          <dt>目标分支 · 候选分支</dt>
+          <dt>目标基线（不变） · 候选分支</dt>
           <dd data-binding="target_branch">
-            {proposal.target_branch} ← {proposal.candidate_branch}
+            基线 {proposal.target_branch}（保持不变） ← 候选 {proposal.candidate_branch}
           </dd>
           <dt>候选提交 (candidate_sha)</dt>
           <dd data-binding="candidate_sha">{proposal.candidate_sha}</dd>
@@ -509,7 +557,7 @@ export function HostTeamIntegrationBar({
             disabled={busy || !check.ready || !check.binding}
             onClick={() => check.binding && onApprove(team, check.binding)}
           >
-            {busy ? "正在发布…" : "批准合并到目标分支"}
+            {busy ? "正在发布…" : "批准发布独立候选分支"}
           </button>
         </div>
       </HostAlert>

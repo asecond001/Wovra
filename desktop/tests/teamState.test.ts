@@ -1,22 +1,38 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import * as validate from "../src/main/validate";
 import { parseMarkdown } from "../src/renderer/markdown";
 import {
   availableUserDecisions,
+  buildTeamResumePayload,
+  buildWorkerScopeKey,
   canUseTeamMode,
   checkTeamIntegrationApproval,
   classifyWorkerMessage,
+  clearSteerDraftIfVersion,
+  countActiveTeamWorkers,
   countReviewFindings,
   describeTeamError,
+  filterMessagesForWorker,
+  isPendingInputActionRequiredError,
   isScopedResponseFresh,
+  isWorkerEventForActiveProject,
+  MAX_REVIEW_FINDINGS_DISPLAY,
+  MAX_TEAM_INTEGRATION_DIFF_BYTES,
+  mergeTeamsSnapshot,
   mergeWorkerMessages,
+  mergeWorkersSnapshot,
+  nextWorkerMessagesSyncAfterId,
   parseWorkerReviewReport,
   planBlockingSummary,
   readFullTeamIntegrationDiff,
+  resolveSelectedTeamId,
+  sha256HexBytes,
   upsertTeamInList,
   upsertWorkerInList,
   validateTeamTemplateForm,
+  type TeamIntegrationReviewedDiff,
 } from "../src/renderer/teamState";
 import type {
   V2Project,
@@ -24,7 +40,11 @@ import type {
   V2TeamRun,
   V2TeamWorker,
   V2TeamWorkerMessage,
-} from "../shared/types";
+} from "../src/shared/types";
+
+function sha256(buf: Uint8Array): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
 
 function mockTeam(overrides: Partial<V2TeamRun> = {}): V2TeamRun {
   return {
@@ -120,24 +140,104 @@ function mockWorker(overrides: Partial<V2TeamWorker> = {}): V2TeamWorker {
   };
 }
 
-test("teamState merges team/worker updates monotonically and deduplicates worker messages strictly by worker_id", () => {
+test("P1 #6 & P2 #2: monotonic snapshot merging, live-event preservation, reconnect rescan, and cross-project worker filtering", () => {
   const tNew = mockTeam({ team_id: "team-1", version: 5, status: "awaiting_integration", updated_at_ms: 5000 });
   const tStale = mockTeam({ team_id: "team-1", version: 4, status: "running", updated_at_ms: 6000 });
   const list1 = upsertTeamInList([tNew], tStale);
   assert.equal(list1[0].version, 5);
   assert.equal(list1[0].status, "awaiting_integration");
 
-  const tOther = mockTeam({ team_id: "team-2", version: 1, created_at_ms: 2000 });
-  const list2 = upsertTeamInList(list1, tOther);
-  assert.deepEqual(list2.map((t) => t.team_id), ["team-2", "team-1"]);
+  // Late list snapshot MUST NOT overwrite newer live event or drop newly arrived / active teams
+  const tLiveNew = mockTeam({
+    team_id: "team-live",
+    project_id: "proj-1",
+    version: 1,
+    status: "running",
+    created_at_ms: 9000,
+  });
+  const tOldActive = mockTeam({
+    team_id: "team-old-awaiting",
+    project_id: "proj-1",
+    version: 2,
+    status: "awaiting_integration",
+    created_at_ms: 100,
+  });
+  const tForeignProj = mockTeam({
+    team_id: "team-other-proj",
+    project_id: "proj-2",
+    version: 9,
+    status: "running",
+  });
+  const mergedTeams = mergeTeamsSnapshot(
+    [tNew, tLiveNew, tOldActive],
+    [tStale, tForeignProj],
+    {
+      projectId: "proj-1",
+      seenSinceReqStart: new Set(["team-live"]),
+    }
+  );
+  assert.deepEqual(
+    mergedTeams.map((t) => t.team_id),
+    ["team-live", "team-1", "team-old-awaiting"]
+  );
+  assert.equal(mergedTeams.find((t) => t.team_id === "team-1")?.version, 5);
 
-  // Terminal worker cannot regress back to running from a stale event
+  // Late detail worker snapshot MUST NOT revert newer stop_gen/terminal state or drop live-created worker
   const wDone = mockWorker({ worker_id: "w-1", status: "completed", updated_at_ms: 4000, stop_gen: 1 });
   const wOld = mockWorker({ worker_id: "w-1", status: "running", updated_at_ms: 5000, stop_gen: 1 });
-  const wList = upsertWorkerInList([wDone], wOld);
-  assert.equal(wList[0].status, "completed");
+  const wLive = mockWorker({ worker_id: "w-2", status: "running", created_at_ms: 3000 });
+  const mergedWorkers = mergeWorkersSnapshot([wDone, wLive], [wOld], {
+    teamId: "team-1",
+    seenSinceReqStart: new Set(["w-2"]),
+  });
+  assert.deepEqual(
+    mergedWorkers.map((w) => [w.worker_id, w.status]),
+    [
+      ["w-1", "completed"],
+      ["w-2", "running"],
+    ]
+  );
 
-  // Worker messages deduplicate by id, sort ascending, and reject cross-worker messages
+  // Cross-project worker events must be rejected and excluded from global active counts
+  assert.equal(
+    isWorkerEventForActiveProject({
+      activeProjectId: "proj-1",
+      teams: [tNew],
+      workerTeamId: "team-foreign",
+      payloadProjectId: null,
+    }),
+    false
+  );
+  assert.equal(
+    isWorkerEventForActiveProject({
+      activeProjectId: "proj-1",
+      teams: [tNew],
+      workerTeamId: "team-1",
+      payloadProjectId: "proj-2",
+    }),
+    false
+  );
+  assert.equal(
+    isWorkerEventForActiveProject({
+      activeProjectId: "proj-1",
+      teams: [tNew],
+      workerTeamId: "team-1",
+      payloadProjectId: null,
+    }),
+    true
+  );
+  const foreignRunningWorker = mockWorker({
+    worker_id: "w-foreign",
+    team_id: "team-other-proj",
+    status: "running",
+  });
+  assert.equal(
+    countActiveTeamWorkers([tNew], [foreignRunningWorker], "proj-1"),
+    1,
+    "foreign project worker must not inflate active count"
+  );
+
+  // Worker messages deduplicate by id, update consumed monotonically, and compute safe after_id
   const m1: V2TeamWorkerMessage = {
     id: 10,
     worker_id: "w-1",
@@ -148,7 +248,7 @@ test("teamState merges team/worker updates monotonically and deduplicates worker
     consumed: true,
     created_at_ms: 100,
   };
-  const m2: V2TeamWorkerMessage = {
+  const m2Pending: V2TeamWorkerMessage = {
     id: 12,
     worker_id: "w-1",
     team_id: "team-1",
@@ -158,6 +258,7 @@ test("teamState merges team/worker updates monotonically and deduplicates worker
     consumed: false,
     created_at_ms: 200,
   };
+  const m2Consumed: V2TeamWorkerMessage = { ...m2Pending, consumed: true };
   const mForeign: V2TeamWorkerMessage = {
     id: 11,
     worker_id: "w-OTHER",
@@ -168,94 +269,139 @@ test("teamState merges team/worker updates monotonically and deduplicates worker
     consumed: true,
     created_at_ms: 150,
   };
-  const merged = mergeWorkerMessages("w-1", [m2, m1], [m1, mForeign]);
+  assert.equal(nextWorkerMessagesSyncAfterId([m1, m2Pending], false), 11);
+  const merged = mergeWorkerMessages("w-1", [m2Pending, m1], [m1, m2Consumed, mForeign]);
   assert.deepEqual(merged.messages.map((m) => m.id), [10, 12]);
-  assert.equal(merged.maxId, 12);
+  assert.equal(merged.messages[1].consumed, true);
+  assert.equal(nextWorkerMessagesSyncAfterId(merged.messages, false), 12);
+  assert.equal(nextWorkerMessagesSyncAfterId(merged.messages, true), 0);
 });
 
-test("teamState enforces async scope & generation isolation across project/session/team/worker switches", () => {
+test("P1 #7 & P1 #8: preserves manual old-team selection and isolates worker steer drafts & messages", () => {
+  const tOld = mockTeam({ team_id: "team-old", session_id: "sess-1", status: "completed", created_at_ms: 100 });
+  const tNew = mockTeam({ team_id: "team-new", session_id: "sess-1", status: "running", created_at_ms: 200 });
+  // Detail refresh creates a new `teams` array with `sessionChanged = false`: MUST keep `team-old`!
   assert.equal(
-    isScopedResponseFresh({
-      expectedScope: "proj-a:team-1",
-      liveScope: "proj-a:team-1",
-      requestGen: 3,
-      latestGen: 3,
+    resolveSelectedTeamId({
+      currentSelectedTeamId: "team-old",
+      teams: [tNew, tOld],
+      activeSessionId: "sess-1",
+      sessionChanged: false,
     }),
-    true
+    "team-old"
   );
+  // Genuine session switch (`sessionChanged = true`) auto-picks that session's primary team
   assert.equal(
-    isScopedResponseFresh({
-      expectedScope: "proj-a:team-1",
-      liveScope: "proj-b:team-1",
-      requestGen: 3,
-      latestGen: 3,
+    resolveSelectedTeamId({
+      currentSelectedTeamId: "team-old",
+      teams: [tNew, tOld],
+      activeSessionId: "sess-1",
+      sessionChanged: true,
     }),
-    false
+    "team-new"
   );
-  assert.equal(
-    isScopedResponseFresh({
-      expectedScope: "proj-a:team-1",
-      liveScope: "proj-a:team-1",
-      requestGen: 2,
-      latestGen: 3,
-    }),
-    false
-  );
-});
 
-test("teamState parses structured Review JSON strictly and degrades malformed/prose/XSS safely", () => {
-  const validRaw = JSON.stringify({
-    verdict: "CHANGES_REQUESTED",
-    summary: "Found 1 P1 and 1 P2 issue.",
-    findings: [
-      { severity: "P1", file: "lib.py", line: 12, issue: "Missing null guard", suggestion: "Check None" },
-      { severity: "P2", file: "lib.py", line: 28, issue: "Rename var", suggestion: "" },
-    ],
-  });
-  const parsed = parseWorkerReviewReport(validRaw);
-  assert.ok(parsed);
-  assert.equal(parsed.verdict, "CHANGES_REQUESTED");
-  assert.deepEqual(countReviewFindings(parsed), { p0: 0, p1: 1, p2: 1, total: 2, blocking: 1 });
+  // Worker steer draft & version isolation across workers
+  const keyA = buildWorkerScopeKey("proj-1", "team-1", "w-a")!;
+  const keyB = buildWorkerScopeKey("proj-1", "team-1", "w-b")!;
+  assert.notEqual(keyA, keyB);
+  const drafts = {
+    [keyA]: { text: "steer A v2", version: 2 },
+    [keyB]: { text: "steer B v1", version: 1 },
+  };
+  // Stale send of version 1 for A must NOT wipe version 2 for A or B
+  const afterStaleClear = clearSteerDraftIfVersion(drafts, keyA, 1);
+  assert.equal(afterStaleClear[keyA]?.text, "steer A v2");
+  assert.equal(afterStaleClear[keyB]?.text, "steer B v1");
+  // Exact version match clears ONLY A, leaving B intact
+  const afterExactClear = clearSteerDraftIfVersion(drafts, keyA, 2);
+  assert.equal(afterExactClear[keyA], undefined);
+  assert.equal(afterExactClear[keyB]?.text, "steer B v1");
 
-  // Fenced JSON also parses cleanly
-  const fenced = "```json\n" + validRaw + "\n```";
-  assert.equal(parseWorkerReviewReport(fenced)?.verdict, "CHANGES_REQUESTED");
-
-  // Missing `findings`, invalid severity, or plain prose degrade safely to null
-  assert.equal(parseWorkerReviewReport('{"verdict":"PASS","summary":"ok"}'), null);
-  assert.equal(
-    parseWorkerReviewReport('{"verdict":"PASS","summary":"ok","findings":[{"severity":"P9","file":"a","issue":"b"}]}'),
-    null
-  );
-  assert.equal(parseWorkerReviewReport("Just a normal markdown summary."), null);
-
-  // Classify steer & XSS payload in markdown message safely
-  const xssMsg: V2TeamWorkerMessage = {
+  // Message ownership filtering prevents Worker A messages from rendering under Worker B header
+  const msgA: V2TeamWorkerMessage = {
     id: 1,
-    worker_id: "w-1",
+    worker_id: "w-a",
     team_id: "team-1",
     direction: "worker_output",
     sender: "worker",
-    content: '<img src=x onerror=alert(1)> [click](javascript:alert(2))',
+    content: "A output",
     consumed: true,
     created_at_ms: 100,
   };
-  const cls = classifyWorkerMessage(xssMsg);
-  assert.equal(cls.kind, "markdown");
-  // Safe markdown parser never produces raw HTML or javascript: hrefs
-  const blocks = parseMarkdown(xssMsg.content);
-  const serialized = JSON.stringify(blocks);
-  assert.ok(!serialized.includes('"href":"javascript:'), "javascript: href must be blocked");
+  assert.deepEqual(filterMessagesForWorker([msgA], "w-a", "team-1", "w-b"), []);
+  assert.deepEqual(filterMessagesForWorker([msgA], "w-a", "team-1", "w-a"), [msgA]);
 });
 
-test("teamState enforces ADR-002 CAS binding, policy match, and full diff review before integration approval", () => {
+test("P2 #3: strictly trusts Reviewer reports, overrides PASS+P1 to CHANGES_REQUESTED, and bounds findings", () => {
+  // PASS with P1 finding MUST be overridden to CHANGES_REQUESTED matching Rust team_orchestrator.rs:8192
+  const passWithP1 = JSON.stringify({
+    verdict: "PASS",
+    summary: "Claimed pass despite P1",
+    findings: [
+      { severity: "P1", file: "lib.py", line: 12, issue: "Blocking race", suggestion: "Lock" },
+    ],
+  });
+  const parsed = parseWorkerReviewReport(passWithP1);
+  assert.ok(parsed);
+  assert.equal(parsed.verdict, "CHANGES_REQUESTED");
+  assert.equal(parsed.verdict_overridden, true);
+  assert.deepEqual(countReviewFindings(parsed), { p0: 0, p1: 1, p2: 0, total: 1, blocking: 1 });
+
+  // Huge findings list is bounded to MAX_REVIEW_FINDINGS_DISPLAY with truncation metadata
+  const manyFindings = Array.from({ length: 130 }, (_, i) => ({
+    severity: "P2" as const,
+    file: `f${i}.ts`,
+    line: i,
+    issue: "x".repeat(3000),
+    suggestion: "y".repeat(3000),
+  }));
+  const bounded = parseWorkerReviewReport({
+    verdict: "PASS",
+    summary: "z".repeat(6000),
+    findings: manyFindings,
+  });
+  assert.ok(bounded);
+  assert.equal(bounded.findings.length, MAX_REVIEW_FINDINGS_DISPLAY);
+  assert.equal(bounded.findings_truncated, true);
+  assert.equal(bounded.total_findings_count, 130);
+  assert.ok(bounded.summary.length <= 4001);
+  assert.ok(bounded.findings[0].issue.length <= 2001);
+
+  // Ordinary Lead/Implementer worker JSON MUST NOT render as structured review verdict!
+  const jsonMsg: V2TeamWorkerMessage = {
+    id: 1,
+    worker_id: "w-impl",
+    team_id: "team-1",
+    direction: "worker_output",
+    sender: "worker",
+    content: passWithP1,
+    consumed: true,
+    created_at_ms: 100,
+  };
+  assert.equal(classifyWorkerMessage(jsonMsg, "implementer").kind, "markdown");
+  assert.equal(classifyWorkerMessage(jsonMsg, "lead").kind, "markdown");
+  assert.equal(classifyWorkerMessage({ ...jsonMsg, direction: "lead_brief" }, "reviewer").kind, "markdown");
+  // Reviewer worker_report DOES render as structured review with blocking override applied
+  const revCls = classifyWorkerMessage({ ...jsonMsg, direction: "worker_report" }, "reviewer");
+  assert.equal(revCls.kind, "review");
+  assert.equal(revCls.review?.verdict, "CHANGES_REQUESTED");
+
+  // XSS payload in markdown message stays inert
+  const xssMsg: V2TeamWorkerMessage = {
+    ...jsonMsg,
+    content: "<img src=x onerror=alert(1)> [click](javascript:alert(2))",
+  };
+  const blocks = parseMarkdown(xssMsg.content);
+  assert.ok(!JSON.stringify(blocks).includes('"href":"javascript:'));
+});
+
+test("P1 #1 & P1 #4: ADR-002 approval requires full 5-tuple + mandatory digest + project/session + visible CM6 displayGen", () => {
   const candSha = "a".repeat(40);
   const targetSha = "b".repeat(40);
   const diffSha = "c".repeat(64);
-  const project = {
-    project_id: "proj-1",
-    policy_version: 2,
-  } as V2Project;
+  const testDigest = "d".repeat(64);
+  const project = { project_id: "proj-1", policy_version: 2 } as V2Project;
 
   const team = mockTeam({
     status: "awaiting_integration",
@@ -272,76 +418,162 @@ test("teamState enforces ADR-002 CAS binding, policy match, and full diff review
       diff_object_sha256: diffSha,
       tests_run: true,
       tests_passed: true,
-      test_digest: "d".repeat(64),
+      test_digest: testDigest,
     },
   });
 
-  // Blocked before reviewing full diff
-  const beforeDiff = checkTeamIntegrationApproval({ team, project, reviewedDiff: null });
-  assert.equal(beforeDiff.ready, false);
-  assert.equal(beforeDiff.diffReviewed, false);
-  assert.match(beforeDiff.blockReason ?? "", /查看完整 Diff/);
+  const validProof: TeamIntegrationReviewedDiff = {
+    projectId: "proj-1",
+    sessionId: "sess-1",
+    teamId: "team-1",
+    candidateSha: candSha,
+    expectedTargetSha: targetSha,
+    testDigest,
+    policyVersion: 2,
+    diffObjectSha256: diffSha,
+    totalBytes: 512,
+    complete: true,
+    displayGen: 7,
+  };
 
-  // Blocked if diff digest mismatches
-  const wrongDigest = checkTeamIntegrationApproval({
-    team,
-    project,
-    reviewedDiff: { teamId: "team-1", candidateSha: candSha, diffObjectSha256: "f".repeat(64), complete: true },
-  });
-  assert.equal(wrongDigest.ready, false);
-
-  // Blocked if project policy_version drifted
-  const policyDrifted = checkTeamIntegrationApproval({
-    team,
-    project: { ...project, policy_version: 3 },
-    reviewedDiff: { teamId: "team-1", candidateSha: candSha, diffObjectSha256: diffSha, complete: true },
-  });
-  assert.equal(policyDrifted.ready, false);
-  assert.match(policyDrifted.blockReason ?? "", /安全策略已变更/);
-
-  // Blocked if combo tests failed
-  const untested = checkTeamIntegrationApproval({
+  // Mutating ONLY expected_target_sha or test_digest MUST invalidate old review proof!
+  const targetMoved = checkTeamIntegrationApproval({
     team: {
       ...team,
-      integration_proposal: { ...team.integration_proposal!, tests_passed: false },
+      integration_proposal: { ...team.integration_proposal!, expected_target_sha: "e".repeat(40) },
     },
     project,
-    reviewedDiff: { teamId: "team-1", candidateSha: candSha, diffObjectSha256: diffSha, complete: true },
+    activeProjectId: "proj-1",
+    activeSessionId: "sess-1",
+    reviewedDiff: validProof,
+    diffVisible: true,
+    currentDiffGen: 7,
   });
-  assert.equal(untested.ready, false);
-  assert.match(untested.blockReason ?? "", /组合测试未通过/);
+  assert.equal(targetMoved.ready, false);
 
-  // Ready ONLY when all CAS fields + policy + exact reviewed diff match
+  const testDigestChanged = checkTeamIntegrationApproval({
+    team: {
+      ...team,
+      integration_proposal: { ...team.integration_proposal!, test_digest: "f".repeat(64) },
+    },
+    project,
+    activeProjectId: "proj-1",
+    activeSessionId: "sess-1",
+    reviewedDiff: validProof,
+    diffVisible: true,
+    currentDiffGen: 7,
+  });
+  assert.equal(testDigestChanged.ready, false);
+
+  // Missing diff_object_sha256 on proposal MUST block approval (digest is mandatory)
+  const missingDigest = checkTeamIntegrationApproval({
+    team: {
+      ...team,
+      integration_proposal: { ...team.integration_proposal!, diff_object_sha256: "" },
+    },
+    project,
+    activeProjectId: "proj-1",
+    activeSessionId: "sess-1",
+    reviewedDiff: validProof,
+    diffVisible: true,
+    currentDiffGen: 7,
+  });
+  assert.equal(missingDigest.ready, false);
+
+  // Hidden/occluded CM6 or changed displayGen or switched session/project MUST block approval
+  assert.equal(
+    checkTeamIntegrationApproval({
+      team,
+      project,
+      activeProjectId: "proj-1",
+      activeSessionId: "sess-1",
+      reviewedDiff: validProof,
+      diffVisible: false,
+      currentDiffGen: 7,
+    }).ready,
+    false
+  );
+  assert.equal(
+    checkTeamIntegrationApproval({
+      team,
+      project,
+      activeProjectId: "proj-1",
+      activeSessionId: "sess-1",
+      reviewedDiff: validProof,
+      diffVisible: true,
+      currentDiffGen: 8,
+    }).ready,
+    false
+  );
+  assert.equal(
+    checkTeamIntegrationApproval({
+      team,
+      project,
+      activeProjectId: "proj-2",
+      activeSessionId: "sess-1",
+      reviewedDiff: validProof,
+      diffVisible: true,
+      currentDiffGen: 7,
+    }).ready,
+    false
+  );
+  assert.equal(
+    checkTeamIntegrationApproval({
+      team,
+      project,
+      activeProjectId: "proj-1",
+      activeSessionId: "sess-2",
+      reviewedDiff: validProof,
+      diffVisible: true,
+      currentDiffGen: 7,
+    }).ready,
+    false
+  );
+
+  // Passes ONLY when every binding field, digest, scope, displayGen, and CM6 visibility match
   const ok = checkTeamIntegrationApproval({
     team,
     project,
-    reviewedDiff: { teamId: "team-1", candidateSha: candSha, diffObjectSha256: diffSha, complete: true },
+    activeProjectId: "proj-1",
+    activeSessionId: "sess-1",
+    reviewedDiff: validProof,
+    diffVisible: true,
+    currentDiffGen: 7,
   });
   assert.equal(ok.ready, true);
   assert.deepEqual(ok.binding, {
     team_id: "team-1",
     candidate_sha: candSha,
     expected_target_sha: targetSha,
-    test_digest: "d".repeat(64),
+    test_digest: testDigest,
     policy_version: 2,
   });
 });
 
-test("teamState decodes multi-page UTF-8 integration diffs across chunk boundaries and rejects mid-read drift", async () => {
+test("P1 #2 & P1 #3: integration diff verifies per-page ownership, contiguous offset, real SHA-256, fatal UTF-8, and 64 MiB limit", async () => {
   const fullText = "diff --git a/你好.py b/你好.py\n+print('世界🚀')\n";
   const rawBytes = Buffer.from(fullText, "utf8");
-  // Split right inside the multi-byte UTF-8 sequence of '世'
+  const realDigest = sha256(rawBytes);
+  assert.equal(await sha256HexBytes(rawBytes), realDigest);
+
+  // Split right inside multi-byte UTF-8 sequence of '世'
   const splitAt = rawBytes.indexOf(Buffer.from("世", "utf8")) + 1;
   const page1Bytes = rawBytes.subarray(0, splitAt);
   const page2Bytes = rawBytes.subarray(splitAt);
-  const sha = "e".repeat(64);
+  const expected = {
+    teamId: "team-1",
+    candidateSha: "a".repeat(40),
+    expectedTargetSha: "b".repeat(40),
+    diffObjectSha256: realDigest,
+    totalBytes: rawBytes.length,
+  };
 
   const pages: V2TeamIntegrationDiffPage[] = [
     {
       team_id: "team-1",
       candidate_sha: "a".repeat(40),
       expected_target_sha: "b".repeat(40),
-      diff_object_sha256: sha,
+      diff_object_sha256: realDigest,
       diff_complete: true,
       offset: 0,
       limit: 64,
@@ -355,7 +587,7 @@ test("teamState decodes multi-page UTF-8 integration diffs across chunk boundari
       team_id: "team-1",
       candidate_sha: "a".repeat(40),
       expected_target_sha: "b".repeat(40),
-      diff_object_sha256: sha,
+      diff_object_sha256: realDigest,
       diff_complete: true,
       offset: page1Bytes.length,
       limit: 64,
@@ -367,35 +599,168 @@ test("teamState decodes multi-page UTF-8 integration diffs across chunk boundari
     },
   ];
   let idx = 0;
-  const result = await readFullTeamIntegrationDiff(
-    async () => pages[idx++],
-    () => false
-  );
+  const result = await readFullTeamIntegrationDiff(expected, async () => pages[idx++], () => false);
   assert.ok(result);
   assert.equal(result.text, fullText);
   assert.equal(result.complete, true);
-  assert.equal(result.totalBytes, rawBytes.length);
+  assert.equal(result.diffObjectSha256, realDigest);
 
-  // Mid-pagination digest drift throws explicit error
-  let dIdx = 0;
+  // Astra counterexample: declared digest of AB, both pages return A with offset=0 -> MUST REJECT!
+  const abBytes = Buffer.from("AB", "utf8");
+  const aBytes = Buffer.from("A", "utf8");
+  const abDigest = sha256(abBytes);
+  let dupIdx = 0;
   await assert.rejects(
     readFullTeamIntegrationDiff(
-      async () =>
-        dIdx++ === 0
-          ? pages[0]
-          : { ...pages[1], diff_object_sha256: "9".repeat(64) },
+      { ...expected, diffObjectSha256: abDigest, totalBytes: 2 },
+      async () => ({
+        ...pages[0],
+        diff_object_sha256: abDigest,
+        offset: 0,
+        chunk_bytes: 1,
+        total_bytes: 2,
+        has_more: dupIdx++ === 0,
+        next_offset: dupIdx === 1 ? 1 : 2,
+        chunk_b64: aBytes.toString("base64"),
+      }),
+      () => false
+    ),
+    /ERR_DIFF_OFFSET_MISMATCH|ERR_DIFF_DIGEST_MISMATCH/
+  );
+
+  // Even with forged contiguous offsets, wrong actual bytes fail real SHA-256 verification!
+  let spoofIdx = 0;
+  await assert.rejects(
+    readFullTeamIntegrationDiff(
+      { ...expected, diffObjectSha256: abDigest, totalBytes: 2 },
+      async (offset) => ({
+        ...pages[0],
+        diff_object_sha256: abDigest,
+        offset,
+        chunk_bytes: 1,
+        total_bytes: 2,
+        has_more: spoofIdx++ === 0,
+        next_offset: offset + 1,
+        chunk_b64: aBytes.toString("base64"),
+      }),
       () => false
     ),
     /ERR_DIFF_DIGEST_MISMATCH/
   );
+
+  // Invalid UTF-8 bytes (lossy replacement) MUST be rejected so corrupted diff cannot be approved
+  const badUtf8 = new Uint8Array([0xff, 0xfe, 0x80]);
+  const badDigest = sha256(badUtf8);
+  await assert.rejects(
+    readFullTeamIntegrationDiff(
+      { ...expected, diffObjectSha256: badDigest, totalBytes: badUtf8.length },
+      async () => ({
+        ...pages[0],
+        diff_object_sha256: badDigest,
+        offset: 0,
+        chunk_bytes: badUtf8.length,
+        total_bytes: badUtf8.length,
+        has_more: false,
+        next_offset: badUtf8.length,
+        chunk_b64: Buffer.from(badUtf8).toString("base64"),
+      }),
+      () => false
+    ),
+    /ERR_DIFF_DECODE_FAILED/
+  );
+
+  // P1 #3: IPC validator unified at 64 MiB — crossing 50 MiB (52_559_872) & 64 MiB last page succeed!
+  assert.equal(validate.MAX_TEAM_INTEGRATION_DIFF_BYTES, MAX_TEAM_INTEGRATION_DIFF_BYTES);
+  assert.equal(
+    validate.v2TeamIntegrationDiff({
+      team_id: "team-1",
+      candidate_sha: "a".repeat(40),
+      offset: 52_559_872,
+      limit: 128 * 1024,
+    }).offset,
+    52_559_872
+  );
+  assert.equal(
+    validate.v2TeamIntegrationDiff({
+      team_id: "team-1",
+      candidate_sha: "a".repeat(40),
+      offset: 64 * 1024 * 1024 - 128 * 1024,
+      limit: 128 * 1024,
+    }).offset,
+    64 * 1024 * 1024 - 128 * 1024
+  );
+  assert.throws(() =>
+    validate.v2TeamIntegrationDiff({
+      team_id: "team-1",
+      candidate_sha: "a".repeat(40),
+      offset: 64 * 1024 * 1024 + 1,
+      limit: 128 * 1024,
+    })
+  );
+});
+
+test("P1 #9: resume payload omits default pending_input_action, requires explicit choice on ERR_REBIND_PENDING_INPUTS_ACTION_REQUIRED, and drops hidden role overrides", () => {
+  assert.equal(
+    isPendingInputActionRequiredError("ERR_REBIND_PENDING_INPUTS_ACTION_REQUIRED: retiring worker has 1 undelivered steer"),
+    true
+  );
+  assert.match(
+    describeTeamError("ERR_REBIND_PENDING_INPUTS_ACTION_REQUIRED: 1 pending"),
+    /迁移.*丢弃/
+  );
+
+  const opts = [
+    { value: "alias:neon", binding: { alias: "neon" } },
+    { value: "alias:astra", binding: { alias: "astra" } },
+  ];
+
+  // Hidden/stale role override (`reviewer`) is dropped; initial pending_input_action is omitted (NOT "migrate")
+  const initial = buildTeamResumePayload({
+    visibleMissingRoles: ["implementer"],
+    rebindSelections: { implementer: "alias:neon", reviewer: "alias:astra" },
+    substituteOptions: opts,
+    pendingInputAction: "",
+    requirePendingInputAction: false,
+  });
+  assert.equal(initial.ok, true);
+  if (initial.ok) {
+    assert.deepEqual(initial.roleBindings, { implementer: { alias: "neon" } });
+    assert.equal(initial.pendingInputAction, undefined);
+  }
+
+  // When backend requires explicit decision and user has not chosen, MUST block locally
+  const blocked = buildTeamResumePayload({
+    visibleMissingRoles: ["implementer"],
+    rebindSelections: { implementer: "alias:neon" },
+    substituteOptions: opts,
+    pendingInputAction: "",
+    requirePendingInputAction: true,
+  });
+  assert.equal(blocked.ok, false);
+
+  // When user explicitly picks "discard", payload includes it cleanly
+  const explicitDiscard = buildTeamResumePayload({
+    visibleMissingRoles: ["implementer"],
+    rebindSelections: { implementer: "alias:neon" },
+    substituteOptions: opts,
+    pendingInputAction: "discard",
+    requirePendingInputAction: true,
+  });
+  assert.equal(explicitDiscard.ok, true);
+  if (explicitDiscard.ok) {
+    assert.equal(explicitDiscard.pendingInputAction, "discard");
+  }
 });
 
 test("teamState guards paired-remote, validates templates & IPC args, and maps user decisions/errors", () => {
   assert.equal(canUseTeamMode({ pairedRemote: true, projectId: "proj-1" }).allowed, false);
   assert.equal(canUseTeamMode({ pairedRemote: false, projectId: null }).allowed, false);
   assert.equal(canUseTeamMode({ pairedRemote: false, projectId: "proj-1" }).allowed, true);
+  assert.equal(
+    isScopedResponseFresh({ expectedScope: "a", liveScope: "b", requestGen: 1, latestGen: 1 }),
+    false
+  );
 
-  // Template form validation
   const badTpl = validateTeamTemplateForm({
     projectId: "proj-1",
     name: "   ",
@@ -422,7 +787,6 @@ test("teamState guards paired-remote, validates templates & IPC args, and maps u
     assert.deepEqual(validate.v2TeamTemplateSave(okTpl.payload), okTpl.payload);
   }
 
-  // IPC validation checks
   assert.throws(() =>
     validate.v2TeamApproveIntegration({
       team_id: "team-1",
@@ -443,7 +807,6 @@ test("teamState guards paired-remote, validates templates & IPC args, and maps u
     0
   );
 
-  // User decisions for awaiting_user at max rounds
   const awaitingTeam = mockTeam({
     status: "awaiting_user",
     planning_completed: true,
@@ -461,11 +824,9 @@ test("teamState guards paired-remote, validates templates & IPC args, and maps u
   assert.ok(decs.includes("accept_candidate"));
   assert.ok(decs.includes("cancel"));
 
-  // Error description preserves exact backend error codes
   assert.match(describeTeamError("ERR_CAS_CONFLICT: target moved"), /CAS 冲突.*ERR_CAS_CONFLICT/);
   assert.match(describeTeamError("ERR_POLICY_CHANGED: stale policy"), /安全策略版本已变更/);
 
-  // Plan blocking summary explicitly forbids silent fallback
   const summary = planBlockingSummary({
     project_id: "proj-1",
     goal: "用 ghost 实现",

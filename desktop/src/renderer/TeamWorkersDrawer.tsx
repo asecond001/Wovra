@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   V2Project,
-  V2ReviewReport,
   V2RoleBindingInput,
   V2RuntimeCatalog,
   V2TeamLoopPolicy,
@@ -14,9 +13,12 @@ import type {
 import { useIme } from "./ime";
 import { MarkdownView } from "./MarkdownView";
 import {
+  buildWorkerScopeKey,
   classifyWorkerMessage,
+  clearSteerDraftIfVersion,
   countReviewFindings,
   describeTeamError,
+  filterMessagesForWorker,
   LOOP_POLICY_META,
   loopPolicyLabel,
   parseWorkerReviewReport,
@@ -24,16 +26,23 @@ import {
   TEAM_STATUS_META,
   validateTeamTemplateForm,
   WORKER_STATUS_META,
+  type ParsedReviewReport,
+  type VersionedSteerDraft,
 } from "./teamState";
+
+const WORKER_MSG_WINDOW_STEP = 120;
 
 export interface TeamWorkersDrawerProps {
   project: V2Project | null;
   pairedRemote: boolean;
   teams: V2TeamRun[];
+  teamsError: string | null;
   selectedTeamId: string | null;
   workers: V2TeamWorker[];
   selectedWorkerId: string | null;
   messages: V2TeamWorkerMessage[];
+  messagesOwnerWorkerId: string | null;
+  messagesError: string | null;
   loadingMessages: boolean;
   templates: V2TeamTemplate[];
   catalog: V2RuntimeCatalog | null;
@@ -41,6 +50,8 @@ export interface TeamWorkersDrawerProps {
   onSelectTeam: (teamId: string) => void;
   onSelectWorker: (workerId: string) => void;
   onRefreshTeam: (teamId: string) => Promise<void>;
+  onRetryTeams: () => void;
+  onRetryMessages: (workerId: string) => void;
   onSteerWorker: (workerId: string, message: string) => Promise<boolean>;
   onPauseWorker: (workerId: string, resume: boolean) => Promise<void>;
   onDiscardWorker: (workerId: string, reason?: string) => Promise<void>;
@@ -55,10 +66,13 @@ export function TeamWorkersDrawer({
   project,
   pairedRemote,
   teams,
+  teamsError,
   selectedTeamId,
   workers,
   selectedWorkerId,
   messages,
+  messagesOwnerWorkerId,
+  messagesError,
   loadingMessages,
   templates,
   catalog,
@@ -66,6 +80,8 @@ export function TeamWorkersDrawer({
   onSelectTeam,
   onSelectWorker,
   onRefreshTeam,
+  onRetryTeams,
+  onRetryMessages,
   onSteerWorker,
   onPauseWorker,
   onDiscardWorker,
@@ -75,11 +91,14 @@ export function TeamWorkersDrawer({
   onInspectWorkspaceDiff,
   onStatus,
 }: TeamWorkersDrawerProps) {
-  const [steerText, setSteerText] = useState("");
-  const [steerSending, setSteerSending] = useState(false);
-  const [localError, setLocalError] = useState<string | null>(null);
+  // P1 #8: Strictly isolate steer drafts, sending states, and errors per `(projectId, teamId, workerId)`.
+  const [steerDrafts, setSteerDrafts] = useState<Record<string, VersionedSteerDraft>>({});
+  const [steerSendingByKey, setSteerSendingByKey] = useState<Record<string, boolean>>({});
+  const [steerErrorByKey, setSteerErrorByKey] = useState<Record<string, string | null>>({});
+  const [templateError, setTemplateError] = useState<string | null>(null);
   const [confirmDiscardId, setConfirmDiscardId] = useState<string | null>(null);
   const [showTemplateMgr, setShowTemplateMgr] = useState(false);
+  const [visibleMsgLimit, setVisibleMsgLimit] = useState(WORKER_MSG_WINDOW_STEP);
 
   // Custom template form state
   const [tplName, setTplName] = useState("");
@@ -110,26 +129,65 @@ export function TeamWorkersDrawer({
     [teamWorkers, selectedWorkerId]
   );
 
-  // Clear local confirmation/error when switching team or worker
+  const workerScopeKey = useMemo(
+    () =>
+      buildWorkerScopeKey(
+        project?.project_id ?? null,
+        activeTeam?.team_id ?? null,
+        activeWorker?.worker_id ?? null
+      ),
+    [project?.project_id, activeTeam?.team_id, activeWorker?.worker_id]
+  );
+
+  const curSteerDraft = workerScopeKey ? (steerDrafts[workerScopeKey] ?? { text: "", version: 0 }) : { text: "", version: 0 };
+  const steerText = curSteerDraft.text;
+  const steerSending = workerScopeKey ? Boolean(steerSendingByKey[workerScopeKey]) : false;
+  const steerError = workerScopeKey ? (steerErrorByKey[workerScopeKey] ?? null) : null;
+
+  // P1 #8: Strictly filter messages to the active `(team_id, worker_id)` + matching owner so
+  // switching workers NEVER briefly renders Worker A's messages under Worker B's header.
+  const ownedMessages = useMemo(
+    () =>
+      filterMessagesForWorker(
+        messages,
+        messagesOwnerWorkerId,
+        activeTeam?.team_id ?? null,
+        activeWorker?.worker_id ?? null
+      ),
+    [messages, messagesOwnerWorkerId, activeTeam?.team_id, activeWorker?.worker_id]
+  );
+
+  // P2 #2: Bounded DOM rendering window for live message streams.
+  const hiddenOlderCount = Math.max(0, ownedMessages.length - visibleMsgLimit);
+  const displayedMessages = useMemo(
+    () => (hiddenOlderCount > 0 ? ownedMessages.slice(hiddenOlderCount) : ownedMessages),
+    [ownedMessages, hiddenOlderCount]
+  );
+
+  // Clear local confirmation & reset message window when switching scope
   useEffect(() => {
     setConfirmDiscardId(null);
-    setLocalError(null);
-  }, [activeTeam?.team_id, activeWorker?.worker_id]);
+    setTemplateError(null);
+    setVisibleMsgLimit(WORKER_MSG_WINDOW_STEP);
+  }, [workerScopeKey]);
 
   // Keep newest worker message in view
   useEffect(() => {
     msgEndRef.current?.scrollIntoView({ block: "nearest", behavior: "auto" });
-  }, [messages.length, activeWorker?.worker_id]);
+  }, [displayedMessages.length, workerScopeKey]);
 
   const aliasSuggestions = useMemo(
     () => (catalog?.aliases ?? []).map((a) => a.alias),
     [catalog]
   );
 
-  const activeWorkerReport = useMemo(
-    () => (activeWorker?.report_json ? parseWorkerReviewReport(activeWorker.report_json) : null),
-    [activeWorker?.report_json]
-  );
+  // P2 #3: Trust ONLY the authoritative structured review report on a `reviewer` worker.
+  const activeWorkerReport: ParsedReviewReport | null = useMemo(() => {
+    if (!activeWorker || activeWorker.role !== "reviewer" || !activeWorker.report_json) {
+      return null;
+    }
+    return parseWorkerReviewReport(activeWorker.report_json);
+  }, [activeWorker]);
 
   const workerMeta = activeWorker
     ? (WORKER_STATUS_META[activeWorker.status] ?? {
@@ -141,24 +199,42 @@ export function TeamWorkersDrawer({
 
   const canSteer = Boolean(
     activeWorker &&
+      workerScopeKey &&
       !pairedRemote &&
       !workerMeta?.terminal &&
       activeWorker.status !== "stopping"
   );
 
+  const updateSteerDraft = (nextText: string) => {
+    if (!workerScopeKey) return;
+    setSteerDrafts((prev) => {
+      const cur = prev[workerScopeKey];
+      return {
+        ...prev,
+        [workerScopeKey]: { text: nextText, version: (cur?.version ?? 0) + 1 },
+      };
+    });
+  };
+
   const handleSendSteer = async () => {
-    if (!activeWorker || !canSteer || steerSending) return;
-    const trimmed = steerText.trim();
+    if (!activeWorker || !workerScopeKey || !canSteer || steerSending) return;
+    const capturedKey = workerScopeKey;
+    const capturedWorkerId = activeWorker.worker_id;
+    const capturedVersion = curSteerDraft.version;
+    const trimmed = curSteerDraft.text.trim();
     if (!trimmed) return;
-    setSteerSending(true);
-    setLocalError(null);
+
+    setSteerSendingByKey((prev) => ({ ...prev, [capturedKey]: true }));
+    setSteerErrorByKey((prev) => ({ ...prev, [capturedKey]: null }));
     try {
-      const ok = await onSteerWorker(activeWorker.worker_id, trimmed);
-      if (ok) setSteerText("");
+      const ok = await onSteerWorker(capturedWorkerId, trimmed);
+      if (ok) {
+        setSteerDrafts((prev) => clearSteerDraftIfVersion(prev, capturedKey, capturedVersion));
+      }
     } catch (err) {
-      setLocalError(describeTeamError(err));
+      setSteerErrorByKey((prev) => ({ ...prev, [capturedKey]: describeTeamError(err) }));
     } finally {
-      setSteerSending(false);
+      setSteerSendingByKey((prev) => ({ ...prev, [capturedKey]: false }));
     }
   };
 
@@ -178,11 +254,11 @@ export function TeamWorkersDrawer({
       roleBindings,
     });
     if (!check.ok) {
-      setLocalError(check.error);
+      setTemplateError(check.error);
       return;
     }
     setTplBusy(true);
-    setLocalError(null);
+    setTemplateError(null);
     try {
       const saved = await onSaveTemplate(check.payload);
       if (saved) {
@@ -191,7 +267,7 @@ export function TeamWorkersDrawer({
         onStatus(`已保存项目协作预设：${saved.name}`);
       }
     } catch (err) {
-      setLocalError(describeTeamError(err));
+      setTemplateError(describeTeamError(err));
     } finally {
       setTplBusy(false);
     }
@@ -204,6 +280,8 @@ export function TeamWorkersDrawer({
       </div>
     );
   }
+
+  const visibleError = steerError || templateError;
 
   return (
     <div className="team-drawer" data-team-drawer="true">
@@ -251,6 +329,20 @@ export function TeamWorkersDrawer({
             预设模板 ({templates.length})
           </button>
         </div>
+
+        {teamsError && (
+          <div className="v2-warn-line" role="alert" data-team-list-error="true">
+            <span>加载团队列表失败：{teamsError}</span>{" "}
+            <button
+              type="button"
+              className="ghost v2-xs-btn"
+              data-action="team-retry-list"
+              onClick={onRetryTeams}
+            >
+              重试
+            </button>
+          </div>
+        )}
 
         {/* Template Manager Panel */}
         {showTemplateMgr && (
@@ -381,9 +473,9 @@ export function TeamWorkersDrawer({
         )}
       </div>
 
-      {localError && (
+      {visibleError && (
         <div className="v2-warn-line" role="alert" data-team-drawer-error="true">
-          {localError}
+          {visibleError}
         </div>
       )}
 
@@ -454,7 +546,7 @@ export function TeamWorkersDrawer({
                 {activeWorker.current_round > 0 && <span>轮次 R{activeWorker.current_round}</span>}
               </div>
               {(activeWorker.worktree_path || activeWorker.branch_name || activeWorker.worktree_expected_head) && (
-                <div className="team-worker-meta-line" data-worker-worktree="true">
+                <div className="team-worker-meta-line team-worker-worktree-line" data-worker-worktree="true">
                   {activeWorker.branch_name && (
                     <span>
                       分支：<code>{activeWorker.branch_name}</code>
@@ -474,17 +566,20 @@ export function TeamWorkersDrawer({
                     <button
                       type="button"
                       className="ghost v2-xs-btn"
+                      data-action="team-inspect-integration-diff"
                       onClick={() => onInspectIntegrationDiff(activeTeam)}
                     >
-                      查看集成 Diff
+                      查看团队集成 Diff
                     </button>
                   ) : (
                     <button
                       type="button"
                       className="ghost v2-xs-btn"
+                      data-action="team-inspect-session-diff"
+                      title="打开当前会话所属项目工作区的 Git Diff（非该 Worker 独立 worktree）"
                       onClick={onInspectWorkspaceDiff}
                     >
-                      查看变更
+                      查看会话工作区 Diff
                     </button>
                   )}
                 </div>
@@ -494,14 +589,49 @@ export function TeamWorkersDrawer({
 
           {/* Selected Worker Message Stream */}
           <div className="team-worker-messages" data-worker-messages={activeWorker?.worker_id ?? ""}>
-            {loadingMessages && messages.length === 0 && (
+            {messagesError && activeWorker && (
+              <div className="v2-warn-line" role="alert" data-worker-messages-error="true">
+                <span>加载 Worker 消息失败：{messagesError}</span>{" "}
+                <button
+                  type="button"
+                  className="ghost v2-xs-btn"
+                  data-action="worker-retry-messages"
+                  onClick={() => onRetryMessages(activeWorker.worker_id)}
+                >
+                  重试加载
+                </button>
+              </div>
+            )}
+
+            {hiddenOlderCount > 0 && (
+              <div className="team-msg-window-bar" data-worker-messages-window="true">
+                <span className="v2-muted-note">
+                  当前仅展示最近 {displayedMessages.length} 条（共 {ownedMessages.length} 条）
+                </span>
+                <button
+                  type="button"
+                  className="ghost v2-xs-btn"
+                  data-action="worker-load-older-messages"
+                  onClick={() => setVisibleMsgLimit((n) => n + WORKER_MSG_WINDOW_STEP)}
+                >
+                  显示更早 {Math.min(hiddenOlderCount, WORKER_MSG_WINDOW_STEP)} 条
+                </button>
+              </div>
+            )}
+
+            {loadingMessages && displayedMessages.length === 0 && (
               <div className="v2-muted-note">正在加载 Worker 时间线…</div>
             )}
-            {!loadingMessages && activeWorker && messages.length === 0 && !activeWorkerReport && (
-              <div className="v2-muted-note">该 Worker 暂无消息输出。</div>
-            )}
-            {messages.map((msg) => {
-              const info = classifyWorkerMessage(msg);
+            {!loadingMessages &&
+              !messagesError &&
+              activeWorker &&
+              displayedMessages.length === 0 &&
+              !activeWorkerReport && (
+                <div className="v2-muted-note">该 Worker 暂无消息输出。</div>
+              )}
+
+            {displayedMessages.map((msg) => {
+              const info = classifyWorkerMessage(msg, activeWorker?.role);
               return (
                 <article
                   key={msg.id}
@@ -532,17 +662,16 @@ export function TeamWorkersDrawer({
               );
             })}
 
-            {/* Structured review card from `worker.report_json` when not already inline JSON */}
-            {activeWorkerReport &&
-              !messages.some((m) => classifyWorkerMessage(m).kind === "review") && (
-                <article className="team-msg-card review" data-structured-review="report">
-                  <div className="team-msg-head">
-                    <strong>结构化审查报告</strong>
-                    <span>{activeWorkerReport.verdict}</span>
-                  </div>
-                  <StructuredReviewCard review={activeWorkerReport} />
-                </article>
-              )}
+            {/* P2 #3: Always display the authoritative `reviewer.report_json` — never suppressed by message heuristics */}
+            {activeWorkerReport && (
+              <article className="team-msg-card review" data-structured-review="report">
+                <div className="team-msg-head">
+                  <strong>权威审查报告 (report_json)</strong>
+                  <span>{activeWorkerReport.verdict}</span>
+                </div>
+                <StructuredReviewCard review={activeWorkerReport} />
+              </article>
+            )}
             <div ref={msgEndRef} />
           </div>
 
@@ -561,7 +690,7 @@ export function TeamWorkersDrawer({
                   }
                   disabled={!canSteer || steerSending}
                   value={steerText}
-                  onChange={(e) => setSteerText(e.target.value)}
+                  onChange={(e) => updateSteerDraft(e.target.value)}
                   {...steerIme.handlers}
                   onKeyDown={(e) => {
                     if (steerIme.isComposing(e)) return;
@@ -645,7 +774,7 @@ export function TeamWorkersDrawer({
                       </button>
                     ))}
                 </div>
-                <span className="v2-muted-note">
+                <span className="v2-muted-note team-worker-id-label">
                   Worker ID: <code>{activeWorker.worker_id}</code>
                 </span>
               </div>
@@ -657,7 +786,7 @@ export function TeamWorkersDrawer({
   );
 }
 
-function StructuredReviewCard({ review }: { review: V2ReviewReport }) {
+function StructuredReviewCard({ review }: { review: ParsedReviewReport }) {
   const counts = countReviewFindings(review);
   return (
     <div className="team-review-card" data-structured-review="true">
@@ -668,11 +797,19 @@ function StructuredReviewCard({ review }: { review: V2ReviewReport }) {
         >
           {review.verdict}
         </span>
+        {review.verdict_overridden && (
+          <span className="v2-muted-note">（存在 P0/P1 已覆写为 CHANGES_REQUESTED）</span>
+        )}
         {counts.p0 > 0 && <span className="team-severity-chip p0">P0×{counts.p0}</span>}
         {counts.p1 > 0 && <span className="team-severity-chip p1">P1×{counts.p1}</span>}
         {counts.p2 > 0 && <span className="team-severity-chip p2">P2×{counts.p2}</span>}
       </div>
       <MarkdownView text={review.summary} />
+      {review.findings_truncated && (
+        <div className="v2-muted-note">
+          审查发现过多（共 {review.total_findings_count} 项），当前仅展示前 {review.findings.length} 项。
+        </div>
+      )}
       {review.findings.length > 0 && (
         <div className="team-review-findings">
           {review.findings.map((f, idx) => (

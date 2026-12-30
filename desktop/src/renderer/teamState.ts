@@ -23,6 +23,16 @@ import { errorText } from "./errors";
 
 export type TeamBadgeTone = "ok" | "running" | "warn" | "danger" | "idle";
 
+/** Must match `crates/wovra-m1/src/git_iso.rs::MAX_DIFF_BYTES` (64 MiB). */
+export const MAX_TEAM_INTEGRATION_DIFF_BYTES = 64 * 1024 * 1024;
+export const MAX_REVIEW_FINDINGS_DISPLAY = 100;
+const MAX_REVIEW_SUMMARY_CHARS = 4000;
+const MAX_REVIEW_FILE_CHARS = 512;
+const MAX_REVIEW_ISSUE_CHARS = 2000;
+const MAX_REVIEW_SUGGESTION_CHARS = 2000;
+const SHA256_HEX = /^[0-9a-fA-F]{64}$/;
+const STRICT_B64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
 export const TEAM_STATUS_META: Record<
   V2TeamRunStatus,
   { label: string; tone: TeamBadgeTone; active: boolean; terminal: boolean }
@@ -33,7 +43,7 @@ export const TEAM_STATUS_META: Record<
   running: { label: "协同运行中", tone: "running", active: true, terminal: false },
   stopping: { label: "停止中", tone: "warn", active: false, terminal: false },
   awaiting_user: { label: "待用户拍板", tone: "warn", active: false, terminal: false },
-  awaiting_integration: { label: "待批准合入", tone: "warn", active: false, terminal: false },
+  awaiting_integration: { label: "待批准发布", tone: "warn", active: false, terminal: false },
   completed: { label: "已完成", tone: "ok", active: false, terminal: true },
   paused: { label: "已暂停", tone: "idle", active: false, terminal: false },
   failed: { label: "执行失败", tone: "danger", active: false, terminal: true },
@@ -79,9 +89,9 @@ export const LOOP_POLICY_META: Record<
     description: "每个 Feature 独立 worktree 实现后交由只读 Reviewer 审查，P0/P1 自动打回修复",
   },
   compete_and_select: {
-    label: "多方案并行竞写 + 择优合入",
+    label: "多方案并行竞写 + 择优发布",
     shortLabel: "方案竞写",
-    description: "多个实现者各自在隔离 worktree 独立求解，由用户拍板选出最优候选合入",
+    description: "多个实现者各自在隔离 worktree 独立求解，由用户拍板选出最优候选发布",
   },
   parallel_and_verify: {
     label: "并行开发 + 统一组合验收",
@@ -160,6 +170,27 @@ export function isScopedResponseFresh(opts: {
   return opts.expectedScope === opts.liveScope && opts.requestGen === opts.latestGen;
 }
 
+function shouldReplaceTeam(cur: V2TeamRun, incoming: V2TeamRun): boolean {
+  if (incoming.version > cur.version) return true;
+  if (incoming.version < cur.version) return false;
+  return incoming.updated_at_ms >= cur.updated_at_ms;
+}
+
+function shouldReplaceWorker(cur: V2TeamWorker, incoming: V2TeamWorker): boolean {
+  const curStop = cur.stop_gen ?? 0;
+  const nextStop = incoming.stop_gen ?? 0;
+  if (nextStop > curStop) return true;
+  if (nextStop < curStop) return false;
+  const curTerm = WORKER_STATUS_META[cur.status]?.terminal ?? false;
+  const nextTerm = WORKER_STATUS_META[incoming.status]?.terminal ?? false;
+  if (curTerm && !nextTerm) return false;
+  if (!curTerm && nextTerm) return true;
+  if (incoming.updated_at_ms !== cur.updated_at_ms) {
+    return incoming.updated_at_ms > cur.updated_at_ms;
+  }
+  return incoming.current_round >= cur.current_round;
+}
+
 /**
  * Monotonically merges a `V2TeamRun` into a newest-first list without letting an older `version`
  * overwrite a newer snapshot of the same `team_id`.
@@ -167,45 +198,143 @@ export function isScopedResponseFresh(opts: {
 export function upsertTeamInList(list: V2TeamRun[], incoming: V2TeamRun): V2TeamRun[] {
   const idx = list.findIndex((t) => t.team_id === incoming.team_id);
   if (idx >= 0) {
-    const cur = list[idx];
-    if (
-      incoming.version < cur.version ||
-      (incoming.version === cur.version && incoming.updated_at_ms < cur.updated_at_ms)
-    ) {
-      return list;
-    }
+    if (!shouldReplaceTeam(list[idx], incoming)) return list;
     const next = [...list];
     next[idx] = incoming;
     return next;
   }
-  return [incoming, ...list].sort((a, b) => b.created_at_ms - a.created_at_ms);
+  return [incoming, ...list].sort(
+    (a, b) => b.created_at_ms - a.created_at_ms || a.team_id.localeCompare(b.team_id)
+  );
+}
+
+/**
+ * Monotonically merges a full project team list snapshot (`v2.team.list`) against live state:
+ * - Strictly filters to `projectId`
+ * - Never lets a stale snapshot revert a newer `team.version` / `updated_at_ms`
+ * - Retains teams seen via live events since the snapshot request started, plus active/pending
+ *   teams and explicitly preserved IDs (so >50/200 history rows never hide an active/pending team).
+ */
+export function mergeTeamsSnapshot(
+  current: V2TeamRun[],
+  incoming: V2TeamRun[],
+  opts: {
+    projectId: string;
+    seenSinceReqStart?: ReadonlySet<string>;
+    preserveIds?: ReadonlySet<string>;
+  }
+): V2TeamRun[] {
+  const byId = new Map<string, V2TeamRun>();
+  const incomingIds = new Set<string>();
+
+  for (const t of current) {
+    if (t.project_id === opts.projectId) {
+      byId.set(t.team_id, t);
+    }
+  }
+
+  for (const t of incoming) {
+    if (t.project_id !== opts.projectId) continue;
+    incomingIds.add(t.team_id);
+    const cur = byId.get(t.team_id);
+    if (!cur || shouldReplaceTeam(cur, t)) {
+      byId.set(t.team_id, t);
+    }
+  }
+
+  const out: V2TeamRun[] = [];
+  for (const t of byId.values()) {
+    const keep =
+      incomingIds.has(t.team_id) ||
+      Boolean(opts.seenSinceReqStart?.has(t.team_id)) ||
+      Boolean(opts.preserveIds?.has(t.team_id)) ||
+      isTeamActiveStatus(t.status);
+    if (keep) out.push(t);
+  }
+
+  return out.sort(
+    (a, b) => b.created_at_ms - a.created_at_ms || a.team_id.localeCompare(b.team_id)
+  );
 }
 
 /**
  * Monotonically merges a `V2TeamWorker` into a worker list, preventing stale snapshots from
- * reverting a newer `updated_at_ms` or terminal state.
+ * reverting a newer `stop_gen`, terminal state, or `updated_at_ms`.
  */
 export function upsertWorkerInList(list: V2TeamWorker[], incoming: V2TeamWorker): V2TeamWorker[] {
   const idx = list.findIndex((w) => w.worker_id === incoming.worker_id);
   if (idx >= 0) {
-    const cur = list[idx];
-    const curTerm = WORKER_STATUS_META[cur.status]?.terminal ?? false;
-    const nextTerm = WORKER_STATUS_META[incoming.status]?.terminal ?? false;
-    const curStop = cur.stop_gen ?? 0;
-    const nextStop = incoming.stop_gen ?? 0;
-    if (nextStop < curStop) return list;
-    if (nextStop === curStop && curTerm && !nextTerm) return list;
-    if (nextStop === curStop && incoming.updated_at_ms < cur.updated_at_ms) return list;
+    if (!shouldReplaceWorker(list[idx], incoming)) return list;
     const next = [...list];
     next[idx] = incoming;
     return next;
   }
-  return [...list, incoming].sort((a, b) => a.created_at_ms - b.created_at_ms);
+  return [...list, incoming].sort(
+    (a, b) => a.created_at_ms - b.created_at_ms || a.worker_id.localeCompare(b.worker_id)
+  );
+}
+
+/**
+ * Monotonically merges a `v2.team.get` worker snapshot against live worker updates so a late
+ * detail response can never overwrite newer `team.worker.updated` events or drop workers created
+ * after the detail request was issued.
+ */
+export function mergeWorkersSnapshot(
+  current: V2TeamWorker[],
+  incoming: V2TeamWorker[],
+  opts: { teamId: string; seenSinceReqStart?: ReadonlySet<string> }
+): V2TeamWorker[] {
+  const byId = new Map<string, V2TeamWorker>();
+  const incomingIds = new Set<string>();
+
+  for (const w of current) {
+    if (w.team_id === opts.teamId) {
+      byId.set(w.worker_id, w);
+    }
+  }
+  for (const w of incoming) {
+    if (w.team_id !== opts.teamId) continue;
+    incomingIds.add(w.worker_id);
+    const cur = byId.get(w.worker_id);
+    if (!cur || shouldReplaceWorker(cur, w)) {
+      byId.set(w.worker_id, w);
+    }
+  }
+
+  const out: V2TeamWorker[] = [];
+  for (const w of byId.values()) {
+    if (incomingIds.has(w.worker_id) || opts.seenSinceReqStart?.has(w.worker_id)) {
+      out.push(w);
+    }
+  }
+  return out.sort(
+    (a, b) => a.created_at_ms - b.created_at_ms || a.worker_id.localeCompare(b.worker_id)
+  );
+}
+
+/**
+ * Verifies whether a `team.worker.*` event belongs to the currently active project.
+ * Rejects events carrying another `project_id` or belonging to a `team_id` not loaded in the
+ * active project so cross-project workers never pollute global counters or maps.
+ */
+export function isWorkerEventForActiveProject(opts: {
+  activeProjectId: string | null;
+  teams: V2TeamRun[];
+  workerTeamId: string;
+  payloadProjectId?: string | null;
+}): boolean {
+  if (!opts.activeProjectId) return false;
+  if (opts.payloadProjectId && opts.payloadProjectId !== opts.activeProjectId) return false;
+  if (opts.payloadProjectId === opts.activeProjectId) return true;
+  return opts.teams.some(
+    (t) => t.team_id === opts.workerTeamId && t.project_id === opts.activeProjectId
+  );
 }
 
 /**
  * Deduplicates and orders worker messages for a single `worker_id` by monotonic `id`.
  * Drops messages belonging to any other `worker_id` to guarantee strict worker isolation.
+ * Updates `consumed` monotonically (`cur.consumed || incoming.consumed`).
  */
 export function mergeWorkerMessages(
   workerId: string,
@@ -217,18 +346,98 @@ export function mergeWorkerMessages(
     if (m.worker_id === workerId) byId.set(m.id, m);
   }
   for (const m of incoming) {
-    if (m.worker_id === workerId) byId.set(m.id, m);
+    if (m.worker_id !== workerId) continue;
+    const prev = byId.get(m.id);
+    if (prev) {
+      byId.set(m.id, { ...m, consumed: prev.consumed || m.consumed });
+    } else {
+      byId.set(m.id, m);
+    }
   }
   const messages = [...byId.values()].sort((a, b) => a.id - b.id);
   const maxId = messages.length > 0 ? messages[messages.length - 1].id : 0;
   return { messages, maxId };
 }
 
+/** Computes the safe `after_id` to resume worker message sync while also refreshing unconsumed steer status. */
+export function nextWorkerMessagesSyncAfterId(
+  existing: V2TeamWorkerMessage[],
+  fullSync: boolean
+): number {
+  if (fullSync || existing.length === 0) return 0;
+  let minUnconsumedSteer = Number.POSITIVE_INFINITY;
+  let maxId = 0;
+  for (const m of existing) {
+    if (m.id > maxId) maxId = m.id;
+    if (m.direction === "user_steer" && !m.consumed && m.id < minUnconsumedSteer) {
+      minUnconsumedSteer = m.id;
+    }
+  }
+  if (Number.isFinite(minUnconsumedSteer)) {
+    return Math.max(0, minUnconsumedSteer - 1);
+  }
+  return maxId;
+}
+
+/** Filters messages strictly to the active `(teamId, workerId)` pair. */
+export function filterMessagesForWorker(
+  messages: V2TeamWorkerMessage[],
+  messagesOwnerWorkerId: string | null,
+  activeTeamId: string | null,
+  activeWorkerId: string | null
+): V2TeamWorkerMessage[] {
+  if (!activeTeamId || !activeWorkerId) return [];
+  if (messagesOwnerWorkerId !== activeWorkerId) return [];
+  return messages.filter(
+    (m) => m.worker_id === activeWorkerId && m.team_id === activeTeamId
+  );
+}
+
+export function buildWorkerScopeKey(
+  projectId: string | null,
+  teamId: string | null,
+  workerId: string | null
+): string | null {
+  if (!projectId || !teamId || !workerId) return null;
+  return `${projectId}:${teamId}:${workerId}`;
+}
+
+export interface VersionedSteerDraft {
+  text: string;
+  version: number;
+}
+
+/** Clears a worker's steer draft ONLY if it still holds the exact version that was sent. */
+export function clearSteerDraftIfVersion(
+  drafts: Record<string, VersionedSteerDraft>,
+  scopeKey: string,
+  sentVersion: number
+): Record<string, VersionedSteerDraft> {
+  const cur = drafts[scopeKey];
+  if (!cur || cur.version !== sentVersion) return drafts;
+  const next = { ...drafts };
+  delete next[scopeKey];
+  return next;
+}
+
+function clipText(raw: string, maxChars: number): string {
+  if (raw.length <= maxChars) return raw;
+  return `${raw.slice(0, maxChars)}…`;
+}
+
+export interface ParsedReviewReport extends V2ReviewReport {
+  total_findings_count?: number;
+  findings_truncated?: boolean;
+}
+
 /**
  * Strictly validates and extracts a structured `V2ReviewReport` from raw JSON or a fenced JSON block.
- * Never throws; returns `null` for plain prose, malformed JSON, or objects missing `findings`.
+ * Mirrors Rust `team_orchestrator.rs:8170–8197`:
+ * - Requires non-empty `summary`, non-empty `file` and `issue` on every finding.
+ * - Forces `PASS` -> `CHANGES_REQUESTED` with `verdict_overridden = true` whenever P0/P1 exists.
+ * - Bounds findings count (`<= 100`) and field budgets to prevent renderer freezes.
  */
-export function parseWorkerReviewReport(raw: unknown): V2ReviewReport | null {
+export function parseWorkerReviewReport(raw: unknown): ParsedReviewReport | null {
   if (!raw) return null;
   let obj: unknown = raw;
   if (typeof raw === "string") {
@@ -247,30 +456,48 @@ export function parseWorkerReviewReport(raw: unknown): V2ReviewReport | null {
   if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return null;
   const rec = obj as Record<string, unknown>;
   if (rec.verdict !== "PASS" && rec.verdict !== "CHANGES_REQUESTED") return null;
-  if (typeof rec.summary !== "string") return null;
+  if (typeof rec.summary !== "string" || rec.summary.trim().length === 0) return null;
   if (!Array.isArray(rec.findings)) return null;
 
+  const totalFindings = rec.findings.length;
   const findings: V2ReviewFinding[] = [];
-  for (const item of rec.findings) {
+  let hasBlocking = false;
+  for (let i = 0; i < rec.findings.length; i += 1) {
+    const item = rec.findings[i];
     if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
     const f = item as Record<string, unknown>;
     if (f.severity !== "P0" && f.severity !== "P1" && f.severity !== "P2") return null;
-    if (typeof f.file !== "string" || typeof f.issue !== "string") return null;
-    const line =
-      typeof f.line === "number" && Number.isFinite(f.line) ? Math.trunc(f.line) : null;
-    findings.push({
-      severity: f.severity,
-      file: f.file,
-      line,
-      issue: f.issue,
-      suggestion: typeof f.suggestion === "string" ? f.suggestion : "",
-    });
+    if (typeof f.file !== "string" || f.file.trim().length === 0) return null;
+    if (typeof f.issue !== "string" || f.issue.trim().length === 0) return null;
+    if (f.severity === "P0" || f.severity === "P1") hasBlocking = true;
+    if (findings.length < MAX_REVIEW_FINDINGS_DISPLAY) {
+      const line =
+        typeof f.line === "number" && Number.isFinite(f.line) ? Math.trunc(f.line) : null;
+      findings.push({
+        severity: f.severity,
+        file: clipText(f.file.trim(), MAX_REVIEW_FILE_CHARS),
+        line,
+        issue: clipText(f.issue.trim(), MAX_REVIEW_ISSUE_CHARS),
+        suggestion:
+          typeof f.suggestion === "string"
+            ? clipText(f.suggestion.trim(), MAX_REVIEW_SUGGESTION_CHARS)
+            : "",
+      });
+    }
   }
+
+  const verdictOverridden =
+    rec.verdict_overridden === true || (hasBlocking && rec.verdict === "PASS");
+  const effectiveVerdict: "PASS" | "CHANGES_REQUESTED" =
+    hasBlocking && rec.verdict === "PASS" ? "CHANGES_REQUESTED" : rec.verdict;
+
   return {
-    verdict: rec.verdict,
-    summary: rec.summary,
+    verdict: effectiveVerdict,
+    summary: clipText(rec.summary.trim(), MAX_REVIEW_SUMMARY_CHARS),
     findings,
-    verdict_overridden: rec.verdict_overridden === true,
+    verdict_overridden: verdictOverridden,
+    total_findings_count: totalFindings,
+    findings_truncated: totalFindings > MAX_REVIEW_FINDINGS_DISPLAY,
   };
 }
 
@@ -293,9 +520,18 @@ export function countReviewFindings(report: V2ReviewReport | null | undefined): 
   return { p0, p1, p2, total: p0 + p1 + p2, blocking: p0 + p1 };
 }
 
-export function classifyWorkerMessage(msg: V2TeamWorkerMessage): {
+/**
+ * Classifies a worker message for display.
+ * P2 #3: Structured review cards are ONLY rendered when the owning worker has role `reviewer`
+ * AND the message direction is `worker_report` / `worker_output` (never for Lead/Implementer JSON
+ * or prompt briefs).
+ */
+export function classifyWorkerMessage(
+  msg: V2TeamWorkerMessage,
+  workerRole?: string | null
+): {
   kind: "review" | "steer" | "system" | "markdown";
-  review: V2ReviewReport | null;
+  review: ParsedReviewReport | null;
   badge: string;
 } {
   if (msg.direction === "user_steer") {
@@ -304,13 +540,18 @@ export function classifyWorkerMessage(msg: V2TeamWorkerMessage): {
   if (msg.direction === "system") {
     return { kind: "system", review: null, badge: "系统事件" };
   }
-  const review = parseWorkerReviewReport(msg.content);
-  if (review) {
-    return {
-      kind: "review",
-      review,
-      badge: review.verdict === "PASS" ? "审查结论 · PASS" : "审查结论 · CHANGES_REQUESTED",
-    };
+  const isAuthoritativeReviewerOutput =
+    workerRole === "reviewer" &&
+    (msg.direction === "worker_report" || msg.direction === "worker_output");
+  if (isAuthoritativeReviewerOutput) {
+    const review = parseWorkerReviewReport(msg.content);
+    if (review) {
+      return {
+        kind: "review",
+        review,
+        badge: review.verdict === "PASS" ? "审查结论 · PASS" : "审查结论 · CHANGES_REQUESTED",
+      };
+    }
   }
   const badge =
     msg.direction === "lead_brief" || msg.direction === "lead_to_worker"
@@ -319,6 +560,24 @@ export function classifyWorkerMessage(msg: V2TeamWorkerMessage): {
         ? "Worker 产出"
         : msg.direction;
   return { kind: "markdown", review: null, badge };
+}
+
+/**
+ * Complete review proof binding a verified CM6 integration diff display to exact project, session,
+ * team, full 5-tuple CAS fields, mandatory diff SHA-256 digest, and current display generation.
+ */
+export interface TeamIntegrationReviewedDiff {
+  projectId: string;
+  sessionId: string | null;
+  teamId: string;
+  candidateSha: string;
+  expectedTargetSha: string;
+  testDigest: string;
+  policyVersion: number;
+  diffObjectSha256: string;
+  totalBytes: number;
+  complete: boolean;
+  displayGen: number;
 }
 
 export interface TeamIntegrationApprovalCheck {
@@ -330,23 +589,38 @@ export interface TeamIntegrationApprovalCheck {
 
 /**
  * Pure ADR-002 CAS binding verifier for `v2.team.approve_integration`.
- * Never fabricates or mutates any field; refuses approval unless combo tests passed, diff is
- * complete, policy version matches, all CAS fields are present, and the user has inspected the
- * full candidate diff matching `(team_id, candidate_sha, diff_object_sha256)`.
+ * Refuses approval unless combo tests passed, diff is complete, mandatory SHA-256 digest exists,
+ * policy version matches, active project/session match, CM6 is currently visible & loaded with the
+ * exact `displayGen`, and EVERY field of the 5-tuple + diff digest matches the reviewed proof.
  */
 export function checkTeamIntegrationApproval(opts: {
   team: V2TeamRun | null;
   project?: V2Project | null;
-  reviewedDiff?: {
-    teamId: string;
-    candidateSha: string;
-    diffObjectSha256: string;
-    complete: boolean;
-  } | null;
+  activeProjectId?: string | null;
+  activeSessionId?: string | null;
+  reviewedDiff?: TeamIntegrationReviewedDiff | null;
+  diffVisible?: boolean;
+  currentDiffGen?: number;
 }): TeamIntegrationApprovalCheck {
-  const { team, project, reviewedDiff } = opts;
+  const {
+    team,
+    project,
+    activeProjectId,
+    activeSessionId,
+    reviewedDiff,
+    diffVisible,
+    currentDiffGen,
+  } = opts;
   if (!team || team.status !== "awaiting_integration") {
-    return { ready: false, binding: null, blockReason: "当前团队未处于待合入状态", diffReviewed: false };
+    return { ready: false, binding: null, blockReason: "当前团队未处于待发布审批状态", diffReviewed: false };
+  }
+  if (activeProjectId !== undefined && team.project_id !== activeProjectId) {
+    return {
+      ready: false,
+      binding: null,
+      blockReason: "当前团队不属于所选项目，禁止跨项目批准发布",
+      diffReviewed: false,
+    };
   }
   const p = team.integration_proposal;
   if (!p) {
@@ -356,7 +630,7 @@ export function checkTeamIntegrationApproval(opts: {
     return {
       ready: false,
       binding: null,
-      blockReason: "组合测试未通过，禁止批准合入目标分支",
+      blockReason: "组合测试未通过，禁止批准发布独立候选分支",
       diffReviewed: false,
     };
   }
@@ -364,7 +638,7 @@ export function checkTeamIntegrationApproval(opts: {
     return {
       ready: false,
       binding: null,
-      blockReason: "候选 Diff 超过完整审阅上限，无法批准合入",
+      blockReason: "候选 Diff 超过完整审阅上限，无法批准发布",
       diffReviewed: false,
     };
   }
@@ -376,6 +650,14 @@ export function checkTeamIntegrationApproval(opts: {
       diffReviewed: false,
     };
   }
+  if (!p.diff_object_sha256 || !SHA256_HEX.test(p.diff_object_sha256)) {
+    return {
+      ready: false,
+      binding: null,
+      blockReason: "候选缺少有效的 Diff SHA-256 摘要，禁止批准发布",
+      diffReviewed: false,
+    };
+  }
   if (project && project.policy_version !== p.policy_version) {
     return {
       ready: false,
@@ -384,28 +666,47 @@ export function checkTeamIntegrationApproval(opts: {
       diffReviewed: false,
     };
   }
-  const binding: V2TeamApproveIntegrationInput = {
-    team_id: team.team_id,
-    candidate_sha: p.candidate_sha,
-    expected_target_sha: p.expected_target_sha,
-    test_digest: p.test_digest,
-    policy_version: p.policy_version,
-  };
-  const diffReviewed =
+
+  const proposalDigest = p.diff_object_sha256.toLowerCase();
+  const proofMatchesTuple =
     Boolean(reviewedDiff) &&
-    reviewedDiff!.complete &&
+    reviewedDiff!.complete === true &&
+    reviewedDiff!.projectId === team.project_id &&
+    (activeSessionId === undefined || reviewedDiff!.sessionId === (activeSessionId ?? null)) &&
     reviewedDiff!.teamId === team.team_id &&
     reviewedDiff!.candidateSha === p.candidate_sha &&
-    (!p.diff_object_sha256 || reviewedDiff!.diffObjectSha256 === p.diff_object_sha256);
+    reviewedDiff!.expectedTargetSha === p.expected_target_sha &&
+    reviewedDiff!.testDigest === p.test_digest &&
+    reviewedDiff!.policyVersion === p.policy_version &&
+    reviewedDiff!.diffObjectSha256.toLowerCase() === proposalDigest &&
+    (currentDiffGen === undefined || reviewedDiff!.displayGen === currentDiffGen);
 
-  if (!diffReviewed) {
+  if (!proofMatchesTuple) {
     return {
       ready: false,
-      binding,
-      blockReason: "请先点击「查看完整 Diff」加载并审阅完整候选变更后再批准合入",
+      binding: null,
+      blockReason: "请先点击「查看完整 Diff」加载并核对当前候选完整变更后再批准发布",
       diffReviewed: false,
     };
   }
+
+  if (diffVisible === false) {
+    return {
+      ready: false,
+      binding: null,
+      blockReason: "完整 Diff 当前未在 CM6 视图中可见（可能已切走抽屉或被弹层遮挡），请重新打开审阅后再批准",
+      diffReviewed: false,
+    };
+  }
+
+  // Construct CAS binding strictly from the verified & reviewed tuple.
+  const binding: V2TeamApproveIntegrationInput = {
+    team_id: reviewedDiff!.teamId,
+    candidate_sha: reviewedDiff!.candidateSha,
+    expected_target_sha: reviewedDiff!.expectedTargetSha,
+    test_digest: reviewedDiff!.testDigest,
+    policy_version: reviewedDiff!.policyVersion,
+  };
   return { ready: true, binding, blockReason: null, diffReviewed: true };
 }
 
@@ -508,6 +809,9 @@ export function availableUserDecisions(team: V2TeamRun): UserDecisionOption[] {
 
 export function decodeBase64ToBytes(b64: string): Uint8Array {
   if (!b64) return new Uint8Array(0);
+  if (b64.length % 4 !== 0 || !STRICT_B64.test(b64)) {
+    throw new Error("ERR_DIFF_BASE64_INVALID: 集成 Diff 分页 Base64 编码损坏");
+  }
   if (typeof Buffer !== "undefined") {
     return Uint8Array.from(Buffer.from(b64, "base64"));
   }
@@ -519,12 +823,113 @@ export function decodeBase64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
+// Pure-TS SHA-256 fallback (used only when WebCrypto `crypto.subtle` is unavailable).
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256FallbackHex(data: Uint8Array): string {
+  const bitLen = data.byteLength * 8;
+  const padLen = ((data.byteLength + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(padLen);
+  buf.set(data);
+  buf[data.byteLength] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(padLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  for (let i = 0; i < padLen; i += 64) {
+    for (let j = 0; j < 16; j += 1) w[j] = view.getUint32(i + j * 4, false);
+    for (let j = 16; j < 64; j += 1) {
+      const s0 = rotr(w[j - 15], 7) ^ rotr(w[j - 15], 18) ^ (w[j - 15] >>> 3);
+      const s1 = rotr(w[j - 2], 17) ^ rotr(w[j - 2], 19) ^ (w[j - 2] >>> 10);
+      w[j] = (w[j - 16] + s0 + w[j - 7] + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let j = 0; j < 64; j += 1) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[j] + w[j]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + t1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((n) => n.toString(16).padStart(8, "0"))
+    .join("");
+}
+
+export async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    const ab = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(ab).set(bytes);
+    const digest = await subtle.digest("SHA-256", ab);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return sha256FallbackHex(bytes);
+}
+
+export interface ExpectedIntegrationDiffProposal {
+  teamId: string;
+  candidateSha: string;
+  expectedTargetSha: string;
+  diffObjectSha256: string;
+  totalBytes?: number;
+}
+
 /**
- * Fetches ALL pages of `v2.team.integration.diff` for a fixed `(teamId, candidateSha)`, verifies
- * `diff_object_sha256` immutability across every page, concatenates raw bytes before UTF-8
- * decoding (preventing multi-byte splits at page boundaries), and respects caller cancellation.
+ * Fetches ALL pages of `v2.team.integration.diff` for a fixed proposal, verifying on EVERY page:
+ * - proposal ownership (`team_id`, `candidate_sha`, `expected_target_sha`, `diff_object_sha256`)
+ * - contiguous `offset`, exact `chunk_bytes`, bounded `total_bytes <= 64 MiB`, and exact final page
+ * - real SHA-256 over the concatenated raw bytes matching `expected.diffObjectSha256`
+ * - fatal UTF-8 decoding (refuses corrupted / lossy replacement sequences so they cannot be approved)
  */
 export async function readFullTeamIntegrationDiff(
+  expected: ExpectedIntegrationDiffProposal,
   fetchPage: (offset: number, limit: number) => Promise<V2TeamIntegrationDiffPage>,
   superseded: () => boolean,
   pageBytes = 128 * 1024
@@ -534,47 +939,129 @@ export async function readFullTeamIntegrationDiff(
   diffObjectSha256: string;
   complete: boolean;
 } | null> {
+  const expectedDigest = expected.diffObjectSha256?.trim().toLowerCase() ?? "";
+  if (!SHA256_HEX.test(expectedDigest)) {
+    throw new Error("ERR_DIFF_DIGEST_MISSING: 提案缺少有效的 Diff SHA-256 摘要，禁止审阅放行");
+  }
+  if (
+    expected.totalBytes !== undefined &&
+    (!Number.isInteger(expected.totalBytes) ||
+      expected.totalBytes < 0 ||
+      expected.totalBytes > MAX_TEAM_INTEGRATION_DIFF_BYTES)
+  ) {
+    throw new Error("ERR_DIFF_INCOMPLETE: 候选 Diff 超过 64 MiB 完整审阅上限");
+  }
+
+  const clampedPageBytes = Math.max(1, Math.min(256 * 1024, Math.trunc(pageBytes)));
+  const maxPages = Math.max(2048, Math.ceil(MAX_TEAM_INTEGRATION_DIFF_BYTES / clampedPageBytes) + 16);
   const chunks: Uint8Array[] = [];
   let offset = 0;
-  let totalBytes = 0;
-  let digest = "";
-  let complete = true;
-  let guard = 0;
+  let totalBytes: number | null = expected.totalBytes ?? null;
+  let receivedBytes = 0;
+  let finished = false;
 
-  while (guard < 512) {
-    guard += 1;
+  for (let guard = 0; guard < maxPages; guard += 1) {
     if (superseded()) return null;
-    const page = await fetchPage(offset, pageBytes);
+    const page = await fetchPage(offset, clampedPageBytes);
     if (superseded()) return null;
-    if (!digest) {
-      digest = page.diff_object_sha256;
-      totalBytes = page.total_bytes;
-    } else if (page.diff_object_sha256 !== digest || page.total_bytes !== totalBytes) {
-      throw new Error("ERR_DIFF_DIGEST_MISMATCH: 集成 Diff 在分页加载期间发生变化，请重试");
+
+    if (
+      page.team_id !== expected.teamId ||
+      page.candidate_sha !== expected.candidateSha ||
+      page.expected_target_sha !== expected.expectedTargetSha
+    ) {
+      throw new Error("ERR_DIFF_OWNERSHIP_MISMATCH: 分页响应与当前候选提案归属不一致");
     }
-    complete = complete && page.diff_complete;
+    if (!page.diff_complete) {
+      throw new Error("ERR_DIFF_INCOMPLETE: 后端报告该候选 Diff 未完整可审阅");
+    }
+    const pageDigest = typeof page.diff_object_sha256 === "string" ? page.diff_object_sha256.toLowerCase() : "";
+    if (pageDigest !== expectedDigest) {
+      throw new Error("ERR_DIFF_DIGEST_MISMATCH: 分页声明的 Diff 摘要与提案不一致");
+    }
+    if (
+      !Number.isInteger(page.total_bytes) ||
+      page.total_bytes < 0 ||
+      page.total_bytes > MAX_TEAM_INTEGRATION_DIFF_BYTES
+    ) {
+      throw new Error("ERR_DIFF_INCOMPLETE: 集成 Diff 总字节数超出 64 MiB 完整审阅上限");
+    }
+    if (totalBytes === null) {
+      totalBytes = page.total_bytes;
+    } else if (page.total_bytes !== totalBytes) {
+      throw new Error("ERR_DIFF_DIGEST_MISMATCH: 分页加载期间 Diff 总字节数发生变化");
+    }
+    if (page.offset !== offset) {
+      throw new Error(
+        `ERR_DIFF_OFFSET_MISMATCH: 期望分页偏移 ${offset}，实收 ${page.offset}`
+      );
+    }
+
     const bytes = decodeBase64ToBytes(page.chunk_b64);
+    if (bytes.byteLength !== page.chunk_bytes) {
+      throw new Error(
+        `ERR_DIFF_CHUNK_SIZE_MISMATCH: 声明分片长度 ${page.chunk_bytes}，实际解码 ${bytes.byteLength}`
+      );
+    }
+    const nextExpectedOffset = offset + bytes.byteLength;
+    if (page.next_offset !== nextExpectedOffset) {
+      throw new Error(
+        `ERR_DIFF_OFFSET_MISMATCH: 期望 next_offset=${nextExpectedOffset}，实收 ${page.next_offset}`
+      );
+    }
+    if (nextExpectedOffset > totalBytes || nextExpectedOffset > MAX_TEAM_INTEGRATION_DIFF_BYTES) {
+      throw new Error("ERR_DIFF_INCOMPLETE: 实收字节超出声明总长或 64 MiB 上限");
+    }
+
     chunks.push(bytes);
-    if (!page.has_more) break;
-    if (page.next_offset <= offset) {
-      throw new Error("ERR_DIFF_PAGINATION_STALLED: 集成 Diff 分页偏移未前进");
+    receivedBytes = nextExpectedOffset;
+
+    if (!page.has_more) {
+      if (receivedBytes !== totalBytes) {
+        throw new Error(
+          `ERR_DIFF_TRUNCATED: 末页实收 ${receivedBytes} B，少于总长 ${totalBytes} B`
+        );
+      }
+      finished = true;
+      break;
+    }
+    if (bytes.byteLength === 0 || page.next_offset >= totalBytes) {
+      throw new Error("ERR_DIFF_PAGINATION_STALLED: 集成 Diff 分页未推进或末页标志异常");
     }
     offset = page.next_offset;
   }
 
-  const combinedLen = chunks.reduce((sum, c) => sum + c.byteLength, 0);
-  const combined = new Uint8Array(combinedLen);
+  if (!finished || totalBytes === null || receivedBytes !== totalBytes) {
+    throw new Error("ERR_DIFF_INCOMPLETE: 集成 Diff 分页未能完整收齐");
+  }
+
+  const combined = new Uint8Array(receivedBytes);
   let pos = 0;
   for (const c of chunks) {
     combined.set(c, pos);
     pos += c.byteLength;
   }
-  const text = new TextDecoder("utf-8", { fatal: false }).decode(combined);
+
+  const computedDigest = await sha256HexBytes(combined);
+  if (superseded()) return null;
+  if (computedDigest !== expectedDigest) {
+    throw new Error(
+      `ERR_DIFF_DIGEST_MISMATCH: 实收字节 SHA-256 (${computedDigest.slice(0, 12)}) 与提案摘要 (${expectedDigest.slice(0, 12)}) 不一致`
+    );
+  }
+
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(combined);
+  } catch {
+    throw new Error("ERR_DIFF_DECODE_FAILED: 候选 Diff 包含无法无损 UTF-8 解码的字节，禁止批准发布");
+  }
+
   return {
     text,
     totalBytes,
-    diffObjectSha256: digest,
-    complete: complete && combinedLen === totalBytes,
+    diffObjectSha256: computedDigest,
+    complete: true,
   };
 }
 
@@ -679,10 +1166,18 @@ export function planBlockingSummary(plan: V2ParsedTeamPlan | null): string | nul
     : "预检未通过，系统不会静默替换模型。";
 }
 
+export function isPendingInputActionRequiredError(errText: string | null | undefined): boolean {
+  if (!errText) return false;
+  return (
+    errText.includes("ERR_REBIND_PENDING_INPUTS_ACTION_REQUIRED") ||
+    errText.includes("ERR_PENDING_INPUT_REQUIRES_DECISION")
+  );
+}
+
 export function describeTeamError(err: unknown): string {
   const raw = errorText(err);
   if (raw.includes("ERR_CAS_CONFLICT") || raw.includes("ERR_BASE_MOVED") || raw.includes("ERR_CANDIDATE_MISMATCH")) {
-    return `目标分支或候选提交已漂移（CAS 冲突），合并已安全中止 (${raw})`;
+    return `目标分支或候选提交已漂移（CAS 冲突），发布已安全中止 (${raw})`;
   }
   if (raw.includes("ERR_POLICY_CHANGED")) {
     return `项目安全策略版本已变更，原候选或审批已失效，请重新核对 (${raw})`;
@@ -691,13 +1186,16 @@ export function describeTeamError(err: unknown): string {
     return `审批绑定元组不匹配（SHA / test_digest / policy_version），已拒绝执行 (${raw})`;
   }
   if (raw.includes("ERR_COMBO_TEST_REQUIRED")) {
-    return `候选缺少通过的组合测试摘要，禁止批准合入 (${raw})`;
+    return `候选缺少通过的组合测试摘要，禁止批准发布 (${raw})`;
   }
-  if (raw.includes("ERR_DIFF_INCOMPLETE")) {
-    return `候选 Diff 超出完整审阅上限，无法直接批准合入 (${raw})`;
+  if (raw.includes("ERR_DIFF_INCOMPLETE") || raw.includes("ERR_DIFF_TRUNCATED")) {
+    return `候选 Diff 未完整可审阅或超出 64 MiB 上限，禁止批准发布 (${raw})`;
   }
-  if (raw.includes("ERR_PENDING_INPUT_REQUIRES_DECISION")) {
-    return `存在未消费的纠偏/指令输入，重绑模型时请明确选择迁移或丢弃待处理输入 (${raw})`;
+  if (raw.includes("ERR_DIFF_DECODE_FAILED")) {
+    return `候选 Diff 无法无损 UTF-8 解码，禁止批准发布 (${raw})`;
+  }
+  if (isPendingInputActionRequiredError(raw)) {
+    return `存在未消费的纠偏/指令输入，重绑模型时请先明确选择「迁移 (migrate)」或「丢弃 (discard)」(${raw})`;
   }
   if (raw.includes("ERR_ROLE_MODE_FORBIDDEN")) {
     return `当前为 paired-remote 远端副本模式，禁止本地发起或操控多 Agent 协同 (${raw})`;
@@ -708,11 +1206,25 @@ export function describeTeamError(err: unknown): string {
   return raw;
 }
 
-/** Extracts active team badges for topbar & drawer counts. */
-export function countActiveTeamWorkers(teams: V2TeamRun[], workers: V2TeamWorker[]): number {
-  const activeTeams = teams.filter((t) => isTeamActiveStatus(t.status)).length;
+/**
+ * Extracts active team badges for topbar & drawer counts.
+ * Strictly scopes workers to the active project's teams so cross-project workers never leak in.
+ */
+export function countActiveTeamWorkers(
+  teams: V2TeamRun[],
+  workers: V2TeamWorker[],
+  activeProjectId?: string | null
+): number {
+  const scopedTeams =
+    activeProjectId !== undefined
+      ? teams.filter((t) => t.project_id === activeProjectId)
+      : teams;
+  const teamIds = new Set(scopedTeams.map((t) => t.team_id));
+  const activeTeams = scopedTeams.filter((t) => isTeamActiveStatus(t.status)).length;
   const liveWorkers = workers.filter(
-    (w) => w.status === "running" || w.status === "pending" || w.status === "stopping"
+    (w) =>
+      teamIds.has(w.team_id) &&
+      (w.status === "running" || w.status === "pending" || w.status === "stopping")
   ).length;
   return Math.max(activeTeams, liveWorkers);
 }
@@ -725,18 +1237,76 @@ export function pickSessionTeam(teams: V2TeamRun[], sessionId: string): V2TeamRu
   return active ?? forSession[0];
 }
 
+/**
+ * P1 #7: Preserves an explicit user team selection across detail refreshes and live updates;
+ * only auto-picks a session's team when the session genuinely changed or the current selection
+ * is empty / no longer present in `teams`.
+ */
+export function resolveSelectedTeamId(opts: {
+  currentSelectedTeamId: string | null;
+  teams: V2TeamRun[];
+  activeSessionId: string;
+  sessionChanged: boolean;
+}): string | null {
+  if (opts.teams.length === 0) return null;
+  const currentStillValid =
+    opts.currentSelectedTeamId !== null &&
+    opts.teams.some((t) => t.team_id === opts.currentSelectedTeamId);
+
+  if (!opts.sessionChanged && currentStillValid) {
+    return opts.currentSelectedTeamId;
+  }
+  const forSession = pickSessionTeam(opts.teams, opts.activeSessionId);
+  if (forSession) return forSession.team_id;
+  if (currentStillValid) return opts.currentSelectedTeamId;
+  return opts.teams[0].team_id;
+}
+
 export function featureRoundLabel(f: V2TeamFeature): string {
   const round = Math.max(0, f.current_round);
   const max = Math.max(1, f.max_rounds);
   return `R${round}/${max}`;
 }
 
-export function buildPendingInputActionHint(team: V2TeamRun): {
-  defaultAction: V2PendingInputAction;
-  showSelector: boolean;
-} {
-  // Show explicit pending_input_action selector whenever resuming a team that already ran or paused
-  // so users rebinding roles never hit unexpected `ERR_PENDING_INPUT_REQUIRES_DECISION`.
-  const showSelector = Boolean(team.planning_completed || team.status === "paused" || team.needs_resume);
-  return { defaultAction: "migrate", showSelector };
+/**
+ * P1 #9: Builds a strictly scoped `v2.team.resume` payload:
+ * - Only submits role overrides that are BOTH currently visible in `visibleMissingRoles` AND
+ *   explicitly confirmed by the user.
+ * - Never submits `pending_input_action` by default; only includes it when explicitly selected,
+ *   and refuses submission when the backend signaled `ERR_REBIND_PENDING_INPUTS_ACTION_REQUIRED`
+ *   until the user chooses `"migrate"` or `"discard"`.
+ */
+export function buildTeamResumePayload(opts: {
+  visibleMissingRoles: string[];
+  rebindSelections: Record<string, string>;
+  substituteOptions: { value: string; binding: V2RoleBindingInput }[];
+  pendingInputAction: V2PendingInputAction | "";
+  requirePendingInputAction: boolean;
+}):
+  | {
+      ok: true;
+      roleBindings?: Record<string, V2RoleBindingInput>;
+      pendingInputAction?: V2PendingInputAction;
+    }
+  | { ok: false; error: string } {
+  const visibleSet = new Set(opts.visibleMissingRoles);
+  const overrides: Record<string, V2RoleBindingInput> = {};
+  for (const [role, val] of Object.entries(opts.rebindSelections)) {
+    if (!val || !visibleSet.has(role)) continue;
+    const opt = opts.substituteOptions.find((o) => o.value === val);
+    if (opt) overrides[role] = opt.binding;
+  }
+
+  if (opts.requirePendingInputAction && !opts.pendingInputAction) {
+    return {
+      ok: false,
+      error: "存在未消费的纠偏/指令输入，请先明确选择「迁移 (migrate)」或「丢弃 (discard)」后再恢复",
+    };
+  }
+
+  return {
+    ok: true,
+    ...(Object.keys(overrides).length > 0 ? { roleBindings: overrides } : {}),
+    ...(opts.pendingInputAction ? { pendingInputAction: opts.pendingInputAction } : {}),
+  };
 }

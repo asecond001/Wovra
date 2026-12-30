@@ -13,6 +13,9 @@ tmp_dir=$(mktemp -d /tmp/wovra-desktop-e2e.XXXXXX)
 pids="$tmp_dir/wovrad.pids"
 main_pids="$tmp_dir/wovrad-main.pids"
 sock="$tmp_dir/run/wovrad.sock"
+keychain_file=
+keychain_default_before=
+keychain_list_before=
 electron_pid=
 watchdog_pid=
 
@@ -41,11 +44,22 @@ cleanup() {
       fi
     done <"$pids"
   fi
-  if [ "$(uname -s)" = "Darwin" ] && command -v security >/dev/null 2>&1 \
-     && [ -f "$tmp_dir/home/Library/Keychains/login.keychain-db" ]; then
-    HOME="$tmp_dir/home" security delete-keychain "$tmp_dir/home/Library/Keychains/login.keychain-db" 2>/dev/null || true
+  if [ -n "$keychain_file" ]; then
+    if [ "$(uname -s)" = "Darwin" ] && command -v security >/dev/null 2>&1 \
+       && [ -f "$keychain_file" ]; then
+      security delete-keychain "$keychain_file" 2>/dev/null || true
+    fi
+    rm -f "$keychain_file"
   fi
   rm -rf "$tmp_dir"
+  if [ -n "$keychain_file" ] && [ "$(uname -s)" = "Darwin" ] && command -v security >/dev/null 2>&1; then
+    after_default=$(security default-keychain -d user 2>/dev/null || true)
+    after_list=$(security list-keychains -d user 2>/dev/null || true)
+    if [ "$after_default" != "$keychain_default_before" ] || [ "$after_list" != "$keychain_list_before" ]; then
+      echo "verify-desktop: ERROR host macOS keychain settings changed during E2E!" >&2
+      status=1
+    fi
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -63,13 +77,22 @@ fi
 mkdir -p "$tmp_dir/data" "$tmp_dir/workspace" "$tmp_dir/home"
 cp "$sample" "$tmp_dir/data/replica-100k.db"
 
-# Give the isolated `$tmp_dir/home` its own ephemeral unlocked macOS Keychain so Phase 4
-# account sign-in tests never hang on missing default-keychain and never touch the user's real keychain.
+# Create a standalone ephemeral macOS Keychain file strictly inside `$tmp_dir` without ever
+# modifying the host user's default-keychain or keychain search list (`WOVRA_KEYCHAIN_FILE`).
 if [ "$(uname -s)" = "Darwin" ] && command -v security >/dev/null 2>&1; then
-  mkdir -p "$tmp_dir/home/Library/Keychains" "$tmp_dir/home/Library/Preferences"
-  HOME="$tmp_dir/home" security create-keychain -p "wovra-e2e" "$tmp_dir/home/Library/Keychains/login.keychain-db"
-  HOME="$tmp_dir/home" security list-keychains -d user -s "$tmp_dir/home/Library/Keychains/login.keychain-db"
-  HOME="$tmp_dir/home" security default-keychain -d user -s "$tmp_dir/home/Library/Keychains/login.keychain-db"
+  keychain_default_before=$(security default-keychain -d user 2>/dev/null || true)
+  keychain_list_before=$(security list-keychains -d user 2>/dev/null || true)
+  mkdir -p "$tmp_dir/keychain"
+  chmod 700 "$tmp_dir/keychain"
+  keychain_file="$tmp_dir/keychain/wovra-e2e.keychain-db"
+  security create-keychain -p "wovra-e2e" "$keychain_file"
+  security set-keychain-settings "$keychain_file"
+  after_create_default=$(security default-keychain -d user 2>/dev/null || true)
+  after_create_list=$(security list-keychains -d user 2>/dev/null || true)
+  if [ "$after_create_default" != "$keychain_default_before" ] || [ "$after_create_list" != "$keychain_list_before" ]; then
+    echo "verify-desktop: refusing to continue because create-keychain altered user keychain settings" >&2
+    exit 1
+  fi
 fi
 
 # Scratch workspace: the terminal and task checks never touch a real repository.
@@ -112,6 +135,9 @@ esac
 # Histories of other tools are looked for in the home directory: never in that of the user.
 export HOME="$tmp_dir/home"
 unset XDG_CONFIG_HOME
+if [ -n "$keychain_file" ]; then
+  export WOVRA_KEYCHAIN_FILE="$keychain_file"
+fi
 exec "$wovrad" "\$@"
 LAUNCHER
 chmod 700 "$launcher"
