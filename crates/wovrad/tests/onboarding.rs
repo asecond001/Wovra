@@ -4347,10 +4347,13 @@ async fn legacy_unproven_keyless_pending_row_never_auto_revokes_after_upgrade() 
     assert_eq!(ctrl_q["account"], "pending");
     d.stop().await;
 
-    // Extract exact `account_key` and `home_id`, then inject an exact legacy pre-`target_source`
-    // 4-tuple keyless row (`key: null`, NO `target_source` field, `home: revoked, account: pending`)!
+    // Extract exact `account_key` and `home_id`, then inject BOTH legacy unproven keyless formats:
+    //   1. Pre-`target_source` 4-tuple row (`key: null`, NO `target_source` field, `home=revoked, account=pending`)
+    //   2. Parent `e52ceb2` 5-tuple row (`key: null`, `target_source: "both"`, `home=revoked, account=pending`,
+    //      plus an unconfirmed old relay obligation `t-legacy-both/2`)!
     let mut db_path = None;
     let mut legacy_unproven_id = String::new();
+    let mut legacy_both_id = String::new();
     for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
         let db = f.path().join("workbench_v2.db");
         if db.exists() {
@@ -4386,23 +4389,67 @@ async fn legacy_unproven_keyless_pending_row_never_auto_revokes_after_upgrade() 
                 rusqlite::params![legacy_unproven_id, legacy_body.to_string()],
             )
             .unwrap();
+
+            let legacy_both_what = serde_json::to_string(&(
+                &account_key,
+                &home_id,
+                "legacy-both-phone",
+                &Option::<String>::None,
+                &Some("both"),
+            ))
+            .unwrap();
+            legacy_both_id = wovra_m1::util::sha256_hex(legacy_both_what.as_bytes());
+            let legacy_both_body = json!({
+                "device_id": "legacy-both-phone",
+                "home_id": home_id,
+                "home": "revoked",
+                "relay": "pending",
+                "account": "pending",
+                "id_at_home": "legacy-both-phone",
+                "id_at_account": "legacy-both-phone",
+                "account_key": account_key,
+                "login_epoch": epoch,
+                "key": Value::Null,
+                "target_source": "both",
+                "routes": {
+                    "ticket_id": "t-legacy-both",
+                    "revoked_generation": 2,
+                    "relays": [{ "relay_url": "wss://legacy-both.example", "confirmed_generation": null }]
+                },
+                "pending_relays": [{
+                    "relay_url": "wss://legacy-both.example",
+                    "ticket_id": "t-legacy-both",
+                    "revoked_generation": 2,
+                    "confirmed_generation": null
+                }]
+            });
+            conn.execute(
+                "INSERT INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                rusqlite::params![legacy_both_id, legacy_both_body.to_string()],
+            )
+            .unwrap();
             db_path = Some(db);
         }
     }
     let db_path = db_path.expect("workbench_v2.db found");
 
-    // Account comes back online with a keyless device named `"legacy-null-phone"`:
+    // Account comes back online with BOTH keyless devices:
     svc.with(|s| {
         s.down = false;
-        s.devices.push(json!({
-            "device_id": "legacy-null-phone",
-            "display_name": "New Account Keyless Phone",
-            "platform": "ios",
-            "role": "ios_companion",
-            "online": true,
-            "ed25519_pubkey": Value::Null,
-            "revoked": false,
-        }));
+        for (id, name) in [
+            ("legacy-null-phone", "New Account Keyless Phone"),
+            ("legacy-both-phone", "New Account Both Keyless Phone"),
+        ] {
+            s.devices.push(json!({
+                "device_id": id,
+                "display_name": name,
+                "platform": "ios",
+                "role": "ios_companion",
+                "online": true,
+                "ed25519_pubkey": Value::Null,
+                "revoked": false,
+            }));
+        }
     });
     let mut d = w.start().await;
     let _ = d.status().await;
@@ -4413,27 +4460,92 @@ async fn legacy_unproven_keyless_pending_row_never_auto_revokes_after_upgrade() 
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(svc.with(|s| s.revoked("ctrl-upgrade-check")), "positive control proves retry ran");
+    for id in ["legacy-null-phone", "legacy-both-phone"] {
+        assert!(
+            !svc.with(|s| s.revoked(id)),
+            "unproven legacy keyless row ({id}) MUST NOT auto-revoke Account keyless device"
+        );
+        assert!(
+            !svc.with(|s| s
+                .seen
+                .iter()
+                .any(|entry| entry.starts_with("/v1/devices/revoke") && entry.contains(id))),
+            "must issue 0 revoke requests for unproven legacy keyless row ({id})"
+        );
+    }
+    // Both quarantined rows are visibly surfaced in `v2.home.devices.reconfirmation_pending`!
+    let dir = d.ok("v2.home.devices", json!({})).await;
+    let reconf = dir["reconfirmation_pending"].as_array().expect("reconfirmation_pending array");
     assert!(
-        !svc.with(|s| s.revoked("legacy-null-phone")),
-        "unproven legacy keyless row without target_source MUST NOT auto-revoke Account keyless device"
+        reconf.iter().any(|x| x["device_id"] == "legacy-null-phone" && x["reconfirmation_required"] == true),
+        "4-tuple unproven row must be visible in reconfirmation_pending: {dir}"
     );
     assert!(
-        !svc.with(|s| s
-            .seen
-            .iter()
-            .any(|entry| { entry.starts_with("/v1/devices/revoke") && entry.contains("legacy-null-phone") })),
-        "must issue 0 revoke requests for unproven legacy keyless row"
+        reconf.iter().any(|x| x["device_id"] == "legacy-both-phone" && x["reconfirmation_required"] == true),
+        "5-tuple both unproven row must be visible in reconfirmation_pending: {dir}"
     );
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let body: String = conn
-            .query_row("SELECT body FROM v2_open_revocations WHERE id = ?1", [&legacy_unproven_id], |r| {
+        for qid in [&legacy_unproven_id, &legacy_both_id] {
+            let body: String = conn
+                .query_row("SELECT body FROM v2_open_revocations WHERE id = ?1", [qid], |r| r.get(0))
+                .expect("unproven legacy keyless row must stay preserved awaiting explicit re-confirmation");
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["home"], "revoked");
+            assert_eq!(parsed["account"], "pending");
+        }
+    }
+
+    // Round 8 P2 #1: Explicitly re-confirming `legacy-null-phone` on `account` atomically settles
+    // its original 4-tuple row (`1 -> 0` for that device) without touching `legacy-both-phone`!
+    let reconf_null = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "legacy-null-phone",
+                "expected_login_epoch": epoch,
+                "expected_device_key": null,
+                "target_source": "account",
+            }),
+        )
+        .await;
+    assert_eq!(reconf_null["account"], "revoked");
+    assert_eq!(reconf_null["complete"], true);
+    assert!(svc.with(|s| s.revoked("legacy-null-phone")));
+    assert!(!svc.with(|s| s.revoked("legacy-both-phone")), "unconfirmed legacy-both-phone stays untouched");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining_null: i64 = conn
+            .query_row("SELECT COUNT(*) FROM v2_open_revocations WHERE id = ?1", [&legacy_unproven_id], |r| {
                 r.get(0)
             })
-            .expect("unproven legacy keyless row must stay preserved awaiting explicit re-confirmation");
+            .unwrap();
+        assert_eq!(remaining_null, 0, "explicitly re-confirmed 4-tuple row must settle and delete");
+    }
+
+    // Explicitly re-confirming `legacy-both-phone` on `account` settles `account=revoked` while
+    // PRESERVING its unconfirmed `t-legacy-both/2` relay obligation!
+    let reconf_both = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "legacy-both-phone",
+                "expected_login_epoch": epoch,
+                "expected_device_key": null,
+                "target_source": "account",
+            }),
+        )
+        .await;
+    assert_eq!(reconf_both["account"], "revoked");
+    assert!(svc.with(|s| s.revoked("legacy-both-phone")));
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let body: String = conn
+            .query_row("SELECT body FROM v2_open_revocations WHERE id = ?1", [&legacy_both_id], |r| r.get(0))
+            .expect("legacy-both-phone row must remain for its unconfirmed t-legacy-both/2 relay");
         let parsed: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed["home"], "revoked");
-        assert_eq!(parsed["account"], "pending");
+        assert_eq!(parsed["account"], "revoked", "re-confirmed account side settled on quarantined row");
+        assert_eq!(parsed["relay"], "pending", "unconfirmed relay obligation must stay preserved");
     }
     d.stop().await;
 }
@@ -4495,7 +4607,40 @@ async fn foreground_single_side_resubmit_preserves_other_side_pending_until_rest
     assert_eq!(r_both["account"], "pending");
     assert_eq!(r_both["complete"], false);
 
-    // 2. Foreground re-submits `home-only` while Account is still pending:
+    // 2. Round 8 P2 #2: Simulate a pre-revoke placeholder `(revoked_generation: null, confirmed: null)`
+    //    persisted on the same concrete `ticket_id` while Home has ALREADY revoked at generation `g`!
+    //    Re-submitting foreground `home-only` MUST promote the placeholder in-place to `(g, g)`
+    //    (1 entry, NOT duplicate `(g, g)` + `(null, null)`!) while STILL preserving `account=pending`!
+    for f in std::fs::read_dir(w.path("state").join("workbench")).into_iter().flatten().flatten() {
+        let db = f.path().join("workbench_v2.db");
+        if db.exists() {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let (id, raw): (String, String) = conn
+                .query_row("SELECT id, body FROM v2_open_revocations LIMIT 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            let mut parsed: Value = serde_json::from_str(&raw).unwrap();
+            let ticket_id = parsed["routes"]["ticket_id"].clone();
+            assert!(ticket_id.is_string(), "paired device has concrete relay ticket_id: {parsed}");
+            parsed["relay"] = json!("pending");
+            parsed["routes"]["revoked_generation"] = Value::Null;
+            parsed["routes"]["relays"] = json!([{ "relay_url": rurl, "confirmed_generation": Value::Null }]);
+            parsed["pending_relays"] = json!([{
+                "relay_url": rurl,
+                "ticket_id": ticket_id,
+                "revoked_generation": Value::Null,
+                "confirmed_generation": Value::Null
+            }]);
+            conn.execute(
+                "UPDATE v2_open_revocations SET body = ?1 WHERE id = ?2",
+                rusqlite::params![parsed.to_string(), id],
+            )
+            .unwrap();
+        }
+    }
+
+    // Foreground re-submits `home-only` while Account is still pending:
     let r_home_only = d
         .ok(
             "v2.home.revoke_device",
@@ -4508,6 +4653,15 @@ async fn foreground_single_side_resubmit_preserves_other_side_pending_until_rest
         )
         .await;
     assert_eq!(r_home_only["home"], "revoked");
+    assert_eq!(
+        r_home_only["relay"], "revoked",
+        "placeholder (null,null) must be promoted in-place to confirmed (g,g) on same ticket: {r_home_only}"
+    );
+    assert_eq!(
+        r_home_only["pending_relays"].as_array().unwrap().len(),
+        1,
+        "must NOT leave duplicate (g,g) + (null,null) on same ticket: {r_home_only}"
+    );
     assert_eq!(
         r_home_only["account"], "pending",
         "home-only resubmit must preserve pending account obligation: {r_home_only}"
@@ -4530,7 +4684,7 @@ async fn foreground_single_side_resubmit_preserves_other_side_pending_until_rest
     };
     assert_eq!(count_open(), 1, "pending account row must survive home-only resubmit");
 
-    // 3. Bring Account back online and restart -> background retry revokes Account and clears DB!
+    // 3. Bring Account back online and restart -> background retry revokes Account and clears DB to 0!
     let posts_before = svc.with(|s| s.asked("/v1/devices/revoke_conditional "));
     svc.with(|s| s.down = false);
     let mut d = w.start().await;
@@ -4541,7 +4695,7 @@ async fn foreground_single_side_resubmit_preserves_other_side_pending_until_rest
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert_eq!(count_open(), 0, "account obligation must settle cleanly after restart");
+    assert_eq!(count_open(), 0, "account obligation must settle cleanly to 0 rows after restart");
     assert!(svc.with(|s| s.revoked("phone-both")), "Account phone-both must be revoked after restart");
     assert_eq!(
         svc.with(|s| s.asked("/v1/devices/revoke_conditional ")),

@@ -423,8 +423,9 @@ impl OnboardingManager {
     }
 
     /// Migrates any legacy 3-tuple `v2_open_revocations` rows (prior to including `key` in the
-    /// primary key digest) to the canonical 4-tuple ID in a single IMMEDIATE transaction, merging
-    /// confirmed progress if a canonical row already exists.
+    /// primary key digest) to the canonical ID in a single IMMEDIATE transaction, merging
+    /// confirmed progress if a canonical row already exists, and compacts any duplicate
+    /// pre-revoke `revoked_generation: None` relay placeholders on the same concrete `ticket_id`.
     fn migrate_open_revocations(&self) -> Result<(), M1Error> {
         self.p.store.write(|tx| {
             let rows: Vec<(String, String)> = {
@@ -432,9 +433,20 @@ impl OnboardingManager {
                 q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
             };
             for (row_id, body) in rows {
-                let Ok(legacy) = serde_json::from_str::<Revocation>(&body) else { continue };
+                let Ok(mut legacy) = serde_json::from_str::<Revocation>(&body) else { continue };
+                let compacted = legacy.compact_relays();
                 let canonical_id = legacy.id()?;
                 if row_id == canonical_id {
+                    if compacted {
+                        if legacy.pending().is_empty() {
+                            tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [&row_id])?;
+                        } else {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                                params![canonical_id, serde_json::to_string(&legacy)?],
+                            )?;
+                        }
+                    }
                     continue;
                 }
                 let existing: Option<String> = tx
@@ -444,6 +456,7 @@ impl OnboardingManager {
                     .optional()?;
                 let merged = match existing.map(|b| serde_json::from_str::<Revocation>(&b)).transpose()? {
                     Some(mut current) => {
+                        current.compact_relays();
                         merge_revocation_progress(&mut current, &legacy);
                         current
                     }
@@ -1203,6 +1216,11 @@ impl OnboardingManager {
             self.unchanged(state.account.as_ref())?;
         }
         let login_epoch = login_epoch_of(state.account.as_ref())?;
+        let current_account_key =
+            state.account.as_ref().map(AccountRecord::key).transpose()?.unwrap_or_default();
+        let current_home_id = self.p.home.current_home_id().await?;
+        let reconfirmation_pending =
+            self.quarantined_reconfirmations(&current_account_key, &current_home_id)?;
         let all = merge_devices(own, paired, listed);
         let rest = all.get(offset..).unwrap_or_default();
         let answer = |n: usize| {
@@ -1229,6 +1247,7 @@ impl OnboardingManager {
                 "this_device_id": state.device_id,
                 "known_from": sources,
                 "device_sources": device_sources,
+                "reconfirmation_pending": reconfirmation_pending,
                 "account_error": error.as_ref().map(code_of),
                 "login_epoch": login_epoch,
             })
@@ -1593,9 +1612,42 @@ impl OnboardingManager {
         Ok(None)
     }
 
+    /// Lists quarantined legacy keyless revocation rows (`key == None` with `target_source` None
+    /// or `Both`) scoped to the active `(account_key, home_id)` so callers/UI can surface them for
+    /// explicit single-side re-confirmation without ever auto-executing across sides.
+    fn quarantined_reconfirmations(&self, account_key: &str, home_id: &str) -> Result<Vec<Value>, M1Error> {
+        let db = self.p.store.db();
+        let mut q = db.prepare("SELECT body FROM v2_open_revocations")?;
+        let rows: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut out = Vec::new();
+        for body in rows {
+            let Ok(r) = serde_json::from_str::<Revocation>(&body) else { continue };
+            if !r.requires_source_reconfirmation() {
+                continue;
+            }
+            if r.home_id != home_id || (!r.account_key.is_empty() && r.account_key != account_key) {
+                continue;
+            }
+            out.push(json!({
+                "device_id": r.device_id,
+                "home": r.home,
+                "account": r.account,
+                "relay": r.relay,
+                "pending": r.pending(),
+                "target_source": r.target_source,
+                "reconfirmation_required": true,
+            }));
+        }
+        Ok(out)
+    }
+
     /// Merges the scoped outcome of `r` into any pre-existing row at `r.id()` inside ONE IMMEDIATE
     /// DB transaction: only sides actually executed (`did_home`, `did_account`) may transition an
     /// existing `Pending` step, and unconfirmed relay obligations for other tickets are NEVER dropped.
+    /// When the user explicitly executes a single-side keyless re-confirmation (`key == None` and
+    /// `target_source == Some(Home | Account)`), also atomically settles ONLY that confirmed side
+    /// on any matching quarantined legacy row (`None` / `Both` / 3-tuple) for the exact same
+    /// `(account_key, home_id, id_at_home, key: None)` while preserving all remaining obligations.
     /// Returns `(account_counted, effective_merged_state_if_prior_existed)`.
     fn save_revocation(
         &self,
@@ -1606,6 +1658,13 @@ impl OnboardingManager {
         did_account: bool,
     ) -> Result<(bool, Option<Revocation>), M1Error> {
         let id = r.id()?;
+        let quarantined_ids = if r.key.is_none()
+            && matches!(r.target_source, Some(RevokeTargetSource::Home | RevokeTargetSource::Account))
+        {
+            r.quarantined_legacy_ids()?
+        } else {
+            Vec::new()
+        };
         self.p.store.write(|tx| {
             let mut counts = true;
             if let Some(by) = by {
@@ -1642,6 +1701,40 @@ impl OnboardingManager {
                     params![id, serde_json::to_string(to_store)?],
                 )?;
             }
+            // Atomically settle ONLY the explicitly re-confirmed side on matching quarantined
+            // legacy keyless rows (`None` / `Both` / 3-tuple), preserving any other pending steps
+            // or relay obligations without ever inferring ownership of the unconfirmed side!
+            for qid in &quarantined_ids {
+                if qid == &id {
+                    continue;
+                }
+                let qrow: Option<Revocation> = tx
+                    .query_row("SELECT body FROM v2_open_revocations WHERE id = ?1", [qid], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()?
+                    .map(|b| serde_json::from_str(&b))
+                    .transpose()?;
+                let Some(mut stored) = qrow else { continue };
+                if !stored.requires_source_reconfirmation()
+                    || stored.account_key != r.account_key
+                    || stored.home_id != r.home_id
+                    || stored.id_at_home != r.id_at_home
+                {
+                    continue;
+                }
+                let settle_home = did_home && r.target_source == Some(RevokeTargetSource::Home);
+                let settle_account = did_account && r.target_source == Some(RevokeTargetSource::Account);
+                apply_scoped_revocation_update(&mut stored, r, settle_home, settle_account);
+                if stored.pending().is_empty() {
+                    tx.execute("DELETE FROM v2_open_revocations WHERE id = ?1", [qid])?;
+                } else {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO v2_open_revocations (id, body) VALUES (?1, ?2)",
+                        params![qid, serde_json::to_string(&stored)?],
+                    )?;
+                }
+            }
             Ok((counts, merged))
         })
     }
@@ -1655,11 +1748,11 @@ impl OnboardingManager {
     ) -> (serde_json::Map<String, Value>, Option<AccountRecord>) {
         let mut errors = serde_json::Map::new();
         let mut failed = |field: &str, code: String| _ = errors.insert(field.to_owned(), code.into());
-        // Legacy keyless rows persisted before `target_source` existed (`key == None &&
-        // target_source == None`) cannot prove which side the user confirmed: refuse to auto-execute
-        // pending Home or Account writes by ID + `null`, preserving confirmed steps and relay
-        // obligations until explicit user re-confirmation!
-        let unproven_legacy_keyless = r.key.is_none() && r.target_source.is_none();
+        // Legacy keyless rows lacking an explicit single-side `target_source` (`None` OR `Both`)
+        // cannot prove which side the user confirmed: refuse to auto-execute pending Home or
+        // Account writes by ID + `null`, preserving confirmed steps and relay obligations until
+        // explicit single-side user re-confirmation!
+        let unproven_legacy_keyless = r.requires_source_reconfirmation();
         // Strictly honor persisted `target_source` on both foreground & background retry so a
         // Home-only keyless revoke NEVER expands to Account (and vice versa).
         if r.target_source == Some(RevokeTargetSource::Home) && r.account == Step::Pending {
@@ -1752,9 +1845,9 @@ impl OnboardingManager {
         for (row_id, body) in open {
             let old: Revocation = serde_json::from_str(&body)?;
             let mut r = old.clone();
-            let did_home = old.home == Step::Pending && !(old.key.is_none() && old.target_source.is_none());
-            let did_account =
-                old.account == Step::Pending && !(old.key.is_none() && old.target_source.is_none());
+            let unproven = old.requires_source_reconfirmation();
+            let did_home = old.home == Step::Pending && !unproven;
+            let did_account = old.account == Step::Pending && !unproven;
             // Every attempt belongs to one sign-in, which may be a later one than it was asked for
             // with, but only at the same account.
             let account = self.state()?.account;
@@ -1859,6 +1952,16 @@ struct Revocation {
 }
 
 impl Revocation {
+    /// A keyless revocation row is only authorized to execute automatically when explicitly bound
+    /// to a single side (`Home` or `Account`). Legacy rows with `target_source: None` OR
+    /// `target_source: Some(Both)` that still have a pending `home` or `account` step cannot prove
+    /// cross-side identity and are quarantined until explicit single-side re-confirmation.
+    fn requires_source_reconfirmation(&self) -> bool {
+        self.key.is_none()
+            && !matches!(self.target_source, Some(RevokeTargetSource::Home | RevokeTargetSource::Account))
+            && (self.home == Step::Pending || self.account == Step::Pending)
+    }
+
     /// Whose revocation of what this is. For keyless rows, also includes `target_source` so
     /// Home-keyless and Account-keyless revocations never collide on the same primary key.
     fn id(&self) -> Result<String, M1Error> {
@@ -1882,10 +1985,50 @@ impl Revocation {
         Ok(sha256_hex(what.as_bytes()))
     }
 
+    /// All legacy primary keys under which an unproven keyless row for the exact same
+    /// `(account_key, home_id, id_at_home, key: None)` could exist (3-tuple, 4-tuple `None`,
+    /// or parent 5-tuple `Some(Both)`).
+    fn quarantined_legacy_ids(&self) -> Result<Vec<String>, M1Error> {
+        let three = self.legacy_id()?;
+        let four = sha256_hex(
+            serde_json::to_string(&(
+                &self.account_key,
+                &self.home_id,
+                &self.id_at_home,
+                &Option::<String>::None,
+            ))?
+            .as_bytes(),
+        );
+        let five_both = sha256_hex(
+            serde_json::to_string(&(
+                &self.account_key,
+                &self.home_id,
+                &self.id_at_home,
+                &Option::<String>::None,
+                &Some(RevokeTargetSource::Both),
+            ))?
+            .as_bytes(),
+        );
+        Ok(vec![three, four, five_both])
+    }
+
     fn ensure_relay_obligations(&mut self) {
         if self.pending_relays.is_empty() && !self.routes.relays.is_empty() {
             self.pending_relays = extract_relay_obligations(&self.routes);
         }
+        compact_relay_obligations(&mut self.pending_relays);
+    }
+
+    /// Repairs duplicate pre-revoke `(None, None)` placeholders coexisting with a known `(Some(g), _)`
+    /// entry for the exact same `(relay_url, Some(ticket_id))`. Returns `true` if the row changed.
+    fn compact_relays(&mut self) -> bool {
+        let before_relays = self.pending_relays.clone();
+        let before_step = self.relay;
+        if !self.pending_relays.is_empty() {
+            compact_relay_obligations(&mut self.pending_relays);
+            self.relay = self.relay_step();
+        }
+        self.pending_relays != before_relays || self.relay != before_step
     }
 
     fn effective_relay_obligations(&self) -> Vec<PendingRelayTicket> {
@@ -1901,32 +2044,13 @@ impl Revocation {
     }
 
     /// Reconciles live Home `routes` into `pending_relays`: ONLY confirmations matching the exact
-    /// `(relay_url, ticket_id, revoked_generation)` settle an existing item (or bind a pre-revoke
-    /// `revoked_generation: None` snapshot on the same `ticket_id`). Unconfirmed items for older
-    /// tickets or when Home returns empty routes are preserved untouched!
+    /// `(relay_url, ticket_id, revoked_generation)` settle an existing item (or promote a
+    /// pre-revoke `revoked_generation: None` placeholder on the same concrete `Some(ticket_id)`).
+    /// Unconfirmed items for older tickets or distinct known generations are preserved untouched!
     fn reconcile_live_routes(&mut self, live: &Routes) {
         self.ensure_relay_obligations();
-        for lr in &live.relays {
-            if let Some(existing) = self.pending_relays.iter_mut().find(|o| {
-                o.relay_url == lr.relay_url
-                    && o.ticket_id == live.ticket_id
-                    && (o.revoked_generation == live.revoked_generation
-                        || (o.revoked_generation.is_none() && live.revoked_generation.is_some()))
-            }) {
-                if existing.revoked_generation.is_none() {
-                    existing.revoked_generation = live.revoked_generation;
-                }
-                if lr.confirmed_generation > existing.confirmed_generation {
-                    existing.confirmed_generation = lr.confirmed_generation;
-                }
-            } else {
-                self.pending_relays.push(PendingRelayTicket {
-                    relay_url: lr.relay_url.clone(),
-                    ticket_id: live.ticket_id.clone(),
-                    revoked_generation: live.revoked_generation,
-                    confirmed_generation: lr.confirmed_generation,
-                });
-            }
+        for item in extract_relay_obligations(live) {
+            upsert_relay_obligation(&mut self.pending_relays, item);
         }
     }
 
@@ -1954,6 +2078,7 @@ impl Revocation {
             "device_id": self.device_id,
             "ed25519_pubkey": self.key,
             "target_source": self.target_source,
+            "reconfirmation_required": self.requires_source_reconfirmation(),
             "login_epoch": self.login_epoch,
             "revoked": revoked,
             "complete": pending.is_empty(),
@@ -1980,6 +2105,54 @@ impl Revocation {
     }
 }
 
+/// Upserts one relay obligation while strictly preserving distinct tickets and distinct known
+/// generations (`Some(g1) != Some(g2)`):
+/// - Exact `(relay_url, ticket_id, revoked_generation)` match -> merge `confirmed_generation = max`.
+/// - Same concrete `Some(ticket_id)` + same `relay_url` where one side is a pre-revoke placeholder
+///   (`revoked_generation: None`) and the other has a known `Some(g)` -> promote the placeholder
+///   in-place to `Some(g)` and merge `confirmed_generation = max`!
+fn upsert_relay_obligation(items: &mut Vec<PendingRelayTicket>, incoming: PendingRelayTicket) {
+    if let Some(eo) = items.iter_mut().find(|o| {
+        o.relay_url == incoming.relay_url
+            && o.ticket_id == incoming.ticket_id
+            && o.revoked_generation == incoming.revoked_generation
+    }) {
+        if incoming.confirmed_generation > eo.confirmed_generation {
+            eo.confirmed_generation = incoming.confirmed_generation;
+        }
+        return;
+    }
+    if incoming.ticket_id.is_some() {
+        if incoming.revoked_generation.is_some() {
+            if let Some(placeholder) = items.iter_mut().find(|o| {
+                o.relay_url == incoming.relay_url
+                    && o.ticket_id == incoming.ticket_id
+                    && o.revoked_generation.is_none()
+            }) {
+                placeholder.revoked_generation = incoming.revoked_generation;
+                placeholder.confirmed_generation = incoming.confirmed_generation;
+                return;
+            }
+        } else if items.iter().any(|o| {
+            o.relay_url == incoming.relay_url
+                && o.ticket_id == incoming.ticket_id
+                && o.revoked_generation.is_some()
+        }) {
+            // A pre-revoke placeholder (`revoked_generation: None`) carries no confirmation for an
+            // already-known concrete generation on the same `(relay_url, Some(ticket_id))`.
+            return;
+        }
+    }
+    items.push(incoming);
+}
+
+fn compact_relay_obligations(items: &mut Vec<PendingRelayTicket>) {
+    let old = std::mem::take(items);
+    for item in old {
+        upsert_relay_obligation(items, item);
+    }
+}
+
 fn merge_step(existing: Step, legacy: Step) -> Step {
     if existing == Step::Revoked || legacy == Step::Revoked {
         Step::Revoked
@@ -1999,17 +2172,7 @@ fn merge_revocation_progress(existing: &mut Revocation, legacy: &Revocation) {
     }
     existing.ensure_relay_obligations();
     for lo in legacy.effective_relay_obligations() {
-        if let Some(eo) = existing.pending_relays.iter_mut().find(|o| {
-            o.relay_url == lo.relay_url
-                && o.ticket_id == lo.ticket_id
-                && o.revoked_generation == lo.revoked_generation
-        }) {
-            if lo.confirmed_generation > eo.confirmed_generation {
-                eo.confirmed_generation = lo.confirmed_generation;
-            }
-        } else {
-            existing.pending_relays.push(lo);
-        }
+        upsert_relay_obligation(&mut existing.pending_relays, lo);
     }
     if existing.routes.relays.is_empty() && !legacy.routes.relays.is_empty() {
         existing.routes = legacy.routes.clone();
@@ -2054,21 +2217,7 @@ fn apply_scoped_revocation_update(
     }
     stored.ensure_relay_obligations();
     for lo in delta.effective_relay_obligations() {
-        if let Some(eo) = stored.pending_relays.iter_mut().find(|o| {
-            o.relay_url == lo.relay_url
-                && o.ticket_id == lo.ticket_id
-                && (o.revoked_generation == lo.revoked_generation
-                    || (o.revoked_generation.is_none() && lo.revoked_generation.is_some()))
-        }) {
-            if eo.revoked_generation.is_none() {
-                eo.revoked_generation = lo.revoked_generation;
-            }
-            if lo.confirmed_generation > eo.confirmed_generation {
-                eo.confirmed_generation = lo.confirmed_generation;
-            }
-        } else {
-            stored.pending_relays.push(lo);
-        }
+        upsert_relay_obligation(&mut stored.pending_relays, lo);
     }
     if !delta.routes.relays.is_empty() {
         stored.routes = delta.routes.clone();
@@ -2620,5 +2769,47 @@ mod tests {
             Step::Pending,
             "mismatched ticket/gen must keep relay pending for re-verification"
         );
+
+        // 3. Same concrete ticket_id: pre-revoke `(None, None)` placeholder compacts cleanly into
+        //    known `(Some(2), Some(2))` without leaving a permanent duplicate, while distinct
+        //    known generations `(Some(3), None)` vs `(Some(7), Some(7))` stay separate & pending!
+        let mut dup = mk(Step::Revoked, "t-dup", 2, Some(2));
+        dup.pending_relays = vec![
+            PendingRelayTicket {
+                relay_url: Some("wss://relay.example".into()),
+                ticket_id: Some("t-dup".into()),
+                revoked_generation: Some(2),
+                confirmed_generation: Some(2),
+            },
+            PendingRelayTicket {
+                relay_url: Some("wss://relay.example".into()),
+                ticket_id: Some("t-dup".into()),
+                revoked_generation: None,
+                confirmed_generation: None,
+            },
+        ];
+        assert!(dup.compact_relays(), "duplicate None placeholder must be compacted");
+        assert_eq!(dup.pending_relays.len(), 1);
+        assert_eq!(dup.relay, Step::Revoked);
+
+        let mut distinct_gens = mk(Step::Revoked, "t-gen", 7, Some(7));
+        distinct_gens.relay = Step::Pending;
+        distinct_gens.pending_relays = vec![
+            PendingRelayTicket {
+                relay_url: Some("wss://relay.example".into()),
+                ticket_id: Some("t-gen".into()),
+                revoked_generation: Some(3),
+                confirmed_generation: None,
+            },
+            PendingRelayTicket {
+                relay_url: Some("wss://relay.example".into()),
+                ticket_id: Some("t-gen".into()),
+                revoked_generation: Some(7),
+                confirmed_generation: Some(7),
+            },
+        ];
+        assert!(!distinct_gens.compact_relays(), "distinct known generations must not collapse");
+        assert_eq!(distinct_gens.pending_relays.len(), 2);
+        assert_eq!(distinct_gens.relay, Step::Pending);
     }
 }
