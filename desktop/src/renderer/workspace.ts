@@ -148,3 +148,54 @@ export function openable(
   if (project.archived) return "project_archived";
   return session.archived ? "archived" : "ok";
 }
+
+/** Why a conversation was not opened. The one on screen stays. */
+export interface OpenProblem {
+  reason: Exclude<Openable, "ok"> | "failed";
+  message?: string;
+}
+
+export interface OpenSteps {
+  look(): Promise<Openable>;
+  restoreProject(): Promise<unknown>;
+  restoreSession(): Promise<unknown>;
+  /** Reads the lists again and says whether it is in them. */
+  isListed(): Promise<boolean>;
+  show(): void;
+}
+
+/**
+ * Shows an imported conversation. What is on screen is only left for it once it is known to be
+ * there, in the project it was imported to, and in the list: else another one would be shown.
+ * All of that takes time, in which the user may have gone on: whether it is still wanted is asked
+ * after every wait, before anything is changed or shown.
+ */
+export async function openWhenThere(
+  steps: OpenSteps,
+  restore: boolean,
+  isWanted: () => boolean
+): Promise<OpenProblem | "not_wanted" | null> {
+  try {
+    let state = await steps.look();
+    for (const [archived, bringBack] of [
+      ["project_archived", steps.restoreProject],
+      ["archived", steps.restoreSession],
+    ] as const) {
+      if (!isWanted()) return "not_wanted";
+      if (!restore || state !== archived) continue;
+      await bringBack();
+      if (!isWanted()) return "not_wanted";
+      state = await steps.look();
+    }
+    if (!isWanted()) return "not_wanted";
+    if (state !== "ok") return { reason: state };
+    const isListed = await steps.isListed();
+    if (!isWanted()) return "not_wanted";
+    if (!isListed) return { reason: "failed", message: "它还没有出现在对话列表里，请重试" };
+    steps.show();
+    return null;
+  } catch (err) {
+    if (!isWanted()) return "not_wanted";
+    return { reason: "failed", message: err instanceof Error ? err.message : String(err) };
+  }
+}

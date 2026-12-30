@@ -46,8 +46,8 @@ import {
 } from "./diffState";
 import { decodeDraft, DraftStore, type PendingSend } from "./draft";
 import { errorText } from "./errors";
-import { ImportWizardModal, type OpenProblem } from "./ImportWizardModal";
-import { openable, sessionsOf, WorkspaceLists } from "./workspace";
+import { ImportWizardModal } from "./ImportWizardModal";
+import { openable, openWhenThere, sessionsOf, WorkspaceLists } from "./workspace";
 import { FleetPanel } from "./FleetPanel";
 import {
   beginProjectGitRefresh,
@@ -578,41 +578,34 @@ export function App() {
   }, [readV2Workspace]);
   loadV2WorkspaceRef.current = loadV2Workspace;
 
-  /**
-   * Shows an imported conversation. What is on screen is only left for it once it is known to be
-   * there, in the project it was imported to, and in the list: else another one would be shown.
-   */
+  /** See `openWhenThere`. Choosing another conversation in the meantime voids it as well. */
+  const activeNow = useRef(activeSessionId);
+  activeNow.current = activeSessionId;
   const openImported = useCallback(
-    async (sid: string, projectId: string, restore: boolean): Promise<OpenProblem | null> => {
-      const wanted = { sessionId: sid, projectId };
-      const look = async () => {
-        const [{ projects }, { sessions }] = await Promise.all([
-          window.wovra.v2ListProjects(true),
-          window.wovra.v2ListSessions(undefined, true, [sid]),
-        ]);
-        return openable(sessions[0], projects.find((p) => p.project_id === projectId), wanted);
-      };
-      try {
-        let state = await look();
-        if (restore && state === "project_archived") {
-          await window.wovra.v2UpdateProject({ project_id: projectId, archived: false });
-          state = await look();
-        }
-        if (restore && state === "archived") {
-          await window.wovra.v2UpdateSession({ session_id: sid, archived: false });
-          state = await look();
-        }
-        if (state !== "ok") return { reason: state };
-        const { sessions } = await lists.reload();
-        if (!sessions.some((s) => s.session_id === sid && s.project_id === projectId)) {
-          return { reason: "failed", message: "它还没有出现在对话列表里，请重试" };
-        }
-        closeModal();
-        setActiveSessionId(sid);
-        return null;
-      } catch (err) {
-        return { reason: "failed", message: errorText(err) };
-      }
+    (sid: string, projectId: string, restore: boolean, isWanted: () => boolean) => {
+      const was = activeNow.current;
+      return openWhenThere(
+        {
+          look: async () => {
+            const [{ projects }, { sessions }] = await Promise.all([
+              window.wovra.v2ListProjects(true),
+              window.wovra.v2ListSessions(undefined, true, [sid]),
+            ]);
+            const project = projects.find((p) => p.project_id === projectId);
+            return openable(sessions[0], project, { sessionId: sid, projectId });
+          },
+          restoreProject: () => window.wovra.v2UpdateProject({ project_id: projectId, archived: false }),
+          restoreSession: () => window.wovra.v2UpdateSession({ session_id: sid, archived: false }),
+          isListed: async () =>
+            (await lists.reload()).sessions.some((s) => s.session_id === sid && s.project_id === projectId),
+          show: () => {
+            closeModal();
+            setActiveSessionId(sid);
+          },
+        },
+        restore,
+        () => isWanted() && activeNow.current === was
+      );
     },
     [lists, closeModal]
   );

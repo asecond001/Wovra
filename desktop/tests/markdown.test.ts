@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  MAX_CODE_TOKENS,
   MAX_NODES,
   MAX_QUOTE_DEPTH,
   MAX_SOURCE,
@@ -146,4 +147,45 @@ test("a message that cannot be shown is shown as it is written, until there is a
     text: "new",
     hasFailed: false,
   });
+});
+
+/** Everything in a tree: blocks, items, rows, cells, and all that is in them. */
+const nodesIn = (v: unknown): number =>
+  Array.isArray(v)
+    ? v.reduce<number>((n, x) => n + (Array.isArray(x) ? 1 : 0) + nodesIn(x), 0)
+    : v && typeof v === "object"
+      ? 1 + Object.entries(v).reduce((n, [k, x]) => n + (k === "tokens" ? 0 : nodesIn(x)), 0)
+      : 0;
+
+test("cells and what is inside of a line count as well, and what is beyond the limit stays as text", () => {
+  const wide = `| a | b |\n| --- | --- |\n${"|".repeat(19_000)}\nafter the table`;
+  const texts: Record<string, string> = {
+    "one row far wider than its head": wide,
+    "many rows wider than their head": `| a | b |\n| --- | --- |\n${`${"x|".repeat(300)}\n`.repeat(60)}\nafter the table`,
+    "a head with too many cells": `${"x|".repeat(9_000)}\n${"---|".repeat(9_000)}\nafter the table`,
+    "bold words": `${"**x** ".repeat(9_000)}after the table`,
+    "code and links": `${"`x` [y](https://wovra.dev) ".repeat(6_000)}after the table`,
+    "styles in styles": `${"**a ~~b *c* d~~ e** ".repeat(6_000)}after the table`,
+    "items of many parts": `${`- ${"*x* ".repeat(200)}\n`.repeat(200)}\nafter the table`,
+  };
+  for (const [what, text] of Object.entries(texts)) {
+    const blocks = parseMarkdown(text);
+    assert.ok(nodesIn(blocks) <= MAX_NODES + 20, `${what}: ${nodesIn(blocks)}`);
+    assert.match(renderToStaticMarkup(createElement(MarkdownView, { text })), /after the table/, what);
+  }
+  assert.ok(JSON.stringify(parseMarkdown(wide)).includes("|".repeat(19_000)), "the row is there as written");
+  // Rows wider than their head are what they were, if there is room.
+  const small = parseMarkdown("| a | b |\n| --- | --- |\n| 1 | 2 | 3 |");
+  assert.equal(small[0].type === "table" && small[0].rows[0].length, 3);
+});
+
+test("code with very many parts is colored up to a limit and complete", () => {
+  for (const lang of ["ts", "diff"]) {
+    const code = Array(11_000).fill("+ f(1)").join("\n");
+    const blocks = parseMarkdown(`\`\`\`${lang}\n${code}\n\`\`\`\n`.repeat(2));
+    const all = blocks.flatMap((b) => (b.type === "code" ? [b] : []));
+    assert.equal(all.length, 2);
+    for (const b of all) assert.equal(b.tokens.map((t) => t.text).join(""), code);
+    assert.ok(all.reduce((n, b) => n + b.tokens.length, 0) <= MAX_CODE_TOKENS + 2);
+  }
 });

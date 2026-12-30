@@ -8,7 +8,7 @@ import type {
 } from "../shared/types";
 import { ImportedPartView } from "./ImportedHistory";
 import {
-  checkTargets,
+  checkAndTakeOver,
   filterScan,
   IMPORT_SOURCES,
   importErrorText,
@@ -30,8 +30,11 @@ import {
   sessionToOpen,
   setPicked,
   splitPath,
-  takeOver,
   toRecheck,
+  unpick,
+  wishOf,
+  withoutConsent,
+  withWish,
   triOf,
   withoutSource,
   wishInput,
@@ -50,7 +53,7 @@ import {
   type Wish,
   type Wishes,
 } from "./importState";
-import type { Openable } from "./workspace";
+import type { OpenProblem } from "./workspace";
 
 type Step = "scan" | "preview" | "run";
 
@@ -534,17 +537,12 @@ const OUTCOMES: Record<Outcome, string> = {
   nothing: "没有导入任何对话",
 };
 
-const CANNOT_OPEN: Record<Exclude<Openable, "ok">, string> = {
+const CANNOT_OPEN: Record<Exclude<OpenProblem["reason"], "failed">, string> = {
   gone: "这个对话已不在 Wovra 中，可能刚被删除。",
   elsewhere: "这个对话现在属于另一个项目，请在侧栏中确认后打开。",
   archived: "这个对话已归档，所以不在侧栏里。",
   project_archived: "这个对话所在的项目已归档，所以不在侧栏里。",
 };
-/** Why a conversation was not opened. The one on screen stays. */
-export interface OpenProblem {
-  reason: Exclude<Openable, "ok"> | "failed";
-  message?: string;
-}
 interface ToOpen {
   sessionId: string;
   projectId: string;
@@ -788,8 +786,16 @@ export function ImportWizardModal({
   onClose: () => void;
   /** Something may have been written: projects and conversations have to be read again. */
   onImported: () => Promise<void>;
-  /** Shows a conversation if it is there; else says why not and leaves everything as it is. */
-  onOpenSession: (sessionId: string, projectId: string, restore: boolean) => Promise<OpenProblem | null>;
+  /**
+   * Shows a conversation if it is there; else says why not and leaves everything as it is, as it
+   * does once it is not wanted any more.
+   */
+  onOpenSession: (
+    sessionId: string,
+    projectId: string,
+    restore: boolean,
+    isWanted: () => boolean
+  ) => Promise<OpenProblem | "not_wanted" | null>;
   onStatus: (text: string) => void;
   hasHostApproval?: boolean;
   onJumpToHostBar?: () => void;
@@ -813,9 +819,17 @@ export function ImportWizardModal({
   const [openProblem, setOpenProblem] = useState<{ to: ToOpen; why: OpenProblem } | null>(null);
   const latest = useRef({ picks, wishes });
   latest.current = { picks, wishes };
+  /** Both at once, and known at once: one is never seen with what belonged to the other before. */
+  const choose = useCallback((next: { picks: Picks; wishes: Wishes }) => {
+    latest.current = { picks: next.picks, wishes: next.wishes };
+    setPicks(next.picks);
+    setWishes(next.wishes);
+  }, []);
   const scans = useRef(0);
   const checks = useRef(0);
   const stop = useRef(false);
+  /** The last time a conversation was to be opened. Whatever else the user does then voids it. */
+  const opens = useRef(0);
   const closeTimer = useRef(0);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const openNow = useRef(open);
@@ -832,15 +846,14 @@ export function ImportWizardModal({
       if (read !== scans.current) return;
       setView(next);
       const now = refreshPicks(latest.current.picks, latest.current.wishes, next, at);
-      setPicks(now.picks);
-      setWishes(now.wishes);
+      choose(now);
       if (now.reset.length > 0) setReset((prev) => new Set([...prev, ...now.reset]));
     } catch (err) {
       if (read === scans.current) setError(importErrorText(err));
     } finally {
       if (read === scans.current) setScanning(false);
     }
-  }, []);
+  }, [choose]);
 
   useEffect(() => {
     if (open && step === "scan" && view === null && !scanning && error === null) void scan(paths, null);
@@ -852,10 +865,8 @@ export function ImportWizardModal({
     else next[app] = path;
     setPaths(next);
     // What was chosen of this source, and said and found out about it, was about another place.
-    const rest = withoutSource(picks, wishes, app);
-    setPicks(rest.picks);
-    setWishes(rest.wishes);
-    latest.current = rest;
+    const rest = withoutSource(latest.current.picks, latest.current.wishes, app);
+    choose(rest);
     setChecked((prev) => new Map([...prev].filter(([key]) => rest.picks.has(key))));
     setFocus((prev) => (prev && rest.picks.has(prev) ? prev : null));
     setView(null);
@@ -875,7 +886,10 @@ export function ImportWizardModal({
     () => groups.flatMap((g) => g.sessions.map((s) => pickOf(g, s, paths))),
     [groups, paths]
   );
-  const toggle = (items: PickedSession[], on: boolean) => setPicks((prev) => setPicked(prev, items, on));
+  const toggle = (items: PickedSession[], on: boolean) => {
+    const now = latest.current;
+    choose(on ? { ...now, picks: setPicked(now.picks, items, true) } : unpick(now.picks, now.wishes, items));
+  };
 
   // ---- step 2
 
@@ -883,39 +897,24 @@ export function ImportWizardModal({
     const read = ++checks.current;
     setChecking(true);
     setError(null);
-    let [todo, said] = [of, at];
     try {
-      while (todo.length > 0) {
-        const again: PickedSession[] = [];
-        await checkTargets(window.wovra.v2ImportPreview, todo, said, (part) => {
-          if (read !== checks.current) return false;
-          const about = new Map(todo.filter((p) => part.has(p.key)).map((p) => [p.key, p]));
-          const now = takeOver(about, said, part);
-          setPicks((prev) => setPicked(prev, [...now.picks.values()].filter((p) => prev.has(p.key)), true));
-          const known = new Map(part);
-          for (const key of now.again) {
-            known.delete(key);
-            again.push(now.picks.get(key)!);
-          }
+      await checkAndTakeOver(
+        window.wovra.v2ImportPreview,
+        of,
+        at,
+        () => (read === checks.current ? latest.current : null),
+        ({ picks: nextPicks, wishes: nextWishes, known, again }) => {
+          choose({ picks: nextPicks, wishes: nextWishes });
           setChecked((prev) => new Map([...prev, ...known]));
-          return true;
-        });
-        if (read !== checks.current) return;
-        // The source has moved: what the user said was about another directory.
-        const moved = again.map((p) => p.key);
-        said = new Map([...said].filter(([key]) => !moved.includes(key)));
-        if (moved.length > 0) {
-          setWishes(said);
-          setReset((prev) => new Set([...prev, ...moved]));
+          if (again.length > 0) setReset((prev) => new Set([...prev, ...again]));
         }
-        todo = again;
-      }
+      );
     } catch (err) {
       if (read === checks.current) setError(importErrorText(err));
     } finally {
       if (read === checks.current) setChecking(false);
     }
-  }, []);
+  }, [choose]);
 
   const toPreview = () => {
     setStep("preview");
@@ -927,26 +926,27 @@ export function ImportWizardModal({
     const rest = new Map(checked);
     rest.delete(key);
     setChecked(rest);
-    void check([...picks.values()].filter((p) => !rest.has(p.key)), wishes);
+    const now = latest.current;
+    const said = withoutConsent(now.wishes, [key]);
+    choose({ ...now, wishes: said });
+    void check([...now.picks.values()].filter((p) => !rest.has(p.key)), said);
   };
   const setWish = (keys: string[], wish: Wish | null) => {
     setReset((prev) => new Set([...prev].filter((k) => !keys.includes(k))));
-    const next = new Map(wishes);
-    for (const k of keys) {
-      if (wish) next.set(k, wish);
-      else next.delete(k);
-    }
-    setWishes(next);
+    const now = latest.current;
+    const next = withWish(now.picks, now.wishes, keys, wish);
+    choose({ ...now, wishes: next });
     const rest = new Map(checked);
     keys.forEach((k) => rest.delete(k));
     setChecked(rest);
     // Whatever was still being checked is asked again, together with these.
-    void check([...picks.values()].filter((p) => !rest.has(p.key)), next);
+    void check([...now.picks.values()].filter((p) => !rest.has(p.key)), next);
   };
   const drop = (items: PickedSession[]) => {
-    const next = setPicked(picks, items, false);
-    setPicks(next);
-    if (focus && !next.has(focus)) setFocus([...next.keys()][0] ?? null);
+    const next = unpick(latest.current.picks, latest.current.wishes, items);
+    choose(next);
+    setChecked((prev) => new Map([...prev].filter(([key]) => next.picks.has(key))));
+    if (focus && !next.picks.has(focus)) setFocus([...next.picks.keys()][0] ?? null);
   };
   const { ready, blocked, unchecked } = useMemo(() => readiness(picks, checked), [picks, checked]);
   const redacted = ready.reduce(
@@ -1013,8 +1013,8 @@ export function ImportWizardModal({
   const restart = () => {
     setStep("scan");
     setReport(null);
-    setPicks(new Map());
-    setWishes(new Map());
+    opens.current += 1;
+    choose({ picks: new Map(), wishes: new Map() });
     setChecked(new Map());
     setFocus(null);
     setView(null);
@@ -1027,14 +1027,16 @@ export function ImportWizardModal({
   const recheckReport = () => {
     if (!report) return;
     const some = toRecheck(report, picks);
-    setPicks(new Map(some.map((p) => [p.key, p])));
+    const said = withoutConsent(wishes, some.map((p) => p.key));
+    opens.current += 1;
+    choose({ picks: new Map(some.map((p) => [p.key, p])), wishes: said });
     setReport(null);
     setError(null);
     setOpenProblem(null);
     setChecked(new Map());
     setFocus(some[0]?.key ?? null);
     setStep("preview");
-    void check(some, wishes);
+    void check(some, said);
   };
 
   // A report that was closed has been read. One that is finished while closed is kept until then.
@@ -1047,6 +1049,7 @@ export function ImportWizardModal({
   // ---- the window
 
   const requestClose = useCallback(() => {
+    opens.current += 1;
     window.clearTimeout(closeTimer.current);
     if (reduceMotion) {
       onClose();
@@ -1061,6 +1064,7 @@ export function ImportWizardModal({
 
   useEffect(() => {
     if (!open) {
+      opens.current += 1;
       window.clearTimeout(closeTimer.current);
       setClosing(false);
       return;
@@ -1103,8 +1107,11 @@ export function ImportWizardModal({
   const total = (view?.sources ?? []).reduce((n, s) => n + s.session_count, 0);
   const newest = report ? sessionToOpen(report.receipt) : null;
   const openSession = async (to: ToOpen, restore = false) => {
+    const mine = ++opens.current;
+    const isWanted = () => mine === opens.current && openNow.current;
     setOpenProblem(null);
-    const why = await onOpenSession(to.sessionId, to.projectId, restore);
+    const why = await onOpenSession(to.sessionId, to.projectId, restore, isWanted);
+    if (mine !== opens.current || why === "not_wanted") return;
     if (why) setOpenProblem({ to, why });
     else restart();
   };
@@ -1403,7 +1410,7 @@ export function ImportWizardModal({
           key={focused.key}
           pick={focused}
           checked={checked.get(focused.key)}
-          wish={wishes.get(focused.key)}
+          wish={wishOf(focused, wishes)}
           projects={projects}
           similar={similar}
           onWish={setWish}

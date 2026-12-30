@@ -1,5 +1,5 @@
 import { Component, Fragment, useMemo, useState, type ReactNode } from "react";
-import { parseMarkdown, tokenizeCode, type BlockNode, type InlineNode } from "./markdown";
+import { parseMarkdown, type BlockNode, type CodeToken, type InlineNode } from "./markdown";
 
 /** Shows a text as it is written if it cannot be shown otherwise, and leaves all others alone. */
 export class PlainOnError extends Component<{ text: string; children: ReactNode }, { hasFailed: boolean; text: string }> {
@@ -69,7 +69,7 @@ function Block({ node }: { node: BlockNode }) {
         </p>
       );
     case "code":
-      return <CodeBlock lang={node.lang} code={node.code} />;
+      return <CodeBlock lang={node.lang} code={node.code} tokens={node.tokens} />;
     case "blockquote":
       return (
         <blockquote className="md-quote">
@@ -122,9 +122,8 @@ function Block({ node }: { node: BlockNode }) {
   }
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+function CodeBlock({ lang, code, tokens }: { lang: string; code: string; tokens: CodeToken[] }) {
   const [copied, setCopied] = useState(false);
-  const tokens = useMemo(() => tokenizeCode(code, lang), [code, lang]);
 
   const copy = () => {
     void navigator.clipboard?.writeText(code).then(

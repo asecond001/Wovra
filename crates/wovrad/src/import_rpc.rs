@@ -168,11 +168,14 @@ struct Placed {
 
 /// Names what a source says about a session: everything that is imported or decides where to.
 fn source_version(s: &ImportedSession) -> String {
-    let turns: Vec<_> = s.turns.iter().map(|t| (t.key(), &t.content_hash, &t.model)).collect();
+    let turns: Vec<_> =
+        s.turns.iter().map(|t| (t.key(), &t.content_hash, &t.model, t.created_at_ms)).collect();
     let path = s.local_path.as_ref().map(|p| p.as_path().display().to_string());
     let about =
         (&s.title, &s.project_name, &s.project_path, path, &s.branch, &s.origin_harness, &s.origin_model);
-    sha256_hex(json!([about, turns]).to_string().as_bytes())
+    // Shown with it, and what the conversation is sorted by here.
+    let times = (s.created_at_ms, s.updated_at_ms);
+    sha256_hex(json!([about, times, turns]).to_string().as_bytes())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1843,6 +1846,11 @@ mod tests {
 
         /// Writes a Claude Code session of `turns` questions and answers in `cwd`.
         fn talk(&self, id: &str, cwd: &Path, turns: std::ops::Range<usize>) {
+            self.talk_at(id, cwd, turns, |n| n as u64);
+        }
+
+        /// The same, each turn so many milliseconds after the usual time.
+        fn talk_at(&self, id: &str, cwd: &Path, turns: std::ops::Range<usize>, at: fn(usize) -> u64) {
             let mut log = String::new();
             for n in turns {
                 for (kind, text) in [("user", format!("question {n}")), ("assistant", format!("answer {n}"))]
@@ -1854,7 +1862,7 @@ mod tests {
                     };
                     let row = json!({
                         "type": kind, "uuid": format!("{kind}{n}"), "parentUuid": parent, "cwd": cwd,
-                        "timestamp": 1_798_607_341_000_u64 + n as u64, "message": { "content": text, "model": "claude-opus-5-6" },
+                        "timestamp": 1_798_607_341_000_u64 + at(n), "message": { "content": text, "model": "claude-opus-5-6" },
                     });
                     writeln!(log, "{row}").unwrap();
                 }
@@ -3479,7 +3487,11 @@ mod tests {
             all.into_iter().find(|s| s.imported_from.is_some())
         };
         type Drift<'a> = (&'a str, &'a dyn Fn(&World));
-        let drifts: [Drift<'_>; 7] = [
+        let drifts: [Drift<'_>; 9] = [
+            // The same words, of another time.
+            ("all of it later", &|w| w.talk_at("s1", &w.path("app"), 0..2, |n| n as u64 + 60_000)),
+            // The session begins and ends as before.
+            ("one turn at another time", &|w| w.talk_at("s1", &w.path("app"), 0..2, |n| 1 - n as u64)),
             ("it worked somewhere else", &|w| w.talk("s1", &w.path("other"), 0..2)),
             ("it says more", &|w| w.talk("s1", &w.path("app"), 0..3)),
             ("it says less", &|w| w.talk("s1", &w.path("app"), 0..1)),

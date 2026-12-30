@@ -252,9 +252,22 @@ export function withoutSource(
 ): { picks: Picks; wishes: Wishes } {
   const gone = [...picks.values()].filter((p) => p.source === app);
   const rest = setPicked(picks, gone, false);
-  // Also of sessions that are not chosen any more: they may be of that source.
-  return { picks: rest, wishes: new Map([...wishes].filter(([key]) => rest.has(key))) };
+  return { picks: rest, wishes: wishesOf(rest, wishes) };
 }
+
+/** Takes sessions back out, and all that was said of them: choosing one again begins anew. */
+export function unpick(
+  picks: Picks,
+  wishes: Wishes,
+  items: PickedSession[]
+): { picks: Picks; wishes: Wishes } {
+  const rest = setPicked(picks, items, false);
+  return { picks: rest, wishes: wishesOf(rest, wishes) };
+}
+
+/** What still counts of what was said: of what is chosen, and works where it did then. */
+const wishesOf = (picks: Picks, wishes: Wishes): Wishes =>
+  new Map([...wishes].filter(([key]) => wishOf(picks.get(key), wishes) !== undefined));
 
 /**
  * Takes over what a new scan says of the chosen sessions. One that is of another directory now
@@ -268,21 +281,18 @@ export function refreshPicks(
   paths: SourcePaths
 ): { picks: Picks; wishes: Wishes; reset: string[] } {
   const next = new Map(picks);
-  const said = new Map(wishes);
-  const reset: string[] = [];
   for (const g of filterScan(view, { source: null, status: "all", query: "" })) {
     for (const s of g.sessions) {
-      const old = picks.get(s.idempotency_key);
-      if (!old) continue;
-      const now = pickOf(g, s, paths);
-      next.set(now.key, now);
-      if (!sameOrigin(old, now) && said.delete(now.key)) reset.push(now.key);
+      if (picks.has(s.idempotency_key)) next.set(s.idempotency_key, pickOf(g, s, paths));
     }
   }
-  return { picks: next, wishes: said, reset };
+  const said = wishesOf(next, wishes);
+  return { picks: next, wishes: said, reset: [...wishes.keys()].filter((k) => next.has(k) && !said.has(k)) };
 }
 
-const sameOrigin = (a: PickedSession, b: PickedSession): boolean =>
+/** Where a session comes from. What the user says of where it goes is about just this. */
+type Origin = Pick<PickedSession, "source" | "path" | "projectPath" | "projectName">;
+const sameOrigin = (a: Origin, b: Origin): boolean =>
   a.source === b.source &&
   a.path === b.path &&
   a.projectPath === b.projectPath &&
@@ -300,8 +310,34 @@ export type Wish =
   | { kind: "keep" }
   | { kind: "project"; projectId: string }
   | { kind: "dir"; path: string };
-/** Only what the user said. All others go where the source says they worked. */
-export type Wishes = ReadonlyMap<string, Wish>;
+/**
+ * Only what the user said, with what it was said of. All others go where the source says they
+ * worked. Read it with `wishOf` only: of a session that works elsewhere now nothing was said.
+ */
+export type Wishes = ReadonlyMap<string, { wish: Wish; of: Origin }>;
+
+export function wishOf(pick: PickedSession | undefined, wishes: Wishes): Wish | undefined {
+  const said = pick && wishes.get(pick.key);
+  return said && sameOrigin(said.of, pick) ? said.wish : undefined;
+}
+
+/** The user says where these go, or takes it back. */
+export function withWish(picks: Picks, wishes: Wishes, keys: string[], wish: Wish | null): Wishes {
+  const next = new Map(wishes);
+  for (const key of keys) {
+    const of = picks.get(key);
+    if (wish && of) next.set(key, { wish, of });
+    else next.delete(key);
+  }
+  return next;
+}
+
+/**
+ * Before sessions are looked at once more because something is not as it was: that they stay in
+ * the project they are in was agreed to as things were, and is asked again if it matters still.
+ */
+export const withoutConsent = (wishes: Wishes, keys: string[]): Wishes =>
+  new Map([...wishes].filter(([key, { wish }]) => wish.kind !== "keep" || !keys.includes(key)));
 
 export function wishInput(wish: Wish | undefined): V2ImportWish {
   switch (wish?.kind) {
@@ -320,7 +356,7 @@ export function wishInput(wish: Wish | undefined): V2ImportWish {
 export function batchesOf(picks: Iterable<PickedSession>, wishes: Wishes, size: number): V2ImportBatch[] {
   const groups = new Map<string, V2ImportBatch>();
   for (const p of picks) {
-    const wish = wishInput(wishes.get(p.key));
+    const wish = wishInput(wishOf(p, wishes));
     const id = JSON.stringify([p.source, p.path ?? null, wish]);
     let group = groups.get(id);
     if (!group) {
@@ -396,6 +432,42 @@ async function checkBatch(
   }
 }
 
+/**
+ * Checks what is chosen, and again without the wish those of which the source says now that they
+ * work elsewhere. `now` is what is chosen at that time; `take` gets everything a part changes at
+ * once, so that nothing is left half done if the next part fails. It returns false to stop.
+ */
+export async function checkAndTakeOver(
+  preview: (input: V2ImportPreviewInput) => Promise<V2ImportPreviewResult>,
+  of: PickedSession[],
+  at: Wishes,
+  now: () => { picks: Picks; wishes: Wishes } | null,
+  take: (next: { picks: Picks; wishes: Wishes; known: CheckedAll; again: string[] }) => void
+): Promise<void> {
+  let todo = of;
+  let said = at;
+  while (todo.length > 0) {
+    const again: PickedSession[] = [];
+    let isStopped = false;
+    await checkTargets(preview, todo, said, (part) => {
+      const chosen = now();
+      if (!chosen) {
+        isStopped = true;
+        return false;
+      }
+      const next = takeOver(chosen.picks, chosen.wishes, part);
+      for (const key of next.again) again.push(next.picks.get(key)!);
+      // One that was taken out meanwhile is not known to be anywhere.
+      const known = new Map([...part].filter(([k]) => next.picks.has(k) && !next.again.includes(k)));
+      take({ ...next, known });
+      return true;
+    });
+    if (isStopped) return;
+    said = new Map([...said].filter(([key]) => !again.some((p) => p.key === key)));
+    todo = again;
+  }
+}
+
 /** Asks where every chosen session would go. `onPart` returns false to stop. */
 export async function checkTargets(
   preview: (input: V2ImportPreviewInput) => Promise<V2ImportPreviewResult>,
@@ -420,6 +492,7 @@ const pickFrom = (old: PickedSession, found: V2ImportPreviewSession): PickedSess
 /**
  * What a check has found out about the sessions themselves. Those in `again` worked somewhere
  * else when the user said where they go: that is taken back, and they are to be checked anew.
+ * Sessions that are not chosen any more are not brought back.
  */
 export function takeOver(
   picks: Picks,
@@ -427,16 +500,12 @@ export function takeOver(
   part: CheckedAll
 ): { picks: Picks; wishes: Wishes; again: string[] } {
   const next = new Map(picks);
-  const said = new Map(wishes);
-  const again: string[] = [];
   for (const [key, { found }] of part) {
     const old = picks.get(key);
-    if (!old || !found) continue;
-    const now = pickFrom(old, found);
-    next.set(key, now);
-    if (!sameOrigin(old, now) && said.delete(key)) again.push(key);
+    if (old && found) next.set(key, pickFrom(old, found));
   }
-  return { picks: next, wishes: said, again };
+  const said = wishesOf(next, wishes);
+  return { picks: next, wishes: said, again: [...part.keys()].filter((k) => wishes.has(k) && next.has(k) && !said.has(k)) };
 }
 
 /** Whether what is shown of a session is of the very state that was checked. */

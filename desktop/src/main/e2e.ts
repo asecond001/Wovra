@@ -5833,10 +5833,16 @@ function writeHistories(root: string) {
       health: keyOf("codex", codexId(2)),
       cindy: keyOf("cindy", "c1"),
       lody: keyOf("lody", "a1"),
+      late: keyOf("claude_code", "e2e-late"),
     },
     growLogin: () => claude("e2e-login", web, "main", "", [["顺便更新文档", [says("文档已更新。")]]], 2),
     growLong: () => codexTurns(1, 130, 131, long),
     addSession: () => claude("e2e-late", web, "main", "扫描之后才有的对话", [["新的问题", [says("新的回答")]]]),
+    /** The same session works in another directory now. */
+    moveSession: (dir: string) => {
+      fs.unlinkSync(claudeFile("e2e-late"));
+      claude("e2e-late", dir, "main", "扫描之后才有的对话", [["新的问题", [says("新的回答")]]]);
+    },
     close: () => cindy.close(),
   };
 }
@@ -5972,6 +5978,31 @@ async function checkHistoryImport(): Promise<void> {
     await page.click(`${row(key)} .import-row-open`);
     await page.until(`document.querySelector('[data-import-detail="${key}"] [data-import-sample]')`, "detail");
   };
+
+  // ---- a session taken out and chosen again: what was said of it, when it was elsewhere, is gone
+  const rescan = async () => {
+    await page.click('[data-action="import-rescan"]');
+    await sleep(100);
+    await scanned();
+  };
+  await picked(h.keys.late);
+  await toPreview();
+  await detail(h.keys.late);
+  await chooseProject("proj-default");
+  await page.until(`${has(h.keys.late)}.innerText.includes("→ ") && !${has(h.keys.late)}.innerText.includes("→ web-app")`, "late one sent to another project");
+  await page.click('[data-action="import-back"]');
+  await scanned();
+  await picked(h.keys.late, false);
+  h.moveSession(h.api);
+  await rescan();
+  await picked(h.keys.late);
+  await toPreview();
+  check("import: choosing a session again does not bring back where it was sent before", (await pills(h.keys.late)).includes("→ api-server"), await pills(h.keys.late));
+  await page.click('[data-action="import-back"]');
+  await scanned();
+  await picked(h.keys.late, false);
+  h.moveSession(h.web);
+  await rescan();
 
   // ---- another place for a source: what was said about the sessions of the old one is gone
   await picked(h.keys.lody);
@@ -6123,8 +6154,28 @@ async function checkHistoryImport(): Promise<void> {
   const cindySession = sessions["拆分发布流程"];
   await page.js(`window.wovra.v2UpdateSession({ session_id: "${cindySession}", archived: true }).then(() => true)`);
   await page.until(`!document.querySelector('[data-session-id="${cindySession}"]')`, "archived");
+  // Somebody opens one, but goes on with another import before the answer is here.
+  const activeBefore = await page.js(`document.querySelector("[data-active-session]")?.dataset.activeSession`);
+  let release = () => undefined as void;
+  const held = new Promise<void>((r) => (release = r));
+  let asked = 0;
+  testHooks.listSessions = () => {
+    asked += 1;
+    return held;
+  };
+  await page.click('[data-action="import-open-session"]');
+  for (let n = 0; n < 50 && asked === 0; n++) await sleep(20);
   await page.click('[data-action="import-again"]');
   await scanned();
+  await picked(h.keys.cindy);
+  testHooks.listSessions = undefined;
+  release();
+  await sleep(600);
+  equal(
+    "import: an answer that comes late opens nothing and leaves the new import alone",
+    [asked > 0, await page.js(`document.querySelector("[data-active-session]")?.dataset.activeSession`), await page.js(`${has(h.keys.cindy)}?.querySelector("input").checked`)],
+    [true, activeBefore, true]
+  );
   await picked(h.keys.cindy);
   await toPreview();
   await run();

@@ -50,6 +50,8 @@ export const testHooks: {
   importScan?: (found: unknown) => unknown;
   /** The same of the receipt of an import that was done. May fail instead. */
   importExecute?: (receipt: unknown) => unknown;
+  /** Holds the list of conversations back. */
+  listSessions?: () => Promise<void>;
   /** The same of a page of imported turns. May fail instead. */
   importTurns?: (page: unknown, cursor: unknown) => unknown;
   sampleDiff?: (s: { lines: number; bytes: number; diff: string }) => {
@@ -540,7 +542,8 @@ export function registerIpcHandlers(): void {
     return callV2("v2.project.git_status", params);
   });
 
-  handle("wovra:v2:listSessions", 3, (projectId, includeArchived, sessionIds) => {
+  handle("wovra:v2:listSessions", 3, async (projectId, includeArchived, sessionIds) => {
+    await testHooks.listSessions?.();
     const params: Record<string, unknown> = {};
     if (projectId !== undefined && projectId !== null) {
       params.project_id = v.id(projectId, "projectId");

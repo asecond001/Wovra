@@ -34,7 +34,12 @@ import {
   refreshPicks,
   splitPath,
   takeOver,
+  checkAndTakeOver,
   toRecheck,
+  unpick,
+  wishOf,
+  withoutConsent,
+  withWish,
   withoutSource,
   readiness,
   readScan,
@@ -49,6 +54,7 @@ import {
   type ImportReport,
   type PickedSession,
   type Wish,
+  type Wishes,
 } from "../src/renderer/importState";
 import { computeVirtualWindow, rowOffsetOf, scrollAnchorOf } from "../src/renderer/virtualList";
 import type {
@@ -58,6 +64,7 @@ import type {
   V2ImportedTurnPage,
   V2ImportPreviewInput,
   V2ImportPreviewResult,
+  V2ImportPreviewSession,
   V2ImportReceipt,
   V2ImportScanInput,
   V2ImportScanResult,
@@ -120,6 +127,9 @@ const scanPage = (
     })),
   };
 };
+
+/** Said of these sessions as they are. */
+const wished = (...all: [PickedSession, Wish][]): Wishes => new Map(all.map(([of, wish]) => [of.key, { wish, of }]));
 
 test("a scan goes on in the list it is from, and a project over two pages is one", async () => {
   const asked: V2ImportScanInput[] = [];
@@ -202,11 +212,11 @@ test("choosing is by session, and a project is all, some or none of its", () => 
 });
 
 test("sessions are only asked for together with the same place and wish", () => {
-  const wishes = new Map<string, Wish>([
-    [key(2), { kind: "project", projectId: "proj-1" }],
-    [key(3), { kind: "keep" }],
-    [key(4), { kind: "dir", path: "/work/other" }],
-  ]);
+  const wishes = wished(
+    [pick(2), { kind: "project", projectId: "proj-1" }],
+    [pick(3), { kind: "keep" }],
+    [pick(4), { kind: "dir", path: "/work/other" }]
+  );
   const all = [pick(1), pick(2), pick(3), pick(4), pick(5), pick(6), pick(7, { path: "/x" })];
   const batches = batchesOf(all, wishes, 2);
   assert.deepEqual(batches, [
@@ -285,7 +295,7 @@ const previewPage = (
 async function checkAll(
   preview: (i: V2ImportPreviewInput) => Promise<V2ImportPreviewResult>,
   all: PickedSession[],
-  wishes = new Map<string, Wish>()
+  wishes: Wishes = new Map()
 ): Promise<Map<string, Checked>> {
   const out = new Map<string, Checked>();
   await checkTargets(preview, all, wishes, (part) => {
@@ -345,7 +355,7 @@ test("a conflict is left out until the user says where the session goes", async 
   const conflict = readiness(picks, await checkAll(preview, [pick(1)]));
   assert.deepEqual([conflict.ready.length, conflict.blocked.length], [0, 1]);
   for (const wish of [{ kind: "keep" }, { kind: "project", projectId: "proj-9" }] as Wish[]) {
-    const wishes = new Map([[key(1), wish]]);
+    const wishes = wished([pick(1), wish]);
     const solved = readiness(picks, await checkAll(preview, [pick(1)], wishes));
     assert.deepEqual([solved.ready.length, solved.blocked.length], [1, 0], wish.kind);
   }
@@ -831,12 +841,12 @@ test("a sample is of the state that was checked, or the check is void", () => {
 
 test("another place for a source leaves nothing of what was said about the one before", () => {
   const picks = picksOf(pick(1, { path: "/a" }), pick(2, { source: "lody" }));
-  const wishes = new Map<string, Wish>([
-    [key(1), { kind: "project", projectId: "strict" }],
-    [key(2), { kind: "keep" }],
+  const wishes = wished(
+    [pick(1, { path: "/a" }), { kind: "project", projectId: "strict" }],
+    [pick(2, { source: "lody" }), { kind: "keep" }],
     // Not chosen any more, and nobody knows of which source.
-    [key(3), { kind: "keep" }],
-  ]);
+    [pick(3), { kind: "keep" }]
+  );
   const rest = withoutSource(picks, wishes, "codex");
   assert.deepEqual([...rest.picks.keys()], [key(2)]);
   assert.deepEqual([...rest.wishes.keys()], [key(2)]);
@@ -851,10 +861,7 @@ test("a new scan refreshes what is chosen, and takes back a target if the direct
   const scan = async (sessions: [string, number][]) => readScan(async () => scanPage(sessions, null), {}, null);
   const old = { title: "Old title", turns: 9 };
   const picks = picksOf(pick(1, old), pick(2, old), pick(3, old));
-  const wishes = new Map<string, Wish>([
-    [key(1), { kind: "project", projectId: "p" }],
-    [key(2), { kind: "keep" }],
-  ]);
+  const wishes = wished([pick(1, old), { kind: "project", projectId: "p" }], [pick(2, old), { kind: "keep" }]);
   const now = refreshPicks(picks, wishes, await scan([["app", 1], ["moved", 2]]), {});
   assert.deepEqual([...now.picks.keys()], [key(1), key(2), key(3)], "all stay chosen");
   assert.deepEqual([now.picks.get(key(1))!.title, now.picks.get(key(1))!.turns], ["Session 1", 1]);
@@ -864,7 +871,7 @@ test("a new scan refreshes what is chosen, and takes back a target if the direct
 });
 
 test("a check that finds another directory asks again without what was said about the one before", () => {
-  const wishes = new Map<string, Wish>([[key(1), { kind: "keep" }], [key(2), { kind: "keep" }]]);
+  const wishes = wished([pick(1), { kind: "keep" }], [pick(2), { kind: "keep" }]);
   const part = new Map<string, Checked>([
     [key(1), { found: { ...previewed(1, {}), project_path: "/work/other" }, problem: null }],
     [key(2), { found: previewed(2, {}), problem: null }],
@@ -894,4 +901,103 @@ test("a page of a list goes on, or is refused", () => {
   for (const bad of [{}, null, { sessions: [1], next_after: "a" }, { sessions: [], next_after: "b" }]) {
     assert.throws(() => v2ListPage(bad, "sessions", "a"), /ERR_INVALID_RESPONSE/);
   }
+});
+
+// ------------------------------------------------------------------ consent is about what it was given for
+
+const elsewhere = (n: number): V2ImportPreviewSession => ({ ...previewed(n, {}), project_path: "/work/other" });
+
+test("a session that is taken out and chosen again elsewhere does not go where it was sent before", () => {
+  const picks = picksOf(pick(1), pick(2));
+  const wishes = withWish(picks, new Map(), [key(1), key(2)], { kind: "keep" });
+  const rest = unpick(picks, wishes, [pick(1)]);
+  assert.deepEqual([[...rest.picks.keys()], [...rest.wishes.keys()]], [[key(2)], [key(2)]]);
+  // Even as it was, it is a new choice; and works it elsewhere, the old wish is no good if it were there.
+  for (const now of [pick(1), pick(1, { projectPath: "/work/strict" })]) {
+    const [batch] = batchesOf(setPicked(new Map(), [now], true).values(), rest.wishes, 20);
+    assert.equal(batch.keep_project, undefined);
+  }
+  const moved = pick(1, { projectPath: "/work/strict" });
+  assert.equal(wishOf(moved, wishes), undefined);
+  assert.equal(batchesOf([moved], wishes, 20)[0].keep_project, undefined);
+  assert.deepEqual(wishOf(pick(1), wishes), { kind: "keep" });
+});
+
+/** What the wizard keeps, and one check of it. The first look finds session 1 elsewhere. */
+async function checkedOnce(second: "fails" | "is left" | "works") {
+  const all = Array.from({ length: 25 }, (_, i) => pick(i + 1));
+  let state = { picks: picksOf(...all), wishes: new Map() as Wishes };
+  state = { ...state, wishes: withWish(state.picks, state.wishes, all.map((p) => p.key), { kind: "keep" }) };
+  const asked: V2ImportPreviewInput[] = [];
+  const known = new Map<string, Checked>();
+  let isLeft = false;
+  const seen: unknown[] = [];
+  const done = checkAndTakeOver(
+    async (input) => {
+      asked.push(input);
+      if (asked.length === 2) {
+        if (second === "fails") throw new Error("ERR_IPC_TIMEOUT");
+        if (second === "is left") isLeft = true;
+      }
+      return previewPage(
+        input.idempotency_keys!.map((k) => (k === key(1) ? elsewhere(1) : previewed(Number.parseInt(k, 16), {}))),
+        null
+      );
+    },
+    all,
+    state.wishes,
+    () => (isLeft ? null : state),
+    (next) => {
+      // The new place and the old wish are never there together.
+      seen.push([next.picks.get(key(1))!.projectPath, next.wishes.has(key(1)), next.known.has(key(1)), next.again]);
+      state = next;
+      next.known.forEach((v, k) => known.set(k, v));
+    }
+  );
+  if (second === "fails") await assert.rejects(done, /ERR_IPC_TIMEOUT/);
+  else await done;
+  return { state, asked, known, seen };
+}
+
+test("a wish is taken back with the part that shows it is void, whatever becomes of the next", async () => {
+  for (const second of ["fails", "is left"] as const) {
+    const { state, known, seen } = await checkedOnce(second);
+    assert.deepEqual(seen, [["/work/other", false, false, [key(1)]]], second);
+    assert.equal(known.has(key(1)), false, "it cannot be imported before it was looked at again");
+    // The next look at it, whoever begins it, says nothing of keeping.
+    const [batch] = batchesOf([state.picks.get(key(1))!], state.wishes, 20);
+    assert.equal(batch.keep_project, undefined, second);
+    assert.equal(state.wishes.size, 24, "the others are as they were");
+  }
+  const { asked, known } = await checkedOnce("works");
+  assert.deepEqual([asked.length, asked[2].idempotency_keys, asked[2].keep_project], [3, [key(1)], undefined]);
+  assert.equal(known.size, 25);
+});
+
+test("a session taken out while it is checked is not brought back", async () => {
+  let state = { picks: picksOf(pick(1), pick(2)), wishes: wished([pick(1), { kind: "keep" }]) as Wishes };
+  let known: string[] = [];
+  await checkAndTakeOver(
+    async (input) => {
+      state = unpick(state.picks, state.wishes, [pick(1)]);
+      return previewPage(input.idempotency_keys!.map((k) => previewed(Number.parseInt(k, 16), {})), null);
+    },
+    [...state.picks.values()],
+    state.wishes,
+    () => state,
+    (next) => {
+      state = next;
+      known = [...known, ...next.known.keys()];
+    }
+  );
+  assert.deepEqual([[...state.picks.keys()], state.wishes.size, known], [[key(2)], 0, [key(2)]]);
+});
+
+test("after a drift the consent to stay in a project is asked for again, a chosen target is not", () => {
+  const wishes = wished(
+    [pick(1), { kind: "keep" }],
+    [pick(2), { kind: "project", projectId: "p" }],
+    [pick(3), { kind: "keep" }]
+  );
+  assert.deepEqual([...withoutConsent(wishes, [key(1), key(2)]).keys()], [key(2), key(3)]);
 });

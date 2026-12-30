@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { openable, sessionsOf, WorkspaceLists, type WorkspaceView } from "../src/renderer/workspace";
+import { openable, openWhenThere, sessionsOf, WorkspaceLists, type WorkspaceView } from "../src/renderer/workspace";
 import type { V2Project, V2Session } from "../src/shared/types";
 
 const project = (id: string, more: Partial<V2Project> = {}) =>
@@ -108,4 +108,78 @@ test("an imported conversation is opened only where it was imported to and can b
   assert.equal(openable(undefined, project("p"), to), "gone");
   assert.equal(openable(session("main"), project("p"), to), "gone", "never another one instead");
   assert.equal(openable(session("a"), undefined, to), "gone");
+});
+
+/** Every step waits until it is let go on. */
+function opening(state: "ok" | "archived" | "project_archived", restore: boolean) {
+  const did: string[] = [];
+  const waiting: (() => void)[] = [];
+  let isWanted = true;
+  let now: "ok" | "archived" | "project_archived" = state;
+  const step = <T,>(name: string, value: () => T) => () => {
+    did.push(name);
+    return new Promise<T>((resolve) => waiting.push(() => resolve(value())));
+  };
+  const result = openWhenThere(
+    {
+      look: step("look", () => now),
+      restoreProject: step("restore project", () => void (now = "archived")),
+      restoreSession: step("restore session", () => void (now = "ok")),
+      isListed: step("list", () => true),
+      show: () => void did.push("show"),
+    },
+    restore,
+    () => isWanted
+  );
+  const next = async () => {
+    waiting.shift()?.();
+    await new Promise((r) => setTimeout(r, 0));
+  };
+  return { did, result, next, leave: () => (isWanted = false) };
+}
+
+test("an imported conversation that is not wanted any more is neither restored nor shown", async () => {
+  const steps = ["look", "restore project", "look", "restore session", "look", "list", "show"];
+  const all = opening("project_archived", true);
+  for (let n = 0; n < steps.length; n++) await all.next();
+  assert.equal(await all.result, null);
+  assert.deepEqual(all.did, steps);
+  // Left at each of the waits: nothing after it is done.
+  for (let at = 0; at < steps.length - 1; at++) {
+    const o = opening("project_archived", true);
+    for (let n = 0; n < at; n++) await o.next();
+    o.leave();
+    await o.next();
+    assert.equal(await o.result, "not_wanted");
+    assert.deepEqual(o.did, steps.slice(0, at + 1));
+  }
+  const asked = opening("archived", false);
+  await asked.next();
+  assert.deepEqual([await asked.result, asked.did], [{ reason: "archived" }, ["look"]]);
+});
+
+test("of two that are opened only the last is shown, in whatever order the answers come", async () => {
+  let latest = 0;
+  const shown: string[] = [];
+  const waiting: Record<string, () => void> = {};
+  const open = (id: string) => {
+    const mine = ++latest;
+    return openWhenThere(
+      {
+        look: () => new Promise((r) => (waiting[id] = () => r("ok"))),
+        restoreProject: async () => undefined,
+        restoreSession: async () => undefined,
+        isListed: async () => true,
+        show: () => void shown.push(id),
+      },
+      false,
+      () => mine === latest
+    );
+  };
+  const [first, second] = [open("first"), open("second")];
+  waiting.second();
+  assert.equal(await second, null);
+  waiting.first();
+  assert.equal(await first, "not_wanted");
+  assert.deepEqual(shown, ["second"]);
 });
