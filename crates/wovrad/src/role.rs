@@ -119,7 +119,7 @@ pub struct RoleBinding<'a> {
 
 impl RoleBinding<'_> {
     /// Digests, so that names cannot collide or leave the directory.
-    fn file_stem(&self) -> String {
+    pub(crate) fn file_stem(&self) -> String {
         let part = |s: &str| sha256_hex(s.as_bytes())[..32].to_owned();
         format!("{}_{}", part(self.account), part(self.workspace))
     }
@@ -226,7 +226,7 @@ impl RoleGuard {
         }
         let root = ensure_private_dir(state_root)?;
         let dir = ensure_private_dir(&root.join("roles"))?;
-        let record = dir.join(format!("{}.role.json", binding.file_stem()));
+        let record = binding.role_record(&root);
         let agrees = |recorded: Option<DaemonRoleMode>| match (recorded, wanted) {
             (Some(is), Some(want)) if is != want => Err(conflict(format!(
                 "workspace {:?} of account {:?} is in mode {is} here and cannot be opened in mode {want}; use another --state-dir",
@@ -345,7 +345,7 @@ impl RoleGuard {
     /// Writes the role down, once the launch has succeeded.
     pub fn keep(&mut self) -> Result<(), M1Error> {
         if let Some((path, record)) = &self.unwritten {
-            write_record(path, record)?;
+            write_json(path, record)?;
             self.unwritten = None;
         }
         Ok(())
@@ -419,7 +419,29 @@ fn read_record(path: &Path) -> Result<Option<RoleRecord>, M1Error> {
     }
 }
 
-fn write_record(path: &Path, record: &RoleRecord) -> Result<(), M1Error> {
+/// The only binding that had a role under this state root before there was a database of sessions for
+/// each, named like its record. Later versions wrote the name of its Home down in the same launch in
+/// which they gave a binding its own database. So whoever has either of them has either taken the
+/// shared one over then, or was refused it.
+pub(crate) fn only_early_binding(state_root: &Path) -> Result<Option<String>, M1Error> {
+    let entries = |dir: &str| match fs::read_dir(state_root.join(dir)) {
+        Ok(all) => all.map(|e| Ok(e?.path())).collect::<io::Result<Vec<_>>>(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e),
+    };
+    // A copy that is still marked is from a launch that failed.
+    let own_database = |dir: &PathBuf| !dir.join("workbench_v2.db.adopting").exists();
+    if entries("workbench")?.iter().any(own_database) {
+        return Ok(None);
+    }
+    let name = |p: &PathBuf| Some(p.file_name()?.to_str()?.strip_suffix(".role.json")?.to_owned());
+    let records: Vec<_> = entries("roles")?.into_iter().filter_map(|p| Some((name(&p)?, p))).collect();
+    let [(stem, path)] = &records[..] else { return Ok(None) };
+    let early = matches!(read_record(path), Ok(Some(RoleRecord { home_id: None, .. })));
+    Ok(early.then(|| stem.clone()))
+}
+
+pub(crate) fn write_json(path: &Path, record: &impl Serialize) -> Result<(), M1Error> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     tmp.write_all(&serde_json::to_vec(record)?)?;
     tmp.as_file().sync_all()?;

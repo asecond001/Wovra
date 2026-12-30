@@ -1963,6 +1963,8 @@ impl HomeDb {
         home_id: &str,
         now: Now,
     ) -> Result<(Self, Decision)> {
+        // Before the database is touched, which stays the Home it was.
+        crate::check_home_id(home_id)?;
         let mut db = Self::open(dir, durability)?;
         if db.state.workspace.is_none() {
             return Err(StoreError::Corrupt("backup holds no workspace".into()));

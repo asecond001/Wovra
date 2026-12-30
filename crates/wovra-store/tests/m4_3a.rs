@@ -3490,6 +3490,20 @@ fn open_restored_upserts_origin_and_refuses_legacy_confirm_isolation_uncondition
     let backup_dir = tmp.path().join("backup-dir");
     db.backup(&backup_dir).unwrap();
 
+    // A name nobody could connect to changes nothing.
+    let files = || {
+        let all = fs::read_dir(&backup_dir).unwrap().map(|e| e.unwrap().path());
+        let mut all: Vec<_> = all.map(|p| (p.clone(), fs::read(p).ok())).collect();
+        all.sort();
+        all
+    };
+    let before = files();
+    for id in ["", " ", "家", "Zuhause 2", "home\n1", &"h".repeat(65)] {
+        let e = HomeDb::open_restored(&backup_dir, Durability::Off, id, now(100)).err().unwrap();
+        assert!(e.to_string().contains("ERR_HOME_ID_INVALID"), "{id:?}: {e}");
+        assert_eq!(files(), before, "{id:?}");
+    }
+
     let (mut rdb, _) =
         HomeDb::open_restored(&backup_dir, Durability::Off, "home-restored", now(100)).unwrap();
     assert_eq!(rdb.state().ws().mode, HomeMode::RestoredReadOnly);

@@ -24,11 +24,13 @@ mod provider_auth;
 mod pty_manager;
 mod redaction;
 mod role;
+mod shared_sessions;
 mod task_gate;
 mod transport;
 mod turns;
 mod v2_rpc;
 mod v2_store;
+pub use shared_sessions::AdoptedSessions;
 
 pub use events::EventBus;
 pub use home_relay::{CloudHomeConnector, CloudTrustBoundary, UnconfiguredCloudHome};
@@ -291,19 +293,8 @@ struct DaemonShutdownParams {
 }
 
 impl DaemonState {
-    /// Settles the role first, before anything is opened for writing, then opens the replica.
-    /// If that belongs to somebody else, nothing is created for this account. Only a daemon
-    /// that is itself a Home then opens the workspace engine, which recovers its state.
-    /// Opens everything of a binding and writes its role down, for whoever cannot fail after that.
-    pub fn open(config: DaemonConfig) -> Result<Arc<Self>, StartError> {
-        let state = Self::open_launching(config)?;
-        state.keep_role()?;
-        Ok(state)
-    }
-
-    /// Like `open`, but the role is not on record before `keep_role`. Until then the launch may
-    /// still fail without deciding what this machine is.
-    pub fn open_launching(config: DaemonConfig) -> Result<Arc<Self>, StartError> {
+    /// The database and the state directory of a daemon, unless they belong to somebody else.
+    fn locate(config: &DaemonConfig) -> Result<(PathBuf, PathBuf), StartError> {
         let file = config.db_path.file_name().ok_or_else(|| {
             M1Error::new(
                 ErrorCode::InvalidArgument,
@@ -318,6 +309,43 @@ impl DaemonState {
         validate_id("workspace", &config.workspace)?;
         validate_id("account", &config.account)?;
         let state_root = config.state_dir.clone().unwrap_or_else(|| parent.join("wovra-state"));
+        let origin = replica_origin(&db_path).map_err(ClientError::from)?;
+        if let Some(o) = origin.and_then(|o| o.owner)
+            && (o.account_id != config.account || o.workspace_id != config.workspace)
+        {
+            return Err(ClientError::from(StoreError::OtherOwner).into());
+        }
+        Ok((db_path, state_root))
+    }
+
+    /// Takes over the sessions all accounts and workspaces shared at first, because the user says
+    /// that they are this one's. Refused while its daemon runs.
+    pub fn adopt_shared_sessions(config: DaemonConfig) -> Result<AdoptedSessions, StartError> {
+        let (db_path, state_root) = Self::locate(&config)?;
+        let binding = RoleBinding {
+            account: &config.account,
+            workspace: &config.workspace,
+            replica_path: &db_path,
+            remote_identity: config.remote_home_identity.as_deref(),
+        };
+        let _not_running = RoleGuard::claim(&state_root, &binding, config.mode)?;
+        Ok(shared_sessions::adopt_confirmed(&state_root, &binding, config.workspace_dir.as_deref())?)
+    }
+
+    /// Settles the role first, before anything is opened for writing, then opens the replica.
+    /// If that belongs to somebody else, nothing is created for this account. Only a daemon
+    /// that is itself a Home then opens the workspace engine, which recovers its state.
+    /// Opens everything of a binding and writes its role down, for whoever cannot fail after that.
+    pub fn open(config: DaemonConfig) -> Result<Arc<Self>, StartError> {
+        let state = Self::open_launching(config)?;
+        state.keep_role()?;
+        Ok(state)
+    }
+
+    /// Like `open`, but the role is not on record before `keep_role`. Until then the launch may
+    /// still fail without deciding what this machine is.
+    pub fn open_launching(config: DaemonConfig) -> Result<Arc<Self>, StartError> {
+        let (db_path, state_root) = Self::locate(&config)?;
         let remote_identity = config.remote_home_identity.clone();
         let binding = RoleBinding {
             account: &config.account,
@@ -326,12 +354,6 @@ impl DaemonState {
             remote_identity: remote_identity.as_deref(),
         };
         let home_dir = binding.home_dir(&state_root);
-        let origin = replica_origin(&db_path).map_err(ClientError::from)?;
-        if let Some(o) = origin.and_then(|o| o.owner)
-            && (o.account_id != config.account || o.workspace_id != config.workspace)
-        {
-            return Err(ClientError::from(StoreError::OtherOwner).into());
-        }
         let role = RoleGuard::claim(&state_root, &binding, config.mode)?;
         let mode = role.mode();
         let owner = Owner { account_id: config.account.clone(), workspace_id: config.workspace.clone() };

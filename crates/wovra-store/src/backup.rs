@@ -770,11 +770,7 @@ pub fn restore_encrypted_backup_with_fault_for_test(
     now: Now,
     fault: RestoreFaultForTest,
 ) -> Result<(HomeDb, Decision, BackupVerifySummary)> {
-    if !wovra_protocol::is_home_id(new_home_id) {
-        return Err(StoreError::Corrupt(
-            "ERR_HOME_ID_INVALID: no device can connect to a Home of that name; use 1 to 64 of the characters A-Z a-z 0-9 - _ . : / #".into(),
-        ));
-    }
+    crate::check_home_id(new_home_id)?;
     let target = target_home_dir.as_ref().to_path_buf();
     if target.exists() {
         return Err(StoreError::Corrupt(format!(

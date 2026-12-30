@@ -215,6 +215,16 @@ pub(crate) fn open_readonly(path: &Path, version: i64) -> Result<Connection> {
     }
 }
 
+/// Whether a Home that is restored can be called that.
+pub(crate) fn check_home_id(id: &str) -> Result<()> {
+    if wovra_protocol::is_home_id(id) {
+        return Ok(());
+    }
+    Err(StoreError::Corrupt(
+        "ERR_HOME_ID_INVALID: no device can connect to a Home of that name; use 1 to 64 of the characters A-Z a-z 0-9 - _ . : / #".into(),
+    ))
+}
+
 /// Moves the WAL into the database and truncates it. Erased rows are zeroed in the
 /// main file by `secure_delete`, but their old images stay in the WAL until then.
 /// Returns false when a reader blocked it; try again later.
