@@ -9431,7 +9431,7 @@ async fn a_publication_waits_until_its_repository_is_certainly_the_same_director
     let w = World::new();
     let mut d = w.start().await;
     let mut ready = vec![];
-    for feature in ["one", "two"] {
+    for feature in ["one", "two", "three"] {
         let create = json!({
             "project_id": "proj-default",
             "goal": format!("用 neon 实现 {feature}，用 astra 审查"),
@@ -9455,7 +9455,8 @@ async fn a_publication_waits_until_its_repository_is_certainly_the_same_director
     };
     let first = d.ok("v2.team.approve_integration", approve(&ready[0])).await;
     let publisher = first["publisher_id"].as_str().unwrap();
-    let ready = &ready[1];
+    let all = ready;
+    let ready = &all[1];
     let id = ready["team"]["team_id"].as_str().unwrap().to_owned();
     let proposal = &ready["team"]["integration_proposal"];
     let text = |key: &str| proposal[key].as_str().unwrap();
@@ -9503,6 +9504,46 @@ async fn a_publication_waits_until_its_repository_is_certainly_the_same_director
     let done = d.ok("v2.team.user_decision", reconcile).await;
     assert_eq!(done["team"]["status"], "completed", "{done}");
     assert_eq!(done["team"]["publish_receipt"]["publish_auth_id"], "pub-identity-1");
+
+    // Git cannot say whether the main worktree is clean when the daemon starts again. That can be
+    // tried again without another start.
+    let ready = &all[2];
+    let id = ready["team"]["team_id"].as_str().unwrap().to_owned();
+    let proposal = &ready["team"]["integration_proposal"];
+    let text = |key: &str| proposal[key].as_str().unwrap();
+    let (published, tag) = insert_synthetic_pending_merge(
+        &teams_db,
+        &id,
+        "pub-index-1",
+        publisher,
+        &fs::canonicalize(&w.alpha).unwrap().display().to_string(),
+        text("expected_target_sha"),
+        text("candidate_sha"),
+        text("test_digest"),
+        text("diff_object_sha256"),
+        ready["team"]["policy_version"].as_u64().unwrap(),
+        true,
+        "tx_attempted",
+    );
+    git(&w.alpha, &["update-ref", "--create-reflog", "-m", &tag, &published, text("candidate_sha")]);
+    d.stop().await;
+    let index = w.alpha.join(".git/index");
+    let healthy = fs::read(&index).unwrap();
+    fs::write(&index, "broken").unwrap();
+    let mut d = w.start().await;
+    let reconcile = json!({ "team_id": id, "decision": "reconcile_publish" });
+    for _ in 0..2 {
+        let frozen = d.ok("v2.team.get", json!({ "team_id": id })).await;
+        assert_eq!(frozen["team"]["status"], "awaiting_user", "{frozen}");
+        assert!(frozen["team"]["error"].as_str().unwrap().contains("ERR_GIT_READ_FAILED"), "{frozen}");
+        assert_eq!(frozen["team"]["pending_merge"]["publish_auth_id"], "pub-index-1");
+        assert!(frozen["team"]["publish_receipt"].is_null(), "{frozen}");
+        let _ = d.call("v2.team.user_decision", reconcile.clone()).await;
+    }
+    fs::write(&index, healthy).unwrap();
+    let done = d.ok("v2.team.user_decision", reconcile).await;
+    assert_eq!(done["team"]["status"], "completed", "{done}");
+    assert_eq!(done["team"]["publish_receipt"]["publish_auth_id"], "pub-index-1");
     d.stop().await;
 }
 
@@ -9527,6 +9568,16 @@ async fn a_worktree_that_was_changed_meanwhile_is_left_alone() {
         let index = git(tree, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
         fs::write(index, "broken").unwrap();
     };
+    const EDIT: Change = |tree| fs::write(tree.join("where.txt"), "mine\n").unwrap();
+    const STAGE: Change = |tree| {
+        fs::write(tree.join("where.txt"), "mine\n").unwrap();
+        git(tree, &["add", "where.txt"]);
+        fs::write(tree.join("where.txt"), "alpha\n").unwrap();
+    };
+    // Then Git does not remove it.
+    const LOCK: Change = |tree| {
+        git(tree, &["worktree", "lock", tree.to_str().unwrap()]);
+    };
     let w = World::new();
     let mut d = w.start().await;
     let main = git(&w.alpha, &["rev-parse", "main"]);
@@ -9538,8 +9589,21 @@ async fn a_worktree_that_was_changed_meanwhile_is_left_alone() {
         ("before_candidate_pick", "candidate-", BREAK, "ERR_GIT_READ_FAILED"),
         ("before_candidate_removal", "candidate-", SWITCH, "ERR_WORKTREE_OWNERSHIP_MISMATCH"),
         ("before_candidate_removal", "candidate-", COMMIT, "ERR_WORKTREE_OWNERSHIP_MISMATCH"),
+        ("before_candidate_removal", "candidate-", BREAK, "ERR_GIT_READ_FAILED"),
+        ("before_candidate_removal", "candidate-", EDIT, "ERR_WORKTREE_DIRTY"),
+        ("before_candidate_removal", "candidate-", STAGE, "ERR_WORKTREE_DIRTY"),
+        ("before_candidate_removal", "candidate-", LOCK, "ERR_WORKTREE_CLEANUP_FAILED"),
+        ("before_candidate_registration", "candidate-", LOCK, "not registered"),
+        ("before_candidate_registration", "candidate-", EDIT, "not registered"),
     ] {
-        type Seen = (PathBuf, String, String);
+        let teams = rusqlite::Connection::open(find_db(&w.dir().join("state"), "teams_v2.db")).unwrap();
+        teams.execute_batch("DROP TRIGGER IF EXISTS refuse").unwrap();
+        if stage == "before_candidate_registration" {
+            let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON team_owned_branches
+                WHEN NEW.worker_id IS NULL BEGIN SELECT RAISE(ABORT, 'not registered'); END";
+            teams.execute_batch(refuse).unwrap();
+        }
+        type Seen = (PathBuf, String, String, String);
         let seen: Arc<std::sync::Mutex<Option<Seen>>> = Arc::default();
         let (out, repo, before) = (Arc::clone(&seen), w.alpha.clone(), worktrees(&w.alpha, prefix));
         d.state.set_team_stage_hook_for_test(Some(Arc::new(move |at: &str| {
@@ -9552,7 +9616,8 @@ async fn a_worktree_that_was_changed_meanwhile_is_left_alone() {
                 let branch = git(&tree, &["symbolic-ref", "HEAD"]);
                 change(&tree);
                 let refs = git(&repo, &["for-each-ref", "refs/heads"]);
-                *out = Some((tree, branch, refs));
+                let text = fs::read_to_string(tree.join("where.txt")).unwrap();
+                *out = Some((tree, branch, refs, text));
             }
         })));
         let create = json!({
@@ -9567,12 +9632,12 @@ async fn a_worktree_that_was_changed_meanwhile_is_left_alone() {
         assert_eq!(failed["team"]["status"], "failed", "{stage}: {failed}");
         assert!(failed["team"]["error"].as_str().unwrap().contains(error), "{stage}: {failed}");
         assert!(failed["team"]["integration_proposal"].is_null(), "{stage}: {failed}");
-        let (tree, branch, refs) = seen.lock().unwrap().clone().unwrap();
+        let (tree, branch, refs, text) = seen.lock().unwrap().clone().unwrap();
         // Nothing has moved since, neither the branch nor what is checked out instead of it.
-        assert!(tree.join("where.txt").is_file(), "{stage}");
+        assert_eq!(fs::read_to_string(tree.join("where.txt")).unwrap(), text, "{stage}");
         assert_eq!(git(&w.alpha, &["for-each-ref", "refs/heads"]), refs, "{stage}");
         assert!(refs.contains(&branch), "{stage}");
-        if change as usize != BREAK as usize {
+        if error == "ERR_WORKTREE_OWNERSHIP_MISMATCH" {
             assert_eq!(git(&tree, &["status", "--porcelain"]), "", "{stage}");
         }
         if prefix == "wrk-" {
@@ -9580,6 +9645,29 @@ async fn a_worktree_that_was_changed_meanwhile_is_left_alone() {
             assert_eq!(git(&w.alpha, &["rev-parse", &branch]), main);
             assert!(!tree.join("one.txt").exists());
         }
+    }
+    // What a test leaves behind is no change of the candidate, unless it is to what was tested.
+    // And what nobody has changed is removed if it cannot be registered, as it still is here.
+    d.state.set_team_stage_hook_for_test(None);
+    for (test, status, kept) in [
+        ("true", "failed", 0),
+        ("touch left", "awaiting_integration", 0),
+        ("echo left >where.txt", "failed", 1),
+    ] {
+        let before = worktrees(&w.alpha, "candidate-").len();
+        let create = json!({
+            "project_id": "proj-default",
+            "goal": "用 neon 实现 one，用 astra 审查",
+            "features": [{ "feature_id": "one", "title": "One" }],
+            "combo_test_cmd": test
+        });
+        let team = d.ok("v2.team.create", create).await;
+        let id = team["team"]["team_id"].as_str().unwrap().to_owned();
+        let now = d.wait_team_status(&id, &["failed", "awaiting_integration"]).await;
+        assert_eq!(now["team"]["status"], status, "{now}");
+        assert_eq!(worktrees(&w.alpha, "candidate-").len(), before + kept, "{test}");
+        let teams = rusqlite::Connection::open(find_db(&w.dir().join("state"), "teams_v2.db")).unwrap();
+        teams.execute_batch("DROP TRIGGER IF EXISTS refuse").unwrap();
     }
     d.stop().await;
 }

@@ -45,7 +45,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -525,6 +525,11 @@ impl TeamOrchestrator {
             if team.pending_merge.is_some() {
                 if let Err(e) = self.reconcile_pending_merge(&team) {
                     eprintln!("wovrad: pending team merge reconciliation failed for {}: {e}", team.team_id);
+                    // The user can have it tried again only from there.
+                    let why = format!("ERR_MERGE_RECONCILE_AMBIGUOUS: {e}");
+                    if let Ok(frozen) = self.team_store.freeze_pending_merge_ambiguous(&team.team_id, &why) {
+                        self.emit_team_updated(&frozen, "merge_reconcile_ambiguous");
+                    }
                 }
                 continue;
             }
@@ -1198,12 +1203,20 @@ impl TeamOrchestrator {
                 // Verify main worktree/index cleanliness if target_branch is checked out here!
                 // If dirty -> freeze `awaiting_user` preserving `pending_merge` so once user cleans
                 // it, restart or `user_decision(reconcile_publish)` deterministically converges (#14)!
-                let target_checked_out_here =
-                    git_current_branch(&repo_dir)?.as_deref() == Some(intent.target_branch.as_str());
-                if target_checked_out_here && !is_git_worktree_clean(&repo_dir)? {
+                let is_clean = git_current_branch(&repo_dir).and_then(|on| {
+                    Ok(on.as_ref() != Some(&intent.target_branch) || is_git_worktree_clean(&repo_dir)?)
+                });
+                let problem = match is_clean {
+                    Ok(true) => None,
+                    Ok(false) => Some("main working tree/index is dirty; clean working tree".to_owned()),
+                    Err(e) => Some(format!("cannot inspect main working tree/index: {e}; repair it")),
+                };
+                if let Some(problem) = problem {
                     let frozen = self.team_store.freeze_pending_merge_ambiguous(
                         &fresh.team_id,
-                        "ERR_MERGE_RECONCILE_AMBIGUOUS: main working tree/index is dirty; clean working tree and restart or call user_decision(reconcile_publish) to converge",
+                        &format!(
+                            "ERR_MERGE_RECONCILE_AMBIGUOUS: {problem} and restart or call user_decision(reconcile_publish) to converge"
+                        ),
                     )?;
                     self.emit_team_updated(&frozen, "merge_reconcile_ambiguous");
                     return Ok(frozen);
@@ -6085,6 +6098,7 @@ impl TeamOrchestrator {
             ));
         }
 
+        self.fire_stage_hook("before_candidate_registration");
         // #16: Register candidate branch ownership IMMEDIATELY after creation so ANY subsequent
         // cherry-pick conflict or combo-test failure cleans it up cleanly instead of leaking!
         if let Err(e) = self.team_store.register_owned_branch(
@@ -6099,13 +6113,9 @@ impl TeamOrchestrator {
             // Unless it has become somebody else's.
             if self.owned_branch_if_any(&canon_repo, owner.0, owner.1, None, &candidate_ref).is_ok()
                 && check_checkout(&canon_repo, &temp_wt, &candidate_branch, &expected_target_sha).is_ok()
+                && is_git_worktree_clean(&temp_wt).unwrap_or(false)
+                && remove_candidate_worktree(&repo_dir, &temp_wt).is_ok()
             {
-                let _ = run_git(
-                    &repo_dir,
-                    &["worktree", "remove", "--force", &temp_wt.display().to_string()],
-                    None,
-                );
-                let _ = fs::remove_dir_all(&temp_wt);
                 let _ = run_git(&repo_dir, &["update-ref", "-d", &candidate_ref, &expected_target_sha], None);
             }
             return Err(e);
@@ -6232,15 +6242,23 @@ impl TeamOrchestrator {
         });
 
         self.fire_stage_hook("before_candidate_removal");
-        let changed = check_candidate().err();
-        if was_touched.get() || changed.is_some() {
-            eprintln!("wovrad: kept candidate worktree {}", temp_wt.display());
-            return Err(verification_res.err().or(changed).unwrap_or_else(|| {
-                M1Error::new(ErrorCode::Git, "ERR_WORKTREE_DIRTY: the candidate worktree was changed")
-            }));
+        let removed = check_candidate().and_then(|()| {
+            // The test may leave files of its own. But what is proposed has to be what was tested.
+            if was_touched.get() || !is_tracked_clean(&temp_wt)? {
+                return Err(M1Error::new(
+                    ErrorCode::Git,
+                    format!(
+                        "ERR_WORKTREE_DIRTY: files under version control were changed in the candidate worktree {}, by the combo test or by somebody else",
+                        temp_wt.display()
+                    ),
+                ));
+            }
+            remove_candidate_worktree(&repo_dir, &temp_wt)
+        });
+        if let Err(e) = removed {
+            eprintln!("wovrad: kept candidate worktree {}: {e}", temp_wt.display());
+            return Err(verification_res.err().unwrap_or(e));
         }
-        let _ = run_git(&repo_dir, &["worktree", "remove", "--force", &temp_wt.display().to_string()], None);
-        let _ = fs::remove_dir_all(&temp_wt);
 
         let (
             candidate_sha,
@@ -7709,10 +7727,8 @@ impl TeamOrchestrator {
     /// The directory of the worktree of a worker as it is spelled now, if `wt` is that. If it is
     /// there, it has to be certain that it is just this directory.
     fn worker_dir(&self, wt: &Path, team_id: &str, worker_id: &str) -> Result<PathBuf, M1Error> {
-        let canonical = |p: &Path| canonical_path(p).unwrap_or_else(|_| p.to_path_buf());
-        let is_proven = |p: &Path| is_respelled(p, p) || matches!(p.try_exists(), Ok(false));
-        let (root, wt) = (canonical(&self.worktree_root), canonical(wt));
-        if is_worker_dir(&wt, &root, team_id, worker_id) && is_proven(&root) && is_proven(&wt) {
+        let (root, wt) = (proven_or_missing(&self.worktree_root)?, proven_or_missing(wt)?);
+        if is_worker_dir(&wt, &root, team_id, worker_id) {
             return Ok(wt);
         }
         Err(M1Error::new(
@@ -10727,10 +10743,19 @@ fn read_git_diff_page(
 
 /// Checks BOTH working tree cleanliness (`status --porcelain`) AND staged index cleanliness (`diff --cached --quiet`) (#12, #13).
 fn is_git_worktree_clean(dir: &Path) -> Result<bool, M1Error> {
+    is_clean(dir, &["status", "--porcelain"])
+}
+
+/// The same, whatever files there are that Git does not know.
+fn is_tracked_clean(dir: &Path) -> Result<bool, M1Error> {
+    is_clean(dir, &["status", "--porcelain", "--untracked-files=no"])
+}
+
+fn is_clean(dir: &Path, status: &[&str]) -> Result<bool, M1Error> {
     let failed = |what: &str, out: &GitOut| {
         Err(M1Error::new(ErrorCode::Git, format!("ERR_GIT_READ_FAILED: git {what}: {}", out.stderr.trim())))
     };
-    let status = run_git(dir, &["status", "--porcelain"], None)?;
+    let status = run_git(dir, status, None)?;
     if !status.success() {
         return failed("status", &status);
     }
@@ -10743,6 +10768,37 @@ fn is_git_worktree_clean(dir: &Path) -> Result<bool, M1Error> {
         Some(1) => Ok(false),
         _ => failed("diff", &cached),
     }
+}
+
+/// Removes a worktree made for a candidate, with what a test has left in it. What Git does not
+/// remove stays.
+fn remove_candidate_worktree(repo: &Path, wt: &Path) -> Result<(), M1Error> {
+    let out = run_git(repo, &["worktree", "remove", "--force", &wt.display().to_string()], None)?;
+    if out.success() && matches!(wt.try_exists(), Ok(false)) {
+        return Ok(());
+    }
+    let why = format!("ERR_WORKTREE_CLEANUP_FAILED: {} was not removed: {}", wt.display(), out.stderr.trim());
+    Err(M1Error::new(ErrorCode::Git, why))
+}
+
+/// `path` as it is spelled now if it is certain which directory that is, or as it is if there is
+/// certainly nothing.
+fn proven_or_missing(path: &Path) -> Result<PathBuf, M1Error> {
+    let why = match canonical_path(path) {
+        Ok(now) if is_respelled(&now, &now) => return Ok(now),
+        Ok(_) => "it may be another directory now".to_owned(),
+        // A link that leads nowhere is not nothing.
+        Err(e) => match fs::symlink_metadata(path) {
+            Err(there) if [e.kind(), there.kind()] == [ErrorKind::NotFound; 2] => {
+                return Ok(path.to_path_buf());
+            }
+            _ => e.to_string(),
+        },
+    };
+    Err(M1Error::new(
+        ErrorCode::PolicyDenied,
+        format!("ERR_WORKTREE_STAT_FAILED: cannot verify {}: {why}", path.display()),
+    ))
 }
 
 /// That `wt` is a worktree of `repo` with `branch` checked out, at the commit `at`.
@@ -12014,6 +12070,25 @@ mod tests {
         assert!(run_git(dir, &["branch", "foo/bar", &head], None).unwrap().success());
         assert_eq!(git_lookup_ref_strict(dir, "refs/heads/foo").unwrap(), RefLookup::Missing);
         assert_eq!(git_lookup_ref_strict(dir, "refs/heads/foo/bar").unwrap(), RefLookup::Exists(head));
+    }
+
+    #[test]
+    fn only_what_is_certainly_not_there_is_taken_for_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = canonical_path(tmp.path()).unwrap();
+        assert_eq!(proven_or_missing(&dir.join("..").join(dir.file_name().unwrap())).unwrap(), dir);
+        assert_eq!(proven_or_missing(&dir.join("team/worker")).unwrap(), dir.join("team/worker"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::write(dir.join("file"), "").unwrap();
+            symlink("nowhere", dir.join("dangling")).unwrap();
+            symlink("loop", dir.join("loop")).unwrap();
+            for unclear in ["file/worker", "dangling", "loop", "loop/worker"] {
+                let e = proven_or_missing(&dir.join(unclear)).unwrap_err();
+                assert!(e.message().contains("ERR_WORKTREE_STAT_FAILED"), "{unclear}: {e}");
+            }
+        }
     }
 
     #[test]
