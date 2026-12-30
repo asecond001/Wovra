@@ -2586,3 +2586,214 @@ async fn what_is_left_of_a_revocation_after_a_reset_does_not_use_the_relay_from_
     assert_eq!((&r["relay"], &r["complete"]), (&json!("revoked"), &json!(true)), "{r}");
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_from_remote_to_local_with_atomic_relay_patch_never_dials_old_relay_and_rolls_back_ca() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_url = format!("ws://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            count.fetch_add(1, SeqCst);
+            drop(sock);
+        }
+    });
+
+    let own_ca = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap().cert.pem();
+    let w = World::new(None);
+    let mut d = w.start().await;
+    d.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    d.ok(SET, json!({ "home_mode": LOCAL })).await;
+    let st = d
+        .ok(
+            CONFIGURE,
+            json!({
+                "relay_url": old_url,
+                "relay_ca_pem": own_ca,
+                "allow_insecure_loopback": true,
+                "enabled": true,
+                "start_home": false,
+            }),
+        )
+        .await;
+    assert_eq!(st["relay"]["own_ca"], true);
+
+    // Switch to remote_self_hosted_home while old relay + own_ca remain stored.
+    d.ok(
+        SET,
+        json!({
+            "home_mode": "remote_self_hosted_home",
+            "remote": {
+                "device_id": "home-elsewhere",
+                "lan_addr": "127.0.0.1:7001",
+                "home_cert_fp": "a".repeat(64),
+            }
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    hits.store(0, SeqCst);
+
+    // Invalid atomic relay patch during switch-back fails cleanly and keeps old relay + own_ca intact.
+    let bad = d
+        .call(
+            SET,
+            json!({
+                "home_mode": LOCAL,
+                "relay": { "relay_url": "ws://not-loopback.example.com", "enabled": true }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(bad.contains("ERR_ENDPOINT_NOT_ALLOWED"), "{bad}");
+    assert_eq!(hits.load(SeqCst), 0, "failed atomic switch-back must not dial old relay");
+    let after_fail = d.ok("v2.home.status", json!({})).await;
+    assert_eq!(after_fail["home_mode"], "remote_self_hosted_home");
+    assert_eq!(after_fail["relay"]["own_ca"], true);
+
+    // Valid atomic switch-back removing old relay in the same lock -> 0 dials to old relay!
+    d.ok(
+        SET,
+        json!({
+            "home_mode": LOCAL,
+            "lan_access": false,
+            "relay": { "relay_url": null }
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(hits.load(SeqCst), 0, "atomic switch-back with relay removal must never dial old relay");
+    let after_ok = d.ok("v2.home.status", json!({})).await;
+    assert_eq!(after_ok["home_mode"], LOCAL);
+    assert_eq!(after_ok["relay"], Value::Null);
+
+    // Also test autostart=true + enabled=true after reset -> atomic switch-back with relay removal = 0 dials!
+    d.ok(
+        CONFIGURE,
+        json!({
+            "relay_url": old_url,
+            "relay_ca_pem": own_ca,
+            "allow_insecure_loopback": true,
+            "enabled": true,
+            "start_home": true,
+        }),
+    )
+    .await;
+    d.ok("m2.home.stop", json!({})).await;
+    d.ok("v2.onboarding.reset", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    hits.store(0, SeqCst);
+
+    d.ok("v2.onboarding.skip_local", json!({ "continue_setup": true })).await;
+    d.ok(
+        SET,
+        json!({
+            "home_mode": LOCAL,
+            "lan_access": false,
+            "relay": { "relay_url": null }
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        hits.load(SeqCst),
+        0,
+        "post-reset atomic switch-back with autostart=true must never dial old relay"
+    );
+    assert_eq!(d.ok("v2.home.status", json!({})).await["relay"], Value::Null);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_device_enforces_expected_login_epoch_and_device_key_across_account_switch_and_relogin() {
+    let (svc_a, svc_b) = (AccountService::start().await, AccountService::start().await);
+    svc_a.with(|s| {
+        s.who = "acc-a".into();
+        s.devices.push(json!({
+            "device_id": "shared-phone",
+            "display_name": "Phone A",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": URL_SAFE_NO_PAD.encode([1u8; 32]),
+            "revoked": false,
+        }));
+    });
+    svc_b.with(|s| {
+        s.who = "acc-b".into();
+        s.devices.push(json!({
+            "device_id": "shared-phone",
+            "display_name": "Phone B",
+            "platform": "ios",
+            "role": "ios_companion",
+            "online": true,
+            "ed25519_pubkey": URL_SAFE_NO_PAD.encode([2u8; 32]),
+            "revoked": false,
+        }));
+    });
+
+    let w = World::new(Some(svc_a.config()));
+    let mut d = w.start().await;
+    let s1 = sign_in(&mut d, None).await.unwrap();
+    let epoch_a1 = s1["login_epoch"].as_str().expect("login_epoch present").to_owned();
+    assert_eq!(s1["account"]["login_epoch"], epoch_a1);
+    let dir_a1 = d.ok("v2.home.devices", json!({})).await;
+    assert_eq!(dir_a1["login_epoch"], epoch_a1);
+
+    // 1. Account switch A -> B between reading directory and confirming revocation
+    let s_b = sign_in(&mut d, Some(&svc_b)).await.unwrap();
+    let epoch_b = s_b["login_epoch"].as_str().expect("login_epoch B").to_owned();
+    assert_ne!(epoch_a1, epoch_b);
+
+    let err_switch = d
+        .call(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "shared-phone",
+                "expected_login_epoch": epoch_a1,
+                "expected_device_key": URL_SAFE_NO_PAD.encode([1u8; 32]),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err_switch.contains("ERR_ACCOUNT_CHANGED"), "{err_switch}");
+    // Account B's device received ZERO revocations!
+    let b_revoked = svc_b.with(|s| s.devices[0]["revoked"].as_bool().unwrap());
+    assert!(!b_revoked, "Account B device must not be revoked by stale Account A confirmation");
+
+    // 2. Same-account re-login produces a new login_epoch; stale epoch from first login is rejected!
+    let s_a2 = sign_in(&mut d, Some(&svc_a)).await.unwrap();
+    let epoch_a2 = s_a2["login_epoch"].as_str().expect("login_epoch A2").to_owned();
+    assert_ne!(epoch_a1, epoch_a2);
+
+    let err_relogin = d
+        .call(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "shared-phone",
+                "expected_login_epoch": epoch_a1,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err_relogin.contains("ERR_ACCOUNT_CHANGED"), "{err_relogin}");
+    let a_revoked_before = svc_a.with(|s| s.devices[0]["revoked"].as_bool().unwrap());
+    assert!(!a_revoked_before, "re-logged-in session must reject stale login_epoch");
+
+    // 3. Matching current login_epoch + matching device key succeeds cleanly and reports login_epoch!
+    let ok_res = d
+        .ok(
+            "v2.home.revoke_device",
+            json!({
+                "device_id": "shared-phone",
+                "expected_login_epoch": epoch_a2,
+                "expected_device_key": URL_SAFE_NO_PAD.encode([1u8; 32]),
+            }),
+        )
+        .await;
+    assert_eq!(ok_res["login_epoch"], epoch_a2);
+    assert_eq!(ok_res["account"], "revoked");
+    d.stop().await;
+}

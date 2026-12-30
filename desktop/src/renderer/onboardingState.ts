@@ -9,6 +9,7 @@ import type {
   V2HomePairingPayload,
   V2HomeRevokeDeviceResult,
   V2HomeStatus,
+  V2OnboardingSetHomeModeInput,
   V2OnboardingStatus,
   V2Project,
   V2RemoteHomeTarget,
@@ -100,13 +101,16 @@ export function formatSecurityCode(homeCertFp: string | null | undefined): strin
 /**
  * Computes a stable identity key for the active account/login session so device directories,
  * revocation confirmations, and async responses never cross account or login boundaries.
+ * Prefers the server-issued non-secret `login_epoch` whenever present.
  */
 export function deriveAccountScopeKey(onboarding: V2OnboardingStatus | null): string {
   if (!onboarding) return "unknown";
+  const epoch = onboarding.login_epoch ?? onboarding.account?.login_epoch;
   const acc = onboarding.account;
-  if (!acc) return `${onboarding.auth_mode}|none`;
+  if (!acc) return `${onboarding.auth_mode}|none|${epoch ?? "null"}`;
   return [
     onboarding.auth_mode,
+    epoch ?? "no-epoch",
     acc.account_id,
     String(acc.signed_in_at_ms),
     acc.session,
@@ -154,19 +158,42 @@ export function canManageLocalHomeControls(homeStatus: V2HomeStatus | null): boo
   return homeStatus.home_mode === null || homeStatus.home_mode === "local_embedded_home";
 }
 
-/** Computes a route fingerprint for invalidating generated pairing payloads on network/relay changes. */
+/**
+ * Computes the live route + Home cert fingerprint key from `V2HomeStatus` so any change to
+ * certificate, listen address, LAN toggle, or active relay route invalidates prior payloads.
+ */
 export function derivePairingRouteKey(homeStatus: V2HomeStatus | null): string {
   if (!homeStatus) return "none";
+  const relayOn = Boolean(homeStatus.relay?.enabled);
   return [
-    homeStatus.home_mode ?? "null",
-    homeStatus.lan_access ? "lan1" : "lan0",
-    homeStatus.home.running ? "run1" : "run0",
-    homeStatus.home.sync_addr ?? "",
-    homeStatus.home.pairing_addr ?? "",
-    homeStatus.relay?.url ?? "",
-    homeStatus.relay?.enabled ? "rel1" : "rel0",
-    homeStatus.relay?.home_route_id ?? "",
+    (homeStatus.home.home_cert_fp ?? "").trim().toLowerCase(),
+    (homeStatus.home.sync_addr ?? "").trim(),
+    relayOn ? (homeStatus.relay?.url ?? "").trim() : "",
+    relayOn ? (homeStatus.relay?.home_route_id ?? "").trim() : "",
   ].join("|");
+}
+
+/**
+ * Extracts the exact route + Home cert fingerprint embedded inside an issued `V2HomePairingPayload`.
+ * Binding directly to the issued payload (rather than a later `v2.home.status` read) ensures that
+ * if routes changed A -> B while generating, A's payload is immediately recognized as stale.
+ */
+export function deriveIssuedPayloadRouteKey(payload: V2HomePairingPayload): string {
+  const fp = (payload.home_cert_fp ?? "").trim().toLowerCase();
+  try {
+    const qr = JSON.parse(payload.qr_payload) as {
+      endpoints?: {
+        sync_addr?: string;
+        relay?: { relay_url?: string; home_route_id?: string } | null;
+      };
+    };
+    const syncAddr = (qr.endpoints?.sync_addr ?? "").trim();
+    const relayUrl = (qr.endpoints?.relay?.relay_url ?? "").trim();
+    const routeId = (qr.endpoints?.relay?.home_route_id ?? "").trim();
+    return [fp, syncAddr, relayUrl, routeId].join("|");
+  } catch {
+    return `${fp}|malformed`;
+  }
 }
 
 export function isPairingPayloadUsable(
@@ -193,20 +220,17 @@ export function isPairingPayloadUsable(
 export type LocalRelayIntent = "unchanged" | "remove" | "disable" | "enable";
 
 export interface LocalHomeSavePlan {
-  /** Whether to run `v2.home.configure_relay` BEFORE `v2.onboarding.set_home_mode` so old relays are never dialed. */
-  configureBeforeSetMode: boolean;
+  /** Single atomic `v2.onboarding.set_home_mode` payload applied under one daemon lock with full CA rollback. */
+  setModeInput: V2OnboardingSetHomeModeInput;
+  /** The optional relay patch embedded inside `setModeInput.relay` (null when unchanged). */
   relayInput: V2HomeConfigureRelayInput | null;
-  /** Rollback input if `configure_relay` succeeded before `set_home_mode` failed. */
-  rollbackRelayInput: V2HomeConfigureRelayInput | null;
-  setModeInput: { home_mode: "local_embedded_home"; lan_access: boolean };
 }
 
 /**
- * Plans Step 2 local Home + blind relay persistence so that:
- * - Clearing or disabling a relay is applied BEFORE `set_home_mode` starts Home (0 dials to old relay).
- * - Unmodified/disabled relays are NEVER silently re-enabled (`enabled: true`).
- * - A new/edited relay URL is validated & applied before `set_home_mode` activates Home, with clean rollback
- *   if `set_home_mode` fails.
+ * Plans Step 2 local Home + blind relay persistence as ONE atomic `v2.onboarding.set_home_mode`
+ * request so that even when switching back from `remote_self_hosted_home`, clearing/disabling/replacing
+ * a relay happens inside the daemon's single lifecycle lock with 0 dials to any old relay and
+ * full rollback (including original own CA) on failure.
  */
 export function planLocalHomeSave(params: {
   currentHomeStatus: V2HomeStatus | null;
@@ -227,7 +251,6 @@ export function planLocalHomeSave(params: {
     relayAutostart,
   } = params;
   const currentRelay = currentHomeStatus?.relay ?? null;
-  const canConfigureBefore = canManageLocalHomeControls(currentHomeStatus);
   const trimmedUrl = relayUrl.trim();
   const trimmedCa = relayCaPem.trim();
 
@@ -255,32 +278,17 @@ export function planLocalHomeSave(params: {
         start_home: relayAutostart,
       };
     } else if (currentRelay !== null) {
-      // Explicit enable with cleared URL falls back to removing relay cleanly rather than reviving old URL.
+      // Explicit enable with cleared URL removes relay cleanly rather than reviving old URL.
       relayInput = { relay_url: null };
     }
   }
 
-  let rollbackRelayInput: V2HomeConfigureRelayInput | null = null;
-  if (relayInput && canConfigureBefore) {
-    if (currentRelay) {
-      rollbackRelayInput = {
-        relay_url: currentRelay.url,
-        allow_insecure_loopback: currentRelay.allow_insecure_loopback,
-        enabled: currentRelay.enabled,
-        start_home: currentHomeStatus?.autostart ?? false,
-      };
-    } else {
-      rollbackRelayInput = { relay_url: null };
-    }
-  }
-
   return {
-    configureBeforeSetMode: Boolean(relayInput && canConfigureBefore),
     relayInput,
-    rollbackRelayInput,
     setModeInput: {
       home_mode: "local_embedded_home",
       lan_access: lanAccess,
+      ...(relayInput ? { relay: relayInput } : {}),
     },
   };
 }
@@ -487,6 +495,116 @@ export function deriveSidebarHomePill(params: {
 const MAX_OFFER_TEXT_BYTES = 256 * 1024;
 const HOME_ROLES = new Set(["embedded_home", "standalone_home"]);
 
+// Strict base64url-no-pad decoder -> 32-byte Ed25519 public key (mirrors `wovra_net::pairing_offer::pubkey_bytes`).
+const B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+function decodeEd25519PubkeyBase64UrlNoPad(raw: string): Uint8Array | null {
+  // 32 bytes encoded in base64url without padding is ALWAYS exactly 43 characters.
+  if (raw.length !== 43 || !/^[A-Za-z0-9_-]{43}$/.test(raw)) return null;
+  const out = new Uint8Array(32);
+  let outIdx = 0;
+  for (let i = 0; i < 40; i += 4) {
+    const a = B64URL_ALPHABET.indexOf(raw[i]);
+    const b = B64URL_ALPHABET.indexOf(raw[i + 1]);
+    const c = B64URL_ALPHABET.indexOf(raw[i + 2]);
+    const d = B64URL_ALPHABET.indexOf(raw[i + 3]);
+    out[outIdx++] = (a << 2) | (b >> 4);
+    out[outIdx++] = ((b & 0x0f) << 4) | (c >> 2);
+    out[outIdx++] = ((c & 0x03) << 6) | d;
+  }
+  // Final 3 chars encode 2 bytes (18 bits -> 16 data bits + 2 zero trailing bits).
+  const a = B64URL_ALPHABET.indexOf(raw[40]);
+  const b = B64URL_ALPHABET.indexOf(raw[41]);
+  const c = B64URL_ALPHABET.indexOf(raw[42]);
+  if ((c & 0x03) !== 0) return null; // Non-canonical trailing bits rejected just like Rust URL_SAFE_NO_PAD!
+  out[30] = (a << 2) | (b >> 4);
+  out[31] = ((b & 0x0f) << 4) | (c >> 2);
+  return out;
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/** Synchronous FIPS 180-4 SHA-256 hex digest for pure renderer/test `key_owns_route` verification. */
+export function sha256HexBytes(input: Uint8Array): string {
+  const len = input.length;
+  const totalLen = Math.ceil((len + 9) / 64) * 64;
+  const buf = new Uint8Array(totalLen);
+  buf.set(input);
+  buf[len] = 0x80;
+  const view = new DataView(buf.buffer);
+  const bitLenHi = Math.floor((len * 8) / 0x100000000);
+  const bitLenLo = (len * 8) >>> 0;
+  view.setUint32(totalLen - 8, bitLenHi, false);
+  view.setUint32(totalLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < totalLen; offset += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 =
+        ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^
+        ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^
+        (w[i - 15] >>> 3);
+      const s1 =
+        ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^
+        ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^
+        (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + t1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+
 function isValidDeviceId(id: string): boolean {
   return id.length > 0 && id.length <= 128 && /^[A-Za-z0-9._-]+$/.test(id);
 }
@@ -558,6 +676,7 @@ export function parsePairingOfferPayload(
   let deviceId = "";
   let displayName = "";
   let homeLanFallback = "";
+  let homePubkeyBytes: Uint8Array | null = null;
   let qrObj: Record<string, unknown>;
 
   if ("kind" in root) {
@@ -586,6 +705,19 @@ export function parsePairingOfferPayload(
     }
     if (typeof home.role !== "string" || !HOME_ROLES.has(home.role)) {
       return { ok: false, error: "只有 Home 角色设备才能发出配对载荷" };
+    }
+    if (home.ed25519_pubkey !== undefined && home.ed25519_pubkey !== null) {
+      if (typeof home.ed25519_pubkey !== "string") {
+        return { ok: false, error: "配对载荷中的 home.ed25519_pubkey 格式无效" };
+      }
+      const decoded = decodeEd25519PubkeyBase64UrlNoPad(home.ed25519_pubkey);
+      if (!decoded) {
+        return {
+          ok: false,
+          error: "配对载荷中的 home.ed25519_pubkey 不是有效的 32 字节 Base64URL 公钥",
+        };
+      }
+      homePubkeyBytes = decoded;
     }
     deviceId = home.device_id;
     displayName = home.display_name.trim();
@@ -661,6 +793,13 @@ export function parsePairingOfferPayload(
     }
     if (!routeTicket || routeTicket === inviteToken) {
       return { ok: false, error: "配对二维码中的盲中继路由票据缺失或与 invite_token 混用" };
+    }
+    // Mirror `wovra_net::pairing_offer::key_owns_route`: relay home_route_id must match sha256(ed25519_pubkey).
+    if (homePubkeyBytes && sha256HexBytes(homePubkeyBytes) !== relayObj.home_route_id.trim()) {
+      return {
+        ok: false,
+        error: "配对载荷中的盲中继路由标识 (home_route_id) 与发出方 Home 公钥不匹配",
+      };
     }
     relayUrl = relayObj.relay_url.trim();
   } else if (qrObj.pairing_route_ticket !== undefined && qrObj.pairing_route_ticket !== null) {

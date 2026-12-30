@@ -128,6 +128,17 @@ impl AccountRecord {
     fn same_login(&self, other: &Self) -> bool {
         (&self.service, &self.account_id, &self.login) == (&other.service, &other.account_id, &other.login)
     }
+
+    /// Opaque non-secret identifier for this sign-in generation (changes on account switch or re-login).
+    fn login_epoch(&self) -> Result<String, M1Error> {
+        Ok(sha256_hex(serde_json::to_string(&(&self.service, &self.account_id, &self.login))?.as_bytes())
+            [..24]
+            .to_owned())
+    }
+}
+
+fn login_epoch_of(account: Option<&AccountRecord>) -> Result<Option<String>, M1Error> {
+    account.map(AccountRecord::login_epoch).transpose()
 }
 
 /// Everything decided so far. No secrets.
@@ -446,7 +457,7 @@ impl OnboardingManager {
             }
             "v2.home.revoke_device" => {
                 let a: DeviceArgs = parse_args(params)?;
-                self.revoke_device(&a.device_id).await
+                self.revoke_device(a).await
             }
             _ => self.p.home.call(method, params).await,
         }
@@ -483,6 +494,7 @@ impl OnboardingManager {
         let service = self.service_for(&s, None).ok();
         let current = s.account.as_ref().map(|a| self.session_key(a)).transpose()?;
         let left_over = s.session_keys.iter().any(|k| Some(k) != current.as_ref());
+        let login_epoch = login_epoch_of(s.account.as_ref())?;
         let mut out = json!({
             "completed": s.completed,
             "current_step": s.current_step,
@@ -492,6 +504,7 @@ impl OnboardingManager {
                 AuthMode::SignedIn => "account".into(),
                 AuthMode::OfflineLocal => "local_only".into(),
             },
+            "login_epoch": login_epoch,
             "account": s.account.as_ref().map(|a| json!({
                 "account_id": a.account_id,
                 "email": a.email,
@@ -499,6 +512,7 @@ impl OnboardingManager {
                 "service": a.service,
                 "signed_in_at_ms": a.signed_in_at_ms,
                 "session": if a.session_expired { "expired" } else { "active" },
+                "login_epoch": login_epoch,
             })),
             "account_service": {
                 "configured": service.is_some(),
@@ -1113,6 +1127,7 @@ impl OnboardingManager {
         if state.account.is_some() {
             self.unchanged(state.account.as_ref())?;
         }
+        let login_epoch = login_epoch_of(state.account.as_ref())?;
         let all = merge_devices(own, paired, listed);
         let rest = all.get(offset..).unwrap_or_default();
         let answer = |n: usize| {
@@ -1128,6 +1143,7 @@ impl OnboardingManager {
                 "this_device_id": state.device_id,
                 "known_from": sources,
                 "account_error": error.as_ref().map(code_of),
+                "login_epoch": login_epoch,
             })
         };
         // The whole answer is what is read, so the whole answer has to fit.
@@ -1148,12 +1164,19 @@ impl OnboardingManager {
     /// Takes every access from a device: at the Home, which alone decides who may connect, at the
     /// relay and at the account. Each says for itself whether it did. What did not work yet is
     /// written down and tried again.
-    async fn revoke_device(&self, device_id: &str) -> Result<Value, M1Error> {
+    async fn revoke_device(&self, args: DeviceArgs) -> Result<Value, M1Error> {
+        let device_id = args.device_id.as_str();
         // This is asked for by whoever is signed in at this moment. To anybody who signs in while it
         // waits for its turn, or later, the same name may be another device.
         let state = self.state()?;
         let _one = self.revoking.lock().await;
         self.unchanged(state.account.as_ref())?;
+        let current_epoch = login_epoch_of(state.account.as_ref())?;
+        if let Some(expected_epoch) = &args.expected_login_epoch
+            && expected_epoch != &current_epoch
+        {
+            return Err(account_changed());
+        }
         let (listed, error) = self.listed(state.account.as_ref()).await?;
         let paired = self.p.home.paired_devices().await?;
         // A device has one name at the Home and another at the account, but one key.
@@ -1163,6 +1186,11 @@ impl OnboardingManager {
             return Err(invalid("ERR_CANNOT_REVOKE_SELF: sign out instead"));
         }
         let entry = paired.iter().chain(&listed).find(|d| d.device_id == device_id);
+        if let Some(expected_key) = args.expected_device_key.as_deref().filter(|k| !k.is_empty())
+            && entry.and_then(|d| d.ed25519_pubkey.as_deref()) != Some(expected_key)
+        {
+            return Err(account_changed());
+        }
         if let (None, Some(e)) = (entry, &error) {
             return Err(M1Error::new(
                 ErrorCode::NotFound,
@@ -1181,6 +1209,7 @@ impl OnboardingManager {
             id_at_home: at_home,
             id_at_account: at_account,
             account_key: account.unwrap_or_default(),
+            login_epoch: current_epoch,
             key: entry.and_then(|d| d.ed25519_pubkey.clone()),
         };
         r.relay = r.relay_step();
@@ -1344,6 +1373,8 @@ struct Revocation {
     id_at_account: String,
     /// Another account is not asked.
     account_key: String,
+    #[serde(default)]
+    login_epoch: Option<String>,
     key: Option<String>,
     /// As the Home has them on record. A relay counts as told only if it confirmed it itself,
     /// also if another one or none is used now.
@@ -1376,6 +1407,7 @@ impl Revocation {
         let revoked = self.home == Step::Revoked;
         json!({
             "device_id": self.device_id,
+            "login_epoch": self.login_epoch,
             "revoked": revoked,
             "complete": pending.is_empty(),
             "pending": pending,
@@ -1675,10 +1707,20 @@ struct DevicesArgs {
     offset: usize,
 }
 
+fn given_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeviceArgs {
     device_id: String,
+    /// Expected opaque non-secret login generation from the directory the user confirmed against.
+    #[serde(default, deserialize_with = "given_opt")]
+    expected_login_epoch: Option<Option<String>>,
+    /// Expected Ed25519 public key of the confirmed device (rejects same-ID cross-device swaps).
+    #[serde(default)]
+    expected_device_key: Option<String>,
 }
 
 #[cfg(test)]

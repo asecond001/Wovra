@@ -446,6 +446,19 @@ export function App() {
     [closeModal]
   );
 
+  const openLandingIfCurrent = useCallback(
+    (expectedSessionId?: number) => {
+      if (
+        expectedSessionId !== undefined &&
+        modalInstanceIdRef.current !== expectedSessionId
+      ) {
+        return;
+      }
+      openModal({ kind: "landing", canDismiss: true });
+    },
+    [openModal]
+  );
+
   // P1 #9: Apply `inert` to background topbar & workspace while modal is open; `.host-stack` stays OUTSIDE `inert`!
   useEffect(() => {
     const topEl = topbarBgRef.current as (HTMLElement & { inert: boolean }) | null;
@@ -718,6 +731,23 @@ export function App() {
     homeEpochRef.current += 1;
     setV2HomeStatus(next);
     setV2HomeStatusError(null);
+  }, []);
+
+  /** Unified epoch-checked Home status reader so late refreshes NEVER overwrite newer writes. */
+  const refreshHomeStatus = useCallback(async (): Promise<V2HomeStatus | null> => {
+    const homeRead = ++homeEpochRef.current;
+    try {
+      const next = await window.wovra.v2HomeStatus();
+      if (homeRead !== homeEpochRef.current) return null;
+      setV2HomeStatus(next);
+      setV2HomeStatusError(null);
+      return next;
+    } catch (err) {
+      if (homeRead === homeEpochRef.current) {
+        setV2HomeStatusError(errorText(err));
+      }
+      throw err;
+    }
   }, []);
 
   const loadOnboardingAndHome = useCallback(async () => {
@@ -2527,9 +2557,12 @@ export function App() {
           homeStatus={v2HomeStatus}
           onboarding={v2Onboarding}
           lastDeviceEvent={lastDeviceEvent}
+          modalSessionId={modalInstanceId}
           onHomeStatusChange={commitHomeStatus}
           onOnboardingChange={commitOnboarding}
-          onOpenLanding={() => openModal({ kind: "landing", canDismiss: true })}
+          onRefreshHome={refreshHomeStatus}
+          onRefreshOnboardingAndHome={loadOnboardingAndHome}
+          onOpenLanding={openLandingIfCurrent}
           updaterState={updaterState}
           theme={theme}
           layout={layout}
@@ -2583,7 +2616,8 @@ export function App() {
             onOnboardingChange={commitOnboarding}
             onOnboardingProbesMerge={mergeOnboardingProbes}
             getOnboardingEpoch={getOnboardingEpoch}
-            onHomeStatusChange={commitHomeStatus}
+            onRefreshHome={refreshHomeStatus}
+            onRefreshOnboardingAndHome={loadOnboardingAndHome}
             onAddProject={addProjectFolder}
             onComplete={closeModalIfCurrent}
             onDismiss={closeModalIfCurrent}

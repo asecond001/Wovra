@@ -992,10 +992,11 @@ export function v2OnboardingSetHomeMode(v: unknown): V2OnboardingSetHomeModeInpu
     v,
     "setHomeMode",
     ["home_mode"],
-    ["lan_access", "remote", "accept_trust_boundary"]
+    ["lan_access", "relay", "remote", "accept_trust_boundary"]
   );
   const out: V2OnboardingSetHomeModeInput = { home_mode: v2HomeMode(o.home_mode) };
   if (o.lan_access !== undefined) out.lan_access = bool(o.lan_access, "lan_access");
+  if (o.relay !== undefined) out.relay = v2HomeConfigureRelay(o.relay);
   if (o.remote !== undefined) out.remote = v2RemoteHomeTarget(o.remote);
   if (o.accept_trust_boundary !== undefined) {
     out.accept_trust_boundary = bool(o.accept_trust_boundary, "accept_trust_boundary");
@@ -1040,6 +1041,23 @@ export function v2HomeDevicesArgs(v: unknown): { offset?: number } {
   const o = record(v, "homeDevices", [], ["offset"]);
   const out: { offset?: number } = {};
   if (o.offset !== undefined) out.offset = int(o.offset, "offset", 0, 100_000);
+  return out;
+}
+
+export function v2HomeRevokeDeviceOptions(v: unknown): {
+  expected_login_epoch?: string | null;
+  expected_device_key?: string;
+} {
+  if (v === undefined || v === null) return {};
+  const o = record(v, "revokeDeviceOptions", [], ["expected_login_epoch", "expected_device_key"]);
+  const out: { expected_login_epoch?: string | null; expected_device_key?: string } = {};
+  if (o.expected_login_epoch !== undefined) {
+    out.expected_login_epoch =
+      o.expected_login_epoch === null ? null : id(o.expected_login_epoch, "expected_login_epoch");
+  }
+  if (o.expected_device_key !== undefined && o.expected_device_key !== null) {
+    out.expected_device_key = text(o.expected_device_key, "expected_device_key", 128).trim();
+  }
   return out;
 }
 

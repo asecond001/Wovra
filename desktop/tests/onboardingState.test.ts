@@ -8,6 +8,7 @@ import {
   canManageLocalHomeControls,
   classifyDeviceRevocationBadge,
   deriveAccountScopeKey,
+  deriveIssuedPayloadRouteKey,
   derivePairingRouteKey,
   deriveSidebarHomePill,
   describeOnboardingError,
@@ -18,6 +19,7 @@ import {
   parsePairingOfferPayload,
   pickInitialHomeMode,
   planLocalHomeSave,
+  sha256HexBytes,
   shouldAutoShowLanding,
 } from "../src/renderer/onboardingState";
 import {
@@ -291,9 +293,57 @@ test("P1 #2: OAuth authorize URL validator & per-window one-time store enforce s
   });
   store.invalidateAll();
   assert.throws(() => store.consume(10, "signin-ccc", 10_000), /ERR_AUTH_ATTEMPT_INVALID/);
+
+  // P2 #5: monotonic start/invalidation token prevents a late sign_in_start record from resurrecting an old grant or wiping a newer one
+  const tOld = store.beginStart();
+  const tNew = store.beginStart();
+  assert.equal(
+    store.record(
+      10,
+      {
+        attemptId: "signin-new",
+        authorizeUrl: "https://accounts.example.com/v1/auth/authorize?state=new",
+        expiresAtMs: 90_000,
+      },
+      tNew
+    ),
+    true
+  );
+  assert.equal(
+    store.record(
+      10,
+      {
+        attemptId: "signin-old",
+        authorizeUrl: "https://accounts.example.com/v1/auth/authorize?state=old",
+        expiresAtMs: 90_000,
+      },
+      tOld
+    ),
+    false
+  );
+  // Newer grant remained intact!
+  assert.equal(
+    store.consume(10, "signin-new", 10_000),
+    "https://accounts.example.com/v1/auth/authorize?state=new"
+  );
+  // Late record after reset (`invalidateAll`) is also rejected!
+  const tBeforeReset = store.beginStart();
+  store.invalidateAll();
+  assert.equal(
+    store.record(
+      10,
+      {
+        attemptId: "signin-stale-reset",
+        authorizeUrl: "https://accounts.example.com/v1/auth/authorize?state=stale",
+        expiresAtMs: 90_000,
+      },
+      tBeforeReset
+    ),
+    false
+  );
 });
 
-test("P1 #3: planLocalHomeSave prevents reviving old/disabled relays and configures before set_home_mode", () => {
+test("P1 #3: planLocalHomeSave embeds atomic relay patch in set_home_mode even when switching back from remote_self_hosted_home", () => {
   const withDisabledRelay = mockHomeStatus({
     home_mode: null,
     relay: {
@@ -318,15 +368,16 @@ test("P1 #3: planLocalHomeSave prevents reviving old/disabled relays and configu
     relayAutostart: true,
   });
   assert.equal(unchangedPlan.relayInput, null);
+  assert.equal(unchangedPlan.setModeInput.relay, undefined);
 
-  // 2. Removing an existing enabled relay configures { relay_url: null } BEFORE set_home_mode (0 dials to old relay!)
-  const withEnabledRelay = mockHomeStatus({
-    home_mode: null,
+  // 2. Switching back from remote_self_hosted_home while removing old enabled relay embeds relay:{relay_url:null} atomically!
+  const fromRemoteWithEnabledRelay = mockHomeStatus({
+    home_mode: "remote_self_hosted_home",
     autostart: true,
     relay: {
       url: "wss://old-relay.example.com",
       enabled: true,
-      own_ca: false,
+      own_ca: true,
       allow_insecure_loopback: false,
       home_route_id: "route-1",
       link: null,
@@ -334,7 +385,7 @@ test("P1 #3: planLocalHomeSave prevents reviving old/disabled relays and configu
     },
   });
   const removePlan = planLocalHomeSave({
-    currentHomeStatus: withEnabledRelay,
+    currentHomeStatus: fromRemoteWithEnabledRelay,
     lanAccess: true,
     relayIntent: "remove",
     relayUrl: "",
@@ -342,13 +393,15 @@ test("P1 #3: planLocalHomeSave prevents reviving old/disabled relays and configu
     relayLoopback: false,
     relayAutostart: true,
   });
-  assert.equal(removePlan.configureBeforeSetMode, true);
-  assert.deepEqual(removePlan.relayInput, { relay_url: null });
-  assert.equal(removePlan.rollbackRelayInput?.relay_url, "wss://old-relay.example.com");
+  assert.deepEqual(removePlan.setModeInput, {
+    home_mode: "local_embedded_home",
+    lan_access: true,
+    relay: { relay_url: null },
+  });
 
-  // 3. Disabling an existing enabled relay sends { enabled: false, start_home: false } BEFORE set_home_mode
+  // 3. Disabling an existing enabled relay embeds { enabled: false, start_home: false } atomically
   const disablePlan = planLocalHomeSave({
-    currentHomeStatus: withEnabledRelay,
+    currentHomeStatus: fromRemoteWithEnabledRelay,
     lanAccess: false,
     relayIntent: "disable",
     relayUrl: "wss://old-relay.example.com",
@@ -356,8 +409,11 @@ test("P1 #3: planLocalHomeSave prevents reviving old/disabled relays and configu
     relayLoopback: false,
     relayAutostart: true,
   });
-  assert.equal(disablePlan.configureBeforeSetMode, true);
-  assert.deepEqual(disablePlan.relayInput, { enabled: false, start_home: false });
+  assert.deepEqual(disablePlan.setModeInput, {
+    home_mode: "local_embedded_home",
+    lan_access: false,
+    relay: { enabled: false, start_home: false },
+  });
 });
 
 test("P1 #4: parsePairingOfferPayload & applyParsedRemoteOffer match real QrPayloadV2/PairingOffer wire format with full replacement and CA preservation", () => {
@@ -486,6 +542,39 @@ test("P1 #4: parsePairingOfferPayload & applyParsedRemoteOffer match real QrPayl
     pairing_route_ticket: "same-token",
   });
   assert.equal(parsePairingOfferPayload(conflatedQr, now).ok, false);
+
+  // P2 #6: invalid ed25519_pubkey and mismatched home_route_id are rejected; matching sha256(pubkey) is accepted!
+  const validKeyBytes = new Uint8Array(32).fill(7);
+  const validKeyB64Url = Buffer.from(validKeyBytes).toString("base64url");
+  const validRouteId = sha256HexBytes(validKeyBytes);
+  const mkKeyedOffer = (pubkey: string, routeId: string) =>
+    JSON.stringify({
+      v: 1,
+      kind: "wovra.pairing_offer",
+      home: {
+        device_id: "home-keyed",
+        display_name: "Keyed Home",
+        platform: "macos",
+        role: "embedded_home",
+        ed25519_pubkey: pubkey,
+      },
+      qr: {
+        v: 2,
+        workspace_id: "ws-k",
+        endpoints: {
+          pairing_addr: "192.168.1.5:7000",
+          sync_addr: "192.168.1.5:7001",
+          relay: { relay_url: "wss://relay.example.com", home_route_id: routeId },
+        },
+        home_cert_fp: fpA,
+        invite_token: "inv-k",
+        expires_at_ms: now + 60_000,
+        pairing_route_ticket: "ticket-k",
+      },
+    });
+  assert.equal(parsePairingOfferPayload(mkKeyedOffer("not-a-valid-key", validRouteId), now).ok, false);
+  assert.equal(parsePairingOfferPayload(mkKeyedOffer(validKeyB64Url, "0".repeat(64)), now).ok, false);
+  assert.equal(parsePairingOfferPayload(mkKeyedOffer(validKeyB64Url, validRouteId), now).ok, true);
 });
 
 test("P1 #5 & P1 #6: probe-only merge preserves newer auth/home state; account scope & revocation badges separate Home vs account directory", () => {
@@ -540,23 +629,59 @@ test("P1 #5 & P1 #6: probe-only merge preserves newer auth/home state; account s
   assert.equal(classifyDeviceRevocationBadge(dev, ["home", "account"], null), "home_revoked");
 });
 
-test("P2 #9, #10, #11: payload expiry/route invalidation, paired-remote mode gating, and honest sidebar pill states", () => {
+test("P2 #9, #10, #11: payload issued-route binding, paired-remote mode gating, and honest sidebar pill states", () => {
+  const fpA = "a".repeat(64);
   const payload: V2HomePairingPayload = {
     payload: "{}",
-    qr_payload: "{}",
+    qr_payload: JSON.stringify({
+      v: 2,
+      endpoints: {
+        pairing_addr: "192.168.1.2:7000",
+        sync_addr: "192.168.1.2:7001",
+        relay: { relay_url: "wss://relay-a.example.com", home_route_id: "route-a" },
+      },
+    }),
     invite_id: "inv-1",
     expires_at_ms: 100_000,
-    home_cert_fp: "a".repeat(64),
+    home_cert_fp: fpA,
     security_code: "AAAA-AAAA-AAAA-AAAA-AAAA",
-    reach: { lan: true, relay: false, loopback_only: false },
+    reach: { lan: true, relay: true, loopback_only: false },
     relay_error: null,
     approve_with: "m2.pairing.approve",
   };
-  const routeA = derivePairingRouteKey(mockHomeStatus({ lan_access: false }));
-  const routeB = derivePairingRouteKey(mockHomeStatus({ lan_access: true }));
-  assert.equal(isPairingPayloadUsable(payload, routeA, routeA, 50_000).usable, true);
-  assert.equal(isPairingPayloadUsable(payload, routeA, routeA, 100_000).reason, "expired");
-  assert.equal(isPairingPayloadUsable(payload, routeA, routeB, 50_000).reason, "route_changed");
+  const issuedKey = deriveIssuedPayloadRouteKey(payload);
+  const liveRouteA = derivePairingRouteKey(
+    mockHomeStatus({
+      home: { running: true, lan_ready: true, home_cert_fp: fpA, sync_addr: "192.168.1.2:7001", pending_pairings: [] },
+      relay: {
+        url: "wss://relay-a.example.com",
+        enabled: true,
+        own_ca: false,
+        allow_insecure_loopback: false,
+        home_route_id: "route-a",
+        link: null,
+        can_read_content: false,
+      },
+    })
+  );
+  const liveRouteB = derivePairingRouteKey(
+    mockHomeStatus({
+      home: { running: true, lan_ready: true, home_cert_fp: fpA, sync_addr: "192.168.1.2:7001", pending_pairings: [] },
+      relay: {
+        url: "wss://relay-b.example.com",
+        enabled: true,
+        own_ca: false,
+        allow_insecure_loopback: false,
+        home_route_id: "route-b",
+        link: null,
+        can_read_content: false,
+      },
+    })
+  );
+  assert.equal(isPairingPayloadUsable(payload, issuedKey, liveRouteA, 50_000).usable, true);
+  assert.equal(isPairingPayloadUsable(payload, issuedKey, liveRouteA, 100_000).reason, "expired");
+  // If status shifted to route B even while generating A's payload, A's issuedKey immediately detects route_changed!
+  assert.equal(isPairingPayloadUsable(payload, issuedKey, liveRouteB, 50_000).reason, "route_changed");
 
   // P2 #10: paired-remote after reset MUST pick available remote_self_hosted_home, not unavailable local!
   const pairedChoices = [
@@ -672,4 +797,27 @@ test("validate.ts preserves trailing spaces in POSIX project/worktree paths (Pha
   // Authorize opener ONLY accepts strict attemptId (not arbitrary URLs!)
   assert.equal(validate.v2AuthorizeAttemptId("signin-abcdef12"), "signin-abcdef12");
   assert.throws(() => validate.v2AuthorizeAttemptId("https://evil.example.com/phish"));
+
+  // Atomic set_home_mode accepts optional relay patch and revoke_device accepts expected_login_epoch
+  assert.deepEqual(
+    validate.v2OnboardingSetHomeMode({
+      home_mode: "local_embedded_home",
+      lan_access: false,
+      relay: { relay_url: null },
+    }),
+    { home_mode: "local_embedded_home", lan_access: false, relay: { relay_url: null } }
+  );
+  assert.deepEqual(
+    validate.v2HomeRevokeDeviceOptions({
+      expected_login_epoch: "abcdef0123456789abcdef01",
+      expected_device_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    }),
+    {
+      expected_login_epoch: "abcdef0123456789abcdef01",
+      expected_device_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    }
+  );
+  assert.deepEqual(validate.v2HomeRevokeDeviceOptions({ expected_login_epoch: null }), {
+    expected_login_epoch: null,
+  });
 });

@@ -47,8 +47,11 @@ export function SettingsModal({
   homeStatus = null,
   onboarding = null,
   lastDeviceEvent,
+  modalSessionId,
   onHomeStatusChange,
   onOnboardingChange,
+  onRefreshHome,
+  onRefreshOnboardingAndHome,
   onOpenLanding,
   updaterState,
   theme,
@@ -86,9 +89,12 @@ export function SettingsModal({
   homeStatus?: V2HomeStatus | null;
   onboarding?: V2OnboardingStatus | null;
   lastDeviceEvent?: { seq: number; report: V2HomeRevokeDeviceResult | null };
+  modalSessionId?: number;
   onHomeStatusChange?: (next: V2HomeStatus) => void;
   onOnboardingChange?: (next: V2OnboardingStatus) => void;
-  onOpenLanding?: () => void;
+  onRefreshHome?: () => Promise<V2HomeStatus | null>;
+  onRefreshOnboardingAndHome?: () => Promise<void>;
+  onOpenLanding?: (expectedSessionId?: number) => void;
   updaterState: UpdaterState | null;
   theme: ThemeConfig | undefined;
   layout: LayoutConfig;
@@ -192,11 +198,14 @@ export function SettingsModal({
         return (
           <div className="scroll-pane settings-devices-stack" data-panel="devices-home">
             <HomeRelayPanel
+              modalSessionId={modalSessionId}
               homeStatus={homeStatus}
               onboarding={onboarding}
               lastDeviceEvent={lastDeviceEvent}
               onHomeStatusChange={onHomeStatusChange}
               onOnboardingChange={onOnboardingChange}
+              onRefreshHome={onRefreshHome}
+              onRefreshOnboardingAndHome={onRefreshOnboardingAndHome}
               onOpenLanding={onOpenLanding}
               onStatus={onStatus}
             />
@@ -318,7 +327,7 @@ export function SettingsModal({
                     type="button"
                     className="ghost v2-xs-btn"
                     data-action="appearance-open-landing"
-                    onClick={onOpenLanding}
+                    onClick={() => onOpenLanding(modalSessionId)}
                   >
                     打开引导向导
                   </button>

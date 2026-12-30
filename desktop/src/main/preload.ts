@@ -171,7 +171,8 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   v2HomeConfigureRelay: (input) => ipcRenderer.invoke("wovra:v2:homeConfigureRelay", input),
   v2HomePairingPayload: (options) => ipcRenderer.invoke("wovra:v2:homePairingPayload", options),
   v2HomeDevices: (options) => ipcRenderer.invoke("wovra:v2:homeDevices", options),
-  v2HomeRevokeDevice: (deviceId) => ipcRenderer.invoke("wovra:v2:homeRevokeDevice", deviceId),
+  v2HomeRevokeDevice: (deviceId, options) =>
+    ipcRenderer.invoke("wovra:v2:homeRevokeDevice", deviceId, options),
 
   onV2Event: (listener) => {
     v2EventListeners.add(listener);

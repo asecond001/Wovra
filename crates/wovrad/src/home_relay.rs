@@ -108,6 +108,9 @@ pub struct HomeModeRequest {
     /// Listen for other computers of the local network. Default: as before.
     #[serde(default)]
     lan_access: Option<bool>,
+    /// Optional atomic relay update applied in the same lock when choosing `local_embedded_home`.
+    #[serde(default)]
+    relay: Option<ConfigureRelayArgs>,
     #[serde(default)]
     remote: Option<RemoteHomeTarget>,
     #[serde(default)]
@@ -595,24 +598,31 @@ impl HomeRelayManager {
     /// `setup` is the run of the first steps the request was made in. If they were started over
     /// while it waited, it is void: nothing is saved and nobody is connected to.
     pub async fn set_mode(&self, a: HomeModeRequest, setup: u64) -> Result<(), M1Error> {
-        {
+        let wait_relay = {
             let held = self.hold().await;
             let state = load_state(&self.p.store)?;
             if state.setup != setup || state.auth_mode == AuthMode::Uninitialized {
                 return Err(step_error("sign in or continue offline first"));
             }
-            self.set_mode_locked(a).await?;
+            let wait_relay = self.set_mode_locked(a).await?;
             // Still under the lock, so a reset comes either before all of this or after it.
             self.apply_link(&held).await;
+            wait_relay
+        };
+        if wait_relay {
+            self.wait_for_relay(CONFIGURE_WAIT).await;
         }
         self.wait_for_remote().await;
         Ok(())
     }
 
-    async fn set_mode_locked(&self, a: HomeModeRequest) -> Result<(), M1Error> {
+    async fn set_mode_locked(&self, a: HomeModeRequest) -> Result<bool, M1Error> {
         let old = load_state(&self.p.store)?;
         if a.remote.is_some() && a.home_mode != HomeMode::RemoteSelfHosted {
             return Err(invalid("remote belongs to remote_self_hosted_home only"));
+        }
+        if a.relay.is_some() && a.home_mode != HomeMode::LocalEmbedded {
+            return Err(invalid("relay belongs to local_embedded_home only"));
         }
         let mut new = old.clone();
         (new.home_mode, new.current_step) = (Some(a.home_mode), 3);
@@ -623,15 +633,20 @@ impl HomeRelayManager {
                         "this daemon was started for a Home elsewhere and cannot be one",
                     ));
                 }
+                let names_relay =
+                    a.relay.as_ref().is_some_and(|r| r.relay_url.is_some() || r.enabled.is_some());
+                if let Some(relay_patch) = a.relay {
+                    new = relay_patch.applied_to(&new)?;
+                }
                 new.lan_access = a.lan_access.unwrap_or(old.lan_access);
                 let params = (new.lan_access != old.lan_access).then(|| start_params(&new));
                 self.p.m2.set_elsewhere(false).await;
                 let start = new.comes_back();
-                let done = self.reconfigure(&old, &new, params, start, false).await;
+                let done = self.reconfigure(&old, &new, params, start, names_relay).await;
                 if done.is_err() {
                     self.p.m2.set_elsewhere(is_elsewhere(old.home_mode)).await;
                 }
-                return done;
+                return done.map(|()| names_relay && start);
             }
             HomeMode::RemoteSelfHosted => {
                 let target = a
@@ -685,7 +700,7 @@ impl HomeRelayManager {
         if saved.is_err() {
             self.p.m2.set_elsewhere(is_elsewhere(old.home_mode)).await;
         }
-        saved
+        saved.map(|()| false)
     }
 
     /// Writes down what concerns the Home and leaves the account alone.
@@ -1471,7 +1486,7 @@ fn given<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::E
 }
 
 /// A change. What is missing stays as it is, and one that names nothing is an error.
-#[derive(Default, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct ConfigureRelayArgs {
     /// `null` forgets the relay.

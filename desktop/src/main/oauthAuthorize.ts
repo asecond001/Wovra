@@ -127,22 +127,41 @@ export interface PendingOAuthAuthorize {
 
 /**
  * Main-process store binding active OAuth browser-open permissions to the originating window
- * (`senderId`), daemon-issued `attempt_id`, expiry timestamp, and one-time consumption.
+ * (`senderId`), daemon-issued `attempt_id`, expiry timestamp, one-time consumption, and
+ * monotonic start/invalidation sequence numbers so late `sign_in_start` completions after
+ * `reset`/`skip_local`/re-start/window-destroy can never resurrect stale grants.
  */
 export class OAuthAuthorizeStore {
   private readonly pending = new Map<number, PendingOAuthAuthorize>();
+  private seq = 0;
 
-  record(senderId: number, entry: PendingOAuthAuthorize): void {
-    // Daemon maintains at most one active sign-in attempt; starting a new one invalidates all prior attempts.
+  /** Reserves a sequence token before starting an OAuth sign-in, clearing any prior grant. */
+  beginStart(): number {
+    this.seq += 1;
+    this.pending.clear();
+    return this.seq;
+  }
+
+  /** Records a verified authorize URL only if `token` is still the latest start/invalidation sequence. */
+  record(senderId: number, entry: PendingOAuthAuthorize, token?: number): boolean {
+    if (token !== undefined && token !== this.seq) {
+      return false;
+    }
+    if (token === undefined) {
+      this.seq += 1;
+    }
     this.pending.clear();
     this.pending.set(senderId, { ...entry });
+    return true;
   }
 
   invalidateWindow(senderId: number): void {
+    this.seq += 1;
     this.pending.delete(senderId);
   }
 
   invalidateAll(): void {
+    this.seq += 1;
     this.pending.clear();
   }
 

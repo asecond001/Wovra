@@ -700,8 +700,9 @@ export function registerIpcHandlers(): void {
   );
   handleWithEvent("wovra:v2:onboardingSignInStart", 1, async (event, input) => {
     const checked = v.v2OnboardingSignInStart(input);
-    // Any new sign-in attempt immediately invalidates earlier browser-open grants.
-    oauthAuthorizeStore.invalidateAll();
+    // Reserve monotonic token before awaiting daemon so reset/skip/re-start/destroy invalidates late records.
+    const startToken = oauthAuthorizeStore.beginStart();
+    watchOauthSender(event.sender);
     const res = (await callV2("v2.onboarding.sign_in_start", { ...checked })) as {
       attempt_id?: string;
       method?: string;
@@ -721,10 +722,14 @@ export function registerIpcHandlers(): void {
         checked.service?.kind === "http" ? Boolean(checked.service.allow_insecure_loopback) : false;
       if (!expectedServiceUrl) {
         const status = (await callV2("v2.onboarding.status", { include_probes: false })) as {
+          sign_in?: { attempt_id?: string } | null;
           account_service?: {
             service?: { kind?: string; url?: string; allow_insecure_loopback?: boolean } | null;
           };
         };
+        if (status?.sign_in?.attempt_id && status.sign_in.attempt_id !== res.attempt_id) {
+          return res;
+        }
         const svc = status?.account_service?.service;
         if (svc?.kind === "http" && typeof svc.url === "string") {
           expectedServiceUrl = svc.url;
@@ -741,12 +746,17 @@ export function registerIpcHandlers(): void {
         expectedServiceUrl,
         allowInsecureLoopback: allowLoopback,
       });
-      watchOauthSender(event.sender);
-      oauthAuthorizeStore.record(event.sender.id, {
-        attemptId: res.attempt_id,
-        authorizeUrl: verifiedUrl,
-        expiresAtMs: res.expires_at_ms,
-      });
+      if (!event.sender.isDestroyed()) {
+        oauthAuthorizeStore.record(
+          event.sender.id,
+          {
+            attemptId: res.attempt_id,
+            authorizeUrl: verifiedUrl,
+            expiresAtMs: res.expires_at_ms,
+          },
+          startToken
+        );
+      }
     }
     return res;
   });
@@ -784,7 +794,10 @@ export function registerIpcHandlers(): void {
   handle("wovra:v2:homeDevices", 1, (options) =>
     callV2("v2.home.devices", v.v2HomeDevicesArgs(options))
   );
-  handle("wovra:v2:homeRevokeDevice", 1, (deviceId) =>
-    callV2("v2.home.revoke_device", { device_id: v.id(deviceId, "deviceId") })
+  handle("wovra:v2:homeRevokeDevice", 2, (deviceId, options) =>
+    callV2("v2.home.revoke_device", {
+      device_id: v.id(deviceId, "deviceId"),
+      ...v.v2HomeRevokeDeviceOptions(options),
+    })
   );
 }

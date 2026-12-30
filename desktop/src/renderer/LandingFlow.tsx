@@ -30,7 +30,8 @@ export interface LandingFlowProps {
   onOnboardingChange: (next: V2OnboardingStatus) => void;
   onOnboardingProbesMerge: (probed: V2OnboardingStatus, expectedEpoch: number) => void;
   getOnboardingEpoch: () => number;
-  onHomeStatusChange: (next: V2HomeStatus) => void;
+  onRefreshHome: () => Promise<V2HomeStatus | null>;
+  onRefreshOnboardingAndHome: () => Promise<void>;
   onAddProject: () => Promise<void>;
   /** Reserved Phase 5 callback slot for opening the multi-source Import Wizard. */
   onOpenImportWizard?: () => void;
@@ -134,7 +135,8 @@ export function LandingFlow({
   onOnboardingChange,
   onOnboardingProbesMerge,
   getOnboardingEpoch,
-  onHomeStatusChange,
+  onRefreshHome,
+  onRefreshOnboardingAndHome,
   onAddProject,
   onOpenImportWizard,
   onComplete,
@@ -210,6 +212,9 @@ export function LandingFlow({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeTimerRef = useRef(0);
   const mountedRef = useRef(true);
+  // Separate operation busy ownership (`busyOpRef`) from sign-in attempt cancellation (`signInGenRef`)
+  // so successful login completion or mid-flight method/service switches NEVER strand `busy=true`!
+  const busyOpRef = useRef(0);
   const signInGenRef = useRef(0);
   const probeGenRef = useRef(0);
   const step2DirtyRef = useRef(false);
@@ -221,22 +226,42 @@ export function LandingFlow({
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
 
-  const clearStep1Sensitive = useCallback((clearCustomService = false) => {
-    signInGenRef.current += 1;
-    setSignInAttempt(null);
-    setEmailCode("");
-    setCallbackUrl("");
-    if (clearCustomService) {
-      setCustomServiceOpen(false);
-      setCustomServiceUrl("");
-      setCustomServiceLoopback(false);
+  const beginBusyOp = useCallback((): number => {
+    const op = ++busyOpRef.current;
+    setBusy(true);
+    return op;
+  }, []);
+
+  const endBusyOp = useCallback((op: number) => {
+    if (mountedRef.current && busyOpRef.current === op) {
+      setBusy(false);
     }
   }, []);
+
+  const clearStep1Sensitive = useCallback(
+    (clearCustomService = false, releaseBusy = false) => {
+      signInGenRef.current += 1;
+      setSignInAttempt(null);
+      setEmailCode("");
+      setCallbackUrl("");
+      if (clearCustomService) {
+        setCustomServiceOpen(false);
+        setCustomServiceUrl("");
+        setCustomServiceLoopback(false);
+      }
+      if (releaseBusy) {
+        busyOpRef.current += 1;
+        setBusy(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      busyOpRef.current += 1;
       signInGenRef.current += 1;
       probeGenRef.current += 1;
       window.clearTimeout(closeTimerRef.current);
@@ -383,17 +408,17 @@ export function LandingFlow({
     setError(null);
     setNotice(null);
     if (customServiceOpen) {
-      // Collapsing custom service immediately wipes endpoint, loopback consent & active attempt
-      clearStep1Sensitive(true);
+      // Collapsing custom service immediately wipes endpoint, loopback consent & active attempt and unlocks busy
+      clearStep1Sensitive(true, true);
     } else {
-      clearStep1Sensitive(false);
+      clearStep1Sensitive(false, true);
       setCustomServiceOpen(true);
     }
   };
 
   const handleSignInStart = async () => {
     const gen = ++signInGenRef.current;
-    setBusy(true);
+    const op = beginBusyOp();
     setError(null);
     setNotice(null);
     setDeviceWarning(null);
@@ -433,17 +458,15 @@ export function LandingFlow({
       if (!mountedRef.current || gen !== signInGenRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      if (mountedRef.current && gen === signInGenRef.current) {
-        setBusy(false);
-      }
+      endBusyOp(op);
     }
   };
 
   const handleSignInComplete = async () => {
     if (!signInAttempt) return;
     const gen = signInGenRef.current;
+    const op = beginBusyOp();
     const attempt = signInAttempt;
-    setBusy(true);
     setError(null);
     setDeviceWarning(null);
     try {
@@ -454,11 +477,14 @@ export function LandingFlow({
       );
       if (!mountedRef.current || gen !== signInGenRef.current) return;
       onOnboardingChange(next);
-      clearStep1Sensitive(true);
+      // Clear sensitive inputs WITHOUT releasing/conflicting with busyOpRef (finally releases `op` cleanly).
+      clearStep1Sensitive(true, false);
       setReloginRequested(false);
       if (next.device_registered === false) {
         const why = next.device_error ? describeOnboardingError(next.device_error) : "设备目录登记未成功";
-        setDeviceWarning(`账号已登录，但本机设备登记到账号目录失败：${why}`);
+        setDeviceWarning(
+          `账号已登录，但本机设备登记到账号目录失败：${why}（守护进程将在后台自动重试，可点击刷新查看最新状态）。`
+        );
       } else {
         setNotice("账号登录成功，凭据已写入系统安全存储。");
         setStep(2);
@@ -467,38 +493,39 @@ export function LandingFlow({
       if (!mountedRef.current || gen !== signInGenRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      if (mountedRef.current && gen === signInGenRef.current) {
-        setBusy(false);
-      }
+      endBusyOp(op);
     }
   };
 
-  const handleRetryDeviceRegistration = async () => {
-    setBusy(true);
+  const handleRefreshDeviceRegistration = async () => {
+    const op = beginBusyOp();
     setError(null);
     try {
-      const [freshOb, freshHome] = await Promise.all([
-        window.wovra.v2OnboardingStatus({ include_probes: false }),
-        window.wovra.v2HomeStatus().catch(() => null),
-      ]);
+      await onRefreshOnboardingAndHome();
+      const page = await window.wovra.v2HomeDevices({ offset: 0 });
       if (!mountedRef.current) return;
-      onOnboardingChange(freshOb);
-      if (freshHome) onHomeStatusChange(freshHome);
-      await window.wovra.v2HomeDevices({ offset: 0 }).catch(() => null);
-      setDeviceWarning(null);
-      setNotice("已重新刷新账号与设备目录状态，可继续配置 Home。");
+      const selfSources = page.known_from[page.this_device_id] ?? [];
+      if (!page.account_error && selfSources.includes("account")) {
+        setDeviceWarning(null);
+        setNotice("本机设备已出现在账号设备目录中，可继续配置 Home。");
+      } else {
+        const detail = page.account_error
+          ? describeOnboardingError(page.account_error)
+          : "账号目录暂未返回本机登记记录（守护进程后台会自动重试）";
+        setDeviceWarning(`本机设备仍未完成账号目录登记：${detail}`);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      endBusyOp(op);
     }
   };
 
   const handleSkipLocal = async (continueSetup: boolean) => {
-    clearStep1Sensitive(true);
+    clearStep1Sensitive(true, false);
     const gen = signInGenRef.current;
-    setBusy(true);
+    const op = beginBusyOp();
     setError(null);
     setNotice(null);
     setDeviceWarning(null);
@@ -506,9 +533,8 @@ export function LandingFlow({
       const next = await window.wovra.v2OnboardingSkipLocal({ continue_setup: continueSetup });
       if (!mountedRef.current || gen !== signInGenRef.current) return;
       onOnboardingChange(next);
-      const hs = await window.wovra.v2HomeStatus().catch(() => null);
+      await onRefreshHome();
       if (!mountedRef.current || gen !== signInGenRef.current) return;
-      if (hs) onHomeStatusChange(hs);
       if (!continueSetup && next.completed) {
         onStatus("已断开外部中继/远端并进入纯本地离线模式");
         finishWithMotion(onComplete);
@@ -523,9 +549,7 @@ export function LandingFlow({
       if (!mountedRef.current || gen !== signInGenRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      if (mountedRef.current && gen === signInGenRef.current) {
-        setBusy(false);
-      }
+      endBusyOp(op);
     }
   };
 
@@ -566,7 +590,7 @@ export function LandingFlow({
       );
       return;
     }
-    setBusy(true);
+    const op = beginBusyOp();
     setError(null);
     setNotice(null);
     try {
@@ -588,38 +612,12 @@ export function LandingFlow({
           relayAutostart,
         });
 
-        let relayConfiguredBefore = false;
-        if (plan.configureBeforeSetMode && plan.relayInput) {
-          const preHome = await window.wovra.v2HomeConfigureRelay(plan.relayInput);
-          if (!mountedRef.current) return;
-          onHomeStatusChange(preHome);
-          relayConfiguredBefore = true;
-        }
-
-        let nextOb: V2OnboardingStatus;
-        try {
-          nextOb = await window.wovra.v2OnboardingSetHomeMode(plan.setModeInput);
-        } catch (setModeErr) {
-          if (relayConfiguredBefore && plan.rollbackRelayInput) {
-            const rolled = await window.wovra
-              .v2HomeConfigureRelay(plan.rollbackRelayInput)
-              .catch(() => null);
-            if (mountedRef.current && rolled) onHomeStatusChange(rolled);
-          }
-          throw setModeErr;
-        }
+        // Atomic single-RPC set_home_mode + relay patch under one daemon lock (0 dials to old relay, full CA rollback).
+        const nextOb = await window.wovra.v2OnboardingSetHomeMode(plan.setModeInput);
         if (!mountedRef.current) return;
         onOnboardingChange(nextOb);
-
-        if (!plan.configureBeforeSetMode && plan.relayInput) {
-          const postHome = await window.wovra.v2HomeConfigureRelay(plan.relayInput);
-          if (!mountedRef.current) return;
-          onHomeStatusChange(postHome);
-        } else {
-          const freshHome = await window.wovra.v2HomeStatus().catch(() => null);
-          if (!mountedRef.current) return;
-          if (freshHome) onHomeStatusChange(freshHome);
-        }
+        await onRefreshHome();
+        if (!mountedRef.current) return;
 
         step2DirtyRef.current = false;
         setRelayIntent("unchanged");
@@ -656,9 +654,8 @@ export function LandingFlow({
         });
         if (!mountedRef.current) return;
         onOnboardingChange(nextOb);
-        const nextHome = await window.wovra.v2HomeStatus().catch(() => null);
+        await onRefreshHome();
         if (!mountedRef.current) return;
-        if (nextHome) onHomeStatusChange(nextHome);
         step2DirtyRef.current = false;
         if (nextOb.home_activation.state === "active") {
           setNotice("远端自有 Home 已连通并验证通过。");
@@ -682,27 +679,26 @@ export function LandingFlow({
       if (!mountedRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      endBusyOp(op);
     }
   };
 
   const handleCompleteOnboarding = async () => {
-    setBusy(true);
+    const op = beginBusyOp();
     setError(null);
     try {
       const done = await window.wovra.v2OnboardingComplete();
       if (!mountedRef.current) return;
       onOnboardingChange(done);
-      const hs = await window.wovra.v2HomeStatus().catch(() => null);
+      await onRefreshHome();
       if (!mountedRef.current) return;
-      if (hs) onHomeStatusChange(hs);
       onStatus("欢迎使用 Wovra，已进入工作台");
       finishWithMotion(onComplete);
     } catch (err) {
       if (!mountedRef.current) return;
       setError(describeOnboardingError(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      endBusyOp(op);
     }
   };
 
@@ -801,9 +797,9 @@ export function LandingFlow({
                   className="ghost v2-xs-btn"
                   data-action="landing-retry-device-reg"
                   disabled={busy}
-                  onClick={() => void handleRetryDeviceRegistration()}
+                  onClick={() => void handleRefreshDeviceRegistration()}
                 >
-                  刷新并重试设备登记
+                  刷新设备目录状态
                 </button>
                 <button
                   type="button"
@@ -918,7 +914,7 @@ export function LandingFlow({
                             data-input="landing-custom-service-url"
                             value={customServiceUrl}
                             onChange={(e) => {
-                              clearStep1Sensitive(false);
+                              clearStep1Sensitive(false, true);
                               setCustomServiceUrl(e.target.value);
                             }}
                             placeholder="https://accounts.example.com"
@@ -931,7 +927,7 @@ export function LandingFlow({
                             data-input="landing-custom-service-loopback"
                             checked={customServiceLoopback}
                             onChange={(e) => {
-                              clearStep1Sensitive(false);
+                              clearStep1Sensitive(false, true);
                               setCustomServiceLoopback(e.target.checked);
                             }}
                           />
@@ -960,7 +956,7 @@ export function LandingFlow({
                             }
                             className={authMethod === "email" ? "active" : ""}
                             onClick={() => {
-                              clearStep1Sensitive(false);
+                              clearStep1Sensitive(false, true);
                               setAuthMethod("email");
                             }}
                           >
@@ -978,7 +974,7 @@ export function LandingFlow({
                             }
                             className={authMethod === "oauth" ? "active" : ""}
                             onClick={() => {
-                              clearStep1Sensitive(false);
+                              clearStep1Sensitive(false, true);
                               setAuthMethod("oauth");
                             }}
                           >

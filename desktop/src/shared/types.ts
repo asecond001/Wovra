@@ -1301,6 +1301,7 @@ export interface V2OnboardingAccount {
   service: V2AccountServiceConfig;
   signed_in_at_ms: number;
   session: "active" | "expired";
+  login_epoch?: string | null;
 }
 
 export interface V2OnboardingAccountServiceInfo {
@@ -1368,6 +1369,7 @@ export interface V2OnboardingStatus {
   current_step: number;
   auth_mode: V2OnboardingAuthMode;
   mode: "account" | "local_only" | null;
+  login_epoch?: string | null;
   account: V2OnboardingAccount | null;
   account_service: V2OnboardingAccountServiceInfo;
   session_cleanup_pending: boolean;
@@ -1432,6 +1434,7 @@ export interface V2RemoteHomeTarget {
 export interface V2OnboardingSetHomeModeInput {
   home_mode: V2HomeMode;
   lan_access?: boolean;
+  relay?: V2HomeConfigureRelayInput;
   remote?: V2RemoteHomeTarget;
   accept_trust_boundary?: boolean;
 }
@@ -1530,6 +1533,7 @@ export interface V2HomeDevicesPage {
   this_device_id: string;
   known_from: Record<string, string[]>;
   account_error: string | null;
+  login_epoch?: string | null;
 }
 
 export type V2RevocationStep =
@@ -1546,8 +1550,14 @@ export interface V2TicketRelayRecord {
   confirmed_generation?: number | null;
 }
 
+export interface V2HomeRevokeDeviceInput {
+  expected_login_epoch?: string | null;
+  expected_device_key?: string | null;
+}
+
 export interface V2HomeRevokeDeviceResult {
   device_id: string;
+  login_epoch?: string | null;
   revoked: boolean;
   complete: boolean;
   pending: ("home" | "relay" | "account")[];
@@ -1769,7 +1779,10 @@ export interface WovraBridge {
     start_home?: boolean;
   }): Promise<V2HomePairingPayload>;
   v2HomeDevices(options?: { offset?: number }): Promise<V2HomeDevicesPage>;
-  v2HomeRevokeDevice(deviceId: string): Promise<V2HomeRevokeDeviceResult>;
+  v2HomeRevokeDevice(
+    deviceId: string,
+    options?: V2HomeRevokeDeviceInput
+  ): Promise<V2HomeRevokeDeviceResult>;
 
   /** Subscribes to live push events emitted by wovrad (timeline, projects, sessions, auth, quota, PTY). */
   onV2Event(listener: (event: V2PushEvent) => void): () => void;

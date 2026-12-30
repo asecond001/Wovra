@@ -5721,6 +5721,16 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     oauthUnboundRefused
   );
 
+  // 2b. Verify P1 #3: revoke_device enforces server expected_login_epoch inside revoking.lock()
+  const staleEpochErr = await page.js<string>(
+    `window.wovra.v2HomeRevokeDevice("ghost-device", { expected_login_epoch: "000000000000000000000000" }).then(() => "OK", (e) => String(e && e.message || e))`
+  );
+  check(
+    "phase4: v2.home.revoke_device rejects mismatched expected_login_epoch with ERR_ACCOUNT_CHANGED",
+    staleEpochErr.includes("ERR_ACCOUNT_CHANGED"),
+    staleEpochErr
+  );
+
   // 2. Blind relay error path: non-loopback plain ws:// MUST be refused with ERR_ENDPOINT_NOT_ALLOWED
   await page.click('[data-input="home-relay-url"]');
   await page.type("ws://evil.example.com:8080");
@@ -6019,6 +6029,128 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     await page.until(`!document.querySelector('[data-modal="landing"]')`, "completed after old-relay removal");
   } finally {
     oldRelayProbe.close();
+  }
+
+  // Verify P1 #1 (Astra Round 2): real email sign-in & OAuth sign-in in LandingFlow NEVER strand busy=true!
+  const openedOauthUrls: string[] = [];
+  const prevOpenLoginPage = testHooks.openLoginPage;
+  testHooks.openLoginPage = (u: string) => openedOauthUrls.push(u);
+  const mockAuthServer = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += String(chunk)));
+    req.on("end", () => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/v1/auth/email/start") {
+        res.end(JSON.stringify({ challenge_id: "ch-e2e-1", expires_in_secs: 300 }));
+        return;
+      }
+      if (req.url === "/v1/auth/token") {
+        res.end(
+          JSON.stringify({
+            access_token: "tok-e2e-access-0123456789abcdef",
+            refresh_token: "tok-e2e-refresh-0123456789abcdef",
+            expires_in_secs: 3600,
+            account: {
+              account_id: "acc-e2e-signin",
+              email: "e2e@example.com",
+              display_name: "E2E Tester",
+            },
+          })
+        );
+        return;
+      }
+      if (req.url === "/v1/devices/register") {
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url?.startsWith("/v1/devices")) {
+        res.end(JSON.stringify({ v: 1, devices: [] }));
+        return;
+      }
+      if (req.url === "/v1/auth/signout") {
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not_found" }));
+    });
+  });
+  await new Promise<void>((r) => mockAuthServer.listen(0, "127.0.0.1", () => r()));
+  const mockAuthPort = (mockAuthServer.address() as net.AddressInfo).port;
+  const mockAuthUrl = `http://127.0.0.1:${mockAuthPort}`;
+  try {
+    await page.js(`window.wovra.v2OnboardingReset()`);
+    await openSettings(page, "devices");
+    await page.click('[data-action="open-landing-from-settings"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`, "Landing Step 1 for real sign-in test");
+
+    // 1. Expand custom service pointing to mock loopback server & test OAuth authorize URL opening + method switch
+    await page.click('[data-action="landing-toggle-custom-service"]');
+    await page.js(`(() => {
+      const inp = document.querySelector('[data-input="landing-custom-service-url"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(inp, ${JSON.stringify(mockAuthUrl)});
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await page.click('[data-input="landing-custom-service-loopback"]');
+    await page.click('[role="tab"]:last-child');
+    await page.click('[data-action="landing-signin-start"]');
+    await page.until(`document.querySelector('[data-input="landing-callback-url"]')`, "OAuth attempt started and callback input shown");
+    check(
+      "phase4: OAuth sign-in opens validated loopback authorize_url via main process",
+      openedOauthUrls.length === 1 && openedOauthUrls[0].startsWith(`${mockAuthUrl}/v1/auth/authorize?`),
+      openedOauthUrls
+    );
+    // Switch back to email tab cleanly (must unlock busy and clear OAuth attempt)
+    await page.click('[role="tab"]:first-child');
+    await page.until(`document.querySelector('[data-input="landing-email"]')`, "switched to email tab");
+    await page.js(`(() => {
+      const inp = document.querySelector('[data-input="landing-email"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(inp, "e2e@example.com");
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await page.click('[data-action="landing-signin-start"]');
+    await page.until(`document.querySelector('[data-input="landing-email-code"]')`, "email code input visible");
+    await page.js(`(() => {
+      const inp = document.querySelector('[data-input="landing-email-code"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(inp, "123456");
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await page.click('[data-action="landing-signin-complete"]');
+    await page.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`,
+      "email sign-in succeeded and advanced to Step 2"
+    );
+    // CRITICAL P1 #1 assertion: Step 2 Save button MUST NOT be disabled / stuck on "正在应用…" after login!
+    const step2SaveAfterLogin = await page.js<{ disabled: boolean; label: string }>(`(() => {
+      const btn = document.querySelector('[data-action="landing-save-home-mode"]');
+      return { disabled: Boolean(btn?.disabled), label: btn?.innerText.trim() ?? "" };
+    })()`);
+    equal(
+      "phase4: after successful email sign-in, Step 2 Save button is enabled (busy cleanly released)",
+      step2SaveAfterLogin,
+      { disabled: false, label: "保存并继续 →" }
+    );
+    await page.click('[data-action="landing-save-home-mode"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`, "signed-in user saved Home -> Step 3");
+    await page.click('[data-action="landing-complete"]');
+    await page.until(`!document.querySelector('[data-modal="landing"]')`, "signed-in user completed Landing into Workbench");
+    const signedInStatus = await page.js<{ completed: boolean; auth_mode: string; login_epoch?: string | null }>(
+      `window.wovra.v2OnboardingStatus({ include_probes: false })`
+    );
+    check(
+      "phase4: signed-in onboarding completes cleanly with server login_epoch",
+      signedInStatus.completed && signedInStatus.auth_mode === "signed_in" && typeof signedInStatus.login_epoch === "string" && signedInStatus.login_epoch.length === 24,
+      signedInStatus
+    );
+    // Reset back to offline_local for clean subsequent checks
+    await page.js(`window.wovra.v2OnboardingReset()`);
+    await page.js(`window.wovra.v2OnboardingSkipLocal({ continue_setup: false })`);
+  } finally {
+    testHooks.openLoginPage = prevOpenLoginPage;
+    mockAuthServer.close();
   }
 
   // 8. Narrow 900x560 Light theme Landing verification + screenshot 05 (using real Settings UI theme switch & reopen)

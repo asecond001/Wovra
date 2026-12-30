@@ -12,6 +12,7 @@ import {
   canManageLocalHomeControls,
   classifyDeviceRevocationBadge,
   deriveAccountScopeKey,
+  deriveIssuedPayloadRouteKey,
   derivePairingRouteKey,
   describeOnboardingError,
   formatRevocationBreakdown,
@@ -20,13 +21,16 @@ import {
 import { encodeQr } from "./qr";
 
 export interface HomeRelayPanelProps {
+  modalSessionId?: number;
   homeStatus: V2HomeStatus | null;
   onboarding: V2OnboardingStatus | null;
   /** Live `home.devices_changed` push signal from `App.tsx` so background revocation retries update UI. */
   lastDeviceEvent?: { seq: number; report: V2HomeRevokeDeviceResult | null };
   onHomeStatusChange?: (next: V2HomeStatus) => void;
   onOnboardingChange?: (next: V2OnboardingStatus) => void;
-  onOpenLanding?: () => void;
+  onRefreshHome?: () => Promise<V2HomeStatus | null>;
+  onRefreshOnboardingAndHome?: () => Promise<void>;
+  onOpenLanding?: (expectedSessionId?: number) => void;
   onStatus: (text: string) => void;
 }
 
@@ -49,14 +53,19 @@ const SOURCE_BADGES: Record<string, string> = {
 interface PendingRevokeConfirm {
   deviceId: string;
   scopeKey: string;
+  loginEpoch: string | null | undefined;
+  deviceKey: string | null;
 }
 
 export function HomeRelayPanel({
+  modalSessionId,
   homeStatus,
   onboarding,
   lastDeviceEvent,
   onHomeStatusChange,
   onOnboardingChange,
+  onRefreshHome,
+  onRefreshOnboardingAndHome,
   onOpenLanding,
   onStatus,
 }: HomeRelayPanelProps) {
@@ -83,8 +92,10 @@ export function HomeRelayPanel({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [copiedPayload, setCopiedPayload] = useState(false);
 
-  // Paginated devices & 3-party revocation (strictly bound to `accountScopeKey`)
+  // Paginated devices & 3-party revocation (strictly bound to server `login_epoch` & `accountScopeKey`)
   const accountScopeKey = useMemo(() => deriveAccountScopeKey(onboarding), [onboarding]);
+  const currentLoginEpoch = onboarding?.login_epoch ?? onboarding?.account?.login_epoch ?? null;
+  const [directoryLoginEpoch, setDirectoryLoginEpoch] = useState<string | null | undefined>(undefined);
   const [devices, setDevices] = useState<V2DeviceDirectoryEntry[]>([]);
   const [knownFrom, setKnownFrom] = useState<Record<string, string[]>>({});
   const [thisDeviceId, setThisDeviceId] = useState("");
@@ -102,12 +113,16 @@ export function HomeRelayPanel({
   const ime = useIme();
   const mountedRef = useRef(true);
   const devicesGenRef = useRef(0);
+  // Ignore cached `lastDeviceEvent` emitted BEFORE this panel mounted so reopening Settings never replays old reports!
+  const mountedEventSeqRef = useRef(lastDeviceEvent?.seq ?? 0);
   const scopeKeyRef = useRef(accountScopeKey);
   scopeKeyRef.current = accountScopeKey;
-  const onHomeStatusChangeRef = useRef(onHomeStatusChange);
-  onHomeStatusChangeRef.current = onHomeStatusChange;
-  const onOnboardingChangeRef = useRef(onOnboardingChange);
-  onOnboardingChangeRef.current = onOnboardingChange;
+  const loginEpochRef = useRef<string | null>(currentLoginEpoch);
+  loginEpochRef.current = currentLoginEpoch;
+  const onRefreshHomeRef = useRef(onRefreshHome);
+  onRefreshHomeRef.current = onRefreshHome;
+  const onRefreshOnboardingAndHomeRef = useRef(onRefreshOnboardingAndHome);
+  onRefreshOnboardingAndHomeRef.current = onRefreshOnboardingAndHome;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -150,11 +165,14 @@ export function HomeRelayPanel({
     }
   }, [pairingPayload, payloadState]);
 
+  // Unified epoch-checked refresh so late reads NEVER overwrite newer writes!
   const refreshHome = useCallback(async () => {
     try {
-      const next = await window.wovra.v2HomeStatus();
-      if (!mountedRef.current) return;
-      onHomeStatusChangeRef.current?.(next);
+      if (onRefreshHomeRef.current) {
+        await onRefreshHomeRef.current();
+      } else {
+        await window.wovra.v2HomeStatus();
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       setError(describeOnboardingError(err));
@@ -178,11 +196,30 @@ export function HomeRelayPanel({
         setNextOffset(null);
         setConfirmRevoke(null);
         setRevocationReport(null);
+        setDirectoryLoginEpoch(undefined);
         setDirectoryStale(true);
         setDevicesAccountErr(page.account_error);
         return;
       }
+      if (
+        append &&
+        page.login_epoch !== undefined &&
+        directoryLoginEpoch !== undefined &&
+        page.login_epoch !== directoryLoginEpoch
+      ) {
+        // Pagination crossed a login epoch boundary -> discard stale page and force fresh reload
+        setDevices([]);
+        setKnownFrom({});
+        setTotalDevices(0);
+        setNextOffset(null);
+        setConfirmRevoke(null);
+        setRevocationReport(null);
+        setDirectoryLoginEpoch(page.login_epoch);
+        setDirectoryStale(true);
+        return;
+      }
       setDirectoryStale(false);
+      setDirectoryLoginEpoch(page.login_epoch ?? null);
       setDevices((prev) => {
         if (!append) return page.devices;
         const seen = new Set(prev.map((d) => d.device_id));
@@ -203,6 +240,7 @@ export function HomeRelayPanel({
         setNextOffset(null);
         setConfirmRevoke(null);
         setRevocationReport(null);
+        setDirectoryLoginEpoch(undefined);
         setDirectoryStale(true);
       }
       setError(msg);
@@ -211,7 +249,7 @@ export function HomeRelayPanel({
         setLoadingDevices(false);
       }
     }
-  }, []);
+  }, [directoryLoginEpoch]);
 
   // Reset and reload device directory whenever the signed-in account / login epoch changes
   useEffect(() => {
@@ -222,20 +260,26 @@ export function HomeRelayPanel({
     setNextOffset(null);
     setConfirmRevoke(null);
     setRevocationReport(null);
+    setDirectoryLoginEpoch(undefined);
     setDirectoryStale(false);
     setDevicesAccountErr(null);
     void refreshHome();
     void loadDevicesPage(0, false);
-  }, [accountScopeKey, refreshHome, loadDevicesPage]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountScopeKey, refreshHome]);
 
-  // Consume live `home.devices_changed` push events so background revocation retries update UI
+  // Consume ONLY NEW `home.devices_changed` push events matching the active server login_epoch
   useEffect(() => {
-    if (!lastDeviceEvent || lastDeviceEvent.seq === 0) return;
+    if (!lastDeviceEvent || lastDeviceEvent.seq <= mountedEventSeqRef.current) return;
+    mountedEventSeqRef.current = lastDeviceEvent.seq;
     const report = lastDeviceEvent.report;
     if (report && typeof report.device_id === "string") {
-      setRevocationReport((prev) =>
-        !prev || prev.device_id === report.device_id ? report : prev
-      );
+      const reportEpoch = report.login_epoch ?? null;
+      if (report.login_epoch === undefined || reportEpoch === loginEpochRef.current) {
+        setRevocationReport((prev) =>
+          !prev || prev.device_id === report.device_id ? report : prev
+        );
+      }
     }
     void loadDevicesPage(0, false);
   }, [lastDeviceEvent, loadDevicesPage]);
@@ -287,11 +331,11 @@ export function HomeRelayPanel({
         ttl_secs: 120,
         start_home: true,
       });
-      const freshHome = await window.wovra.v2HomeStatus().catch(() => null);
+      // Refresh live status through unified epoch-checked reader, but bind payload to ITS OWN issued route & cert fp!
+      await refreshHome();
       if (!mountedRef.current) return;
-      if (freshHome) onHomeStatusChange?.(freshHome);
       setPairingPayload(payload);
-      setPairingRouteKey(derivePairingRouteKey(freshHome ?? homeStatus));
+      setPairingRouteKey(deriveIssuedPayloadRouteKey(payload));
       setPairingInvalidReason(null);
       setNowMs(Date.now());
       setCopiedPayload(false);
@@ -305,7 +349,21 @@ export function HomeRelayPanel({
   };
 
   const handleCopyPayload = () => {
-    if (!pairingPayload || !payloadState.usable) return;
+    if (!pairingPayload) return;
+    // Re-check exact Date.now() and route at the instant of copying!
+    const liveCheck = isPairingPayloadUsable(
+      pairingPayload,
+      pairingRouteKey,
+      currentRouteKey,
+      Date.now()
+    );
+    if (!liveCheck.usable) {
+      setPairingPayload(null);
+      setCopiedPayload(false);
+      setPairingInvalidReason(liveCheck.reason === "none" ? "expired" : liveCheck.reason);
+      onStatus("配对载荷已过期或路由已变更，已取消复制，请重新生成");
+      return;
+    }
     const text = pairingPayload.payload;
     if (navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(text).then(
@@ -331,19 +389,11 @@ export function HomeRelayPanel({
     setBusy(true);
     setError(null);
     try {
-      // Re-verify active account scope with daemon before executing revocation
-      const liveOb = await window.wovra.v2OnboardingStatus({ include_probes: false });
-      if (!mountedRef.current) return;
-      const liveScope = deriveAccountScopeKey(liveOb);
-      if (liveScope !== confirm.scopeKey) {
-        onOnboardingChangeRef.current?.(liveOb);
-        setConfirmRevoke(null);
-        setDirectoryStale(true);
-        setError("账号登录会话已变化，已阻止使用旧确认吊销设备，请刷新后重试。");
-        return;
-      }
-
-      const res = await window.wovra.v2HomeRevokeDevice(confirm.deviceId);
+      // Server atomically checks `expected_login_epoch` & `expected_device_key` inside `revoking.lock()` before writing!
+      const res = await window.wovra.v2HomeRevokeDevice(confirm.deviceId, {
+        ...(confirm.loginEpoch !== undefined ? { expected_login_epoch: confirm.loginEpoch } : {}),
+        ...(confirm.deviceKey ? { expected_device_key: confirm.deviceKey } : {}),
+      });
       if (!mountedRef.current || confirm.scopeKey !== scopeKeyRef.current) return;
       setRevocationReport(res);
       setConfirmRevoke(null);
@@ -360,6 +410,9 @@ export function HomeRelayPanel({
         setConfirmRevoke(null);
         setDirectoryStale(true);
         setDevices([]);
+        setKnownFrom({});
+        setRevocationReport(null);
+        void onRefreshOnboardingAndHomeRef.current?.();
       }
       setError(msg);
     } finally {
@@ -378,20 +431,15 @@ export function HomeRelayPanel({
       onOnboardingChange?.(next);
       setConfirmReset(false);
       await refreshHome();
+      if (!mountedRef.current) return;
       onStatus("已重置引导与登录状态");
-      onOpenLanding?.();
+      // Guarded by original `modalSessionId`: if Settings was closed/replaced while awaiting, does NOT reopen Landing!
+      onOpenLanding?.(modalSessionId);
     } catch (err) {
       if (!mountedRef.current) return;
-      // Even when secret-store cleanup fails, DB state may already be reset -> always re-read live status!
+      // Even when secret-store cleanup fails, DB state may already be reset -> always re-read via epoch-checked reader!
       setError(describeOnboardingError(err));
-      const [freshOb, freshHome] = await Promise.all([
-        window.wovra.v2OnboardingStatus({ include_probes: false }).catch(() => null),
-        window.wovra.v2HomeStatus().catch(() => null),
-      ]);
-      if (mountedRef.current) {
-        if (freshOb) onOnboardingChange?.(freshOb);
-        if (freshHome) onHomeStatusChange?.(freshHome);
-      }
+      await onRefreshOnboardingAndHomeRef.current?.();
     } finally {
       if (mountedRef.current) {
         if (!succeeded) setConfirmReset(false);
@@ -448,7 +496,7 @@ export function HomeRelayPanel({
             type="button"
             className="ghost v2-xs-btn"
             data-action="open-landing-from-settings"
-            onClick={onOpenLanding}
+            onClick={() => onOpenLanding?.(modalSessionId)}
           >
             打开引导页
           </button>
@@ -848,7 +896,12 @@ export function HomeRelayPanel({
                       disabled={busy || isSelf || directoryStale}
                       title={isSelf ? "不能吊销当前设备，请使用重置引导/登出" : "吊销该设备访问权限"}
                       onClick={() =>
-                        setConfirmRevoke({ deviceId: d.device_id, scopeKey: accountScopeKey })
+                        setConfirmRevoke({
+                          deviceId: d.device_id,
+                          scopeKey: accountScopeKey,
+                          loginEpoch: directoryLoginEpoch,
+                          deviceKey: d.ed25519_pubkey ?? null,
+                        })
                       }
                     >
                       吊销访问
