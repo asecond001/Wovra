@@ -1,6 +1,10 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { errorText } from "./errors";
-import { checkTeamIntegrationApproval, type TeamIntegrationReviewedDiff } from "./teamState";
+import {
+  checkTeamIntegrationApproval,
+  type Cm6MountedProof,
+  type TeamIntegrationReviewedDiff,
+} from "./teamState";
 import type {
   ApprovalBinding,
   GraphDetail,
@@ -417,11 +421,14 @@ export function HostTeamIntegrationBar({
   preferredTeamId,
   projects,
   reviewedDiff,
+  mountedCm6Proof,
+  diffSurfaceAvailable,
   diffVisible,
   currentDiffGen,
   busy,
   error,
   onSelectTeam,
+  onSwitchToDefaultLayout,
   onInspectDiff,
   onApprove,
 }: {
@@ -431,11 +438,14 @@ export function HostTeamIntegrationBar({
   preferredTeamId: string | null;
   projects: V2Project[];
   reviewedDiff: TeamIntegrationReviewedDiff | null;
+  mountedCm6Proof: Cm6MountedProof | null;
+  diffSurfaceAvailable: boolean;
   diffVisible: boolean;
   currentDiffGen: number;
   busy: boolean;
   error: string | null;
   onSelectTeam: (teamId: string) => void;
+  onSwitchToDefaultLayout?: () => void;
   onInspectDiff: (team: V2TeamRun) => void;
   onApprove: (team: V2TeamRun, binding: V2TeamApproveIntegrationInput) => void;
 }) {
@@ -485,6 +495,8 @@ export function HostTeamIntegrationBar({
     activeProjectId,
     activeSessionId,
     reviewedDiff,
+    mountedCm6Proof,
+    diffSurfaceAvailable,
     diffVisible,
     currentDiffGen,
   });
@@ -541,11 +553,21 @@ export function HostTeamIntegrationBar({
               {check.blockReason}
             </span>
           )}
+          {!diffSurfaceAvailable && onSwitchToDefaultLayout && (
+            <button
+              type="button"
+              className="host-secondary"
+              data-host="team-switch-layout"
+              onClick={onSwitchToDefaultLayout}
+            >
+              切换为含 Diff 布局
+            </button>
+          )}
           <button
             type="button"
             className="host-secondary"
             data-host="team-inspect-diff"
-            disabled={busy || !proposal.diff_complete}
+            disabled={busy || !proposal.diff_complete || !diffSurfaceAvailable}
             onClick={() => onInspectDiff(team)}
           >
             查看完整 Diff

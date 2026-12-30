@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import * as validate from "../src/main/validate";
+import {
+  activatePanel,
+  layoutHasPanel,
+  layoutPanelIsActive,
+  layoutProblem,
+  SAFE_LAYOUT,
+} from "../src/shared/layout";
 import { parseMarkdown } from "../src/renderer/markdown";
 import {
   availableUserDecisions,
@@ -11,10 +18,13 @@ import {
   checkTeamIntegrationApproval,
   classifyWorkerMessage,
   clearSteerDraftIfVersion,
+  clearTemplateDraftIfMatching,
   countActiveTeamWorkers,
   countReviewFindings,
+  defaultTemplateEditorDraft,
   describeTeamError,
   filterMessagesForWorker,
+  initialTeamStoreState,
   isPendingInputActionRequiredError,
   isScopedResponseFresh,
   isWorkerEventForActiveProject,
@@ -27,14 +37,18 @@ import {
   parseWorkerReviewReport,
   planBlockingSummary,
   readFullTeamIntegrationDiff,
+  rebindComboKey,
   resolveSelectedTeamId,
   sha256HexBytes,
+  teamIntegrationCandidateKey,
+  teamStoreReducer,
   upsertTeamInList,
   upsertWorkerInList,
   validateTeamTemplateForm,
   type TeamIntegrationReviewedDiff,
 } from "../src/renderer/teamState";
 import type {
+  LayoutConfig,
   V2Project,
   V2TeamIntegrationDiffPage,
   V2TeamRun,
@@ -275,6 +289,76 @@ test("P1 #6 & P2 #2: monotonic snapshot merging, live-event preservation, reconn
   assert.equal(merged.messages[1].consumed, true);
   assert.equal(nextWorkerMessagesSyncAfterId(merged.messages, false), 12);
   assert.equal(nextWorkerMessagesSyncAfterId(merged.messages, true), 0);
+
+  // Round 2 P1 #2: Queue-ordered reducer preserves same-batch TEAM_UPSERT -> WORKER_UPSERT (no project_id)
+  // -> stale TEAMS_SNAPSHOT, AND same-millisecond pending detail snapshot NEVER reverts running worker!
+  let store = initialTeamStoreState("proj-1");
+  const batchTeam = mockTeam({
+    team_id: "team-batch",
+    project_id: "proj-1",
+    version: 2,
+    status: "running",
+    created_at_ms: 8000,
+    updated_at_ms: 8000,
+  });
+  const batchWorkerRunning = mockWorker({
+    worker_id: "w-batch",
+    team_id: "team-batch",
+    status: "running",
+    stop_gen: 0,
+    current_round: 1,
+    updated_at_ms: 8000,
+  });
+  store = teamStoreReducer(store, {
+    type: "TEAM_UPSERT",
+    projectId: "proj-1",
+    team: batchTeam,
+  });
+  // Worker event has NO project_id, arriving in the exact same batch right after TEAM_UPSERT
+  store = teamStoreReducer(store, {
+    type: "WORKER_UPSERT",
+    projectId: "proj-1",
+    worker: batchWorkerRunning,
+    payloadProjectId: null,
+  });
+  // Stale TEAMS_SNAPSHOT (v1, missing team-batch) arrives after queued TEAM_UPSERT
+  store = teamStoreReducer(store, {
+    type: "TEAMS_SNAPSHOT",
+    projectId: "proj-1",
+    incoming: [{ ...batchTeam, version: 1, status: "planning", updated_at_ms: 7000 }],
+    seenSinceReqStart: new Set(["team-batch"]),
+    activeSessionId: "sess-1",
+    truncated: false,
+  });
+  assert.equal(store.teams.find((t) => t.team_id === "team-batch")?.version, 2);
+  assert.equal(store.workersByTeam["team-batch"]?.[0]?.status, "running");
+
+  // Same-millisecond, same stop_gen, same current_round stale `pending` snapshot MUST NOT revert `running`!
+  const sameMsPendingWorker = mockWorker({
+    worker_id: "w-batch",
+    team_id: "team-batch",
+    status: "pending",
+    stop_gen: 0,
+    current_round: 1,
+    updated_at_ms: 8000,
+  });
+  store = teamStoreReducer(store, {
+    type: "TEAM_DETAIL_SNAPSHOT",
+    projectId: "proj-1",
+    team: batchTeam,
+    workers: [sameMsPendingWorker],
+    seenSinceReqStart: new Set(["w-batch"]),
+  });
+  assert.equal(store.workersByTeam["team-batch"]?.[0]?.status, "running");
+
+  // Foreign project worker event with no project_id is still rejected
+  store = teamStoreReducer(store, {
+    type: "WORKER_UPSERT",
+    projectId: "proj-1",
+    worker: mockWorker({ worker_id: "w-foreign", team_id: "team-unknown-proj" }),
+    payloadProjectId: null,
+  });
+  assert.equal(store.workersByTeam["team-unknown-proj"], undefined);
 });
 
 test("P1 #7 & P1 #8: preserves manual old-team selection and isolates worker steer drafts & messages", () => {
@@ -348,25 +432,46 @@ test("P2 #3: strictly trusts Reviewer reports, overrides PASS+P1 to CHANGES_REQU
   assert.equal(parsed.verdict_overridden, true);
   assert.deepEqual(countReviewFindings(parsed), { p0: 0, p1: 1, p2: 0, total: 1, blocking: 1 });
 
-  // Huge findings list is bounded to MAX_REVIEW_FINDINGS_DISPLAY with truncation metadata
-  const manyFindings = Array.from({ length: 130 }, (_, i) => ({
-    severity: "P2" as const,
-    file: `f${i}.ts`,
-    line: i,
-    issue: "x".repeat(3000),
-    suggestion: "y".repeat(3000),
-  }));
+  // Huge findings list (100 P2 + 1 P1 at index 100): MUST count ALL findings BEFORE truncating,
+  // prioritize P1 at index 0, override PASS -> CHANGES_REQUESTED, and report P1=1, blocking=1!
+  const hundredP2PlusOneP1 = [
+    ...Array.from({ length: 100 }, (_, i) => ({
+      severity: "P2" as const,
+      file: `f${i}.ts`,
+      line: i,
+      issue: "x".repeat(3000),
+      suggestion: "y".repeat(3000),
+    })),
+    {
+      severity: "P1" as const,
+      file: "critical.ts",
+      line: 99,
+      issue: "Blocking race at tail",
+      suggestion: "Fix lock",
+    },
+  ];
   const bounded = parseWorkerReviewReport({
     verdict: "PASS",
     summary: "z".repeat(6000),
-    findings: manyFindings,
+    findings: hundredP2PlusOneP1,
   });
   assert.ok(bounded);
+  assert.equal(bounded.verdict, "CHANGES_REQUESTED");
+  assert.equal(bounded.verdict_overridden, true);
+  assert.deepEqual(countReviewFindings(bounded), {
+    p0: 0,
+    p1: 1,
+    p2: 100,
+    total: 101,
+    blocking: 1,
+  });
   assert.equal(bounded.findings.length, MAX_REVIEW_FINDINGS_DISPLAY);
+  assert.equal(bounded.findings[0].severity, "P1");
+  assert.equal(bounded.findings[0].file, "critical.ts");
   assert.equal(bounded.findings_truncated, true);
-  assert.equal(bounded.total_findings_count, 130);
+  assert.equal(bounded.total_findings_count, 101);
   assert.ok(bounded.summary.length <= 4001);
-  assert.ok(bounded.findings[0].issue.length <= 2001);
+  assert.ok(bounded.findings[1].issue.length <= 2001);
 
   // Ordinary Lead/Implementer worker JSON MUST NOT render as structured review verdict!
   const jsonMsg: V2TeamWorkerMessage = {
@@ -436,6 +541,79 @@ test("P1 #1 & P1 #4: ADR-002 approval requires full 5-tuple + mandatory digest +
     displayGen: 7,
   };
 
+  const validMounted = {
+    displayGen: 7,
+    candidateKey: teamIntegrationCandidateKey("team-1", candSha, diffSha),
+  };
+
+  // Round 2 P1 #1 Case 1: Custom layout with ONLY session (no Diff panel) is legal layout but MUST block approval!
+  const sessionOnlyLayout: LayoutConfig = {
+    ...SAFE_LAYOUT,
+    root: { type: "panel", id: "custom-root", panel_type: "session", plugin_id: null },
+  };
+  assert.equal(layoutProblem(sessionOnlyLayout), null);
+  assert.equal(layoutHasPanel(sessionOnlyLayout, "diff"), false);
+  assert.equal(layoutPanelIsActive(sessionOnlyLayout, "diff"), false);
+  const noDiffPanel = checkTeamIntegrationApproval({
+    team,
+    project,
+    activeProjectId: "proj-1",
+    activeSessionId: "sess-1",
+    reviewedDiff: validProof,
+    mountedCm6Proof: validMounted,
+    diffSurfaceAvailable: layoutHasPanel(sessionOnlyLayout, "diff"),
+    diffVisible: layoutPanelIsActive(sessionOnlyLayout, "diff"),
+    currentDiffGen: 7,
+  });
+  assert.equal(noDiffPanel.ready, false);
+  assert.match(noDiffPanel.blockReason ?? "", /自定义布局未包含可显示的 Diff 面板/);
+
+  // Round 2 P1 #1 Case 2: Custom layout with Diff tab present but inactive -> blocked until activated!
+  const inactiveDiffLayout: LayoutConfig = {
+    ...SAFE_LAYOUT,
+    root: {
+      type: "tabs",
+      id: "custom-tabs",
+      active_tab: "session",
+      tabs: [
+        { id: "t-sess", title: "会话", panel_type: "session", plugin_id: null },
+        { id: "t-diff", title: "Diff", panel_type: "diff", plugin_id: null },
+      ],
+    },
+  };
+  assert.equal(layoutHasPanel(inactiveDiffLayout, "diff"), true);
+  assert.equal(layoutPanelIsActive(inactiveDiffLayout, "diff"), false);
+  assert.equal(layoutPanelIsActive(activatePanel(inactiveDiffLayout, "diff"), "diff"), true);
+  assert.equal(
+    checkTeamIntegrationApproval({
+      team,
+      project,
+      activeProjectId: "proj-1",
+      activeSessionId: "sess-1",
+      reviewedDiff: validProof,
+      mountedCm6Proof: null,
+      diffSurfaceAvailable: true,
+      diffVisible: false,
+      currentDiffGen: 7,
+    }).ready,
+    false
+  );
+
+  // Round 2 P1 #1 Case 3: Diff downloaded & panel visible, but CM6 failed to mount (`mountedCm6Proof: null`) -> BLOCKED!
+  const mountFailed = checkTeamIntegrationApproval({
+    team,
+    project,
+    activeProjectId: "proj-1",
+    activeSessionId: "sess-1",
+    reviewedDiff: validProof,
+    mountedCm6Proof: null,
+    diffSurfaceAvailable: true,
+    diffVisible: true,
+    currentDiffGen: 7,
+  });
+  assert.equal(mountFailed.ready, false);
+  assert.match(mountFailed.blockReason ?? "", /CodeMirror 6 尚未成功挂载/);
+
   // Mutating ONLY expected_target_sha or test_digest MUST invalidate old review proof!
   const targetMoved = checkTeamIntegrationApproval({
     team: {
@@ -446,6 +624,8 @@ test("P1 #1 & P1 #4: ADR-002 approval requires full 5-tuple + mandatory digest +
     activeProjectId: "proj-1",
     activeSessionId: "sess-1",
     reviewedDiff: validProof,
+    mountedCm6Proof: validMounted,
+    diffSurfaceAvailable: true,
     diffVisible: true,
     currentDiffGen: 7,
   });
@@ -460,6 +640,8 @@ test("P1 #1 & P1 #4: ADR-002 approval requires full 5-tuple + mandatory digest +
     activeProjectId: "proj-1",
     activeSessionId: "sess-1",
     reviewedDiff: validProof,
+    mountedCm6Proof: validMounted,
+    diffSurfaceAvailable: true,
     diffVisible: true,
     currentDiffGen: 7,
   });
@@ -475,6 +657,8 @@ test("P1 #1 & P1 #4: ADR-002 approval requires full 5-tuple + mandatory digest +
     activeProjectId: "proj-1",
     activeSessionId: "sess-1",
     reviewedDiff: validProof,
+    mountedCm6Proof: validMounted,
+    diffSurfaceAvailable: true,
     diffVisible: true,
     currentDiffGen: 7,
   });
@@ -488,6 +672,8 @@ test("P1 #1 & P1 #4: ADR-002 approval requires full 5-tuple + mandatory digest +
       activeProjectId: "proj-1",
       activeSessionId: "sess-1",
       reviewedDiff: validProof,
+      mountedCm6Proof: validMounted,
+      diffSurfaceAvailable: true,
       diffVisible: false,
       currentDiffGen: 7,
     }).ready,
@@ -500,6 +686,8 @@ test("P1 #1 & P1 #4: ADR-002 approval requires full 5-tuple + mandatory digest +
       activeProjectId: "proj-1",
       activeSessionId: "sess-1",
       reviewedDiff: validProof,
+      mountedCm6Proof: validMounted,
+      diffSurfaceAvailable: true,
       diffVisible: true,
       currentDiffGen: 8,
     }).ready,
@@ -512,6 +700,8 @@ test("P1 #1 & P1 #4: ADR-002 approval requires full 5-tuple + mandatory digest +
       activeProjectId: "proj-2",
       activeSessionId: "sess-1",
       reviewedDiff: validProof,
+      mountedCm6Proof: validMounted,
+      diffSurfaceAvailable: true,
       diffVisible: true,
       currentDiffGen: 7,
     }).ready,
@@ -524,19 +714,23 @@ test("P1 #1 & P1 #4: ADR-002 approval requires full 5-tuple + mandatory digest +
       activeProjectId: "proj-1",
       activeSessionId: "sess-2",
       reviewedDiff: validProof,
+      mountedCm6Proof: validMounted,
+      diffSurfaceAvailable: true,
       diffVisible: true,
       currentDiffGen: 7,
     }).ready,
     false
   );
 
-  // Passes ONLY when every binding field, digest, scope, displayGen, and CM6 visibility match
+  // Passes ONLY when every binding field, digest, scope, displayGen, layout surface, visibility & REAL CM6 mount match
   const ok = checkTeamIntegrationApproval({
     team,
     project,
     activeProjectId: "proj-1",
     activeSessionId: "sess-1",
     reviewedDiff: validProof,
+    mountedCm6Proof: validMounted,
+    diffSurfaceAvailable: true,
     diffVisible: true,
     currentDiffGen: 7,
   });
@@ -714,12 +908,19 @@ test("P1 #9: resume payload omits default pending_input_action, requires explici
     { value: "alias:astra", binding: { alias: "astra" } },
   ];
 
+  const comboNeon = rebindComboKey(["implementer"], { implementer: "alias:neon" });
+  const comboAstra = rebindComboKey(["implementer"], { implementer: "alias:astra" });
+  const comboEmpty = rebindComboKey(["implementer"], { implementer: "" });
+
   // Hidden/stale role override (`reviewer`) is dropped; initial pending_input_action is omitted (NOT "migrate")
   const initial = buildTeamResumePayload({
     visibleMissingRoles: ["implementer"],
     rebindSelections: { implementer: "alias:neon", reviewer: "alias:astra" },
     substituteOptions: opts,
     pendingInputAction: "",
+    pendingInputSelectorVisible: true,
+    pendingActionComboKey: comboNeon,
+    currentComboKey: comboNeon,
     requirePendingInputAction: false,
   });
   assert.equal(initial.ok, true);
@@ -728,28 +929,82 @@ test("P1 #9: resume payload omits default pending_input_action, requires explici
     assert.equal(initial.pendingInputAction, undefined);
   }
 
-  // When backend requires explicit decision and user has not chosen, MUST block locally
+  // Round 2 P1 #3 Case 1: Picked `discard`, then reverted to "保持原绑定" (selector hidden) -> MUST NOT submit `discard`!
+  const hiddenDiscard = buildTeamResumePayload({
+    visibleMissingRoles: ["implementer"],
+    rebindSelections: { implementer: "" },
+    substituteOptions: opts,
+    pendingInputAction: "discard",
+    pendingInputSelectorVisible: false,
+    pendingActionComboKey: comboNeon,
+    currentComboKey: comboEmpty,
+    requirePendingInputAction: false,
+  });
+  assert.equal(hiddenDiscard.ok, true);
+  if (hiddenDiscard.ok) {
+    assert.equal(hiddenDiscard.roleBindings, undefined);
+    assert.equal(hiddenDiscard.pendingInputAction, undefined);
+  }
+
+  // Round 2 P1 #3 Case 2: Picked `discard` for Neon, then switched substitute to Astra -> stale `discard` MUST NOT carry over!
+  const changedTarget = buildTeamResumePayload({
+    visibleMissingRoles: ["implementer"],
+    rebindSelections: { implementer: "alias:astra" },
+    substituteOptions: opts,
+    pendingInputAction: "discard",
+    pendingInputSelectorVisible: true,
+    pendingActionComboKey: comboNeon,
+    currentComboKey: comboAstra,
+    requirePendingInputAction: false,
+  });
+  assert.equal(changedTarget.ok, true);
+  if (changedTarget.ok) {
+    assert.deepEqual(changedTarget.roleBindings, { implementer: { alias: "astra" } });
+    assert.equal(changedTarget.pendingInputAction, undefined);
+  }
+
+  // When backend requires explicit decision and user has not chosen for current combo, MUST block locally
   const blocked = buildTeamResumePayload({
     visibleMissingRoles: ["implementer"],
     rebindSelections: { implementer: "alias:neon" },
     substituteOptions: opts,
     pendingInputAction: "",
+    pendingInputSelectorVisible: true,
+    pendingActionComboKey: comboNeon,
+    currentComboKey: comboNeon,
     requirePendingInputAction: true,
   });
   assert.equal(blocked.ok, false);
 
-  // When user explicitly picks "discard", payload includes it cleanly
+  // When user explicitly picks "discard" for the current visible combo, payload includes it cleanly
   const explicitDiscard = buildTeamResumePayload({
     visibleMissingRoles: ["implementer"],
     rebindSelections: { implementer: "alias:neon" },
     substituteOptions: opts,
     pendingInputAction: "discard",
+    pendingInputSelectorVisible: true,
+    pendingActionComboKey: comboNeon,
+    currentComboKey: comboNeon,
     requirePendingInputAction: true,
   });
   assert.equal(explicitDiscard.ok, true);
   if (explicitDiscard.ok) {
     assert.equal(explicitDiscard.pendingInputAction, "discard");
   }
+
+  // Round 2 P1 #4: Template editor drafts are strictly isolated per projectId & version
+  const tplDrafts = {
+    "proj-a": { ...defaultTemplateEditorDraft(), name: "A v2", version: 2 },
+    "proj-b": { ...defaultTemplateEditorDraft(), name: "B v1", version: 1 },
+  };
+  // Late save for proj-a v1 MUST NOT clear proj-a v2 or proj-b!
+  const afterStaleSave = clearTemplateDraftIfMatching(tplDrafts, "proj-a", 1);
+  assert.equal(afterStaleSave["proj-a"].name, "A v2");
+  assert.equal(afterStaleSave["proj-b"].name, "B v1");
+  // Exact version match for proj-a v2 clears ONLY proj-a, leaving proj-b untouched!
+  const afterExactSave = clearTemplateDraftIfMatching(tplDrafts, "proj-a", 2);
+  assert.equal(afterExactSave["proj-a"].name, "");
+  assert.equal(afterExactSave["proj-b"].name, "B v1");
 });
 
 test("teamState guards paired-remote, validates templates & IPC args, and maps user decisions/errors", () => {

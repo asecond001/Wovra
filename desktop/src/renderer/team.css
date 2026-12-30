@@ -600,6 +600,27 @@
   word-break: break-all;
 }
 
+.team-worker-worktree-details {
+  margin-top: 2px;
+}
+
+.team-worker-worktree-summary {
+  cursor: pointer;
+  color: var(--fg-muted);
+  font-size: 11px;
+  user-select: none;
+  list-style: disclosure-closed inside;
+}
+
+.team-worker-worktree-details[open] > .team-worker-worktree-summary {
+  list-style: disclosure-open inside;
+  margin-bottom: 4px;
+}
+
+.team-worker-worktree-body {
+  padding-top: 2px;
+}
+
 .team-worker-messages {
   flex: 1;
   min-height: 0;
@@ -846,8 +867,9 @@
     gap: 2px;
     font-size: 11px;
   }
-  .team-worker-worktree-line {
-    display: none;
+  .team-worker-worktree-summary {
+    font-size: 10.5px;
+    line-height: 1.25;
   }
   .team-worker-messages {
     min-height: 86px;

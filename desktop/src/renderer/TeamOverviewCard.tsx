@@ -20,8 +20,10 @@ import {
   loopPolicyLabel,
   parseWorkerReviewReport,
   planNeedsLoginAction,
+  rebindComboKey,
   roleLabel,
   TEAM_STATUS_META,
+  type ParsedReviewReport,
 } from "./teamState";
 
 export interface TeamOverviewCardProps {
@@ -76,18 +78,12 @@ export function TeamOverviewCard({
   const [decisionNote, setDecisionNote] = useState("");
   const [expandedReviewFeat, setExpandedReviewFeat] = useState<string | null>(null);
   const [rebindMap, setRebindMap] = useState<Record<string, string>>({});
-  const [pendingAction, setPendingAction] = useState<V2PendingInputAction | "">("");
+  const [pendingActionState, setPendingActionState] = useState<{
+    action: V2PendingInputAction | "";
+    comboKey: string;
+  }>({ action: "", comboKey: "" });
   const [localResumeError, setLocalResumeError] = useState<string | null>(null);
   const noteIme = useIme();
-
-  // P1 #9: Bind rebind selections and `pending_input_action` strictly to the current recovery generation.
-  const recoveryGenKey = `${team.team_id}:${team.version}:${team.status}`;
-  useEffect(() => {
-    setRebindMap({});
-    setPendingAction("");
-    setLocalResumeError(null);
-    setConfirmCancel(false);
-  }, [recoveryGenKey]);
 
   const teamWorkers = useMemo(
     () => workers.filter((w) => w.team_id === team.team_id),
@@ -101,6 +97,26 @@ export function TeamOverviewCard({
     for (const m of team.missing_providers ?? []) roles.add(m.role);
     return [...roles];
   }, [team.unresolved_roles, team.missing_providers]);
+
+  const currentComboKey = useMemo(
+    () => rebindComboKey(missingRoles, rebindMap),
+    [missingRoles, rebindMap]
+  );
+
+  // P1 #3 (orig P1 #9): Bind rebind selections strictly to current recovery generation.
+  const recoveryGenKey = `${team.team_id}:${team.version}:${team.status}`;
+  useEffect(() => {
+    setRebindMap({});
+    setPendingActionState({ action: "", comboKey: "" });
+    setLocalResumeError(null);
+    setConfirmCancel(false);
+  }, [recoveryGenKey]);
+
+  // Any change to the selected role/target combination immediately clears any prior pending_input_action!
+  useEffect(() => {
+    setPendingActionState({ action: "", comboKey: currentComboKey });
+    setLocalResumeError(null);
+  }, [currentComboKey]);
 
   const substituteOptions = useMemo(() => {
     if (!catalog) return [];
@@ -138,13 +154,18 @@ export function TeamOverviewCard({
   const showPendingInputSelector =
     pendingActionRequired ||
     (hasVisibleRebindChoice && Boolean(team.planning_completed || team.needs_resume));
+  const displayedPendingAction: V2PendingInputAction | "" =
+    pendingActionState.comboKey === currentComboKey ? pendingActionState.action : "";
 
   const handleResumeClick = async () => {
     const built = buildTeamResumePayload({
       visibleMissingRoles: missingRoles,
       rebindSelections: rebindMap,
       substituteOptions,
-      pendingInputAction: pendingAction,
+      pendingInputAction: pendingActionState.action,
+      pendingInputSelectorVisible: showPendingInputSelector,
+      pendingActionComboKey: pendingActionState.comboKey,
+      currentComboKey,
       requirePendingInputAction: pendingActionRequired,
     });
     if (!built.ok) {
@@ -254,7 +275,7 @@ export function TeamOverviewCard({
               label: feat.status,
               tone: "idle" as const,
             };
-            const review = feat.latest_review
+            const review: ParsedReviewReport | null = feat.latest_review
               ? (parseWorkerReviewReport(feat.latest_review) ?? feat.latest_review)
               : null;
             const counts = countReviewFindings(review);
@@ -371,7 +392,7 @@ export function TeamOverviewCard({
                     >
                       {reviewExpanded
                         ? "收起发现"
-                        : `查看 ${review.findings.length} 项审查发现`}
+                        : `查看 ${counts.total} 项审查发现${review.findings_truncated ? "（已截断）" : ""}`}
                     </button>
                   )}
                 </div>
@@ -380,6 +401,9 @@ export function TeamOverviewCard({
                   <div className="v2-muted-note" data-feature-review-summary={feat.feature_id}>
                     {review.summary}
                     {review.verdict_overridden ? "（存在 P0/P1，系统已强制判为 CHANGES_REQUESTED）" : ""}
+                    {review.findings_truncated
+                      ? `（共 ${review.total_findings_count} 项发现，仅展示优先排序后的前 ${review.findings.length} 项）`
+                      : ""}
                   </div>
                 )}
 
@@ -479,10 +503,13 @@ export function TeamOverviewCard({
                 id={`pending-action-${team.team_id}`}
                 className="v2-compact-select"
                 data-select="pending-input-action"
-                value={pendingAction}
+                value={displayedPendingAction}
                 onChange={(e) => {
                   setLocalResumeError(null);
-                  setPendingAction(e.target.value as V2PendingInputAction | "");
+                  setPendingActionState({
+                    action: e.target.value as V2PendingInputAction | "",
+                    comboKey: currentComboKey,
+                  });
                 }}
               >
                 <option value="">

@@ -216,14 +216,17 @@ impl Keychain {
     const PROGRAM: &str = "/usr/bin/security";
 
     fn from_env() -> Self {
-        match std::env::var_os(ENV_KEYCHAIN_FILE) {
+        Self::from_env_value(std::env::var_os(ENV_KEYCHAIN_FILE))
+    }
+
+    fn from_env_value(raw: Option<std::ffi::OsString>) -> Self {
+        match raw {
             None => Self { target: KeychainTarget::Default },
-            Some(v) if v.is_empty() => Self { target: KeychainTarget::Default },
+            // Any explicitly set value—including empty string—must validate; never fall back to Default!
             Some(v) => {
                 let path = PathBuf::from(v);
                 match validate_explicit_keychain_path(&path) {
                     Ok(_) => Self { target: KeychainTarget::Explicit(path) },
-                    // Fail closed: never silently fall back to the host user's default keychain.
                     Err(why) => Self { target: KeychainTarget::Invalid(why) },
                 }
             }
@@ -554,7 +557,15 @@ esac
             assert_eq!(code(r), "ERR_SECURE_STORAGE_UNAVAILABLE");
         }
 
-        // Reject unsafe explicit paths fail-closed (never fall back to user default keychain).
+        // Reject unsafe explicit paths fail-closed (never fall back to user default keychain),
+        // including an explicitly set empty `WOVRA_KEYCHAIN_FILE=""`.
+        assert!(matches!(Keychain::from_env_value(None).target, KeychainTarget::Default));
+        let empty_env_store =
+            OsSecretStore { items: Box::new(Keychain::from_env_value(Some(std::ffi::OsString::from("")))) };
+        assert_eq!(code(empty_env_store.put("k", "x")), "ERR_SECURE_STORAGE_UNAVAILABLE");
+        assert_eq!(code(empty_env_store.get("k").map(|_| ())), "ERR_SECURE_STORAGE_UNAVAILABLE");
+        assert_eq!(code(empty_env_store.delete("k")), "ERR_SECURE_STORAGE_UNAVAILABLE");
+
         assert!(validate_explicit_keychain_path(std::path::Path::new("rel.keychain-db")).is_err());
         assert!(validate_explicit_keychain_path(&tmp.path().join("bad\"quote.keychain-db")).is_err());
         assert!(validate_explicit_keychain_path(&tmp.path().join("wrong-ext.txt")).is_err());

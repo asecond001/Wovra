@@ -1,5 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { activatePanel, layoutProblem, presetToLayout, SAFE_LAYOUT } from "../shared/layout";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  activatePanel,
+  layoutHasPanel,
+  layoutPanelIsActive,
+  layoutProblem,
+  presetToLayout,
+  SAFE_LAYOUT,
+} from "../shared/layout";
 import type {
   ApprovalBinding,
   CreatedTask,
@@ -116,16 +123,15 @@ import {
   checkTeamIntegrationApproval,
   countActiveTeamWorkers,
   describeTeamError,
+  initialTeamStoreState,
   isScopedResponseFresh,
   isWorkerEventForActiveProject,
-  mergeTeamsSnapshot,
   mergeWorkerMessages,
-  mergeWorkersSnapshot,
   nextWorkerMessagesSyncAfterId,
   readFullTeamIntegrationDiff,
-  resolveSelectedTeamId,
-  upsertTeamInList,
-  upsertWorkerInList,
+  teamIntegrationCandidateKey,
+  teamStoreReducer,
+  type Cm6MountedProof,
   type TeamIntegrationReviewedDiff,
 } from "./teamState";
 import { TerminalPanel, useTerminal } from "./TerminalPanel";
@@ -358,21 +364,22 @@ export function App() {
     sessionId: activeSessionIdForProject,
   };
 
-  // Phase 6: Multi-Agent Team state with strict `(conn, projectId, sessionId, teamId, workerId, gen)` isolation
-  const [teams, setTeams] = useState<V2TeamRun[]>([]);
+  // Phase 6: Multi-Agent Team state managed via a single queue-ordered reducer (P1 #2 / orig P1 #6)
+  // so live `team.updated` / `team.worker.updated` events and async snapshots never race or drop updates.
+  const [teamStore, dispatchTeamStore] = useReducer(teamStoreReducer, null, initialTeamStoreState);
+  const teams = teamStore.teams;
+  const teamsTruncated = teamStore.teamsTruncated;
+  const selectedTeamId = teamStore.selection.teamId;
+  const selectedWorkerId = teamStore.selection.workerId;
+  const teamWorkersByTeam = teamStore.workersByTeam;
   const [teamsError, setTeamsError] = useState<string | null>(null);
-  const [teamSelection, setTeamSelection] = useState<{
-    teamId: string | null;
-    workerId: string | null;
-  }>({ teamId: null, workerId: null });
-  const selectedTeamId = teamSelection.teamId;
-  const selectedWorkerId = teamSelection.workerId;
-  const [teamWorkersByTeam, setTeamWorkersByTeam] = useState<Record<string, V2TeamWorker[]>>({});
   const [workerMessagesState, setWorkerMessagesState] = useState<{
     workerId: string | null;
     messages: V2TeamWorkerMessage[];
+    hasMoreAfter: boolean;
+    nextAfterId: number;
     error: string | null;
-  }>({ workerId: null, messages: [], error: null });
+  }>({ workerId: null, messages: [], hasMoreAfter: false, nextAfterId: 0, error: null });
   const [loadingWorkerMessages, setLoadingWorkerMessages] = useState(false);
   const [teamTemplates, setTeamTemplates] = useState<V2TeamTemplate[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
@@ -381,16 +388,25 @@ export function App() {
   const [teamPlanLoading, setTeamPlanLoading] = useState(false);
   const [teamPlanError, setTeamPlanError] = useState<string | null>(null);
   const [teamBusyScopes, setTeamBusyScopes] = useState<Record<string, number>>({});
-  const [teamError, setTeamError] = useState<string | null>(null);
+  // P1 #3: Scope team errors strictly to `(teamId, version)` so Team A's error never bleeds into Team B.
+  const [teamError, setTeamError] = useState<{
+    teamId: string | null;
+    version: number | null;
+    message: string;
+  } | null>(null);
   const [teamIntegrationError, setTeamIntegrationError] = useState<string | null>(null);
   const [teamReviewedDiff, setTeamReviewedDiff] = useState<TeamIntegrationReviewedDiff | null>(
     null
   );
+  // P1 #1: Real CodeMirror 6 DOM mount proof reported back ONLY when EditorView actually mounts!
+  const [mountedCm6Proof, setMountedCm6Proof] = useState<Cm6MountedProof | null>(null);
 
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   const v2ProjectsRef = useRef<V2Project[]>(v2Projects);
   v2ProjectsRef.current = v2Projects;
+  const approvalsRef = useRef<V2Approval[]>(approvals);
+  approvalsRef.current = approvals;
   const teamsRef = useRef<V2TeamRun[]>(teams);
   teamsRef.current = teams;
   const selectedTeamIdRef = useRef<string | null>(selectedTeamId);
@@ -401,8 +417,12 @@ export function App() {
   workerMessagesStateRef.current = workerMessagesState;
   const teamReviewedDiffRef = useRef<TeamIntegrationReviewedDiff | null>(teamReviewedDiff);
   teamReviewedDiffRef.current = teamReviewedDiff;
+  const mountedCm6ProofRef = useRef<Cm6MountedProof | null>(mountedCm6Proof);
+  mountedCm6ProofRef.current = mountedCm6Proof;
   const pingPidRef = useRef<number>(ping?.pid ?? 0);
   pingPidRef.current = ping?.pid ?? 0;
+  const commitOnboardingRef = useRef<(next: V2OnboardingStatus) => void>(() => undefined);
+  const loadOnboardingAndHomeRef = useRef<() => Promise<void>>(async () => undefined);
 
   const teamScopeEpochRef = useRef(0);
   const teamsListGenRef = useRef(0);
@@ -433,11 +453,15 @@ export function App() {
     const gen = ++teamsListGenRef.current;
     const scopeEpoch = teamScopeEpochRef.current;
     if (!projectId || pairedRef.current) {
-      setTeams([]);
+      dispatchTeamStore({ type: "RESET_PROJECT", projectId: null });
       setTeamsError(null);
-      setTeamSelection({ teamId: null, workerId: null });
-      setTeamWorkersByTeam({});
-      setWorkerMessagesState({ workerId: null, messages: [], error: null });
+      setWorkerMessagesState({
+        workerId: null,
+        messages: [],
+        hasMoreAfter: false,
+        nextAfterId: 0,
+        error: null,
+      });
       return;
     }
     const seenSinceReqStart = new Set<string>();
@@ -455,25 +479,72 @@ export function App() {
       ) {
         return;
       }
-      const preserveIds = new Set<string>();
-      if (selectedTeamIdRef.current) preserveIds.add(selectedTeamIdRef.current);
-      const merged = mergeTeamsSnapshot(teamsRef.current, res.teams, {
+      const truncated = res.teams.length >= 200;
+      const incoming = [...res.teams];
+      const loadedIds = new Set(incoming.map((t) => t.team_id));
+
+      // P2 #1: On cold start when >200 teams exist or pending approvals reference an older team,
+      // explicitly fetch active-session teams & pending-approval teams so none are lost behind the 200 cap!
+      const extraPromises: Promise<void>[] = [];
+      const curSess = activeSessionRef.current;
+      if (truncated && curSess && curSess !== NO_SESSION) {
+        extraPromises.push(
+          window.wovra
+            .v2TeamList({ project_id: projectId, session_id: curSess, limit: 50 })
+            .then((sessRes) => {
+              for (const t of sessRes.teams) {
+                if (t.project_id === projectId && !loadedIds.has(t.team_id)) {
+                  loadedIds.add(t.team_id);
+                  incoming.push(t);
+                }
+              }
+            })
+            .catch(() => undefined)
+        );
+      }
+      const pendingApprovalTeamIds = new Set<string>();
+      for (const ap of approvalsRef.current) {
+        if (ap.project_id === projectId && ap.team_id && !loadedIds.has(ap.team_id)) {
+          pendingApprovalTeamIds.add(ap.team_id);
+        }
+      }
+      for (const tid of pendingApprovalTeamIds) {
+        extraPromises.push(
+          window.wovra
+            .v2TeamGet(tid)
+            .then((d) => {
+              if (d.team.project_id === projectId && !loadedIds.has(d.team.team_id)) {
+                loadedIds.add(d.team.team_id);
+                incoming.push(d.team);
+              }
+            })
+            .catch(() => undefined)
+        );
+      }
+      if (extraPromises.length > 0) {
+        await Promise.all(extraPromises);
+        if (
+          scopeEpoch !== teamScopeEpochRef.current ||
+          !isScopedResponseFresh({
+            expectedScope: projectId,
+            liveScope: activeProjectIdRef.current ?? "",
+            requestGen: gen,
+            latestGen: teamsListGenRef.current,
+          })
+        ) {
+          return;
+        }
+      }
+
+      dispatchTeamStore({
+        type: "TEAMS_SNAPSHOT",
         projectId,
+        incoming,
         seenSinceReqStart,
-        preserveIds,
+        activeSessionId: activeSessionRef.current,
+        truncated,
       });
-      setTeams(merged);
       setTeamsError(null);
-      setTeamSelection((prev) => {
-        const nextTeamId = resolveSelectedTeamId({
-          currentSelectedTeamId: prev.teamId,
-          teams: merged,
-          activeSessionId: activeSessionRef.current,
-          sessionChanged: false,
-        });
-        if (nextTeamId === prev.teamId) return prev;
-        return { teamId: nextTeamId, workerId: null };
-      });
     } catch (err) {
       if (scopeEpoch === teamScopeEpochRef.current && gen === teamsListGenRef.current) {
         setTeamsError(describeTeamError(err));
@@ -511,15 +582,12 @@ export function App() {
         return;
       }
       if (res.team.project_id !== expectedProject) return;
-      setTeams((prev) => upsertTeamInList(prev, res.team));
-      let mergedWorkersForSelection: V2TeamWorker[] = res.workers;
-      setTeamWorkersByTeam((prev) => {
-        const merged = mergeWorkersSnapshot(prev[teamId] ?? [], res.workers, {
-          teamId,
-          seenSinceReqStart: seenWorkers,
-        });
-        mergedWorkersForSelection = merged;
-        return { ...prev, [teamId]: merged };
+      dispatchTeamStore({
+        type: "TEAM_DETAIL_SNAPSHOT",
+        projectId: expectedProject,
+        team: res.team,
+        workers: res.workers,
+        seenSinceReqStart: seenWorkers,
       });
       // Invalidate reviewed diff if the team's proposal tuple changed
       const curRev = teamReviewedDiffRef.current;
@@ -538,13 +606,6 @@ export function App() {
           setTeamReviewedDiff(null);
         }
       }
-      setTeamSelection((prev) => {
-        if (prev.teamId !== teamId) return prev;
-        if (prev.workerId && mergedWorkersForSelection.some((w) => w.worker_id === prev.workerId)) {
-          return prev;
-        }
-        return { teamId, workerId: mergedWorkersForSelection[0]?.worker_id ?? null };
-      });
     } catch {
       // Transient detail refresh error; user can click 刷新
     } finally {
@@ -586,78 +647,108 @@ export function App() {
     }
   }, []);
 
-  const loadWorkerMessages = useCallback(async (workerId: string | null, fullSync = false) => {
-    const gen = ++workerMsgsGenRef.current;
-    const scopeEpoch = teamScopeEpochRef.current;
-    if (!workerId || pairedRef.current) {
-      setWorkerMessagesState({ workerId: null, messages: [], error: null });
-      setLoadingWorkerMessages(false);
-      return;
-    }
-    setLoadingWorkerMessages(true);
-    setWorkerMessagesState((prev) =>
-      prev.workerId === workerId
-        ? { ...prev, error: null }
-        : { workerId, messages: [], error: null }
-    );
-    try {
-      const PAGE_LIMIT = 200;
-      const MAX_PAGES = 25;
-      const currentForWorker =
-        workerMessagesStateRef.current.workerId === workerId
-          ? workerMessagesStateRef.current.messages
-          : [];
-      let afterId = nextWorkerMessagesSyncAfterId(currentForWorker, fullSync);
-      const fetched: V2TeamWorkerMessage[] = [];
-
-      for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx += 1) {
-        const res = await window.wovra.v2TeamWorkerMessages(workerId, {
-          ...(afterId > 0 ? { after_id: afterId } : {}),
-          limit: PAGE_LIMIT,
-        });
-        if (
-          scopeEpoch !== teamScopeEpochRef.current ||
-          !isScopedResponseFresh({
-            expectedScope: workerId,
-            liveScope: selectedWorkerIdRef.current ?? "",
-            requestGen: gen,
-            latestGen: workerMsgsGenRef.current,
-          })
-        ) {
-          return;
-        }
-        const batch = res.messages.filter((m) => m.worker_id === workerId);
-        fetched.push(...batch);
-        if (batch.length < PAGE_LIMIT) break;
-        const lastId = batch[batch.length - 1].id;
-        if (lastId <= afterId) break;
-        afterId = lastId;
-      }
-
-      setWorkerMessagesState((prev) => {
-        const base = prev.workerId === workerId ? prev.messages : [];
-        return {
-          workerId,
-          messages: mergeWorkerMessages(workerId, base, fetched).messages,
+  const loadWorkerMessages = useCallback(
+    async (
+      workerId: string | null,
+      mode: "initial" | "incremental" | "continue" = "initial"
+    ) => {
+      const gen = ++workerMsgsGenRef.current;
+      const scopeEpoch = teamScopeEpochRef.current;
+      if (!workerId || pairedRef.current) {
+        setWorkerMessagesState({
+          workerId: null,
+          messages: [],
+          hasMoreAfter: false,
+          nextAfterId: 0,
           error: null,
-        };
-      });
-    } catch (err) {
-      if (
-        scopeEpoch === teamScopeEpochRef.current &&
-        gen === workerMsgsGenRef.current &&
-        selectedWorkerIdRef.current === workerId
-      ) {
-        setWorkerMessagesState((prev) => ({
-          workerId,
-          messages: prev.workerId === workerId ? prev.messages : [],
-          error: describeTeamError(err),
-        }));
+        });
+        setLoadingWorkerMessages(false);
+        return;
       }
-    } finally {
-      if (gen === workerMsgsGenRef.current) setLoadingWorkerMessages(false);
-    }
-  }, []);
+      setLoadingWorkerMessages(true);
+      setWorkerMessagesState((prev) =>
+        prev.workerId === workerId
+          ? { ...prev, error: null }
+          : { workerId, messages: [], hasMoreAfter: false, nextAfterId: 0, error: null }
+      );
+      try {
+        const PAGE_LIMIT = 200;
+        const MAX_PAGES = 25;
+        const curState = workerMessagesStateRef.current;
+        const currentForWorker = curState.workerId === workerId ? curState.messages : [];
+        let afterId =
+          mode === "continue"
+            ? curState.workerId === workerId
+              ? curState.nextAfterId
+              : 0
+            : nextWorkerMessagesSyncAfterId(currentForWorker, mode === "initial");
+        const fetched: V2TeamWorkerMessage[] = [];
+        let hasMoreAfter = false;
+
+        for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx += 1) {
+          const res = await window.wovra.v2TeamWorkerMessages(workerId, {
+            ...(afterId > 0 ? { after_id: afterId } : {}),
+            limit: PAGE_LIMIT,
+          });
+          if (
+            scopeEpoch !== teamScopeEpochRef.current ||
+            !isScopedResponseFresh({
+              expectedScope: workerId,
+              liveScope: selectedWorkerIdRef.current ?? "",
+              requestGen: gen,
+              latestGen: workerMsgsGenRef.current,
+            })
+          ) {
+            return;
+          }
+          const batch = res.messages.filter((m) => m.worker_id === workerId);
+          fetched.push(...batch);
+          if (batch.length < PAGE_LIMIT) {
+            hasMoreAfter = false;
+            break;
+          }
+          const lastId = batch[batch.length - 1].id;
+          if (lastId <= afterId) {
+            hasMoreAfter = false;
+            break;
+          }
+          afterId = lastId;
+          if (pageIdx === MAX_PAGES - 1) {
+            hasMoreAfter = true;
+          }
+        }
+
+        setWorkerMessagesState((prev) => {
+          const base = prev.workerId === workerId ? prev.messages : [];
+          const merged = mergeWorkerMessages(workerId, base, fetched);
+          return {
+            workerId,
+            messages: merged.messages,
+            hasMoreAfter,
+            nextAfterId: Math.max(afterId, merged.maxId),
+            error: null,
+          };
+        });
+      } catch (err) {
+        if (
+          scopeEpoch === teamScopeEpochRef.current &&
+          gen === workerMsgsGenRef.current &&
+          selectedWorkerIdRef.current === workerId
+        ) {
+          setWorkerMessagesState((prev) => ({
+            workerId,
+            messages: prev.workerId === workerId ? prev.messages : [],
+            hasMoreAfter: prev.workerId === workerId ? prev.hasMoreAfter : false,
+            nextAfterId: prev.workerId === workerId ? prev.nextAfterId : 0,
+            error: describeTeamError(err),
+          }));
+        }
+      } finally {
+        if (gen === workerMsgsGenRef.current) setLoadingWorkerMessages(false);
+      }
+    },
+    []
+  );
 
   // Responsive width tracking (P1 #11: keep center canvas >= MIN_CANVAS_PX even at 900x560).
   useEffect(() => {
@@ -1000,8 +1091,49 @@ export function App() {
   const activeNow = useRef(activeSessionId);
   activeNow.current = activeSessionId;
   const openImported = useCallback(
-    (sid: string, projectId: string, restore: boolean, isWanted: () => boolean) => {
+    async (sid: string, projectId: string, restore: boolean, isWanted: () => boolean) => {
       const was = activeNow.current;
+      const modalAtStart = activeModalRef.current;
+      const modalIdAtStart = modalInstanceIdRef.current;
+      const needsOnboardingComplete =
+        modalAtStart?.kind === "import" &&
+        Boolean(modalAtStart.returnToLanding) &&
+        !v2OnboardingRef.current?.completed;
+
+      // P2 #3 (orig P2 #5): Await `v2OnboardingComplete()` and verify `completed === true`,
+      // onboarding epoch, and modal ownership before opening an imported session into Workbench.
+      if (needsOnboardingComplete) {
+        const obEpochBefore = onboardingEpochRef.current;
+        try {
+          const done = await window.wovra.v2OnboardingComplete();
+          if (!isWanted() || modalInstanceIdRef.current !== modalIdAtStart) return "not_wanted";
+          if (onboardingEpochRef.current !== obEpochBefore) {
+            await loadOnboardingAndHomeRef.current();
+            if (!isWanted() || modalInstanceIdRef.current !== modalIdAtStart) return "not_wanted";
+            if (!v2OnboardingRef.current?.completed) {
+              return {
+                reason: "failed" as const,
+                message: "初始引导状态已变更，请返回引导页确认 Home 状态并重试",
+              };
+            }
+          } else {
+            commitOnboardingRef.current(done);
+            if (!done.completed) {
+              return {
+                reason: "failed" as const,
+                message: "初始引导尚未完成（请先确认 Home 模式可用），无法直接进入工作台",
+              };
+            }
+          }
+        } catch (err) {
+          if (!isWanted() || modalInstanceIdRef.current !== modalIdAtStart) return "not_wanted";
+          return {
+            reason: "failed" as const,
+            message: `完成初始引导失败，请返回引导页重试：${errorText(err)}`,
+          };
+        }
+      }
+
       return openWhenThere(
         {
           look: async () => {
@@ -1017,19 +1149,16 @@ export function App() {
           isListed: async () =>
             (await lists.reload()).sessions.some((s) => s.session_id === sid && s.project_id === projectId),
           show: () => {
-            const cur = activeModalRef.current;
-            if (cur?.kind === "import" && cur.returnToLanding && !v2OnboardingRef.current?.completed) {
-              void window.wovra
-                .v2OnboardingComplete()
-                .then((done) => commitOnboarding(done))
-                .catch(() => undefined);
-            }
+            if (modalInstanceIdRef.current !== modalIdAtStart) return;
             closeModal();
             setActiveSessionId(sid);
           },
         },
         restore,
-        () => isWanted() && activeNow.current === was
+        () =>
+          isWanted() &&
+          activeNow.current === was &&
+          modalInstanceIdRef.current === modalIdAtStart
       );
     },
     [lists, closeModal]
@@ -1141,8 +1270,10 @@ export function App() {
 
   const commitOnboarding = useCallback((next: V2OnboardingStatus) => {
     onboardingEpochRef.current += 1;
+    v2OnboardingRef.current = next;
     setV2Onboarding(next);
   }, []);
+  commitOnboardingRef.current = commitOnboarding;
 
   const mergeOnboardingProbes = useCallback(
     (probed: V2OnboardingStatus, expectedEpoch: number) => {
@@ -1183,6 +1314,7 @@ export function App() {
       window.wovra.v2HomeStatus(),
     ]);
     if (obRead === onboardingEpochRef.current && obOutcome.status === "fulfilled") {
+      v2OnboardingRef.current = obOutcome.value;
       setV2Onboarding(obOutcome.value);
     }
     if (homeRead === homeEpochRef.current) {
@@ -1194,6 +1326,7 @@ export function App() {
       }
     }
   }, []);
+  loadOnboardingAndHomeRef.current = loadOnboardingAndHome;
   const mergeProviders = useCallback((changed: V2ProviderStatus[]) => {
     catalogReads.current++;
     setV2Providers((prev) => {
@@ -1337,7 +1470,7 @@ export function App() {
     void loadTeamsForProject(activeProjectIdRef.current);
     void loadTeamTemplates(activeProjectIdRef.current);
     if (selectedTeamIdRef.current) void loadTeamDetail(selectedTeamIdRef.current);
-    if (selectedWorkerIdRef.current) void loadWorkerMessages(selectedWorkerIdRef.current, true);
+    if (selectedWorkerIdRef.current) void loadWorkerMessages(selectedWorkerIdRef.current, "initial");
   }, [
     loadV2Workspace,
     loadV2ProvidersAndCatalog,
@@ -1402,9 +1535,10 @@ export function App() {
           if (pairedRef.current) break;
           const team = ev.payload?.team as V2TeamRun | undefined;
           if (!team || typeof team.team_id !== "string") break;
-          if (team.project_id === activeProjectIdRef.current) {
+          const liveProj = activeProjectIdRef.current;
+          if (liveProj && team.project_id === liveProj) {
             for (const seen of activeListSeenSetsRef.current) seen.add(team.team_id);
-            setTeams((prev) => upsertTeamInList(prev, team));
+            dispatchTeamStore({ type: "TEAM_UPSERT", projectId: liveProj, team });
             // Invalidate reviewed diff if proposal tuple changed or left `awaiting_integration`
             const curRev = teamReviewedDiffRef.current;
             if (curRev && curRev.teamId === team.team_id) {
@@ -1441,31 +1575,31 @@ export function App() {
           if (pairedRef.current) break;
           const worker = ev.payload?.worker as V2TeamWorker | undefined;
           if (!worker || typeof worker.worker_id !== "string") break;
+          const liveProj = activeProjectIdRef.current;
+          if (!liveProj) break;
           const payloadProjId =
             typeof ev.payload?.project_id === "string" ? ev.payload.project_id : null;
-          if (
-            !isWorkerEventForActiveProject({
-              activeProjectId: activeProjectIdRef.current,
-              teams: teamsRef.current,
-              workerTeamId: worker.team_id,
-              payloadProjectId: payloadProjId,
-            })
-          ) {
-            break;
-          }
           const detailSeen = activeDetailSeenSetsRef.current.get(worker.team_id);
           if (detailSeen) {
             for (const s of detailSeen) s.add(worker.worker_id);
           }
-          setTeamWorkersByTeam((prev) => ({
-            ...prev,
-            [worker.team_id]: upsertWorkerInList(prev[worker.team_id] ?? [], worker),
-          }));
-          setTeamSelection((prev) =>
-            prev.teamId === worker.team_id && !prev.workerId
-              ? { teamId: prev.teamId, workerId: worker.worker_id }
-              : prev
-          );
+          dispatchTeamStore({
+            type: "WORKER_UPSERT",
+            projectId: liveProj,
+            worker,
+            payloadProjectId: payloadProjId,
+          });
+          // P2 #1: When the selected worker advances and has unconsumed steer messages, incrementally
+          // re-sync from the unconsumed steer cursor so `已消费` flips accurately!
+          if (
+            worker.worker_id === selectedWorkerIdRef.current &&
+            workerMessagesStateRef.current.workerId === worker.worker_id &&
+            workerMessagesStateRef.current.messages.some(
+              (m) => m.direction === "user_steer" && !m.consumed
+            )
+          ) {
+            void loadWorkerMessages(worker.worker_id, "incremental");
+          }
           break;
         }
         case "team.worker.message":
@@ -1491,9 +1625,15 @@ export function App() {
           ) {
             setWorkerMessagesState((prev) => {
               const base = prev.workerId === msg.worker_id ? prev.messages : [];
+              const merged = mergeWorkerMessages(msg.worker_id, base, [msg]);
               return {
                 workerId: msg.worker_id,
-                messages: mergeWorkerMessages(msg.worker_id, base, [msg]).messages,
+                messages: merged.messages,
+                hasMoreAfter: prev.workerId === msg.worker_id ? prev.hasMoreAfter : false,
+                nextAfterId: Math.max(
+                  prev.workerId === msg.worker_id ? prev.nextAfterId : 0,
+                  merged.maxId
+                ),
                 error: prev.error,
               };
             });
@@ -1554,6 +1694,7 @@ export function App() {
     loadOnboardingAndHome,
     loadTeamsForProject,
     loadTeamDetail,
+    loadWorkerMessages,
     refreshProjectGit,
   ]);
 
@@ -1567,11 +1708,18 @@ export function App() {
     templatesGenRef.current += 1;
     planParseGenRef.current += 1;
     lastAutoSelectedSessionRef.current = null;
-    setTeams([]);
+    dispatchTeamStore({
+      type: "RESET_PROJECT",
+      projectId: !pairedRemote ? activeProjectId : null,
+    });
     setTeamsError(null);
-    setTeamSelection({ teamId: null, workerId: null });
-    setTeamWorkersByTeam({});
-    setWorkerMessagesState({ workerId: null, messages: [], error: null });
+    setWorkerMessagesState({
+      workerId: null,
+      messages: [],
+      hasMoreAfter: false,
+      nextAfterId: 0,
+      error: null,
+    });
     setTeamTemplates([]);
     setSelectedTemplateId(null);
     setTeamPlanPreview(null);
@@ -1579,6 +1727,7 @@ export function App() {
     setTeamError(null);
     setTeamIntegrationError(null);
     setTeamReviewedDiff(null);
+    setMountedCm6Proof(null);
     if (!pairedRemote && activeProjectId) {
       void loadTeamsForProject(activeProjectId);
       void loadTeamTemplates(activeProjectId);
@@ -1592,25 +1741,28 @@ export function App() {
     const sessionChanged = lastAutoSelectedSessionRef.current !== activeSessionId;
     if (sessionChanged) {
       setTeamReviewedDiff(null);
+      setMountedCm6Proof(null);
     }
     if (teams.length === 0) return;
     lastAutoSelectedSessionRef.current = activeSessionId;
-    const nextTeamId = resolveSelectedTeamId({
-      currentSelectedTeamId: selectedTeamIdRef.current,
-      teams,
+    dispatchTeamStore({
+      type: "SESSION_CHANGED",
       activeSessionId,
       sessionChanged,
     });
-    if (nextTeamId !== selectedTeamIdRef.current) {
-      setTeamSelection({ teamId: nextTeamId, workerId: null });
-    }
-  }, [activeSessionId, teams]);
+  }, [activeSessionId, teams.length]);
 
   // P1 #7: Load selected Team detail WITHOUT wiping an atomically requested `selectedWorkerId`!
   useEffect(() => {
     setTeamReviewedDiff((prev) => (prev && prev.teamId === selectedTeamId ? prev : null));
     if (!connected || pairedRemote || !selectedTeamId) {
-      setWorkerMessagesState({ workerId: null, messages: [], error: null });
+      setWorkerMessagesState({
+        workerId: null,
+        messages: [],
+        hasMoreAfter: false,
+        nextAfterId: 0,
+        error: null,
+      });
       return;
     }
     void loadTeamDetail(selectedTeamId);
@@ -1619,12 +1771,18 @@ export function App() {
   // Load selected Worker messages with strict worker ownership & paginated `after_id` sync
   useEffect(() => {
     workerMsgsGenRef.current += 1;
-    setWorkerMessagesState({ workerId: selectedWorkerId, messages: [], error: null });
+    setWorkerMessagesState({
+      workerId: selectedWorkerId,
+      messages: [],
+      hasMoreAfter: false,
+      nextAfterId: 0,
+      error: null,
+    });
     if (!connected || pairedRemote || !selectedWorkerId) {
       setLoadingWorkerMessages(false);
       return;
     }
-    void loadWorkerMessages(selectedWorkerId, true);
+    void loadWorkerMessages(selectedWorkerId, "initial");
   }, [connected, pairedRemote, selectedWorkerId, loadWorkerMessages]);
 
   // Stable primitive fingerprint of provider auth + alias bindings so background quota/catalog
@@ -2100,6 +2258,10 @@ export function App() {
   }, [overview]);
 
   const isCustomLayoutTree = !pairedRemote && !layoutError && layout.root.id !== "root";
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  const isCustomLayoutTreeRef = useRef(isCustomLayoutTree);
+  isCustomLayoutTreeRef.current = isCustomLayoutTree;
 
   const saveLayout = (next: LayoutConfig, done?: string) => {
     setLayout(next);
@@ -2269,6 +2431,7 @@ export function App() {
 
   const openDiff = (source: DiffSource, origin: "explicit" | "sample" = "explicit") => {
     setTeamReviewedDiff(null);
+    setMountedCm6Proof(null);
     const generation = ++diffGenRef.current;
     setDiffState((prev) => {
       const next = setExplicitDiffState(
@@ -2287,6 +2450,7 @@ export function App() {
 
   const loadSampleDiff = useCallback(async () => {
     setTeamReviewedDiff(null);
+    setMountedCm6Proof(null);
     const projId = activeProjectId;
     const worktreeDir = activeWorktreeDir;
     const generation = ++diffGenRef.current;
@@ -2327,6 +2491,7 @@ export function App() {
       const cur = diffStateRef.current;
       if (!force && (cur.origin === "explicit" || cur.origin === "sample")) return;
       setTeamReviewedDiff(null);
+      setMountedCm6Proof(null);
 
       const projId = activeProjectId;
       const worktreeDir = activeGitScopeRef.current.worktreeDir;
@@ -2490,6 +2655,7 @@ export function App() {
     const { target } = source;
     if (!target) return;
     setTeamReviewedDiff(null);
+    setMountedCm6Proof(null);
     // P1 #3: Bind full candidate load strictly to the originating `(projectId, worktreeDir)`.
     const originProjectId = diffStateRef.current.projectId ?? activeProjectId;
     const originWorktreeDir = diffStateRef.current.worktreeDir ?? activeWorktreeDir;
@@ -2543,14 +2709,20 @@ export function App() {
         ? "complete"
         : "preview";
   const diffOutdated = outdatedReason(diff, detail);
+  const diffSurfaceAvailable = !pairedRemote && (!isCustomLayoutTree || layoutHasPanel(layout, "diff"));
+  const diffPanelActiveInUi = isCustomLayoutTree
+    ? layoutPanelIsActive(layout, "diff")
+    : drawerOpen && drawerTab === "diff";
   const teamDiffVisibleInCm6 =
-    drawerOpen &&
-    drawerTab === "diff" &&
+    diffSurfaceAvailable &&
+    diffPanelActiveInUi &&
     !modalOpen &&
     !diffState.loading &&
     !diffOutdated &&
     diffState.origin === "explicit" &&
     diffState.projectId === activeProjectId;
+  const diffSurfaceAvailableRef = useRef(diffSurfaceAvailable);
+  diffSurfaceAvailableRef.current = diffSurfaceAvailable;
   const teamDiffVisibleRef = useRef(teamDiffVisibleInCm6);
   teamDiffVisibleRef.current = teamDiffVisibleInCm6;
 
@@ -2577,16 +2749,7 @@ export function App() {
 
   const openTeamDrawerTo = useCallback(
     (teamId?: string, workerId?: string) => {
-      setTeamSelection((prev) => {
-        const nextTeamId = teamId ?? prev.teamId;
-        const nextWorkerId =
-          workerId !== undefined
-            ? workerId
-            : teamId && teamId !== prev.teamId
-              ? null
-              : prev.workerId;
-        return { teamId: nextTeamId, workerId: nextWorkerId };
-      });
+      dispatchTeamStore({ type: "OPEN_TEAM_WORKER", teamId, workerId });
       openDrawerTo("team");
     },
     [openDrawerTo]
@@ -2601,12 +2764,27 @@ export function App() {
       const scopeEpoch = teamScopeEpochRef.current;
       if (projId !== activeProjectIdRef.current) return;
 
+      // P1 #1: In custom layouts, verify a visible Diff panel actually exists & activate it!
+      if (isCustomLayoutTreeRef.current) {
+        if (!layoutHasPanel(layoutRef.current, "diff")) {
+          setTeamReviewedDiff(null);
+          setMountedCm6Proof(null);
+          const msg = "当前自定义布局未包含可显示的 Diff 面板，请先切换为含 Diff 面板的布局后再审阅";
+          setTeamIntegrationError(msg);
+          setStatus(msg);
+          return;
+        }
+        adjustLayout(activatePanel(layoutRef.current, "diff"));
+      } else {
+        openDrawerTo("diff");
+      }
+
       const generation = ++diffGenRef.current;
       const worktreeDir = activeGitScopeRef.current.worktreeDir;
-      // P1 #1: Immediately invalidate any prior review proof before loading the new candidate diff.
+      // P1 #1: Immediately invalidate any prior review proof & CM6 mount proof before loading.
       setTeamReviewedDiff(null);
+      setMountedCm6Proof(null);
       setTeamIntegrationError(null);
-      openDrawerTo("diff");
       setDiffState((prev) => {
         const next = setExplicitDiffState(
           prev,
@@ -2683,7 +2861,7 @@ export function App() {
             displayGen: generation,
           });
           setStatus(
-            `已加载并校验完整集成 Diff（${full.totalBytes} B），可在顶部 HostBar 批准发布独立候选分支`
+            `已加载并校验完整集成 Diff（${full.totalBytes} B），待 CM6 挂载展示后即可在顶部 HostBar 批准发布`
           );
         } else {
           setTeamReviewedDiff(null);
@@ -2692,12 +2870,14 @@ export function App() {
       } catch (err) {
         if (generation !== diffGenRef.current || scopeEpoch !== teamScopeEpochRef.current) return;
         setTeamReviewedDiff(null);
+        setMountedCm6Proof(null);
         setDiffState((prev) => cancelWorkspaceDiffState(prev, ++diffGenRef.current));
         const msg = describeTeamError(err);
         setTeamIntegrationError(msg);
         setStatus(`加载集成 Diff 失败：${msg}`);
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [openDrawerTo]
   );
 
@@ -2725,18 +2905,16 @@ export function App() {
           !pairedRef.current;
         if (!sameProject) return true;
         for (const seen of activeListSeenSetsRef.current) seen.add(res.team.team_id);
-        setTeams((prev) => upsertTeamInList(prev, res.team));
-        setTeamWorkersByTeam((prev) => ({
-          ...prev,
-          [res.team.team_id]: mergeWorkersSnapshot(prev[res.team.team_id] ?? [], res.workers, {
-            teamId: res.team.team_id,
-          }),
-        }));
-        if (activeSessionRef.current === sessId) {
-          setTeamSelection({
-            teamId: res.team.team_id,
-            workerId: res.workers[0]?.worker_id ?? null,
-          });
+        const sameSession = activeSessionRef.current === sessId;
+        dispatchTeamStore({
+          type: "TEAM_UPSERT",
+          projectId: projId,
+          team: res.team,
+          workers: res.workers,
+          selectTeam: sameSession,
+          selectWorkerId: res.workers[0]?.worker_id ?? null,
+        });
+        if (sameSession) {
           setTeamPlanDraft("");
           setTeamPlanPreview(null);
           openDrawerTo("team");
@@ -2750,7 +2928,7 @@ export function App() {
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
           const msg = describeTeamError(err);
-          setTeamError(msg);
+          setTeamError({ teamId: null, version: null, message: msg });
           setStatus(`启动多 Agent 协同失败：${msg}`);
         }
         return false;
@@ -2778,9 +2956,10 @@ export function App() {
       const scopeEpoch = teamScopeEpochRef.current;
       const projId = activeProjectIdRef.current;
       if (!projId || pairedRef.current) return;
+      const targetVersion = teamsRef.current.find((t) => t.team_id === teamId)?.version ?? null;
       const scopeKey = `${pingPidRef.current}:${projId}`;
       beginTeamBusyScope(scopeKey);
-      setTeamError(null);
+      setTeamError((prev) => (prev?.teamId === teamId ? null : prev));
       try {
         const res = await window.wovra.v2TeamResume({
           team_id: teamId,
@@ -2795,7 +2974,7 @@ export function App() {
           return;
         }
         for (const seen of activeListSeenSetsRef.current) seen.add(res.team.team_id);
-        setTeams((prev) => upsertTeamInList(prev, res.team));
+        dispatchTeamStore({ type: "TEAM_UPSERT", projectId: projId, team: res.team });
         if (selectedTeamIdRef.current === teamId) void loadTeamDetail(teamId);
         setStatus(
           res.preflight_ok
@@ -2805,7 +2984,7 @@ export function App() {
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
           const msg = describeTeamError(err);
-          setTeamError(msg);
+          setTeamError({ teamId, version: targetVersion, message: msg });
           setStatus(`恢复协同失败：${msg}`);
         }
       } finally {
@@ -2825,9 +3004,10 @@ export function App() {
       const scopeEpoch = teamScopeEpochRef.current;
       const projId = activeProjectIdRef.current;
       if (!projId || pairedRef.current) return;
+      const targetVersion = teamsRef.current.find((t) => t.team_id === teamId)?.version ?? null;
       const scopeKey = `${pingPidRef.current}:${projId}`;
       beginTeamBusyScope(scopeKey);
-      setTeamError(null);
+      setTeamError((prev) => (prev?.teamId === teamId ? null : prev));
       try {
         const res = await window.wovra.v2TeamUserDecision({
           team_id: teamId,
@@ -2843,13 +3023,13 @@ export function App() {
           return;
         }
         for (const seen of activeListSeenSetsRef.current) seen.add(res.team.team_id);
-        setTeams((prev) => upsertTeamInList(prev, res.team));
+        dispatchTeamStore({ type: "TEAM_UPSERT", projectId: projId, team: res.team });
         if (selectedTeamIdRef.current === teamId) void loadTeamDetail(teamId);
         setStatus(`已提交用户裁决 (${decision})：${teamId}`);
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
           const msg = describeTeamError(err);
-          setTeamError(msg);
+          setTeamError({ teamId, version: targetVersion, message: msg });
           setStatus(`裁决提交失败：${msg}`);
         }
       } finally {
@@ -2865,7 +3045,7 @@ export function App() {
       const projId = activeProjectIdRef.current;
       if (!projId || pairedRef.current) return;
 
-      // P1 #1: Re-verify full review proof, CM6 visibility, displayGen, and live team snapshot at click time!
+      // P1 #1: Re-verify full review proof, REAL CM6 mount proof, layout surface, visibility & displayGen at click time!
       const liveTeam = teamsRef.current.find((t) => t.team_id === team.team_id) ?? team;
       const liveProject = v2ProjectsRef.current.find((p) => p.project_id === liveTeam.project_id) ?? null;
       const liveCheck = checkTeamIntegrationApproval({
@@ -2874,11 +3054,13 @@ export function App() {
         activeProjectId: projId,
         activeSessionId: activeSessionRef.current,
         reviewedDiff: teamReviewedDiffRef.current,
+        mountedCm6Proof: mountedCm6ProofRef.current,
+        diffSurfaceAvailable: diffSurfaceAvailableRef.current,
         diffVisible: teamDiffVisibleRef.current,
         currentDiffGen: diffStateRef.current.generation,
       });
       if (!liveCheck.ready || !liveCheck.binding) {
-        const msg = liveCheck.blockReason ?? "候选审阅状态已失效，请重新点击「查看完整 Diff」核对后再批准发布";
+        const msg = liveCheck.blockReason ?? "候选审阅状态已失效，请重新点击「查看完整 Diff」在 CM6 中核对后再批准发布";
         setTeamIntegrationError(msg);
         setStatus(`批准发布被拦截：${msg}`);
         return;
@@ -2898,8 +3080,9 @@ export function App() {
           return;
         }
         for (const seen of activeListSeenSetsRef.current) seen.add(res.team.team_id);
-        setTeams((prev) => upsertTeamInList(prev, res.team));
+        dispatchTeamStore({ type: "TEAM_UPSERT", projectId: projId, team: res.team });
         setTeamReviewedDiff(null);
+        setMountedCm6Proof(null);
         if (selectedTeamIdRef.current === res.team.team_id) void loadTeamDetail(res.team.team_id);
         void refreshProjectGit(
           activeGitScopeRef.current.projectId,
@@ -2914,6 +3097,7 @@ export function App() {
           const msg = describeTeamError(err);
           setTeamIntegrationError(msg);
           setTeamReviewedDiff(null);
+          setMountedCm6Proof(null);
           setStatus(`批准发布失败：${msg}`);
           if (selectedTeamIdRef.current === binding.team_id) void loadTeamDetail(binding.team_id);
         }
@@ -2929,9 +3113,10 @@ export function App() {
       const scopeEpoch = teamScopeEpochRef.current;
       const projId = activeProjectIdRef.current;
       if (!projId || pairedRef.current) return;
+      const targetVersion = teamsRef.current.find((t) => t.team_id === teamId)?.version ?? null;
       const scopeKey = `${pingPidRef.current}:${projId}`;
       beginTeamBusyScope(scopeKey);
-      setTeamError(null);
+      setTeamError((prev) => (prev?.teamId === teamId ? null : prev));
       try {
         const res = await window.wovra.v2TeamCancel(teamId, reason);
         if (
@@ -2942,14 +3127,17 @@ export function App() {
           return;
         }
         for (const seen of activeListSeenSetsRef.current) seen.add(res.team.team_id);
-        setTeams((prev) => upsertTeamInList(prev, res.team));
-        if (teamReviewedDiffRef.current?.teamId === teamId) setTeamReviewedDiff(null);
+        dispatchTeamStore({ type: "TEAM_UPSERT", projectId: projId, team: res.team });
+        if (teamReviewedDiffRef.current?.teamId === teamId) {
+          setTeamReviewedDiff(null);
+          setMountedCm6Proof(null);
+        }
         if (selectedTeamIdRef.current === teamId) void loadTeamDetail(teamId);
         setStatus(`已取消多 Agent 协同 ${teamId}`);
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
           const msg = describeTeamError(err);
-          setTeamError(msg);
+          setTeamError({ teamId, version: targetVersion, message: msg });
           setStatus(`取消协同失败：${msg}`);
         }
       } finally {
@@ -2964,34 +3152,33 @@ export function App() {
     const projId = activeProjectIdRef.current;
     if (!projId || pairedRef.current) return false;
     const res = await window.wovra.v2TeamWorkerSteer(workerId, message);
-    if (
-      scopeEpoch !== teamScopeEpochRef.current ||
-      activeProjectIdRef.current !== projId ||
-      !isWorkerEventForActiveProject({
-        activeProjectId: projId,
-        teams: teamsRef.current,
-        workerTeamId: res.worker.team_id,
-      })
-    ) {
+    if (scopeEpoch !== teamScopeEpochRef.current || activeProjectIdRef.current !== projId) {
       return true;
     }
     const detailSeen = activeDetailSeenSetsRef.current.get(res.worker.team_id);
     if (detailSeen) {
       for (const s of detailSeen) s.add(res.worker.worker_id);
     }
-    setTeamWorkersByTeam((prev) => ({
-      ...prev,
-      [res.worker.team_id]: upsertWorkerInList(prev[res.worker.team_id] ?? [], res.worker),
-    }));
+    dispatchTeamStore({
+      type: "WORKER_UPSERT",
+      projectId: projId,
+      worker: res.worker,
+    });
     if (
       workerId === selectedWorkerIdRef.current &&
       res.worker.team_id === selectedTeamIdRef.current
     ) {
       setWorkerMessagesState((prev) => {
         const base = prev.workerId === workerId ? prev.messages : [];
+        const merged = mergeWorkerMessages(workerId, base, [res.message]);
         return {
           workerId,
-          messages: mergeWorkerMessages(workerId, base, [res.message]).messages,
+          messages: merged.messages,
+          hasMoreAfter: prev.workerId === workerId ? prev.hasMoreAfter : false,
+          nextAfterId: Math.max(
+            prev.workerId === workerId ? prev.nextAfterId : 0,
+            merged.maxId
+          ),
           error: prev.error,
         };
       });
@@ -3013,21 +3200,14 @@ export function App() {
       beginTeamBusyScope(scopeKey);
       try {
         const res = await window.wovra.v2TeamWorkerPause(workerId, resume);
-        if (
-          scopeEpoch !== teamScopeEpochRef.current ||
-          activeProjectIdRef.current !== projId ||
-          !isWorkerEventForActiveProject({
-            activeProjectId: projId,
-            teams: teamsRef.current,
-            workerTeamId: res.worker.team_id,
-          })
-        ) {
+        if (scopeEpoch !== teamScopeEpochRef.current || activeProjectIdRef.current !== projId) {
           return;
         }
-        setTeamWorkersByTeam((prev) => ({
-          ...prev,
-          [res.worker.team_id]: upsertWorkerInList(prev[res.worker.team_id] ?? [], res.worker),
-        }));
+        dispatchTeamStore({
+          type: "WORKER_UPSERT",
+          projectId: projId,
+          worker: res.worker,
+        });
         if (selectedTeamIdRef.current === res.worker.team_id) void loadTeamDetail(res.worker.team_id);
         setStatus(resume ? `Worker ${workerId} 已恢复执行` : `Worker ${workerId} 已暂停`);
       } catch (err) {
@@ -3050,22 +3230,18 @@ export function App() {
       beginTeamBusyScope(scopeKey);
       try {
         const res = await window.wovra.v2TeamWorkerDiscard(workerId, reason);
-        if (
-          scopeEpoch !== teamScopeEpochRef.current ||
-          activeProjectIdRef.current !== projId ||
-          !isWorkerEventForActiveProject({
-            activeProjectId: projId,
-            teams: teamsRef.current,
-            workerTeamId: res.worker.team_id,
-          })
-        ) {
+        if (scopeEpoch !== teamScopeEpochRef.current || activeProjectIdRef.current !== projId) {
           return;
         }
-        setTeamWorkersByTeam((prev) => ({
-          ...prev,
-          [res.worker.team_id]: upsertWorkerInList(prev[res.worker.team_id] ?? [], res.worker),
-        }));
-        if (res.proposal_invalidated) setTeamReviewedDiff(null);
+        dispatchTeamStore({
+          type: "WORKER_UPSERT",
+          projectId: projId,
+          worker: res.worker,
+        });
+        if (res.proposal_invalidated) {
+          setTeamReviewedDiff(null);
+          setMountedCm6Proof(null);
+        }
         if (selectedTeamIdRef.current === res.worker.team_id) void loadTeamDetail(res.worker.team_id);
         setStatus(
           res.worktree_removed
@@ -3088,9 +3264,10 @@ export function App() {
       const scopeEpoch = teamScopeEpochRef.current;
       const projId = input.project_id;
       const res = await window.wovra.v2TeamTemplatesSave(input);
-      if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
-        await loadTeamTemplates(projId);
+      if (scopeEpoch !== teamScopeEpochRef.current || activeProjectIdRef.current !== projId) {
+        return null;
       }
+      await loadTeamTemplates(projId);
       return res.template;
     },
     [loadTeamTemplates]
@@ -3332,6 +3509,22 @@ export function App() {
             totalChangedCount={diffState.origin === "workspace" ? diffState.totalChangedCount : 0}
             cleanVerified={diffState.origin === "empty" && diffState.cleanVerified}
             warning={diffState.origin === "workspace" ? diffState.warning : null}
+            renderToken={
+              teamReviewedDiff && teamReviewedDiff.displayGen === diffState.generation
+                ? {
+                    displayGen: teamReviewedDiff.displayGen,
+                    candidateKey: teamIntegrationCandidateKey(
+                      teamReviewedDiff.teamId,
+                      teamReviewedDiff.candidateSha,
+                      teamReviewedDiff.diffObjectSha256
+                    ),
+                  }
+                : null
+            }
+            onEditorMountChange={(proof) => {
+              mountedCm6ProofRef.current = proof;
+              setMountedCm6Proof(proof);
+            }}
             onLoadFull={diff.target ? () => void loadFullDiff(diff) : undefined}
             onRefreshWorkspaceDiff={
               activeProjectId ? () => void loadWorkspaceDiff(true) : undefined
@@ -3346,24 +3539,30 @@ export function App() {
             project={activeProjectMeta}
             pairedRemote={pairedRemote}
             teams={teams}
+            teamsTruncated={teamsTruncated}
             teamsError={teamsError}
             selectedTeamId={selectedTeamId}
             workers={selectedTeamWorkers}
             selectedWorkerId={selectedWorkerId}
             messages={workerMessagesState.messages}
             messagesOwnerWorkerId={workerMessagesState.workerId}
+            messagesHasMoreAfter={workerMessagesState.hasMoreAfter}
             messagesError={workerMessagesState.error}
             loadingMessages={loadingWorkerMessages}
             templates={teamTemplates}
             catalog={v2Catalog}
             busy={teamBusy}
-            onSelectTeam={(tid) => setTeamSelection({ teamId: tid, workerId: null })}
-            onSelectWorker={(wid) =>
-              setTeamSelection((prev) => ({ teamId: prev.teamId, workerId: wid }))
-            }
-            onRefreshTeam={(tid) => loadTeamDetail(tid)}
+            onSelectTeam={(tid) => dispatchTeamStore({ type: "SELECT_TEAM", teamId: tid })}
+            onSelectWorker={(wid) => dispatchTeamStore({ type: "SELECT_WORKER", workerId: wid })}
+            onRefreshTeam={async (tid) => {
+              await loadTeamDetail(tid);
+              if (selectedWorkerIdRef.current && selectedTeamIdRef.current === tid) {
+                await loadWorkerMessages(selectedWorkerIdRef.current, "incremental");
+              }
+            }}
             onRetryTeams={() => void loadTeamsForProject(activeProjectId)}
-            onRetryMessages={(wid) => void loadWorkerMessages(wid, true)}
+            onRetryMessages={(wid) => void loadWorkerMessages(wid, "initial")}
+            onLoadMoreMessages={(wid) => void loadWorkerMessages(wid, "continue")}
             onSteerWorker={handleSteerWorker}
             onPauseWorker={handlePauseWorker}
             onDiscardWorker={handleDiscardWorker}
@@ -3805,14 +4004,21 @@ export function App() {
           preferredTeamId={selectedTeamId}
           projects={v2Projects}
           reviewedDiff={teamReviewedDiff}
+          mountedCm6Proof={mountedCm6Proof}
+          diffSurfaceAvailable={diffSurfaceAvailable}
           diffVisible={teamDiffVisibleInCm6}
           currentDiffGen={diffState.generation}
           busy={teamBusy}
           error={teamIntegrationError}
           onSelectTeam={(tid) => {
-            setTeamSelection({ teamId: tid, workerId: null });
+            dispatchTeamStore({ type: "SELECT_TEAM", teamId: tid });
             openDrawerTo("team");
           }}
+          onSwitchToDefaultLayout={
+            isCustomLayoutTree && !diffSurfaceAvailable
+              ? () => chooseLayout(overview?.layout_presets[0] ?? SAFE_LAYOUT)
+              : undefined
+          }
           onInspectDiff={(t) => void inspectTeamIntegrationDiff(t)}
           onApprove={(t, binding) => void handleApproveTeamIntegration(t, binding)}
         />

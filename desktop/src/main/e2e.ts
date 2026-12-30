@@ -6880,6 +6880,29 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         narrowAudit.timelineHeight >= 100,
       narrowAudit
     );
+    // P2 #5: In 900x560 narrow viewport, worker worktree details & Diff button remain keyboard-accessible via collapsible summary!
+    const implWorkerTabId = await page.js<string | null>(
+      `document.querySelector('[data-worker-role="implementer"]')?.getAttribute('data-team-worker-tab') || null`
+    );
+    if (implWorkerTabId) {
+      await page.click(`[data-team-worker-tab="${implWorkerTabId}"]`);
+      await page.until(
+        `document.querySelector('[data-worker-worktree] summary')`,
+        "worktree collapsible summary visible on narrow viewport"
+      );
+      await page.click('[data-worker-worktree] summary');
+      const diffActionReachableInNarrow = await page.js<boolean>(
+        `Boolean(document.querySelector('[data-action="team-inspect-integration-diff"], [data-action="team-inspect-session-diff"]'))`
+      );
+      equal(
+        "phase6 (P2 #5 @ 900x560): worktree collapsible reveals Diff button on narrow viewport",
+        diffActionReachableInNarrow,
+        true
+      );
+      await page.click('[data-worker-worktree] summary');
+      await page.click(`[data-team-worker-tab="${revWorkerId}"]`);
+      await page.until(`document.querySelector('[data-structured-review]')`, "returned to reviewer tab");
+    }
     await phase6Shot(page, "05-team-narrow-900x560.png");
     page.win.setContentSize(1440, 900);
     await page.until(`window.innerWidth >= 1400`, "restored 1440x900");
@@ -6959,6 +6982,49 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       `!document.querySelector('[data-host="team-approve-integration"]')?.disabled`,
       "HostBar approve re-enables when same reviewed CM6 diff returns to view"
     );
+
+    // Round 2 P1 #1: Custom layout with NO Diff panel MUST disable approval & guide layout switch!
+    const savedLayout = await page.js<Record<string, unknown>>(
+      `window.wovra.m1Overview().then((o) => o.layout)`
+    );
+    await page.js(`window.wovra.m1SetLayout({
+      ...${JSON.stringify(savedLayout)},
+      root: { type: "panel", id: "custom-no-diff-root", panel_type: "session", plugin_id: null },
+    })`);
+    const noDiffPage = await Page.open();
+    try {
+      await noDiffPage.until(
+        `document.querySelector('[data-workbench-mode="custom-tree"]')`,
+        "custom-tree layout without Diff panel rendered"
+      );
+      // Select the phase6 project's session in noDiffPage if needed
+      await noDiffPage.until(
+        `document.querySelector('[data-host="team-integration-approval"]')`,
+        "HostBar team integration approval shown in custom-no-diff layout"
+      );
+      const customNoDiffState = await noDiffPage.js<{
+        approveDisabled: boolean;
+        inspectDisabled: boolean;
+        hasSwitchBtn: boolean;
+      }>(`({
+        approveDisabled: Boolean(document.querySelector('[data-host="team-approve-integration"]')?.disabled),
+        inspectDisabled: Boolean(document.querySelector('[data-host="team-inspect-diff"]')?.disabled),
+        hasSwitchBtn: Boolean(document.querySelector('[data-host="team-switch-layout"]')),
+      })`);
+      equal(
+        "phase6 (Round 2 P1 #1): custom layout without Diff panel blocks approval & offers layout switch",
+        customNoDiffState,
+        { approveDisabled: true, inspectDisabled: true, hasSwitchBtn: true }
+      );
+      await noDiffPage.click('[data-host="team-switch-layout"]');
+      await noDiffPage.until(
+        `document.querySelector('[data-workbench-mode="cindy-3pane"]')`,
+        "switched back to cindy-3pane layout with Diff drawer"
+      );
+    } finally {
+      await noDiffPage.close();
+      await page.js(`window.wovra.m1SetLayout(${JSON.stringify(savedLayout)})`);
+    }
 
     // Screenshot 03: 1440x900 dark — HostBar CAS approval card + right-drawer CM6 complete integration diff
     await phase6Shot(page, "03-team-integration-hostbar-diff.png");

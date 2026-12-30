@@ -390,7 +390,7 @@ export function SessionPanel({
   teamPlanLoading?: boolean;
   teamPlanError?: string | null;
   teamBusy?: boolean;
-  teamError?: string | null;
+  teamError?: { teamId: string | null; version: number | null; message: string } | null;
   onOpenTeamDrawer?: (teamId?: string, workerId?: string) => void;
   onOpenAccountsSettings?: () => void;
   onJumpToHostBar?: () => void;
@@ -767,7 +767,13 @@ export function SessionPanel({
                 catalog={catalog ?? null}
                 strict={strict}
                 busy={teamBusy}
-                error={teamError}
+                error={
+                  teamError &&
+                  teamError.teamId === team.team_id &&
+                  (teamError.version === null || teamError.version === team.version)
+                    ? teamError.message
+                    : null
+                }
                 onOpenWorkersDrawer={(tid, wid) => onOpenTeamDrawer(tid, wid)}
                 onOpenAccountsSettings={onOpenAccountsSettings}
                 onJumpToHostBar={onJumpToHostBar}
@@ -839,6 +845,7 @@ export function SessionPanel({
         teamPlanPreview={teamPlanPreview}
         teamPlanLoading={teamPlanLoading}
         teamPlanError={teamPlanError}
+        teamCreateError={teamError && teamError.teamId === null ? teamError.message : null}
         teamBusy={teamBusy}
         onOpenTeamDrawer={onOpenTeamDrawer}
         onOpenAccountsSettings={onOpenAccountsSettings}
@@ -1217,6 +1224,7 @@ function Composer({
   teamPlanPreview,
   teamPlanLoading,
   teamPlanError,
+  teamCreateError,
   teamBusy,
   onOpenTeamDrawer,
   onOpenAccountsSettings,
@@ -1254,6 +1262,7 @@ function Composer({
   teamPlanPreview: V2ParsedTeamPlan | null;
   teamPlanLoading: boolean;
   teamPlanError: string | null;
+  teamCreateError: string | null;
   teamBusy: boolean;
   onOpenTeamDrawer?: (teamId?: string, workerId?: string) => void;
   onOpenAccountsSettings?: () => void;
@@ -1586,6 +1595,12 @@ function Composer({
             {!teamCapability.allowed && teamCapability.reason && (
               <div className="v2-warn-line" role="alert" data-team-mode-blocked="true">
                 {teamCapability.reason}
+              </div>
+            )}
+
+            {teamCapability.allowed && teamCreateError && (
+              <div className="v2-warn-line" role="alert" data-team-create-error="true">
+                {teamCreateError}
               </div>
             )}
 

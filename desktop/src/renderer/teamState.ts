@@ -170,13 +170,35 @@ export function isScopedResponseFresh(opts: {
   return opts.expectedScope === opts.liveScope && opts.requestGen === opts.latestGen;
 }
 
-function shouldReplaceTeam(cur: V2TeamRun, incoming: V2TeamRun): boolean {
+const WORKER_STATUS_RANK: Record<V2TeamWorkerStatus, number> = {
+  pending: 0,
+  running: 1,
+  waiting: 2,
+  paused: 2,
+  stopping: 3,
+  completed: 4,
+  failed: 4,
+  discarded: 4,
+  cancelled: 4,
+};
+
+function shouldReplaceTeam(
+  cur: V2TeamRun,
+  incoming: V2TeamRun,
+  preferExistingOnTie = false
+): boolean {
   if (incoming.version > cur.version) return true;
   if (incoming.version < cur.version) return false;
-  return incoming.updated_at_ms >= cur.updated_at_ms;
+  if (incoming.updated_at_ms > cur.updated_at_ms) return true;
+  if (incoming.updated_at_ms < cur.updated_at_ms) return false;
+  return !preferExistingOnTie;
 }
 
-function shouldReplaceWorker(cur: V2TeamWorker, incoming: V2TeamWorker): boolean {
+function shouldReplaceWorker(
+  cur: V2TeamWorker,
+  incoming: V2TeamWorker,
+  preferExistingOnTie = false
+): boolean {
   const curStop = cur.stop_gen ?? 0;
   const nextStop = incoming.stop_gen ?? 0;
   if (nextStop > curStop) return true;
@@ -188,7 +210,15 @@ function shouldReplaceWorker(cur: V2TeamWorker, incoming: V2TeamWorker): boolean
   if (incoming.updated_at_ms !== cur.updated_at_ms) {
     return incoming.updated_at_ms > cur.updated_at_ms;
   }
-  return incoming.current_round >= cur.current_round;
+  if (incoming.current_round !== cur.current_round) {
+    return incoming.current_round > cur.current_round;
+  }
+  const curRank = WORKER_STATUS_RANK[cur.status] ?? 0;
+  const nextRank = WORKER_STATUS_RANK[incoming.status] ?? 0;
+  if (nextRank !== curRank) {
+    return nextRank > curRank;
+  }
+  return !preferExistingOnTie;
 }
 
 /**
@@ -237,7 +267,8 @@ export function mergeTeamsSnapshot(
     if (t.project_id !== opts.projectId) continue;
     incomingIds.add(t.team_id);
     const cur = byId.get(t.team_id);
-    if (!cur || shouldReplaceTeam(cur, t)) {
+    // Snapshot merges prefer existing live pushes on exact version/timestamp ties.
+    if (!cur || shouldReplaceTeam(cur, t, true)) {
       byId.set(t.team_id, t);
     }
   }
@@ -296,7 +327,8 @@ export function mergeWorkersSnapshot(
     if (w.team_id !== opts.teamId) continue;
     incomingIds.add(w.worker_id);
     const cur = byId.get(w.worker_id);
-    if (!cur || shouldReplaceWorker(cur, w)) {
+    // Snapshot merges prefer existing live pushes on ties (same stop_gen/ms/round/rank).
+    if (!cur || shouldReplaceWorker(cur, w, true)) {
       byId.set(w.worker_id, w);
     }
   }
@@ -310,6 +342,231 @@ export function mergeWorkersSnapshot(
   return out.sort(
     (a, b) => a.created_at_ms - b.created_at_ms || a.worker_id.localeCompare(b.worker_id)
   );
+}
+
+export interface TeamStoreState {
+  projectId: string | null;
+  teams: V2TeamRun[];
+  workersByTeam: Record<string, V2TeamWorker[]>;
+  selection: { teamId: string | null; workerId: string | null };
+  teamsTruncated: boolean;
+}
+
+export function initialTeamStoreState(projectId: string | null = null): TeamStoreState {
+  return {
+    projectId,
+    teams: [],
+    workersByTeam: {},
+    selection: { teamId: null, workerId: null },
+    teamsTruncated: false,
+  };
+}
+
+export type TeamStoreAction =
+  | { type: "RESET_PROJECT"; projectId: string | null }
+  | {
+      type: "TEAMS_SNAPSHOT";
+      projectId: string;
+      incoming: V2TeamRun[];
+      seenSinceReqStart?: ReadonlySet<string>;
+      preserveIds?: ReadonlySet<string>;
+      activeSessionId: string;
+      truncated: boolean;
+    }
+  | {
+      type: "TEAM_UPSERT";
+      projectId: string;
+      team: V2TeamRun;
+      workers?: V2TeamWorker[];
+      selectTeam?: boolean;
+      selectWorkerId?: string | null;
+    }
+  | {
+      type: "TEAM_DETAIL_SNAPSHOT";
+      projectId: string;
+      team: V2TeamRun;
+      workers: V2TeamWorker[];
+      seenSinceReqStart?: ReadonlySet<string>;
+    }
+  | {
+      type: "WORKER_UPSERT";
+      projectId: string;
+      worker: V2TeamWorker;
+      payloadProjectId?: string | null;
+    }
+  | { type: "SELECT_TEAM"; teamId: string | null }
+  | { type: "SELECT_WORKER"; workerId: string | null }
+  | { type: "OPEN_TEAM_WORKER"; teamId?: string; workerId?: string }
+  | { type: "SESSION_CHANGED"; activeSessionId: string; sessionChanged: boolean };
+
+/**
+ * Single queue-ordered pure reducer for Team runs, Workers, and atomic `(teamId, workerId)`
+ * selection (P1 #2 / orig P1 #6): eliminates stale render-time `teamsRef` reads so live pushes
+ * arriving in the same batch as snapshots or immediately before worker events are NEVER dropped
+ * or overwritten.
+ */
+export function teamStoreReducer(
+  state: TeamStoreState,
+  action: TeamStoreAction
+): TeamStoreState {
+  switch (action.type) {
+    case "RESET_PROJECT":
+      return initialTeamStoreState(action.projectId);
+
+    case "TEAMS_SNAPSHOT": {
+      if (state.projectId !== action.projectId) return state;
+      const preserve = new Set<string>(action.preserveIds ?? []);
+      if (state.selection.teamId) preserve.add(state.selection.teamId);
+      const nextTeams = mergeTeamsSnapshot(state.teams, action.incoming, {
+        projectId: action.projectId,
+        seenSinceReqStart: action.seenSinceReqStart,
+        preserveIds: preserve,
+      });
+      const nextTeamId = resolveSelectedTeamId({
+        currentSelectedTeamId: state.selection.teamId,
+        teams: nextTeams,
+        activeSessionId: action.activeSessionId,
+        sessionChanged: false,
+      });
+      const nextSelection =
+        nextTeamId === state.selection.teamId
+          ? state.selection
+          : { teamId: nextTeamId, workerId: null };
+      return {
+        ...state,
+        teams: nextTeams,
+        selection: nextSelection,
+        teamsTruncated: action.truncated,
+      };
+    }
+
+    case "TEAM_UPSERT": {
+      if (state.projectId !== action.projectId || action.team.project_id !== action.projectId) {
+        return state;
+      }
+      const nextTeams = upsertTeamInList(state.teams, action.team);
+      let nextWorkersByTeam = state.workersByTeam;
+      if (action.workers) {
+        const merged = mergeWorkersSnapshot(
+          state.workersByTeam[action.team.team_id] ?? [],
+          action.workers,
+          { teamId: action.team.team_id }
+        );
+        nextWorkersByTeam = { ...state.workersByTeam, [action.team.team_id]: merged };
+      }
+      let nextSelection = state.selection;
+      if (action.selectTeam) {
+        nextSelection = {
+          teamId: action.team.team_id,
+          workerId:
+            action.selectWorkerId !== undefined
+              ? action.selectWorkerId
+              : (nextWorkersByTeam[action.team.team_id]?.[0]?.worker_id ?? null),
+        };
+      }
+      return {
+        ...state,
+        teams: nextTeams,
+        workersByTeam: nextWorkersByTeam,
+        selection: nextSelection,
+      };
+    }
+
+    case "TEAM_DETAIL_SNAPSHOT": {
+      if (state.projectId !== action.projectId || action.team.project_id !== action.projectId) {
+        return state;
+      }
+      const tid = action.team.team_id;
+      const nextTeams = upsertTeamInList(state.teams, action.team);
+      const mergedWorkers = mergeWorkersSnapshot(state.workersByTeam[tid] ?? [], action.workers, {
+        teamId: tid,
+        seenSinceReqStart: action.seenSinceReqStart,
+      });
+      const nextWorkersByTeam = { ...state.workersByTeam, [tid]: mergedWorkers };
+      let nextSelection = state.selection;
+      if (state.selection.teamId === tid) {
+        const keepWorker =
+          state.selection.workerId &&
+          mergedWorkers.some((w) => w.worker_id === state.selection.workerId);
+        nextSelection = {
+          teamId: tid,
+          workerId: keepWorker ? state.selection.workerId : (mergedWorkers[0]?.worker_id ?? null),
+        };
+      }
+      return {
+        ...state,
+        teams: nextTeams,
+        workersByTeam: nextWorkersByTeam,
+        selection: nextSelection,
+      };
+    }
+
+    case "WORKER_UPSERT": {
+      if (state.projectId !== action.projectId) return state;
+      if (
+        !isWorkerEventForActiveProject({
+          activeProjectId: state.projectId,
+          teams: state.teams,
+          workerTeamId: action.worker.team_id,
+          payloadProjectId: action.payloadProjectId ?? null,
+        })
+      ) {
+        return state;
+      }
+      const tid = action.worker.team_id;
+      const nextList = upsertWorkerInList(state.workersByTeam[tid] ?? [], action.worker);
+      const nextSelection =
+        state.selection.teamId === tid && !state.selection.workerId
+          ? { teamId: tid, workerId: action.worker.worker_id }
+          : state.selection;
+      return {
+        ...state,
+        workersByTeam: { ...state.workersByTeam, [tid]: nextList },
+        selection: nextSelection,
+      };
+    }
+
+    case "SELECT_TEAM":
+      return {
+        ...state,
+        selection: { teamId: action.teamId, workerId: null },
+      };
+
+    case "SELECT_WORKER":
+      return {
+        ...state,
+        selection: { teamId: state.selection.teamId, workerId: action.workerId },
+      };
+
+    case "OPEN_TEAM_WORKER": {
+      const nextTeamId = action.teamId ?? state.selection.teamId;
+      const nextWorkerId =
+        action.workerId !== undefined
+          ? action.workerId
+          : action.teamId && action.teamId !== state.selection.teamId
+            ? null
+            : state.selection.workerId;
+      return {
+        ...state,
+        selection: { teamId: nextTeamId, workerId: nextWorkerId },
+      };
+    }
+
+    case "SESSION_CHANGED": {
+      if (state.teams.length === 0) return state;
+      const nextTeamId = resolveSelectedTeamId({
+        currentSelectedTeamId: state.selection.teamId,
+        teams: state.teams,
+        activeSessionId: action.activeSessionId,
+        sessionChanged: action.sessionChanged,
+      });
+      if (nextTeamId === state.selection.teamId) return state;
+      return {
+        ...state,
+        selection: { teamId: nextTeamId, workerId: null },
+      };
+    }
+  }
 }
 
 /**
@@ -425,17 +682,26 @@ function clipText(raw: string, maxChars: number): string {
   return `${raw.slice(0, maxChars)}…`;
 }
 
+export interface ReviewSeverityCounts {
+  p0: number;
+  p1: number;
+  p2: number;
+  total: number;
+  blocking: number;
+}
+
 export interface ParsedReviewReport extends V2ReviewReport {
   total_findings_count?: number;
   findings_truncated?: boolean;
+  severity_counts?: ReviewSeverityCounts;
 }
 
 /**
  * Strictly validates and extracts a structured `V2ReviewReport` from raw JSON or a fenced JSON block.
  * Mirrors Rust `team_orchestrator.rs:8170–8197`:
  * - Requires non-empty `summary`, non-empty `file` and `issue` on every finding.
+ * - Counts ALL findings (P0/P1/P2) BEFORE bounding display window, prioritizing blocking (P0->P1->P2).
  * - Forces `PASS` -> `CHANGES_REQUESTED` with `verdict_overridden = true` whenever P0/P1 exists.
- * - Bounds findings count (`<= 100`) and field budgets to prevent renderer freezes.
  */
 export function parseWorkerReviewReport(raw: unknown): ParsedReviewReport | null {
   if (!raw) return null;
@@ -460,8 +726,13 @@ export function parseWorkerReviewReport(raw: unknown): ParsedReviewReport | null
   if (!Array.isArray(rec.findings)) return null;
 
   const totalFindings = rec.findings.length;
-  const findings: V2ReviewFinding[] = [];
-  let hasBlocking = false;
+  let p0 = 0;
+  let p1 = 0;
+  let p2 = 0;
+  const p0List: V2ReviewFinding[] = [];
+  const p1List: V2ReviewFinding[] = [];
+  const p2List: V2ReviewFinding[] = [];
+
   for (let i = 0; i < rec.findings.length; i += 1) {
     const item = rec.findings[i];
     if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
@@ -469,23 +740,35 @@ export function parseWorkerReviewReport(raw: unknown): ParsedReviewReport | null
     if (f.severity !== "P0" && f.severity !== "P1" && f.severity !== "P2") return null;
     if (typeof f.file !== "string" || f.file.trim().length === 0) return null;
     if (typeof f.issue !== "string" || f.issue.trim().length === 0) return null;
-    if (f.severity === "P0" || f.severity === "P1") hasBlocking = true;
-    if (findings.length < MAX_REVIEW_FINDINGS_DISPLAY) {
-      const line =
-        typeof f.line === "number" && Number.isFinite(f.line) ? Math.trunc(f.line) : null;
-      findings.push({
-        severity: f.severity,
-        file: clipText(f.file.trim(), MAX_REVIEW_FILE_CHARS),
-        line,
-        issue: clipText(f.issue.trim(), MAX_REVIEW_ISSUE_CHARS),
-        suggestion:
-          typeof f.suggestion === "string"
-            ? clipText(f.suggestion.trim(), MAX_REVIEW_SUGGESTION_CHARS)
-            : "",
-      });
+
+    const line =
+      typeof f.line === "number" && Number.isFinite(f.line) ? Math.trunc(f.line) : null;
+    const makeFinding = (): V2ReviewFinding => ({
+      severity: f.severity as "P0" | "P1" | "P2",
+      file: clipText((f.file as string).trim(), MAX_REVIEW_FILE_CHARS),
+      line,
+      issue: clipText((f.issue as string).trim(), MAX_REVIEW_ISSUE_CHARS),
+      suggestion:
+        typeof f.suggestion === "string"
+          ? clipText(f.suggestion.trim(), MAX_REVIEW_SUGGESTION_CHARS)
+          : "",
+    });
+
+    if (f.severity === "P0") {
+      p0 += 1;
+      if (p0List.length < MAX_REVIEW_FINDINGS_DISPLAY) p0List.push(makeFinding());
+    } else if (f.severity === "P1") {
+      p1 += 1;
+      if (p1List.length < MAX_REVIEW_FINDINGS_DISPLAY) p1List.push(makeFinding());
+    } else {
+      p2 += 1;
+      if (p2List.length < MAX_REVIEW_FINDINGS_DISPLAY) p2List.push(makeFinding());
     }
   }
 
+  const findings = [...p0List, ...p1List, ...p2List].slice(0, MAX_REVIEW_FINDINGS_DISPLAY);
+  const blocking = p0 + p1;
+  const hasBlocking = blocking > 0;
   const verdictOverridden =
     rec.verdict_overridden === true || (hasBlocking && rec.verdict === "PASS");
   const effectiveVerdict: "PASS" | "CHANGES_REQUESTED" =
@@ -498,17 +781,16 @@ export function parseWorkerReviewReport(raw: unknown): ParsedReviewReport | null
     verdict_overridden: verdictOverridden,
     total_findings_count: totalFindings,
     findings_truncated: totalFindings > MAX_REVIEW_FINDINGS_DISPLAY,
+    severity_counts: { p0, p1, p2, total: totalFindings, blocking },
   };
 }
 
-export function countReviewFindings(report: V2ReviewReport | null | undefined): {
-  p0: number;
-  p1: number;
-  p2: number;
-  total: number;
-  blocking: number;
-} {
+export function countReviewFindings(
+  report: ParsedReviewReport | V2ReviewReport | null | undefined
+): ReviewSeverityCounts {
   if (!report) return { p0: 0, p1: 0, p2: 0, total: 0, blocking: 0 };
+  const parsed = report as ParsedReviewReport;
+  if (parsed.severity_counts) return parsed.severity_counts;
   let p0 = 0;
   let p1 = 0;
   let p2 = 0;
@@ -587,11 +869,25 @@ export interface TeamIntegrationApprovalCheck {
   diffReviewed: boolean;
 }
 
+export function teamIntegrationCandidateKey(
+  teamId: string,
+  candidateSha: string,
+  diffObjectSha256: string
+): string {
+  return `${teamId}:${candidateSha}:${diffObjectSha256.toLowerCase()}`;
+}
+
+export interface Cm6MountedProof {
+  displayGen: number;
+  candidateKey: string;
+}
+
 /**
  * Pure ADR-002 CAS binding verifier for `v2.team.approve_integration`.
  * Refuses approval unless combo tests passed, diff is complete, mandatory SHA-256 digest exists,
- * policy version matches, active project/session match, CM6 is currently visible & loaded with the
- * exact `displayGen`, and EVERY field of the 5-tuple + diff digest matches the reviewed proof.
+ * policy version matches, active project/session match, a visible Diff panel exists in the active
+ * layout, CM6 ACTUALLY mounted this exact `(displayGen, candidateKey)` document, and EVERY field
+ * of the 5-tuple + diff digest matches the reviewed proof.
  */
 export function checkTeamIntegrationApproval(opts: {
   team: V2TeamRun | null;
@@ -599,6 +895,8 @@ export function checkTeamIntegrationApproval(opts: {
   activeProjectId?: string | null;
   activeSessionId?: string | null;
   reviewedDiff?: TeamIntegrationReviewedDiff | null;
+  mountedCm6Proof?: Cm6MountedProof | null;
+  diffSurfaceAvailable?: boolean;
   diffVisible?: boolean;
   currentDiffGen?: number;
 }): TeamIntegrationApprovalCheck {
@@ -608,6 +906,8 @@ export function checkTeamIntegrationApproval(opts: {
     activeProjectId,
     activeSessionId,
     reviewedDiff,
+    mountedCm6Proof = null,
+    diffSurfaceAvailable = true,
     diffVisible,
     currentDiffGen,
   } = opts;
@@ -666,8 +966,21 @@ export function checkTeamIntegrationApproval(opts: {
       diffReviewed: false,
     };
   }
+  if (!diffSurfaceAvailable) {
+    return {
+      ready: false,
+      binding: null,
+      blockReason: "当前自定义布局未包含可显示的 Diff 面板，禁止批准发布，请先切换为含 Diff 面板的布局",
+      diffReviewed: false,
+    };
+  }
 
   const proposalDigest = p.diff_object_sha256.toLowerCase();
+  const expectedCandidateKey = teamIntegrationCandidateKey(
+    team.team_id,
+    p.candidate_sha,
+    proposalDigest
+  );
   const proofMatchesTuple =
     Boolean(reviewedDiff) &&
     reviewedDiff!.complete === true &&
@@ -694,12 +1007,26 @@ export function checkTeamIntegrationApproval(opts: {
     return {
       ready: false,
       binding: null,
-      blockReason: "完整 Diff 当前未在 CM6 视图中可见（可能已切走抽屉或被弹层遮挡），请重新打开审阅后再批准",
+      blockReason: "完整 Diff 当前未在 CM6 视图中可见（可能已切走标签/抽屉或被弹层遮挡），请重新打开审阅后再批准",
       diffReviewed: false,
     };
   }
 
-  // Construct CAS binding strictly from the verified & reviewed tuple.
+  const cm6MountedMatches =
+    Boolean(mountedCm6Proof) &&
+    mountedCm6Proof!.displayGen === reviewedDiff!.displayGen &&
+    mountedCm6Proof!.candidateKey === expectedCandidateKey;
+
+  if (!cm6MountedMatches) {
+    return {
+      ready: false,
+      binding: null,
+      blockReason: "CodeMirror 6 尚未成功挂载并展示该候选完整 Diff，暂不可批准发布",
+      diffReviewed: false,
+    };
+  }
+
+  // Construct CAS binding strictly from the verified & CM6-mounted tuple.
   const binding: V2TeamApproveIntegrationInput = {
     team_id: reviewedDiff!.teamId,
     candidate_sha: reviewedDiff!.candidateSha,
@@ -1268,19 +1595,32 @@ export function featureRoundLabel(f: V2TeamFeature): string {
   return `R${round}/${max}`;
 }
 
+export function rebindComboKey(
+  visibleMissingRoles: string[],
+  rebindSelections: Record<string, string>
+): string {
+  return [...visibleMissingRoles]
+    .sort()
+    .map((r) => `${r}=${rebindSelections[r] ?? ""}`)
+    .join("|");
+}
+
 /**
- * P1 #9: Builds a strictly scoped `v2.team.resume` payload:
+ * P1 #3 (orig P1 #9): Builds a strictly scoped `v2.team.resume` payload:
  * - Only submits role overrides that are BOTH currently visible in `visibleMissingRoles` AND
  *   explicitly confirmed by the user.
- * - Never submits `pending_input_action` by default; only includes it when explicitly selected,
- *   and refuses submission when the backend signaled `ERR_REBIND_PENDING_INPUTS_ACTION_REQUIRED`
- *   until the user chooses `"migrate"` or `"discard"`.
+ * - Binds `pending_input_action` strictly to the current visible `(roles, targets)` combination;
+ *   if the selector is hidden OR the combination changed since selection, NEVER submits a stale
+ *   `migrate`/`discard`!
  */
 export function buildTeamResumePayload(opts: {
   visibleMissingRoles: string[];
   rebindSelections: Record<string, string>;
   substituteOptions: { value: string; binding: V2RoleBindingInput }[];
   pendingInputAction: V2PendingInputAction | "";
+  pendingInputSelectorVisible: boolean;
+  pendingActionComboKey: string | null;
+  currentComboKey: string;
   requirePendingInputAction: boolean;
 }):
   | {
@@ -1297,7 +1637,13 @@ export function buildTeamResumePayload(opts: {
     if (opt) overrides[role] = opt.binding;
   }
 
-  if (opts.requirePendingInputAction && !opts.pendingInputAction) {
+  const effectivePendingAction: V2PendingInputAction | "" =
+    opts.pendingInputSelectorVisible &&
+    opts.pendingActionComboKey === opts.currentComboKey
+      ? opts.pendingInputAction
+      : "";
+
+  if (opts.requirePendingInputAction && !effectivePendingAction) {
     return {
       ok: false,
       error: "存在未消费的纠偏/指令输入，请先明确选择「迁移 (migrate)」或「丢弃 (discard)」后再恢复",
@@ -1307,6 +1653,54 @@ export function buildTeamResumePayload(opts: {
   return {
     ok: true,
     ...(Object.keys(overrides).length > 0 ? { roleBindings: overrides } : {}),
-    ...(opts.pendingInputAction ? { pendingInputAction: opts.pendingInputAction } : {}),
+    ...(effectivePendingAction ? { pendingInputAction: effectivePendingAction } : {}),
   };
+}
+
+export interface TemplateEditorDraft {
+  name: string;
+  desc: string;
+  policy: V2TeamLoopPolicy;
+  maxRounds: number;
+  lead: string;
+  impl: string;
+  reviewer: string;
+  version: number;
+}
+
+export function defaultTemplateEditorDraft(): TemplateEditorDraft {
+  return {
+    name: "",
+    desc: "",
+    policy: "per_feature_review",
+    maxRounds: 3,
+    lead: "neon",
+    impl: "neon",
+    reviewer: "astra",
+    version: 0,
+  };
+}
+
+/**
+ * P1 #4: Clears a project's template draft ONLY if the project's editor still holds the exact
+ * version that was submitted, leaving newer edits and all other projects untouched.
+ */
+export function clearTemplateDraftIfMatching(
+  drafts: Record<string, TemplateEditorDraft>,
+  projectId: string,
+  submittedVersion: number
+): Record<string, TemplateEditorDraft> {
+  const cur = drafts[projectId];
+  if (!cur || cur.version !== submittedVersion) return drafts;
+  const next = { ...drafts };
+  next[projectId] = {
+    ...defaultTemplateEditorDraft(),
+    policy: cur.policy,
+    maxRounds: cur.maxRounds,
+    lead: cur.lead,
+    impl: cur.impl,
+    reviewer: cur.reviewer,
+    version: cur.version + 1,
+  };
+  return next;
 }

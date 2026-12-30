@@ -16,7 +16,9 @@ import {
   buildWorkerScopeKey,
   classifyWorkerMessage,
   clearSteerDraftIfVersion,
+  clearTemplateDraftIfMatching,
   countReviewFindings,
+  defaultTemplateEditorDraft,
   describeTeamError,
   filterMessagesForWorker,
   LOOP_POLICY_META,
@@ -27,6 +29,7 @@ import {
   validateTeamTemplateForm,
   WORKER_STATUS_META,
   type ParsedReviewReport,
+  type TemplateEditorDraft,
   type VersionedSteerDraft,
 } from "./teamState";
 
@@ -36,12 +39,14 @@ export interface TeamWorkersDrawerProps {
   project: V2Project | null;
   pairedRemote: boolean;
   teams: V2TeamRun[];
+  teamsTruncated: boolean;
   teamsError: string | null;
   selectedTeamId: string | null;
   workers: V2TeamWorker[];
   selectedWorkerId: string | null;
   messages: V2TeamWorkerMessage[];
   messagesOwnerWorkerId: string | null;
+  messagesHasMoreAfter: boolean;
   messagesError: string | null;
   loadingMessages: boolean;
   templates: V2TeamTemplate[];
@@ -52,6 +57,7 @@ export interface TeamWorkersDrawerProps {
   onRefreshTeam: (teamId: string) => Promise<void>;
   onRetryTeams: () => void;
   onRetryMessages: (workerId: string) => void;
+  onLoadMoreMessages: (workerId: string) => void;
   onSteerWorker: (workerId: string, message: string) => Promise<boolean>;
   onPauseWorker: (workerId: string, resume: boolean) => Promise<void>;
   onDiscardWorker: (workerId: string, reason?: string) => Promise<void>;
@@ -66,12 +72,14 @@ export function TeamWorkersDrawer({
   project,
   pairedRemote,
   teams,
+  teamsTruncated,
   teamsError,
   selectedTeamId,
   workers,
   selectedWorkerId,
   messages,
   messagesOwnerWorkerId,
+  messagesHasMoreAfter,
   messagesError,
   loadingMessages,
   templates,
@@ -82,6 +90,7 @@ export function TeamWorkersDrawer({
   onRefreshTeam,
   onRetryTeams,
   onRetryMessages,
+  onLoadMoreMessages,
   onSteerWorker,
   onPauseWorker,
   onDiscardWorker,
@@ -95,20 +104,38 @@ export function TeamWorkersDrawer({
   const [steerDrafts, setSteerDrafts] = useState<Record<string, VersionedSteerDraft>>({});
   const [steerSendingByKey, setSteerSendingByKey] = useState<Record<string, boolean>>({});
   const [steerErrorByKey, setSteerErrorByKey] = useState<Record<string, string | null>>({});
-  const [templateError, setTemplateError] = useState<string | null>(null);
   const [confirmDiscardId, setConfirmDiscardId] = useState<string | null>(null);
   const [showTemplateMgr, setShowTemplateMgr] = useState(false);
   const [visibleMsgLimit, setVisibleMsgLimit] = useState(WORKER_MSG_WINDOW_STEP);
 
-  // Custom template form state
-  const [tplName, setTplName] = useState("");
-  const [tplDesc, setTplDesc] = useState("");
-  const [tplPolicy, setTplPolicy] = useState<V2TeamLoopPolicy>("per_feature_review");
-  const [tplMaxRounds, setTplMaxRounds] = useState(3);
-  const [tplLead, setTplLead] = useState("neon");
-  const [tplImpl, setTplImpl] = useState("neon");
-  const [tplReviewer, setTplReviewer] = useState("astra");
-  const [tplBusy, setTplBusy] = useState(false);
+  // P1 #4: Strictly isolate template editor drafts, busy state, errors, and save generations per `projectId`!
+  const [tplDraftsByProject, setTplDraftsByProject] = useState<
+    Record<string, TemplateEditorDraft>
+  >({});
+  const [tplBusyByProject, setTplBusyByProject] = useState<Record<string, boolean>>({});
+  const [tplErrorByProject, setTplErrorByProject] = useState<Record<string, string | null>>({});
+  const tplSaveGenRef = useRef<Map<string, number>>(new Map());
+  const liveProjectIdRef = useRef<string | null>(project?.project_id ?? null);
+  liveProjectIdRef.current = project?.project_id ?? null;
+
+  const activeProjectId = project?.project_id ?? null;
+  const curTplDraft = activeProjectId
+    ? (tplDraftsByProject[activeProjectId] ?? defaultTemplateEditorDraft())
+    : defaultTemplateEditorDraft();
+  const tplBusy = activeProjectId ? Boolean(tplBusyByProject[activeProjectId]) : false;
+  const templateError = activeProjectId ? (tplErrorByProject[activeProjectId] ?? null) : null;
+
+  const updateTplDraft = (patch: Partial<Omit<TemplateEditorDraft, "version">>) => {
+    if (!activeProjectId) return;
+    setTplDraftsByProject((prev) => {
+      const cur = prev[activeProjectId] ?? defaultTemplateEditorDraft();
+      return {
+        ...prev,
+        [activeProjectId]: { ...cur, ...patch, version: cur.version + 1 },
+      };
+    });
+    setTplErrorByProject((prev) => ({ ...prev, [activeProjectId]: null }));
+  };
 
   const steerIme = useIme();
   const tplIme = useIme();
@@ -167,7 +194,6 @@ export function TeamWorkersDrawer({
   // Clear local confirmation & reset message window when switching scope
   useEffect(() => {
     setConfirmDiscardId(null);
-    setTemplateError(null);
     setVisibleMsgLimit(WORKER_MSG_WINDOW_STEP);
   }, [workerScopeKey]);
 
@@ -240,36 +266,56 @@ export function TeamWorkersDrawer({
 
   const handleSaveTemplate = async () => {
     if (!project || pairedRemote || tplBusy) return;
+    const capturedProjectId = project.project_id;
+    const capturedDraft = curTplDraft;
     const roleBindings: Record<string, V2RoleBindingInput> = {};
-    if (tplLead.trim()) roleBindings.lead = parseBindingText(tplLead.trim());
-    if (tplImpl.trim()) roleBindings.implementer = parseBindingText(tplImpl.trim());
-    if (tplReviewer.trim()) roleBindings.reviewer = parseBindingText(tplReviewer.trim());
+    if (capturedDraft.lead.trim()) roleBindings.lead = parseBindingText(capturedDraft.lead.trim());
+    if (capturedDraft.impl.trim()) {
+      roleBindings.implementer = parseBindingText(capturedDraft.impl.trim());
+    }
+    if (capturedDraft.reviewer.trim()) {
+      roleBindings.reviewer = parseBindingText(capturedDraft.reviewer.trim());
+    }
 
     const check = validateTeamTemplateForm({
-      projectId: project.project_id,
-      name: tplName,
-      description: tplDesc,
-      loopPolicy: tplPolicy,
-      maxReviewRounds: tplMaxRounds,
+      projectId: capturedProjectId,
+      name: capturedDraft.name,
+      description: capturedDraft.desc,
+      loopPolicy: capturedDraft.policy,
+      maxReviewRounds: capturedDraft.maxRounds,
       roleBindings,
     });
     if (!check.ok) {
-      setTemplateError(check.error);
+      setTplErrorByProject((prev) => ({ ...prev, [capturedProjectId]: check.error }));
       return;
     }
-    setTplBusy(true);
-    setTemplateError(null);
+
+    const saveGen = (tplSaveGenRef.current.get(capturedProjectId) ?? 0) + 1;
+    tplSaveGenRef.current.set(capturedProjectId, saveGen);
+    setTplBusyByProject((prev) => ({ ...prev, [capturedProjectId]: true }));
+    setTplErrorByProject((prev) => ({ ...prev, [capturedProjectId]: null }));
     try {
       const saved = await onSaveTemplate(check.payload);
+      const stillLatest = tplSaveGenRef.current.get(capturedProjectId) === saveGen;
+      const stillSameProject = liveProjectIdRef.current === capturedProjectId;
+      if (!stillLatest || !stillSameProject) return;
       if (saved) {
-        setTplName("");
-        setTplDesc("");
+        setTplDraftsByProject((prev) =>
+          clearTemplateDraftIfMatching(prev, capturedProjectId, capturedDraft.version)
+        );
         onStatus(`已保存项目协作预设：${saved.name}`);
       }
     } catch (err) {
-      setTemplateError(describeTeamError(err));
+      if (
+        tplSaveGenRef.current.get(capturedProjectId) === saveGen &&
+        liveProjectIdRef.current === capturedProjectId
+      ) {
+        setTplErrorByProject((prev) => ({ ...prev, [capturedProjectId]: describeTeamError(err) }));
+      }
     } finally {
-      setTplBusy(false);
+      if (tplSaveGenRef.current.get(capturedProjectId) === saveGen) {
+        setTplBusyByProject((prev) => ({ ...prev, [capturedProjectId]: false }));
+      }
     }
   };
 
@@ -330,6 +376,12 @@ export function TeamWorkersDrawer({
           </button>
         </div>
 
+        {teamsTruncated && (
+          <div className="v2-muted-note" data-team-list-truncated="true">
+            当前仅列出最新 200 个团队及待审批/当前会话团队；更早历史团队未全量拉取。
+          </div>
+        )}
+
         {teamsError && (
           <div className="v2-warn-line" role="alert" data-team-list-error="true">
             <span>加载团队列表失败：{teamsError}</span>{" "}
@@ -383,13 +435,13 @@ export function TeamWorkersDrawer({
             {project && (
               <>
                 <div className="team-template-field">
-                  <label htmlFor="tpl-name">新建项目预设名称</label>
+                  <label htmlFor="tpl-name">新建项目预设名称（{project.name}）</label>
                   <input
                     id="tpl-name"
                     data-input="template-name"
                     placeholder="例如：Neon 实现 + Astra 严审"
-                    value={tplName}
-                    onChange={(e) => setTplName(e.target.value)}
+                    value={curTplDraft.name}
+                    onChange={(e) => updateTplDraft({ name: e.target.value })}
                     {...tplIme.handlers}
                   />
                 </div>
@@ -399,8 +451,8 @@ export function TeamWorkersDrawer({
                     id="tpl-desc"
                     data-input="template-desc"
                     placeholder="适用场景说明"
-                    value={tplDesc}
-                    onChange={(e) => setTplDesc(e.target.value)}
+                    value={curTplDraft.desc}
+                    onChange={(e) => updateTplDraft({ desc: e.target.value })}
                     {...tplIme.handlers}
                   />
                 </div>
@@ -409,8 +461,8 @@ export function TeamWorkersDrawer({
                     aria-label="协作策略"
                     data-select="template-policy"
                     className="v2-compact-select"
-                    value={tplPolicy}
-                    onChange={(e) => setTplPolicy(e.target.value as V2TeamLoopPolicy)}
+                    value={curTplDraft.policy}
+                    onChange={(e) => updateTplDraft({ policy: e.target.value as V2TeamLoopPolicy })}
                   >
                     {(Object.keys(LOOP_POLICY_META) as V2TeamLoopPolicy[]).map((p) => (
                       <option key={p} value={p}>
@@ -422,8 +474,8 @@ export function TeamWorkersDrawer({
                     aria-label="最大修审轮次"
                     data-select="template-max-rounds"
                     className="v2-compact-select"
-                    value={tplMaxRounds}
-                    onChange={(e) => setTplMaxRounds(Number(e.target.value))}
+                    value={curTplDraft.maxRounds}
+                    onChange={(e) => updateTplDraft({ maxRounds: Number(e.target.value) })}
                   >
                     {[1, 2, 3, 4, 5].map((n) => (
                       <option key={n} value={n}>
@@ -437,24 +489,24 @@ export function TeamWorkersDrawer({
                     aria-label="Lead 模型"
                     data-input="template-role-lead"
                     placeholder={`Lead (${aliasSuggestions[0] ?? "neon"})`}
-                    value={tplLead}
-                    onChange={(e) => setTplLead(e.target.value)}
+                    value={curTplDraft.lead}
+                    onChange={(e) => updateTplDraft({ lead: e.target.value })}
                     {...tplIme.handlers}
                   />
                   <input
                     aria-label="实现者模型"
                     data-input="template-role-implementer"
                     placeholder="实现者 (neon 或 harness/model)"
-                    value={tplImpl}
-                    onChange={(e) => setTplImpl(e.target.value)}
+                    value={curTplDraft.impl}
+                    onChange={(e) => updateTplDraft({ impl: e.target.value })}
                     {...tplIme.handlers}
                   />
                   <input
                     aria-label="审查者模型"
                     data-input="template-role-reviewer"
                     placeholder="审查者 (astra 或 harness/model)"
-                    value={tplReviewer}
-                    onChange={(e) => setTplReviewer(e.target.value)}
+                    value={curTplDraft.reviewer}
+                    onChange={(e) => updateTplDraft({ reviewer: e.target.value })}
                     {...tplIme.handlers}
                   />
                 </div>
@@ -462,7 +514,7 @@ export function TeamWorkersDrawer({
                   type="button"
                   className="primary v2-xs-btn"
                   data-action="save-team-template"
-                  disabled={tplBusy || !tplName.trim()}
+                  disabled={tplBusy || !curTplDraft.name.trim()}
                   onClick={() => void handleSaveTemplate()}
                 >
                   {tplBusy ? "保存中…" : "保存为项目预设"}
@@ -546,43 +598,51 @@ export function TeamWorkersDrawer({
                 {activeWorker.current_round > 0 && <span>轮次 R{activeWorker.current_round}</span>}
               </div>
               {(activeWorker.worktree_path || activeWorker.branch_name || activeWorker.worktree_expected_head) && (
-                <div className="team-worker-meta-line team-worker-worktree-line" data-worker-worktree="true">
-                  {activeWorker.branch_name && (
+                <details className="team-worker-worktree-details" data-worker-worktree="true">
+                  <summary className="team-worker-worktree-summary">
                     <span>
-                      分支：<code>{activeWorker.branch_name}</code>
+                      工作树与 Diff
+                      {activeWorker.branch_name ? ` · ${activeWorker.branch_name}` : ""}
                     </span>
-                  )}
-                  {activeWorker.worktree_expected_head && (
-                    <span>
-                      HEAD：<code>{activeWorker.worktree_expected_head.slice(0, 10)}</code>
-                    </span>
-                  )}
-                  {activeWorker.worktree_path && (
-                    <span title={activeWorker.worktree_path}>
-                      worktree：<code>{activeWorker.worktree_path}</code>
-                    </span>
-                  )}
-                  {activeTeam.integration_proposal ? (
-                    <button
-                      type="button"
-                      className="ghost v2-xs-btn"
-                      data-action="team-inspect-integration-diff"
-                      onClick={() => onInspectIntegrationDiff(activeTeam)}
-                    >
-                      查看团队集成 Diff
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="ghost v2-xs-btn"
-                      data-action="team-inspect-session-diff"
-                      title="打开当前会话所属项目工作区的 Git Diff（非该 Worker 独立 worktree）"
-                      onClick={onInspectWorkspaceDiff}
-                    >
-                      查看会话工作区 Diff
-                    </button>
-                  )}
-                </div>
+                  </summary>
+                  <div className="team-worker-meta-line team-worker-worktree-body">
+                    {activeWorker.branch_name && (
+                      <span>
+                        分支：<code>{activeWorker.branch_name}</code>
+                      </span>
+                    )}
+                    {activeWorker.worktree_expected_head && (
+                      <span>
+                        HEAD：<code>{activeWorker.worktree_expected_head.slice(0, 10)}</code>
+                      </span>
+                    )}
+                    {activeWorker.worktree_path && (
+                      <span title={activeWorker.worktree_path}>
+                        worktree：<code>{activeWorker.worktree_path}</code>
+                      </span>
+                    )}
+                    {activeTeam.integration_proposal ? (
+                      <button
+                        type="button"
+                        className="ghost v2-xs-btn"
+                        data-action="team-inspect-integration-diff"
+                        onClick={() => onInspectIntegrationDiff(activeTeam)}
+                      >
+                        查看团队集成 Diff
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="ghost v2-xs-btn"
+                        data-action="team-inspect-session-diff"
+                        title="打开当前会话所属项目工作区的 Git Diff（非该 Worker 独立 worktree）"
+                        onClick={onInspectWorkspaceDiff}
+                      >
+                        查看会话工作区 Diff
+                      </button>
+                    )}
+                  </div>
+                </details>
               )}
             </div>
           )}
@@ -671,6 +731,21 @@ export function TeamWorkersDrawer({
                 </div>
                 <StructuredReviewCard review={activeWorkerReport} />
               </article>
+            )}
+
+            {messagesHasMoreAfter && activeWorker && (
+              <div className="team-msg-window-bar" data-worker-messages-truncated="true">
+                <span className="v2-muted-note">还有更多后续消息未加载（已达单批拉取上限）</span>
+                <button
+                  type="button"
+                  className="ghost v2-xs-btn"
+                  data-action="worker-load-more-messages"
+                  disabled={loadingMessages}
+                  onClick={() => onLoadMoreMessages(activeWorker.worker_id)}
+                >
+                  {loadingMessages ? "加载中…" : "继续加载后续消息"}
+                </button>
+              </div>
             )}
             <div ref={msgEndRef} />
           </div>

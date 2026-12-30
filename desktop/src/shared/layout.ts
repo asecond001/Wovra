@@ -236,6 +236,33 @@ function isPanelVisible(type: PanelType, layout: LayoutConfig): boolean {
   return true;
 }
 
+/** True when `layout.root` contains a visible panel or tab of `panel`. */
+export function layoutHasPanel(layout: LayoutConfig, panel: PanelType): boolean {
+  const walk = (n: LayoutNode): boolean => {
+    if (!isNodeVisible(n, layout)) return false;
+    if (n.type === "panel") return n.panel_type === panel && isPanelVisible(n.panel_type, layout);
+    if (n.type === "tabs") {
+      return n.tabs.some((t) => t.panel_type === panel && isPanelVisible(t.panel_type, layout));
+    }
+    return n.children.some(walk);
+  };
+  return walk(layout.root);
+}
+
+/** True ONLY when `panel` exists in `layout.root`, is visible, AND (if inside tabs) is the active tab. */
+export function layoutPanelIsActive(layout: LayoutConfig, panel: PanelType): boolean {
+  const walk = (n: LayoutNode): boolean => {
+    if (!isNodeVisible(n, layout)) return false;
+    if (n.type === "panel") return n.panel_type === panel && isPanelVisible(n.panel_type, layout);
+    if (n.type === "tabs") {
+      const active = activeTabOf(n);
+      return active.panel_type === panel && isPanelVisible(active.panel_type, layout);
+    }
+    return n.children.some(walk);
+  };
+  return walk(layout.root);
+}
+
 /**
  * Presets describe sizes and active tabs with flat fields, while their `root` is a shared
  * skeleton. Fold the flat fields into the tree once, when the preset is applied, so the
