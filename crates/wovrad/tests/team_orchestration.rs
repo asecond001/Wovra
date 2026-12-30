@@ -7467,3 +7467,400 @@ async fn round9_pending_mismatch_decide_guard_trailing_dot_at_prefix_and_checked
 
     d.stop().await;
 }
+
+/// Round-10 regression test covering ALL remaining 2 P1 + 1 P2 items:
+/// - P1 #1a: Dual-request concurrent `v2.approval.decide` where B pauses right after reading `pending`
+///   (`after_approval_read_before_validate`), A approves + claims (`approved`/`starting`/`running`)
+///   and pauses at `after_claim_before_start_graph`, then B resumes -> B MUST ONLY return
+///   `ERR_APPROVAL_OUTDATED` (NEVER invalidating A's `approved` row or freezing `starting` ->
+///   `reconciling` / `awaiting_user`), and A starts the graph ONCE and settles normally!
+/// - P1 #1b: Same dual-request race when B already passed the first `fresh.state == "pending"` read
+///   and pauses at `before_validate_load_exec_and_team` while A claims `starting` -> B STILL returns
+///   `ERR_APPROVAL_OUTDATED` with zero clobber and A starts ONCE and settles cleanly!
+/// - P1 #1c: Legitimate binding cross-handoff (`intent -> pending_approval`): single-tx read never
+///   misclassifies a valid `finalize_execution_intent` transition!
+/// - P1 #2: Preposition-less `@` mentions (`用neon实现，@astra和@missing审查`, `@missing实现，@astra审查`)
+///   keep `awaiting_auth` with ZERO dispatch across both `create` AND empty `v2.team.resume`, while
+///   ordinary file references (`@src/lib.rs`, `@Cargo.toml`) are NOT misclassified as models!
+/// - P2 #2: Explicit `harness/model` with sentence-final period (`...review with codex/gpt-6.3-astra.`)
+///   strips the sentence period cleanly in `v2.team.create`!
+#[tokio::test(flavor = "multi_thread")]
+async fn round10_concurrent_decide_handoff_at_mentions_and_explicit_period() {
+    let w = World::new();
+    write_verify_json(&w.alpha, "true");
+    fs::create_dir_all(w.dir().join("logins/api-keys")).unwrap();
+    fs::write(w.dir().join("logins/api-keys/OPENAI_API_KEY"), "sk-proj-r10-0123456789abcdefghij").unwrap();
+
+    let mut d = w.start_real_egress().await;
+    let teams_db = find_db(&w.dir().join("state"), "teams_v2.db");
+    let v2_db = find_db(&w.dir().join("state"), "workbench_v2.db");
+    let m1_db = find_db(&w.dir().join("state"), "m1.db");
+    let sock_path = w.dir().join("d.sock");
+
+    d.ok("v2.project.update", json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }))
+        .await;
+
+    // ------------------------------------------------------------------ P1 #1a & #1b: Concurrent duplicate decide
+    for (label, b_pause_stage) in [
+        ("outer_after_read", "after_approval_read_before_validate"),
+        ("inner_before_load", "before_validate_load_exec_and_team"),
+    ] {
+        let feat_id = format!("f-r10-{label}");
+        let created = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": format!("用 astra 实现 {feat_id}，用 astra 审查 SCENARIO_STRICT_SINGLE"),
+                    "features": [{ "feature_id": feat_id, "title": format!("Concurrent decide {label}") }]
+                }),
+            )
+            .await;
+        let tid = created["team"]["team_id"].as_str().unwrap().to_owned();
+        let waiting = d.wait_team_status(&tid, &["awaiting_approval"]).await;
+        let aid = waiting["team"]["approval_id"].as_str().unwrap().to_owned();
+        let app_obj = d
+            .pending_approvals()
+            .await
+            .into_iter()
+            .find(|a| a["approval_id"] == aid)
+            .expect("pending approval for concurrent decide test");
+        let gid: String = {
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            tc.query_row("SELECT graph_id FROM team_executions WHERE approval_id = ?1", [&aid], |r| r.get(0))
+                .unwrap()
+        };
+
+        let b_entered = Arc::new(AtomicBool::new(false));
+        let b_release = Arc::new(AtomicBool::new(false));
+        let a_entered = Arc::new(AtomicBool::new(false));
+        let a_release = Arc::new(AtomicBool::new(false));
+        let b_entered_cb = Arc::clone(&b_entered);
+        let b_release_cb = Arc::clone(&b_release);
+        let a_entered_cb = Arc::clone(&a_entered);
+        let a_release_cb = Arc::clone(&a_release);
+        let pause_stage_owned = b_pause_stage.to_owned();
+
+        d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+            if stage == pause_stage_owned && !b_entered_cb.swap(true, Ordering::SeqCst) {
+                while !b_release_cb.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else if stage == "after_claim_before_start_graph" && !a_entered_cb.swap(true, Ordering::SeqCst)
+            {
+                while !a_release_cb.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        })));
+
+        let decide_args = json!({
+            "approval_id": app_obj["approval_id"],
+            "approve": true,
+            "policy_version": app_obj["policy_version"],
+            "model": app_obj["model"],
+            "budget_usd": app_obj["budget_usd"],
+        });
+
+        // 1. Spawn Request B -> pauses at `b_pause_stage` with stale `pending` view!
+        let sp_b = sock_path.clone();
+        let args_b = decide_args.clone();
+        let handle_b = tokio::spawn(async move {
+            let mut s = UnixStream::connect(&sp_b).await.unwrap();
+            rpc(&mut s, 910, "v2.approval.decide", args_b).await
+        });
+        for _ in 0..200 {
+            if b_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(b_entered.load(Ordering::SeqCst), "#1 ({label}): Request B must pause at {b_pause_stage}");
+
+        // 2. Spawn Request A -> approves, wins `claim_approval_for_start_cas`, pauses at `after_claim_before_start_graph`!
+        let sp_a = sock_path.clone();
+        let args_a = decide_args.clone();
+        let handle_a = tokio::spawn(async move {
+            let mut s = UnixStream::connect(&sp_a).await.unwrap();
+            rpc(&mut s, 911, "v2.approval.decide", args_a).await
+        });
+        for _ in 0..200 {
+            if a_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            a_entered.load(Ordering::SeqCst),
+            "#1 ({label}): Request A must pause at after_claim_before_start_graph"
+        );
+
+        // Verify exact pre-resume state: (approved, starting, running)
+        {
+            let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+            let app_st: String = v2c
+                .query_row("SELECT state FROM v2_approvals WHERE approval_id = ?1", [&aid], |r| r.get(0))
+                .unwrap();
+            assert_eq!(app_st, "approved", "#1 ({label}): A must have committed approved");
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            let exec_st: String = tc
+                .query_row("SELECT status FROM team_executions WHERE approval_id = ?1", [&aid], |r| r.get(0))
+                .unwrap();
+            assert_eq!(exec_st, "starting", "#1 ({label}): A must have claimed starting");
+        }
+
+        // 3. Resume B while A is STILL paused at `after_claim_before_start_graph`!
+        b_release.store(true, Ordering::SeqCst);
+        let b_res = handle_b.await.unwrap();
+        let b_err = b_res.expect_err(&format!("#1 ({label}): duplicate decide B must fail"));
+        assert!(
+            b_err.contains("ERR_APPROVAL_OUTDATED"),
+            "#1 ({label}): duplicate decide B MUST fail with ERR_APPROVAL_OUTDATED (NOT mismatch), got: {b_err}"
+        );
+
+        // CRITICAL INVARIANT: B MUST NOT have invalidated A's `approved` row or frozen `starting`/`running`!
+        {
+            let v2c = rusqlite::Connection::open(&v2_db).unwrap();
+            let app_st: String = v2c
+                .query_row("SELECT state FROM v2_approvals WHERE approval_id = ?1", [&aid], |r| r.get(0))
+                .unwrap();
+            assert_eq!(app_st, "approved", "#1 ({label}): B MUST NOT invalidate A's approved row!");
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            let exec_st: String = tc
+                .query_row("SELECT status FROM team_executions WHERE approval_id = ?1", [&aid], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                exec_st, "starting",
+                "#1 ({label}): B MUST NOT overwrite A's starting execution to reconciling!"
+            );
+            let team_st: String = tc
+                .query_row("SELECT status FROM team_runs WHERE team_id = ?1", [&tid], |r| r.get(0))
+                .unwrap();
+            assert!(
+                matches!(team_st.as_str(), "planning" | "running"),
+                "#1 ({label}): B MUST NOT freeze A's active team to awaiting_user, got: {team_st:?}"
+            );
+        }
+
+        // 4. Release A -> A MUST succeed, start graph EXACTLY ONCE, and settle normally (advancing to
+        //    next approval for reviewer or awaiting_integration)!
+        a_release.store(true, Ordering::SeqCst);
+        let a_res = handle_a.await.unwrap();
+        d.state.set_team_stage_hook_for_test(None);
+        assert!(a_res.is_ok(), "#1 ({label}): Request A must succeed cleanly: {a_res:?}");
+
+        let settled_next = d.wait_team_status(&tid, &["awaiting_approval", "awaiting_integration"]).await;
+        assert_ne!(
+            settled_next["team"]["status"], "awaiting_user",
+            "#1 ({label}): team must advance normally, never freeze awaiting_user: {settled_next}"
+        );
+        assert_eq!(
+            d.state.team_start_graph_count_for_test(&gid),
+            1,
+            "#1 ({label}): graph {gid} MUST be started EXACTLY ONCE!"
+        );
+        let exec_final: String = {
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            tc.query_row("SELECT status FROM team_executions WHERE graph_id = ?1", [&gid], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(exec_final, "settled", "#1 ({label}): execution MUST settle cleanly!");
+
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+
+    // ------------------------------------------------------------------ P1 #1c: Legitimate intent -> pending_approval cross-handoff
+    let bind_entered = Arc::new(AtomicBool::new(false));
+    let bind_release = Arc::new(AtomicBool::new(false));
+    let val_entered = Arc::new(AtomicBool::new(false));
+    let bind_entered_cb = Arc::clone(&bind_entered);
+    let bind_release_cb = Arc::clone(&bind_release);
+    let val_entered_cb = Arc::clone(&val_entered);
+    d.state.set_team_stage_hook_for_test(Some(Arc::new(move |stage: &str| {
+        if stage == "after_approval_created_before_bind" && !bind_entered_cb.swap(true, Ordering::SeqCst) {
+            while !bind_release_cb.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else if stage == "before_validate_load_exec_and_team"
+            && !val_entered_cb.swap(true, Ordering::SeqCst)
+        {
+            // Release driver right as decide is about to load `(exec, team)` so `finalize_execution_intent`
+            // races directly across `load_execution_and_team_by_graph_id`!
+            bind_release_cb.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    })));
+    let created_ho = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用 astra 实现 f-r10-handoff，用 astra 审查 SCENARIO_STRICT_SINGLE",
+                "features": [{ "feature_id": "f-r10-handoff", "title": "Cross-handoff" }]
+            }),
+        )
+        .await;
+    let tid_ho = created_ho["team"]["team_id"].as_str().unwrap().to_owned();
+    for _ in 0..200 {
+        if bind_entered.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        bind_entered.load(Ordering::SeqCst),
+        "#1c: driver must pause at after_approval_created_before_bind"
+    );
+    let app_ho = d
+        .pending_approvals()
+        .await
+        .into_iter()
+        .find(|a| a["team_id"] == tid_ho)
+        .expect("#1c: pending approval created before bind");
+    let gid_ho = app_ho["graph_id"].as_str().unwrap().to_owned();
+    let decide_ho = d
+        .ok(
+            "v2.approval.decide",
+            json!({
+                "approval_id": app_ho["approval_id"],
+                "approve": true,
+                "policy_version": app_ho["policy_version"],
+                "model": app_ho["model"],
+                "budget_usd": app_ho["budget_usd"],
+            }),
+        )
+        .await;
+    bind_release.store(true, Ordering::SeqCst);
+    d.state.set_team_stage_hook_for_test(None);
+    assert_eq!(decide_ho["approval"]["state"], "approved", "#1c: handoff decide must succeed: {decide_ho}");
+    let ho_next = d.wait_team_status(&tid_ho, &["awaiting_approval", "awaiting_integration"]).await;
+    assert_ne!(
+        ho_next["team"]["status"], "awaiting_user",
+        "#1c: legitimate intent->pending_approval handoff MUST NOT false-freeze: {ho_next}"
+    );
+    assert_eq!(
+        d.state.team_start_graph_count_for_test(&gid_ho),
+        1,
+        "#1c: graph MUST start EXACTLY ONCE across handoff!"
+    );
+    d.ok("v2.team.cancel", json!({ "team_id": tid_ho })).await;
+
+    // Switch back to Standard smooth mode (`w.start()`) for P1 #2 and P2 #2 E2E tests.
+    d.ok(
+        "v2.project.update",
+        json!({ "project_id": "proj-default", "sensitivity": "standard", "subscription_mode": "smooth_attended" }),
+    )
+    .await;
+    d.stop().await;
+    let mut d = w.start().await;
+
+    // ------------------------------------------------------------------ P1 #2: Preposition-less `@` mentions & file refs
+    let attempts_before_at: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    for (label, goal, expected_role) in [
+        ("at_rev_missing", "用neon实现，@astra和@missing审查", "reviewer"),
+        ("at_impl_missing", "@missing实现，@astra审查", "implementer"),
+    ] {
+        let c = d
+            .ok(
+                "v2.team.create",
+                json!({
+                    "project_id": "proj-default",
+                    "goal": goal,
+                    "features": [{ "feature_id": format!("f-{label}"), "title": label }]
+                }),
+            )
+            .await;
+        assert_eq!(c["preflight_ok"], false, "#2 ({label}): create MUST block preflight: {c}");
+        assert_eq!(c["team"]["status"], "awaiting_auth", "#2 ({label}): MUST enter awaiting_auth: {c}");
+        assert!(
+            c["workers"].as_array().is_some_and(|w| w.is_empty()),
+            "#2 ({label}): MUST dispatch zero workers: {c}"
+        );
+        assert!(
+            c["team"]["unresolved_roles"]
+                .as_array()
+                .is_some_and(|u| u.iter().any(|slot| slot["role"] == expected_role
+                    && slot["token"].as_str().is_some_and(|t| t.contains("@missing")))),
+            "#2 ({label}): unresolved_roles must record ({expected_role}, @missing): {c}"
+        );
+        if expected_role == "implementer" {
+            assert!(
+                c["team"]["role_bindings"].get("implementer").is_none(),
+                "#2 ({label}): MUST NOT silently inject project default implementer: {c}"
+            );
+        }
+
+        // Empty-args `v2.team.resume` MUST keep `awaiting_auth` with ZERO dispatch!
+        let tid = c["team"]["team_id"].as_str().unwrap().to_owned();
+        let res = d.ok("v2.team.resume", json!({ "team_id": tid })).await;
+        assert_eq!(res["preflight_ok"], false, "#2 ({label}): empty resume MUST stay blocked: {res}");
+        assert_eq!(
+            res["team"]["status"], "awaiting_auth",
+            "#2 ({label}): empty resume MUST stay awaiting_auth: {res}"
+        );
+        let g = d.ok("v2.team.get", json!({ "team_id": tid })).await;
+        assert!(
+            g["workers"].as_array().is_some_and(|w| w.is_empty()),
+            "#2 ({label}): empty resume MUST still have ZERO workers: {g}"
+        );
+        let exec_cnt: i64 = {
+            let tc = rusqlite::Connection::open(&teams_db).unwrap();
+            tc.query_row("SELECT COUNT(*) FROM team_executions WHERE team_id = ?1", [&tid], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(exec_cnt, 0, "#2 ({label}): ZERO executions may be created for unresolved @missing!");
+        d.ok("v2.team.cancel", json!({ "team_id": tid })).await;
+    }
+    let attempts_after_at: i64 = {
+        let m1c = rusqlite::Connection::open(&m1_db).unwrap();
+        m1c.query_row("SELECT COUNT(*) FROM m1_attempt", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(
+        attempts_after_at, attempts_before_at,
+        "#2: unresolved `@missing` create + empty resume MUST cause ZERO M1 engine attempts!"
+    );
+
+    // Ordinary file references MUST NOT trigger false unresolved errors!
+    let c_files = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "用neon实现 @src/lib.rs 和 @Cargo.toml，用astra审查",
+                "features": [{ "feature_id": "f-r10-files", "title": "File refs" }]
+            }),
+        )
+        .await;
+    assert_eq!(c_files["preflight_ok"], true, "#2: ordinary file refs must not block preflight: {c_files}");
+    let tid_files = c_files["team"]["team_id"].as_str().unwrap().to_owned();
+    let _ = d.wait_team_status(&tid_files, &["awaiting_integration"]).await;
+    d.ok("v2.team.cancel", json!({ "team_id": tid_files })).await;
+
+    // ------------------------------------------------------------------ P2 #2: Explicit `harness/model` with sentence-final `.`
+    let c_dot = d
+        .ok(
+            "v2.team.create",
+            json!({
+                "project_id": "proj-default",
+                "goal": "Implement feature using antigravity/gemini-4-neon-high and review with codex/gpt-6.3-astra.",
+                "features": [{ "feature_id": "f-r10-dot", "title": "Explicit period" }]
+            }),
+        )
+        .await;
+    assert_eq!(
+        c_dot["preflight_ok"], true,
+        "P2 #2: sentence-final explicit model must pass preflight: {c_dot}"
+    );
+    assert_eq!(
+        c_dot["team"]["role_bindings"]["reviewer"]["model"], "gpt-6.3-astra",
+        "P2 #2: sentence-final period MUST be stripped from reviewer model ID: {c_dot}"
+    );
+    let tid_dot = c_dot["team"]["team_id"].as_str().unwrap().to_owned();
+    let _ = d.wait_team_status(&tid_dot, &["awaiting_integration"]).await;
+    d.ok("v2.team.cancel", json!({ "team_id": tid_dot })).await;
+
+    d.stop().await;
+}

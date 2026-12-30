@@ -985,7 +985,7 @@ impl V2Manager {
                             "ERR_APPROVAL_BINDING_MISMATCH: team orchestrator unavailable for team approval",
                         )
                     })?;
-                    teams.validate_team_approval_before_decide(&existing_approval)?;
+                    teams.validate_team_approval_before_decide(&d.approval_id)?;
                 }
 
                 // #2 & #4: Pre-decision validation/staleness errors return `Err` without touching

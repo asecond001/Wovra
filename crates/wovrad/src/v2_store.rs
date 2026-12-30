@@ -2096,6 +2096,17 @@ impl V2Store {
         Ok(n > 0)
     }
 
+    /// Conditionally invalidates a specific approval ONLY if its current state is still `pending`
+    /// (Round-10 #1). NEVER touches an already `approved`, `rejected`, `used`, or `invalidated` row!
+    pub fn drop_pending_approval_by_id(&self, approval_id: &str) -> Result<bool, M1Error> {
+        let n = self.db().execute(
+            "UPDATE v2_approvals SET state = 'invalidated', decided_at_ms = ?2
+             WHERE approval_id = ?1 AND state = 'pending'",
+            params![approval_id, now_wall_ms() as i64],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Stores what the user decided, if everything they saw is still so. A message that was
     /// waiting for it is queued again or ends.
     pub fn decide_approval(&self, d: &ApprovalDecision) -> Result<ApprovalRecord, M1Error> {

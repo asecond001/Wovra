@@ -4876,6 +4876,74 @@ impl TeamStore {
         id.map(|eid| load_execution_in(&conn, &eid)).transpose()
     }
 
+    /// Atomically loads the latest execution for `graph_id` AND its owning `TeamRun` in a single
+    /// SQLite read lock so an `intent -> pending_approval` or `pending_approval -> starting` handoff
+    /// can NEVER be split across two reads (Round-10 #1).
+    pub fn load_execution_and_team_by_graph_id(
+        &self,
+        graph_id: &str,
+    ) -> Result<Option<(TeamExecutionRecord, Option<TeamRun>)>, M1Error> {
+        let conn = self.db();
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT execution_id FROM team_executions WHERE graph_id = ?1 ORDER BY created_at_ms DESC LIMIT 1",
+                [graph_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(eid) = id else {
+            return Ok(None);
+        };
+        let exec = load_execution_in(&conn, &eid)?;
+        let team = match load_team_in(&conn, &exec.team_id) {
+            Ok(t) => Some(t),
+            Err(e) if e.code() == ErrorCode::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Some((exec, team)))
+    }
+
+    /// Loads an execution in `intent` or `pending_approval` (NEVER `starting`/`running`/terminal)
+    /// associated with `approval_id` (or `graph_id` for pre-bind `intent`), together with its
+    /// `TeamRun` in ONE consistent read lock (Round-10 #1).
+    pub fn find_pending_execution_for_approval(
+        &self,
+        approval_id: &str,
+        graph_id: Option<&str>,
+    ) -> Result<Option<(TeamExecutionRecord, TeamRun)>, M1Error> {
+        let conn = self.db();
+        let by_aid: Option<String> = conn
+            .query_row(
+                "SELECT execution_id FROM team_executions
+                 WHERE approval_id = ?1 AND status IN ('intent', 'pending_approval')
+                 ORDER BY created_at_ms DESC LIMIT 1",
+                [approval_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let eid = match by_aid {
+            Some(id) => Some(id),
+            None => match graph_id {
+                Some(gid) => conn
+                    .query_row(
+                        "SELECT execution_id FROM team_executions
+                         WHERE graph_id = ?1 AND status IN ('intent', 'pending_approval')
+                         ORDER BY created_at_ms DESC LIMIT 1",
+                        [gid],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                None => None,
+            },
+        };
+        let Some(eid) = eid else {
+            return Ok(None);
+        };
+        let exec = load_execution_in(&conn, &eid)?;
+        let team = load_team_in(&conn, &exec.team_id)?;
+        Ok(Some((exec, team)))
+    }
+
     pub fn active_execution_for_worker(
         &self,
         worker_id: &str,
@@ -5107,6 +5175,77 @@ impl TeamStore {
                 params![exec.team_id, scrubbed, now],
             )?;
             load_team_in(tx, &exec.team_id)
+        })
+    }
+
+    /// Conditionally freezes an execution into `reconciling` and its team into `awaiting_user`
+    /// ONLY if the execution is STILL in `expected_exec_statuses`, matches any expected
+    /// `(approval_id, team_version)`, and the team is non-terminal (Round-10 #1).
+    /// NEVER overwrites a concurrently claimed `starting`/`running` or settled/cancelled execution!
+    pub fn mark_execution_reconciling_if_expected(
+        &self,
+        execution_id: &str,
+        expected_exec_statuses: &[&str],
+        expected_approval_id: Option<&str>,
+        expected_team_version: Option<u64>,
+        reason: &str,
+    ) -> Result<Option<TeamRun>, M1Error> {
+        let now = now_wall_ms() as i64;
+        let scrubbed = scrub(reason);
+        self.write(|tx| {
+            let Ok(exec) = load_execution_in(tx, execution_id) else {
+                return Ok(None);
+            };
+            if !expected_exec_statuses.contains(&exec.status.as_str()) {
+                return Ok(None);
+            }
+            if let Some(exp_aid) = expected_approval_id
+                && exec.approval_id.as_deref() != Some(exp_aid)
+            {
+                return Ok(None);
+            }
+            let cur = load_team_in(tx, &exec.team_id)?;
+            if cur.status.is_terminal() {
+                return Ok(None);
+            }
+            if let Some(exp_v) = expected_team_version
+                && cur.version != exp_v
+            {
+                return Ok(None);
+            }
+            let n = tx.execute(
+                "UPDATE team_executions SET status = 'reconciling', updated_at_ms = ?2
+                 WHERE execution_id = ?1 AND status = ?3",
+                params![execution_id, now, exec.status],
+            )?;
+            if n != 1 {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE team_workers SET
+                   active_graph_id = COALESCE(active_graph_id, ?3),
+                   status = CASE WHEN status IN ('discarded','cancelled','completed','failed') THEN status ELSE 'stopping' END,
+                   updated_at_ms = ?2
+                 WHERE worker_id = ?1",
+                params![exec.worker_id, now, exec.graph_id],
+            )?;
+            if let Some(fid) = exec.feature_id.as_deref() {
+                tx.execute(
+                    "UPDATE team_features SET
+                       status = 'awaiting_user',
+                       active_execution_id = COALESCE(active_execution_id, ?5),
+                       error = ?3,
+                       updated_at_ms = ?4
+                     WHERE team_id = ?1 AND feature_id = ?2 AND status != 'cancelled'",
+                    params![exec.team_id, fid, scrubbed, now, execution_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE team_runs SET status = 'awaiting_user', approval_id = NULL, error = ?2,
+                 needs_resume = 0, version = version + 1, updated_at_ms = ?3 WHERE team_id = ?1",
+                params![exec.team_id, scrubbed, now],
+            )?;
+            Ok(Some(load_team_in(tx, &exec.team_id)?))
         })
     }
 
