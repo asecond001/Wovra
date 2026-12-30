@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 import UIKit
 import SQLite3
@@ -3811,6 +3812,227 @@ final class WovraM2Tests: XCTestCase {
             defer { sqlite3_finalize(policyStmt) }
             sqlite3_bind_text(policyStmt, 1, (session as NSString).utf8String, -1, nil)
             _ = sqlite3_step(policyStmt)
+        }
+    }
+}
+
+/// Calls the functions of the Rust core that read what the desktop writes about devices and pairing.
+final class WovraDiscoveryFfiTests: XCTestCase {
+    private let nowMs: UInt64 = 1_000
+    private let expiresAtMs: UInt64 = 121_000
+    private let certFp = String(repeating: "ab12", count: 16)
+    private let inviteToken = "one-time-invite"
+
+    private func key(_ byte: UInt8) -> Data { Data(repeating: byte, count: 32) }
+
+    private func base64url(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// The relay knows a Home by the digest of its key.
+    private func route(_ key: Data) -> String {
+        SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func json(_ object: [String: Any]) throws -> String {
+        try XCTUnwrap(String(data: JSONSerialization.data(withJSONObject: object), encoding: .utf8))
+    }
+
+    private func home(_ changes: [String: Any] = [:]) -> [String: Any] {
+        [
+            "device_id": "mac-1",
+            "display_name": "工作室 Mac",
+            "platform": "macos",
+            "role": "embedded_home",
+            "online": true,
+            "last_seen_ms": 1_700_000_000_000 as UInt64,
+            "lan_addrs": ["192.168.1.4:7443", "[fd00::1]:7443"],
+            "relay_ticket_id": "ticket-1",
+            "ed25519_pubkey": base64url(key(7)),
+            "revoked": false,
+        ].merging(changes) { $1 }
+    }
+
+    private func phone() -> [String: Any] {
+        ["device_id": "phone-1", "display_name": "iPhone", "platform": "ios", "role": "ios_companion"]
+    }
+
+    private func qr(relay: Bool = true, _ changes: [String: Any] = [:]) -> [String: Any] {
+        var endpoints: [String: Any] = ["pairing_addr": "192.168.1.4:7444", "sync_addr": "192.168.1.4:7443"]
+        var qr: [String: Any] = [
+            "v": 2,
+            "workspace_id": "w1",
+            "home_cert_fp": certFp,
+            "invite_token": inviteToken,
+            "expires_at_ms": expiresAtMs,
+        ]
+        if relay {
+            endpoints["relay"] = ["relay_url": "wss://relay.example", "home_route_id": route(key(7))]
+            qr["pairing_route_ticket"] = "one-time-route"
+        }
+        qr["endpoints"] = endpoints
+        return qr.merging(changes) { $1 }
+    }
+
+    private func offer(_ changes: [String: Any] = [:]) throws -> String {
+        let offer: [String: Any] = [
+            "v": 1, "kind": "wovra.pairing_offer", "account_id": "acc-1", "home": home(), "qr": qr(),
+        ]
+        return try json(offer.merging(changes) { $1 })
+    }
+
+    private func directory(_ devices: [[String: Any]], v: Int = 1) throws -> String {
+        try json(["v": v, "devices": devices])
+    }
+
+    /// Refused by the core, without repeating the one-time tickets.
+    private func assertRefused<T>(
+        _ what: String, file: StaticString = #filePath, line: UInt = #line, _ call: () throws -> T
+    ) {
+        XCTAssertThrowsError(try call(), what, file: file, line: line) { error in
+            XCTAssertTrue(error is FfiError, "\(what): \(error)", file: file, line: line)
+            let text = "\(error) \(error.localizedDescription)"
+            XCTAssertFalse(text.contains(inviteToken), what, file: file, line: line)
+            XCTAssertFalse(text.contains("one-time-route"), what, file: file, line: line)
+        }
+    }
+
+    func testPairingOfferIsReadCompletely() throws {
+        let read = try ffiParsePairingOffer(payload: "  \(offer())\n", nowMs: nowMs)
+        XCTAssertEqual(read.workspace, "w1")
+        XCTAssertEqual(read.accountId, "acc-1")
+        XCTAssertEqual(read.homeCertFp, certFp)
+        XCTAssertEqual(read.securityCode, "AB12-AB12-AB12-AB12-AB12")
+        XCTAssertEqual(read.pairingAddr, "192.168.1.4:7444")
+        XCTAssertEqual(read.syncAddr, "192.168.1.4:7443")
+        XCTAssertEqual(read.relayUrl, "wss://relay.example")
+        XCTAssertEqual(read.expiresAtMs, expiresAtMs)
+        let shown = try XCTUnwrap(read.home)
+        XCTAssertEqual(shown.deviceId, "mac-1")
+        XCTAssertEqual(shown.displayName, "工作室 Mac")
+        XCTAssertTrue(shown.isHome)
+
+        // What is handed on to the pairing is the QR itself, with its tickets.
+        let handedOn = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(read.qrPayload.utf8)) as? NSDictionary
+        )
+        XCTAssertEqual(handedOn, qr() as NSDictionary)
+    }
+
+    func testPlainQrWithoutRelayIsReadToo() throws {
+        let read = try ffiParsePairingOffer(payload: json(qr(relay: false)), nowMs: nowMs)
+        XCTAssertNil(read.home)
+        XCTAssertNil(read.accountId)
+        XCTAssertNil(read.relayUrl)
+        XCTAssertEqual(read.syncAddr, "192.168.1.4:7443")
+        XCTAssertEqual(read.homeCertFp, certFp)
+    }
+
+    func testPairingOfferIsRefusedOnceExpired() throws {
+        let text = try offer()
+        XCTAssertNoThrow(try ffiParsePairingOffer(payload: text, nowMs: expiresAtMs - 1))
+        assertRefused("expired") { try ffiParsePairingOffer(payload: text, nowMs: expiresAtMs) }
+    }
+
+    func testMalformedPairingOffersAreRefused() throws {
+        let good = try offer()
+        let bad: [(String, String)] = [
+            ("empty", ""),
+            ("no JSON", "https://example.com"),
+            ("cut off", String(good.dropLast(2))),
+            ("another kind", try offer(["kind": "something.else"])),
+            ("another version", try offer(["v": 2])),
+            ("no QR", try offer(["qr": NSNull()])),
+            ("ticket of another type", try offer(["qr": qr(["invite_token": [inviteToken]])])),
+            ("bad fingerprint", try offer(["qr": qr(["home_cert_fp": "ab12"])])),
+            ("offered by a phone", try offer(["home": home(["role": "ios_companion"])])),
+            ("route of another Home", try offer(["home": home(["ed25519_pubkey": base64url(key(8))])])),
+            ("relay without its ticket", try offer(["qr": qr(["pairing_route_ticket": NSNull()])])),
+        ]
+        for (what, text) in bad {
+            assertRefused(what) { try ffiParsePairingOffer(payload: text, nowMs: nowMs) }
+        }
+    }
+
+    func testDeviceDirectoryIsReadCompletely() throws {
+        let listed = try ffiParseDeviceDirectory(payload: directory([
+            home(), phone(), home(["device_id": "old", "role": "standalone_home", "platform": "beos", "revoked": true]),
+        ]))
+        XCTAssertEqual(listed.map(\.deviceId), ["mac-1", "phone-1", "old"])
+        XCTAssertEqual(listed[0], FfiDiscoveredDevice(
+            deviceId: "mac-1", displayName: "工作室 Mac", platform: "macos", role: "embedded_home",
+            isHome: true, online: true, lastSeenMs: 1_700_000_000_000,
+            lanAddrs: ["192.168.1.4:7443", "[fd00::1]:7443"], relayTicketId: "ticket-1",
+            ed25519Pubkey: base64url(key(7)), revoked: false
+        ))
+        // What a device does not say is not made up.
+        XCTAssertEqual(listed[1], FfiDiscoveredDevice(
+            deviceId: "phone-1", displayName: "iPhone", platform: "ios", role: "ios_companion",
+            isHome: false, online: false, lastSeenMs: nil, lanAddrs: [], relayTicketId: nil,
+            ed25519Pubkey: nil, revoked: false
+        ))
+        XCTAssertEqual([listed[2].role, listed[2].platform], ["standalone_home", "unknown"])
+        XCTAssertTrue(listed[2].isHome && listed[2].revoked)
+        XCTAssertEqual(try ffiParseDeviceDirectory(payload: directory([])), [])
+    }
+
+    func testInvalidDeviceDirectoriesAreRefused() throws {
+        let bad: [(String, String)] = [
+            ("empty", ""),
+            ("no JSON", "<html>"),
+            ("no devices", #"{"v":1}"#),
+            ("another version", try directory([], v: 2)),
+            ("no name", try directory([home(["display_name": " "])])),
+            ("control character", try directory([home(["display_name": "a\u{1b}[2J"])])),
+            ("bad id", try directory([home(["device_id": "../mac"])])),
+            ("bad address", try directory([home(["lan_addrs": ["http://evil/"]])])),
+            ("short key", try directory([home(["ed25519_pubkey": "AAAA"])])),
+            ("unknown role", try directory([home(["role": "admin"])])),
+            ("too many", try directory(Array(repeating: phone(), count: 257))),
+        ]
+        for (what, text) in bad {
+            assertRefused(what) { try ffiParseDeviceDirectory(payload: text) }
+        }
+    }
+
+    func testOfferingHomeIsFoundInTheDirectoryOfItsAccount() throws {
+        func find(_ devices: [[String: Any]], as account: String = "acc-1", _ text: String? = nil) throws
+            -> FfiDiscoveredDevice?
+        {
+            try ffiFindOfferingHome(
+                offerPayload: text ?? offer(), directoryPayload: directory(devices), accountId: account, nowMs: nowMs
+            )
+        }
+        let other = home(["device_id": "mac-2", "ed25519_pubkey": base64url(key(8))])
+
+        // The directory decides what is shown, the key which Home it is.
+        let listed = home(["display_name": "Renamed", "online": true])
+        let found = try XCTUnwrap(find([phone(), other, listed]))
+        XCTAssertEqual(found.deviceId, "mac-1")
+        XCTAssertEqual(found.displayName, "Renamed")
+        XCTAssertTrue(found.online && found.isHome && !found.revoked)
+
+        XCTAssertNil(try find([listed], as: "acc-2"), "another account")
+        XCTAssertNil(try find([home(["revoked": true])]), "revoked")
+        XCTAssertEqual(try find([home(["revoked": true]), listed])?.displayName, "Renamed", "paired again")
+        XCTAssertNil(try find([other]), "another key")
+        XCTAssertNil(try find([home(["ed25519_pubkey": NSNull()])]), "the same name proves nothing")
+        XCTAssertNil(try find([home(["role": "paired_remote"])]), "no Home any more")
+        XCTAssertNil(try find([]))
+        XCTAssertNil(try find([listed], json(qr())), "a plain QR does not say whose it is")
+
+        let text = try offer()
+        let devices = try directory([listed])
+        assertRefused("expired offer") {
+            try ffiFindOfferingHome(
+                offerPayload: text, directoryPayload: devices, accountId: "acc-1", nowMs: expiresAtMs
+            )
+        }
+        assertRefused("invalid directory") {
+            try ffiFindOfferingHome(offerPayload: text, directoryPayload: "{}", accountId: "acc-1", nowMs: nowMs)
         }
     }
 }
