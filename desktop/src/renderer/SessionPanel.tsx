@@ -17,9 +17,16 @@ import type {
   V2EffortLevel,
   V2HandoffPacket,
   V2HarnessId,
+  V2ParsedTeamPlan,
+  V2PendingInputAction,
+  V2RoleBindingInput,
   V2RuntimeCatalog,
   V2Session,
   V2SessionSwitch,
+  V2TeamRun,
+  V2TeamTemplate,
+  V2TeamUserDecisionKind,
+  V2TeamWorker,
   V2Turn,
 } from "../shared/types";
 import {
@@ -54,6 +61,14 @@ import {
   VERIFICATIONS,
 } from "./runtime";
 import { buildRows, type Paged, type RowItem } from "./timeline";
+import { TeamOverviewCard } from "./TeamOverviewCard";
+import {
+  canUseTeamMode,
+  loopPolicyLabel,
+  planBlockingSummary,
+  planNeedsLoginAction,
+  roleLabel,
+} from "./teamState";
 import { computeVirtualWindow, rowOffsetOf, scrollAnchorOf } from "./virtualList";
 
 const ROW_ESTIMATE_PX = 104;
@@ -93,8 +108,8 @@ const WORK_MODES: {
   {
     id: "team",
     label: "协同",
-    title: "动态多 Agent 协同将于 Phase 6 接入，当前请使用右侧 Worker 协同抽屉",
-    supported: false,
+    title: "多 Agent 协同编排（Lead + 隔离实现 + 只读审查闭环）",
+    supported: true,
   },
 ];
 
@@ -310,6 +325,27 @@ export function SessionPanel({
   onSwitchRuntime,
   onOpenDiff,
   onOpenGraph,
+  pairedRemote = false,
+  projectId = null,
+  sessionTeams = [],
+  teamWorkers = [],
+  teamTemplates = [],
+  selectedTemplateId = null,
+  onSelectTemplate,
+  teamPlanPreview = null,
+  teamPlanLoading = false,
+  teamPlanError = null,
+  teamBusy = false,
+  teamError = null,
+  onOpenTeamDrawer,
+  onOpenAccountsSettings,
+  onJumpToHostBar,
+  onInspectTeamIntegrationDiff,
+  onResumeTeam,
+  onTeamUserDecision,
+  onCancelTeam,
+  onSendTeam,
+  onPlanDraftChange,
   onStatus,
 }: {
   timeline: Timeline;
@@ -343,6 +379,36 @@ export function SessionPanel({
   onSwitchRuntime?: (next: RuntimeChoice) => Promise<boolean>;
   onOpenDiff?: () => void;
   onOpenGraph?: (graphId: string) => void;
+  pairedRemote?: boolean;
+  projectId?: string | null;
+  sessionTeams?: V2TeamRun[];
+  teamWorkers?: V2TeamWorker[];
+  teamTemplates?: V2TeamTemplate[];
+  selectedTemplateId?: string | null;
+  onSelectTemplate?: (templateId: string | null) => void;
+  teamPlanPreview?: V2ParsedTeamPlan | null;
+  teamPlanLoading?: boolean;
+  teamPlanError?: string | null;
+  teamBusy?: boolean;
+  teamError?: { teamId: string | null; version: number | null; message: string } | null;
+  onOpenTeamDrawer?: (teamId?: string, workerId?: string) => void;
+  onOpenAccountsSettings?: () => void;
+  onJumpToHostBar?: () => void;
+  onInspectTeamIntegrationDiff?: (team: V2TeamRun) => void;
+  onResumeTeam?: (
+    teamId: string,
+    roleBindings?: Record<string, V2RoleBindingInput>,
+    pendingInputAction?: V2PendingInputAction
+  ) => Promise<void>;
+  onTeamUserDecision?: (
+    teamId: string,
+    decision: V2TeamUserDecisionKind,
+    featureId?: string,
+    note?: string
+  ) => Promise<void>;
+  onCancelTeam?: (teamId: string, reason?: string) => Promise<void>;
+  onSendTeam?: (goal: string) => Promise<boolean>;
+  onPlanDraftChange?: (goal: string) => void;
   onStatus: (text: string) => void;
 }) {
   const scrollerRef = useRef<HTMLElement | null>(null);
@@ -685,6 +751,38 @@ export function SessionPanel({
             </MeasuredRow>
           ))}
           <div style={{ height: vwin.bottomSpacer }} />
+          {sessionTeams.length > 0 &&
+            onOpenTeamDrawer &&
+            onOpenAccountsSettings &&
+            onJumpToHostBar &&
+            onInspectTeamIntegrationDiff &&
+            onResumeTeam &&
+            onTeamUserDecision &&
+            onCancelTeam &&
+            sessionTeams.map((team) => (
+              <TeamOverviewCard
+                key={team.team_id}
+                team={team}
+                workers={teamWorkers}
+                catalog={catalog ?? null}
+                strict={strict}
+                busy={teamBusy}
+                error={
+                  teamError &&
+                  teamError.teamId === team.team_id &&
+                  (teamError.version === null || teamError.version === team.version)
+                    ? teamError.message
+                    : null
+                }
+                onOpenWorkersDrawer={(tid, wid) => onOpenTeamDrawer(tid, wid)}
+                onOpenAccountsSettings={onOpenAccountsSettings}
+                onJumpToHostBar={onJumpToHostBar}
+                onInspectIntegrationDiff={onInspectTeamIntegrationDiff}
+                onResumeTeam={onResumeTeam}
+                onUserDecision={onTeamUserDecision}
+                onCancelTeam={onCancelTeam}
+              />
+            ))}
           {changedFiles.length > 0 && onOpenDiff && rows.length > 0 && (
             <InlineDiffCard files={changedFiles} onOpenDiff={onOpenDiff} />
           )}
@@ -718,11 +816,11 @@ export function SessionPanel({
               )}
             </div>
           )}
-          {rows.length === 0 && timeline.stats && (
+          {rows.length === 0 && sessionTeams.length === 0 && timeline.stats && (
             <div className="empty-state timeline-welcome">
               <div className="welcome-badge">对话即工作流</div>
               <h2>直接写下你的需求，回车开始</h2>
-              <p>支持 `@别名` / `@文件` 补全、`/model` 秒切引擎与模型，无需前置表单。</p>
+              <p>支持 `@别名` / `@文件` 补全、`/model` 秒切引擎与模型，或切换「协同」启动多 Agent 编排。</p>
             </div>
           )}
         </div>
@@ -739,6 +837,20 @@ export function SessionPanel({
         workspaceFilesTruncated={workspaceFilesTruncated}
         workMode={workMode}
         onWorkModeChange={onWorkModeChange}
+        pairedRemote={pairedRemote}
+        projectId={projectId}
+        teamTemplates={teamTemplates}
+        selectedTemplateId={selectedTemplateId}
+        onSelectTemplate={onSelectTemplate}
+        teamPlanPreview={teamPlanPreview}
+        teamPlanLoading={teamPlanLoading}
+        teamPlanError={teamPlanError}
+        teamCreateError={teamError && teamError.teamId === null ? teamError.message : null}
+        teamBusy={teamBusy}
+        onOpenTeamDrawer={onOpenTeamDrawer}
+        onOpenAccountsSettings={onOpenAccountsSettings}
+        onSendTeam={onSendTeam}
+        onPlanDraftChange={onPlanDraftChange}
         modalOpen={modalOpen}
         pendingRetryPrompt={pendingRetryPrompt}
         onConfirmRetryReplace={() => {
@@ -1104,6 +1216,20 @@ function Composer({
   workspaceFilesTruncated,
   workMode,
   onWorkModeChange,
+  pairedRemote,
+  projectId,
+  teamTemplates,
+  selectedTemplateId,
+  onSelectTemplate,
+  teamPlanPreview,
+  teamPlanLoading,
+  teamPlanError,
+  teamCreateError,
+  teamBusy,
+  onOpenTeamDrawer,
+  onOpenAccountsSettings,
+  onSendTeam,
+  onPlanDraftChange,
   modalOpen,
   pendingRetryPrompt,
   onConfirmRetryReplace,
@@ -1128,6 +1254,20 @@ function Composer({
   workspaceFilesTruncated: boolean;
   workMode: WorkMode;
   onWorkModeChange?: (mode: WorkMode) => void;
+  pairedRemote: boolean;
+  projectId: string | null;
+  teamTemplates: V2TeamTemplate[];
+  selectedTemplateId: string | null;
+  onSelectTemplate?: (templateId: string | null) => void;
+  teamPlanPreview: V2ParsedTeamPlan | null;
+  teamPlanLoading: boolean;
+  teamPlanError: string | null;
+  teamCreateError: string | null;
+  teamBusy: boolean;
+  onOpenTeamDrawer?: (teamId?: string, workerId?: string) => void;
+  onOpenAccountsSettings?: () => void;
+  onSendTeam?: (goal: string) => Promise<boolean>;
+  onPlanDraftChange?: (goal: string) => void;
   modalOpen: boolean;
   pendingRetryPrompt: string | null;
   onConfirmRetryReplace: () => void;
@@ -1194,7 +1334,18 @@ function Composer({
   );
   const refusal = localError ?? runtimeError;
   const chosen = (sessionMeta?.runtime_version ?? 0) > 0;
-  const locked = switching || sending;
+  const isTeamMode = workMode === "team";
+  const teamCapability = useMemo(
+    () => canUseTeamMode({ pairedRemote, projectId }),
+    [pairedRemote, projectId]
+  );
+  const locked = switching || sending || (isTeamMode && teamBusy);
+
+  // Notify parent when draft text changes in Team mode for debounced `v2.team.plan.parse` preflight
+  useEffect(() => {
+    if (!isTeamMode || !onPlanDraftChange) return;
+    onPlanDraftChange(text);
+  }, [isTeamMode, text, onPlanDraftChange]);
 
   const runSwitch = async (next: RuntimeChoice): Promise<boolean> => {
     if (!onSwitchRuntime || locked) return false;
@@ -1311,6 +1462,20 @@ function Composer({
       setLocalError(`未找到匹配的模型或别名「${slash.query}」，草稿已保留`);
       return;
     }
+    if (isTeamMode) {
+      if (!teamCapability.allowed) {
+        setLocalError(teamCapability.reason ?? "当前不可用多 Agent 协同模式");
+        return;
+      }
+      const goal = text.trim();
+      if (!goal || !onSendTeam) return;
+      const ok = await onSendTeam(goal);
+      if (ok && draft.getText().trim() === goal) {
+        draft.set("");
+        setCursorPos(0);
+      }
+      return;
+    }
     if (!needsRuntime) onSend();
   };
 
@@ -1394,6 +1559,152 @@ function Composer({
           </div>
         )}
 
+        {isTeamMode && (
+          <div className="team-composer-bar" data-team-composer-bar="true">
+            <div className="team-preset-row" data-team-presets="true">
+              <span className="team-preset-label">协作预设</span>
+              {teamTemplates.map((tpl) => {
+                const active = selectedTemplateId === tpl.template_id;
+                return (
+                  <button
+                    key={tpl.template_id}
+                    type="button"
+                    className={`team-preset-chip ${active ? "active" : ""}`}
+                    data-team-template={tpl.template_id}
+                    aria-pressed={active}
+                    title={tpl.description || tpl.name}
+                    onClick={() => onSelectTemplate?.(active ? null : tpl.template_id)}
+                  >
+                    <span>{tpl.name}</span>
+                    <span className="team-chip-meta">{loopPolicyLabel(tpl.loop_policy)}</span>
+                  </button>
+                );
+              })}
+              {onOpenTeamDrawer && (
+                <button
+                  type="button"
+                  className="ghost v2-xs-btn"
+                  data-action="composer-manage-templates"
+                  onClick={() => onOpenTeamDrawer()}
+                >
+                  管理模板
+                </button>
+              )}
+            </div>
+
+            {!teamCapability.allowed && teamCapability.reason && (
+              <div className="v2-warn-line" role="alert" data-team-mode-blocked="true">
+                {teamCapability.reason}
+              </div>
+            )}
+
+            {teamCapability.allowed && teamCreateError && (
+              <div className="v2-warn-line" role="alert" data-team-create-error="true">
+                {teamCreateError}
+              </div>
+            )}
+
+            {teamCapability.allowed && teamPlanLoading && (
+              <div className="v2-muted-note" data-team-preflight="loading">
+                正在解析协同计划并预检模型与登录状态…
+              </div>
+            )}
+
+            {teamCapability.allowed && !teamPlanLoading && teamPlanError && (
+              <div className="v2-warn-line" role="alert" data-team-preflight="error">
+                计划预检失败：{teamPlanError}
+              </div>
+            )}
+
+            {teamCapability.allowed && !teamPlanLoading && teamPlanPreview && (
+              <div
+                className={`team-preflight-box ${teamPlanPreview.preflight_ok ? "ok" : "blocked"}`}
+                data-team-preflight={teamPlanPreview.preflight_ok ? "ok" : "blocked"}
+              >
+                <div className="team-preflight-head">
+                  <strong>
+                    {teamPlanPreview.preflight_ok
+                      ? "预检通过 · 可启动多 Agent 协同"
+                      : "预检阻断 · 绝不静默替换模型"}
+                  </strong>
+                  <span className="v2-muted-note">
+                    {loopPolicyLabel(teamPlanPreview.loop_policy)} · 目标分支{" "}
+                    <code>{teamPlanPreview.target_branch}</code> · 上限{" "}
+                    {teamPlanPreview.max_review_rounds} 轮
+                    {teamPlanPreview.requires_approval ? " · 高敏逐任务审批" : ""}
+                  </span>
+                </div>
+
+                <div className="team-role-pills">
+                  {Object.entries(teamPlanPreview.role_bindings).map(([role, rb]) => {
+                    const isMissing = teamPlanPreview.missing_providers.some(
+                      (m) => m.role === role
+                    );
+                    return (
+                      <span
+                        key={role}
+                        className={`team-role-pill ${isMissing ? "missing" : ""}`}
+                        data-preflight-role={role}
+                      >
+                        <strong>{roleLabel(role)}</strong>
+                        <span>
+                          {rb.alias ? `@${rb.alias} · ` : ""}
+                          {rb.harness}/{rb.model}
+                        </span>
+                      </span>
+                    );
+                  })}
+                  {(teamPlanPreview.unresolved_roles ?? []).map((u, idx) => (
+                    <span
+                      key={`unres-${idx}`}
+                      className="team-role-pill missing"
+                      data-preflight-unresolved={u.role}
+                    >
+                      <strong>{roleLabel(u.role)}</strong>
+                      <span>未解析{u.token ? `: ${u.token}` : ""}</span>
+                    </span>
+                  ))}
+                </div>
+
+                {!teamPlanPreview.preflight_ok && (
+                  <>
+                    <div className="v2-muted-note" data-team-preflight-summary="true">
+                      {planBlockingSummary(teamPlanPreview)}
+                    </div>
+                    <ul className="team-preflight-issues">
+                      {(teamPlanPreview.unresolved_roles ?? []).map((u, idx) => (
+                        <li key={`ui-${idx}`}>
+                          <strong>{roleLabel(u.role)}</strong>：{u.reason}
+                        </li>
+                      ))}
+                      {teamPlanPreview.missing_providers.map((m, idx) => (
+                        <li key={`mi-${idx}`}>
+                          <strong>{roleLabel(m.role)}</strong> ({m.alias ?? `${m.harness}/${m.model}`})：
+                          {m.reason}
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="team-preflight-actions">
+                      {(planNeedsLoginAction(teamPlanPreview.missing_providers) ||
+                        teamPlanPreview.missing_providers.length > 0) &&
+                        onOpenAccountsSettings && (
+                          <button
+                            type="button"
+                            className="ghost v2-xs-btn"
+                            data-action="preflight-open-accounts"
+                            onClick={onOpenAccountsSettings}
+                          >
+                            前往订阅账号登录
+                          </button>
+                        )}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         <textarea
           ref={textareaRef}
           aria-label="消息内容"
@@ -1464,14 +1775,16 @@ function Composer({
             void handleSubmit();
           }}
           placeholder={
-            followUpTask
-              ? "继续追问…"
-              : "输入需求直接开始，@ 提及文件或模型别名，/model 快捷切模型…"
+            isTeamMode
+              ? "描述多 Agent 协同目标（例如：用 neon 实现功能，每个 feature 完成后用 astra 审查）…"
+              : followUpTask
+                ? "继续追问…"
+                : "输入需求直接开始，@ 提及文件或模型别名，/model 快捷切模型…"
           }
           rows={2}
         />
 
-        {needsRuntime && (
+        {!isTeamMode && needsRuntime && (
           <div className="v2-warn-line" role="status" data-needs-runtime="true">
             {NEEDS_RUNTIME}
           </div>
@@ -1482,8 +1795,12 @@ function Composer({
           </div>
         )}
 
-        <div className="composer-row">
-          {catalog && onSwitchRuntime ? (
+        <div className={`composer-row ${isTeamMode ? "team-mode" : ""}`}>
+          {isTeamMode ? (
+            <span className="composer-hint team-composer-hint">
+              多 Agent 协同按预设/角色绑定执行，回车启动
+            </span>
+          ) : catalog && onSwitchRuntime ? (
             <div className="v2-runtime-dock" data-runtime-dock="true">
               <select
                 aria-label="切换 Harness"
@@ -1619,22 +1936,30 @@ function Composer({
                 ref={modeWrapRef}
               >
                 <span className="motion-indicator" style={modeIndicator} aria-hidden="true" />
-                {WORK_MODES.map((m) => (
-                  <button
-                    type="button"
-                    key={m.id}
-                    role="radio"
-                    aria-checked={workMode === m.id}
-                    aria-pressed={workMode === m.id}
-                    data-work-mode={m.id}
-                    disabled={!m.supported}
-                    title={m.title}
-                    className={workMode === m.id ? "active" : ""}
-                    onClick={() => m.supported && onWorkModeChange(m.id)}
-                  >
-                    {m.label}
-                  </button>
-                ))}
+                {WORK_MODES.map((m) => {
+                  const disabled =
+                    !m.supported || (m.id === "team" && !teamCapability.allowed);
+                  const title =
+                    m.id === "team" && !teamCapability.allowed
+                      ? (teamCapability.reason ?? m.title)
+                      : m.title;
+                  return (
+                    <button
+                      type="button"
+                      key={m.id}
+                      role="radio"
+                      aria-checked={workMode === m.id}
+                      aria-pressed={workMode === m.id}
+                      data-work-mode={m.id}
+                      disabled={disabled}
+                      title={title}
+                      className={workMode === m.id ? "active" : ""}
+                      onClick={() => !disabled && onWorkModeChange(m.id)}
+                    >
+                      {m.label}
+                    </button>
+                  );
+                })}
               </div>
             )}
 
@@ -1642,11 +1967,29 @@ function Composer({
               type="button"
               className="primary send-button"
               data-action="send"
-              disabled={locked || needsRuntime}
-              title={needsRuntime ? NEEDS_RUNTIME : undefined}
+              disabled={
+                isTeamMode
+                  ? locked || !teamCapability.allowed || text.trim().length === 0
+                  : locked || needsRuntime
+              }
+              title={
+                isTeamMode
+                  ? (!teamCapability.allowed ? (teamCapability.reason ?? undefined) : undefined)
+                  : needsRuntime
+                    ? NEEDS_RUNTIME
+                    : undefined
+              }
               onClick={() => void handleSubmit()}
             >
-              {sending ? "发送中…" : switching ? "切换中…" : "发送"}
+              {isTeamMode
+                ? teamBusy
+                  ? "启动中…"
+                  : "启动协同"
+                : sending
+                  ? "发送中…"
+                  : switching
+                    ? "切换中…"
+                    : "发送"}
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M8 12.5v-9M4.25 7.25 8 3.5l3.75 3.75" />
               </svg>

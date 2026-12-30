@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useSlidingIndicator } from "./motion";
 
-export type DrawerTab = "diff" | "workers" | "terminal" | "plugin";
+export type DrawerTab = "diff" | "team" | "workers" | "terminal" | "plugin";
 
 const DRAWER_TABS: { id: DrawerTab; label: string }[] = [
   { id: "diff", label: "变更 Diff" },
-  { id: "workers", label: "Worker 协同" },
+  { id: "team", label: "协同团队" },
+  { id: "workers", label: "单任务图" },
   { id: "terminal", label: "终端" },
   { id: "plugin", label: "扩展" },
 ];
@@ -18,6 +19,7 @@ export function RightDrawer({
   overlay = false,
   reduceMotion = false,
   diffCount,
+  teamCount = 0,
   workerCount,
   onSelectTab,
   onClose,
@@ -31,6 +33,7 @@ export function RightDrawer({
   overlay?: boolean;
   reduceMotion?: boolean;
   diffCount: number;
+  teamCount?: number;
   workerCount: number;
   onSelectTab: (tab: DrawerTab) => void;
   onClose: () => void;
@@ -48,7 +51,7 @@ export function RightDrawer({
   // reopening the drawer on a different tab ALWAYS re-measures and aligns the sliding pill.
   const indicator = useSlidingIndicator(
     tabsRef,
-    `${rendered}:${open}:${activeTab}:${widthPx}:${diffCount}:${workerCount}`
+    `${rendered}:${open}:${activeTab}:${widthPx}:${diffCount}:${teamCount}:${workerCount}`
   );
 
   useEffect(() => {
@@ -126,9 +129,11 @@ export function RightDrawer({
             const badge =
               t.id === "diff" && diffCount > 0
                 ? diffCount
-                : t.id === "workers" && workerCount > 0
-                  ? workerCount
-                  : 0;
+                : t.id === "team" && teamCount > 0
+                  ? teamCount
+                  : t.id === "workers" && workerCount > 0
+                    ? workerCount
+                    : 0;
             return (
               <button
                 type="button"
@@ -159,12 +164,6 @@ export function RightDrawer({
         </button>
       </div>
       <div className="drawer-body" data-panel={activeTab}>
-        {activeTab === "workers" && (
-          <div className="drawer-slot-banner" data-slot="phase6-team">
-            <span className="drawer-slot-title">多 Agent 协同视图</span>
-            <span className="drawer-slot-sub">隔离 Worker 任务图 · 预留动态 Team 修审编排插槽</span>
-          </div>
-        )}
         {renderBody(activeTab)}
       </div>
     </aside>

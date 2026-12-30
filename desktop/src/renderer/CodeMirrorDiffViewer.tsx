@@ -22,6 +22,11 @@ import {
 import { DIFF_NOT_READY, type DiffSource } from "./plugins";
 import "./panels.css";
 
+export interface Cm6RenderedProof {
+  displayGen: number;
+  candidateKey: string;
+}
+
 export interface CodeMirrorDiffViewerProps {
   title: string;
   diffText: string;
@@ -44,6 +49,9 @@ export interface CodeMirrorDiffViewerProps {
   cleanVerified?: boolean;
   /** Explicit warning when workspace diff failed, drifted, or hit truncation limits (P1 #2). */
   warning?: string | null;
+  /** Optional proof token reported back ONLY once CodeMirror 6 actually mounts this full document in DOM. */
+  renderToken?: Cm6RenderedProof | null;
+  onEditorMountChange?: (mounted: Cm6RenderedProof | null) => void;
   onLoadFull?: () => void;
   onLoadSample?: () => void;
   onRefreshWorkspaceDiff?: () => void;
@@ -210,6 +218,8 @@ export function CodeMirrorDiffViewer({
   totalChangedCount = trackedStatusShort.length + untrackedTotalCount,
   cleanVerified = false,
   warning = null,
+  renderToken = null,
+  onEditorMountChange,
   onLoadFull,
   onLoadSample,
   onRefreshWorkspaceDiff,
@@ -321,6 +331,9 @@ export function CodeMirrorDiffViewer({
 
   const updateCurrentFileFromScrollRef = useRef(updateCurrentFileFromScroll);
   updateCurrentFileFromScrollRef.current = updateCurrentFileFromScroll;
+  const onEditorMountChangeRef = useRef(onEditorMountChange);
+  onEditorMountChangeRef.current = onEditorMountChange;
+  const [editorMountedSeq, setEditorMountedSeq] = useState(0);
 
   // Mount / rebuild CodeMirror 6 view ONLY when `cmDocText` actually changes
   // (clicking a file chip in "all" mode scrolls in place without tearing down the editor!).
@@ -328,11 +341,11 @@ export function CodeMirrorDiffViewer({
     // P2 #9: Always clear any previous document's jumpLock before mounting a new document.
     jumpLockRef.current = null;
     const host = hostRef.current;
-    if (!host) return;
-    if (!cmDocText) {
+    if (!host || !cmDocText) {
       viewRef.current?.destroy();
       viewRef.current = null;
       setCurrentFileLine(undefined);
+      onEditorMountChangeRef.current?.(null);
       return;
     }
 
@@ -354,10 +367,18 @@ export function CodeMirrorDiffViewer({
       ...(nonce ? [EditorView.cspNonce.of(nonce)] : []),
     ];
 
-    const editorState = EditorState.create({ doc: cmDocText, extensions });
-    const view = new EditorView({ state: editorState, parent: host });
+    let view: EditorView;
+    try {
+      const editorState = EditorState.create({ doc: cmDocText, extensions });
+      view = new EditorView({ state: editorState, parent: host });
+    } catch {
+      viewRef.current = null;
+      onEditorMountChangeRef.current?.(null);
+      return;
+    }
     view.scrollDOM.classList.add("diff-scroller", "wv-scrollable");
     viewRef.current = view;
+    setEditorMountedSeq((s) => s + 1);
     setCurrentFileLine(
       filterMode === "file"
         ? fullIndex.files[selectedFileIdx]?.lineIndex
@@ -366,10 +387,40 @@ export function CodeMirrorDiffViewer({
     updateCurrentFileFromScrollRef.current(view);
 
     return () => {
+      onEditorMountChangeRef.current?.(null);
       view.destroy();
       if (viewRef.current === view) viewRef.current = null;
     };
   }, [cmDocText]);
+
+  // P1 #1: Emit real CM6 mount proof ONLY after EditorView is genuinely mounted in the DOM for the
+  // full document (`filterMode === "all"`), and synchronously revoke it on unmount/doc switch.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (
+      renderToken &&
+      !outdated &&
+      state === "complete" &&
+      filterMode === "all" &&
+      Boolean(cmDocText) &&
+      Boolean(view && view.dom.isConnected)
+    ) {
+      onEditorMountChangeRef.current?.(renderToken);
+    } else {
+      onEditorMountChangeRef.current?.(null);
+    }
+    return () => {
+      onEditorMountChangeRef.current?.(null);
+    };
+  }, [
+    editorMountedSeq,
+    cmDocText,
+    outdated,
+    state,
+    filterMode,
+    renderToken?.displayGen,
+    renderToken?.candidateKey,
+  ]);
 
   // Run flat-string index search synchronously (no artificial 50ms debounce so real input-to-paint stays <= 100ms, P1 #4).
   useEffect(() => {

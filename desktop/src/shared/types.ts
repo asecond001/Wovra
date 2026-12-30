@@ -1036,6 +1036,8 @@ export interface V2Approval {
   body_chars: number;
   work_dir: string;
   allowed_paths: string[];
+  team_id?: string | null;
+  team_execution_id?: string | null;
 }
 
 /** Repeats what was on screen, so that nothing else can be approved. */
@@ -1844,6 +1846,418 @@ export interface V2HomeRevokeDeviceResult {
   pending_relays?: V2PendingRelayTicket[];
 }
 
+// ------------------------------------------------------------------ Phase 6: Multi-Agent Teams
+
+export type V2TeamLoopPolicy =
+  | "per_feature_review"
+  | "compete_and_select"
+  | "parallel_and_verify";
+
+export interface V2TeamListCursor {
+  created_at_ms: number;
+  team_id: string;
+}
+
+export type V2TeamRunStatus =
+  | "planning"
+  | "awaiting_auth"
+  | "awaiting_approval"
+  | "running"
+  | "stopping"
+  | "awaiting_user"
+  | "awaiting_integration"
+  | "completed"
+  | "paused"
+  | "failed"
+  | "cancelled";
+
+export type V2TeamFeatureStatus =
+  | "pending"
+  | "implementing"
+  | "reviewing"
+  | "fixing"
+  | "passed"
+  | "awaiting_user"
+  | "failed"
+  | "cancelled";
+
+export type V2TeamWorkerStatus =
+  | "pending"
+  | "running"
+  | "waiting"
+  | "stopping"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "discarded"
+  | "cancelled";
+
+export type V2TeamWorkspaceMode = "write_subset" | "read_only_snapshot";
+
+export type V2TeamUserDecisionKind =
+  | "continue_one_round"
+  | "finish_orchestration"
+  | "accept_candidate"
+  | "select_candidate"
+  | "reconcile_publish"
+  | "cancel";
+
+export type V2PendingInputAction = "migrate" | "discard";
+
+export type V2ReviewFindingSeverity = "P0" | "P1" | "P2";
+
+export type V2ReviewVerdict = "PASS" | "CHANGES_REQUESTED";
+
+export interface V2RoleRuntimeBinding {
+  alias?: string | null;
+  harness: string;
+  model: string;
+  effort?: string | null;
+}
+
+export interface V2RoleBindingInput {
+  alias?: string;
+  harness?: string;
+  model?: string;
+  effort?: string;
+}
+
+export interface V2TeamFeatureInput {
+  feature_id?: string;
+  title: string;
+  description?: string;
+  role?: string;
+}
+
+export interface V2ParsedFeatureSpec {
+  feature_id: string;
+  title: string;
+  description: string;
+  role: string;
+}
+
+export interface V2UnresolvedRoleSlot {
+  role: string;
+  token?: string | null;
+  reason: string;
+}
+
+export interface V2MissingProviderDetail {
+  role: string;
+  alias?: string | null;
+  harness: string;
+  model: string;
+  effort?: string | null;
+  reason: string;
+  required_action?: string | null;
+}
+
+export interface V2ReviewFinding {
+  severity: V2ReviewFindingSeverity;
+  file: string;
+  line?: number | null;
+  issue: string;
+  suggestion?: string;
+}
+
+export interface V2ReviewReport {
+  verdict: V2ReviewVerdict;
+  summary: string;
+  findings: V2ReviewFinding[];
+  verdict_overridden?: boolean;
+}
+
+export interface V2FeatureCommitRef {
+  feature_id: string;
+  title: string;
+  base_sha: string;
+  commit_sha: string;
+  diff_ref: string;
+}
+
+export interface V2TeamIntegrationProposal {
+  target_branch: string;
+  candidate_branch: string;
+  candidate_sha: string;
+  expected_target_sha: string;
+  policy_version: number;
+  diff_stat: string;
+  diff_total_bytes: number;
+  diff_complete: boolean;
+  diff_object_sha256?: string;
+  combo_test_cmd?: string | null;
+  tests_run: boolean;
+  tests_passed: boolean;
+  test_digest?: string | null;
+  test_output?: string;
+  feature_commits?: V2FeatureCommitRef[];
+  publish_ref?: string | null;
+  publish_auth_id?: string | null;
+  publisher_id?: string | null;
+  send_gen?: number | null;
+  approved_at_ms?: number | null;
+  merged_sha?: string | null;
+}
+
+export interface V2TeamPublishReceipt {
+  publish_auth_id: string;
+  publisher_id: string;
+  project_id?: string;
+  repo_path?: string;
+  send_gen: number;
+  target_branch: string;
+  target_ref: string;
+  publish_ref: string;
+  expected_target_sha: string;
+  candidate_sha: string;
+  test_digest: string;
+  diff_object_sha256: string;
+  verification_trust: string;
+  policy_version: number;
+  expires_at_ms: number;
+  published_at_ms: number;
+}
+
+export interface V2TeamFeature {
+  feature_id: string;
+  ord: number;
+  title: string;
+  description: string;
+  role: string;
+  status: V2TeamFeatureStatus;
+  current_round: number;
+  max_rounds: number;
+  implementer_worker_id: string | null;
+  reviewer_worker_id: string | null;
+  active_execution_id: string | null;
+  base_sha: string | null;
+  commit_sha: string | null;
+  diff_ref: string | null;
+  diff_stat: string | null;
+  test_log: string | null;
+  latest_review: V2ReviewReport | null;
+  error: string | null;
+  updated_at_ms: number;
+}
+
+export interface V2TeamRun {
+  team_id: string;
+  project_id: string;
+  policy_version: number;
+  session_id: string;
+  goal: string;
+  template_id: string | null;
+  loop_policy: string;
+  combo_test_cmd: string | null;
+  selected_feature_id: string | null;
+  role_bindings: Record<string, V2RoleRuntimeBinding>;
+  required_roles?: string[];
+  unresolved_roles?: V2UnresolvedRoleSlot[];
+  features: V2TeamFeature[];
+  max_review_rounds: number;
+  budget_cap_usd: number;
+  target_branch: string;
+  status: V2TeamRunStatus;
+  missing_providers: V2MissingProviderDetail[];
+  integration_proposal: V2TeamIntegrationProposal | null;
+  pending_merge: Record<string, unknown> | null;
+  publish_receipt?: V2TeamPublishReceipt | null;
+  publish_send_gen?: number;
+  planning_round?: number;
+  planning_completed?: boolean;
+  orchestrate_sub_round?: number;
+  orchestrate_sub_round_cap?: number;
+  lead_step_pending?: boolean;
+  lead_trigger?: string | null;
+  approval_id: string | null;
+  needs_resume: boolean;
+  error: string | null;
+  version: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  finished_at_ms: number | null;
+  list_summary_truncated?: boolean;
+}
+
+export interface V2TeamWorker {
+  worker_id: string;
+  team_id: string;
+  feature_id: string | null;
+  name: string;
+  role: string;
+  harness: string;
+  model: string;
+  effort: string | null;
+  workspace_mode: V2TeamWorkspaceMode;
+  worktree_path: string | null;
+  branch_name: string | null;
+  worktree_repo_path?: string | null;
+  worktree_base_sha?: string | null;
+  worktree_expected_head?: string | null;
+  status: V2TeamWorkerStatus;
+  current_round: number;
+  active_graph_id: string | null;
+  active_approval_id: string | null;
+  superseded_by_rebind?: boolean;
+  stop_gen?: number;
+  report_json: Record<string, unknown> | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface V2TeamWorkerMessage {
+  id: number;
+  worker_id: string;
+  team_id: string;
+  direction: string;
+  sender: string;
+  content: string;
+  consumed: boolean;
+  created_at_ms: number;
+}
+
+export interface V2TeamToolCall {
+  id: number;
+  team_id: string;
+  execution_id?: string | null;
+  call_seq?: number | null;
+  tool_name: string;
+  args_json: unknown;
+  result_json: unknown | null;
+  status: string;
+  created_at_ms: number;
+  completed_at_ms: number | null;
+}
+
+export interface V2TeamTemplate {
+  template_id: string;
+  project_id: string | null;
+  name: string;
+  description: string;
+  builtin: boolean;
+  role_bindings: Record<string, V2RoleRuntimeBinding>;
+  loop_policy: string;
+  max_review_rounds: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface V2TeamTemplateSaveInput {
+  template_id?: string;
+  project_id: string;
+  name: string;
+  description?: string;
+  role_bindings: Record<string, V2RoleBindingInput>;
+  loop_policy?: V2TeamLoopPolicy;
+  max_review_rounds?: number;
+}
+
+export interface V2TeamPlanParseInput {
+  project_id: string;
+  goal: string;
+  template_id?: string;
+  loop_policy?: V2TeamLoopPolicy;
+  combo_test_cmd?: string;
+  role_bindings?: Record<string, V2RoleBindingInput>;
+  features?: V2TeamFeatureInput[];
+  max_review_rounds?: number;
+  budget_cap_usd?: number;
+  target_branch?: string;
+}
+
+export interface V2ParsedTeamPlan {
+  project_id: string;
+  goal: string;
+  template_id: string | null;
+  target_branch: string;
+  loop_policy: string;
+  combo_test_cmd: string | null;
+  max_review_rounds: number;
+  budget_cap_usd: number;
+  role_bindings: Record<string, V2RoleRuntimeBinding>;
+  required_roles?: string[];
+  unresolved_roles?: V2UnresolvedRoleSlot[];
+  features: V2ParsedFeatureSpec[];
+  preflight_ok: boolean;
+  requires_approval: boolean;
+  missing_providers: V2MissingProviderDetail[];
+}
+
+export interface V2TeamCreateInput extends V2TeamPlanParseInput {
+  session_id?: string;
+}
+
+export interface V2TeamCreateResult {
+  team: V2TeamRun;
+  workers: V2TeamWorker[];
+  preflight_ok: boolean;
+}
+
+export interface V2TeamGetResult {
+  team: V2TeamRun;
+  workers: V2TeamWorker[];
+  tool_calls: V2TeamToolCall[];
+}
+
+export interface V2TeamResumeInput {
+  team_id: string;
+  role_bindings?: Record<string, V2RoleBindingInput>;
+  pending_input_action?: V2PendingInputAction;
+}
+
+export interface V2TeamResumeResult {
+  team: V2TeamRun;
+  preflight_ok: boolean;
+  missing_providers: V2MissingProviderDetail[];
+}
+
+export interface V2TeamUserDecisionInput {
+  team_id: string;
+  decision: V2TeamUserDecisionKind;
+  feature_id?: string;
+  note?: string;
+}
+
+export interface V2TeamIntegrationDiffInput {
+  team_id: string;
+  candidate_sha: string;
+  offset?: number;
+  limit?: number;
+}
+
+export interface V2TeamIntegrationDiffPage {
+  team_id: string;
+  candidate_sha: string;
+  expected_target_sha: string;
+  diff_object_sha256: string;
+  diff_complete: boolean;
+  offset: number;
+  limit: number;
+  chunk_bytes: number;
+  total_bytes: number;
+  has_more: boolean;
+  next_offset: number;
+  chunk_b64: string;
+}
+
+export interface V2TeamApproveIntegrationInput {
+  team_id: string;
+  candidate_sha: string;
+  expected_target_sha: string;
+  test_digest: string;
+  policy_version: number;
+}
+
+export interface V2TeamApproveIntegrationResult {
+  team: V2TeamRun;
+  merged_sha: string;
+  publish_ref: string;
+  publish_auth_id: string;
+  publisher_id: string;
+  send_gen: number;
+  target_branch: string;
+}
+
 /** Fixed bridge exposed via Electron contextBridge (preload). */
 export interface WovraBridge {
   ping(): Promise<PingInfo>;
@@ -2071,6 +2485,60 @@ export interface WovraBridge {
     deviceId: string,
     options?: V2HomeRevokeDeviceInput
   ): Promise<V2HomeRevokeDeviceResult>;
+
+  // Phase 6: Multi-Agent Team Orchestration (16 typed RPCs)
+  v2TeamTemplatesList(projectId?: string): Promise<{ templates: V2TeamTemplate[] }>;
+  v2TeamTemplatesSave(input: V2TeamTemplateSaveInput): Promise<{ template: V2TeamTemplate }>;
+  v2TeamTemplatesDelete(
+    templateId: string,
+    projectId: string
+  ): Promise<{ template_id: string; deleted: boolean }>;
+  v2TeamPlanParse(input: V2TeamPlanParseInput): Promise<V2ParsedTeamPlan>;
+  v2TeamCreate(input: V2TeamCreateInput): Promise<V2TeamCreateResult>;
+  v2TeamGet(teamId: string): Promise<V2TeamGetResult>;
+  v2TeamList(options?: {
+    project_id?: string;
+    session_id?: string;
+    statuses?: V2TeamRunStatus[];
+    offset?: number;
+    cursor?: V2TeamListCursor;
+    limit?: number;
+  }): Promise<{
+    teams: V2TeamRun[];
+    has_more?: boolean;
+    next_offset?: number | null;
+    next_cursor?: V2TeamListCursor | null;
+  }>;
+  v2TeamWorkerMessages(
+    workerId: string,
+    options?: { after_id?: number; limit?: number }
+  ): Promise<{ worker_id: string; messages: V2TeamWorkerMessage[] }>;
+  v2TeamWorkerSteer(
+    workerId: string,
+    message: string
+  ): Promise<{
+    message: V2TeamWorkerMessage;
+    worker: V2TeamWorker;
+    reapproval_triggered: boolean;
+  }>;
+  v2TeamWorkerPause(workerId: string, resume?: boolean): Promise<{ worker: V2TeamWorker }>;
+  v2TeamWorkerDiscard(
+    workerId: string,
+    reason?: string
+  ): Promise<{
+    worker: V2TeamWorker;
+    worktree_removed: boolean;
+    proposal_invalidated: boolean;
+  }>;
+  v2TeamResume(input: V2TeamResumeInput): Promise<V2TeamResumeResult>;
+  v2TeamUserDecision(input: V2TeamUserDecisionInput): Promise<{ team: V2TeamRun }>;
+  v2TeamIntegrationDiff(
+    input: V2TeamIntegrationDiffInput
+  ): Promise<V2TeamIntegrationDiffPage>;
+  v2TeamApproveIntegration(
+    input: V2TeamApproveIntegrationInput
+  ): Promise<V2TeamApproveIntegrationResult>;
+  v2TeamCancel(teamId: string, reason?: string): Promise<{ team: V2TeamRun }>;
 
   /** Subscribes to live push events emitted by wovrad (timeline, projects, sessions, auth, quota, PTY). */
   onV2Event(listener: (event: V2PushEvent) => void): () => void;

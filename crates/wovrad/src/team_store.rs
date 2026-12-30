@@ -827,6 +827,147 @@ fn default_orchestrate_sub_round_cap() -> u32 {
     DEFAULT_ORCHESTRATE_SUB_ROUND_CAP
 }
 
+/// Maximum serialized JSON payload for one `v2.team.list` page (2 MiB, well below the 4 MiB
+/// `MAX_LOCAL_FRAME` IPC frame limit so large goals/features/reviews never fail with
+/// `ERR_RESPONSE_TOO_LARGE`).
+pub const MAX_TEAM_LIST_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TeamListCursor {
+    pub created_at_ms: i64,
+    pub team_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TeamListPage {
+    pub teams: Vec<TeamRun>,
+    pub has_more: bool,
+    pub next_offset: Option<usize>,
+    pub next_cursor: Option<TeamListCursor>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_string();
+    out.push('…');
+    out
+}
+
+/// Compacts a single oversized `TeamRun` for `v2.team.list` summary rendering when that single row
+/// alone exceeds `max_bytes`. Applies progressive bounded compaction across ALL variable-length
+/// fields so the serialized row is strictly `<= max_bytes`, marks `list_summary_truncated = true`,
+/// and preserves all identity, routing, status, version, approval, and integration proposal 5-tuple
+/// fields so the team remains locatable and inspectable via `v2.team.get`.
+fn compact_team_for_list(mut team: TeamRun, max_bytes: usize) -> TeamRun {
+    team.list_summary_truncated = true;
+    team.pending_lead_tool_results.clear();
+    team.legacy_merge_evidence = None;
+    team.goal = truncate_utf8_bytes(&team.goal, 512);
+    if let Some(err) = team.error.take() {
+        team.error = Some(truncate_utf8_bytes(&err, 512));
+    }
+    if let Some(cmd) = team.combo_test_cmd.take() {
+        team.combo_test_cmd = Some(truncate_utf8_bytes(&cmd, 512));
+    }
+    if let Some(lt) = team.lead_trigger.take() {
+        team.lead_trigger = Some(truncate_utf8_bytes(&lt, 256));
+    }
+    if let Some(tpl) = team.template_id.take() {
+        team.template_id = Some(truncate_utf8_bytes(&tpl, 256));
+    }
+    if let Some(sf) = team.selected_feature_id.take() {
+        team.selected_feature_id = Some(truncate_utf8_bytes(&sf, 256));
+    }
+    team.loop_policy = truncate_utf8_bytes(&team.loop_policy, 128);
+    team.target_branch = truncate_utf8_bytes(&team.target_branch, 256);
+    if let Some(prop) = team.integration_proposal.as_mut() {
+        prop.diff_stat = truncate_utf8_bytes(&prop.diff_stat, 512);
+        prop.test_output = truncate_utf8_bytes(&prop.test_output, 512);
+        if let Some(cmd) = prop.combo_test_cmd.take() {
+            prop.combo_test_cmd = Some(truncate_utf8_bytes(&cmd, 256));
+        }
+        prop.feature_commits.clear();
+    }
+    for feat in &mut team.features {
+        feat.title = truncate_utf8_bytes(&feat.title, 256);
+        feat.description = truncate_utf8_bytes(&feat.description, 256);
+        feat.diff_stat = None;
+        feat.test_log = None;
+        if let Some(err) = feat.error.take() {
+            feat.error = Some(truncate_utf8_bytes(&err, 256));
+        }
+        if let Some(rev) = feat.latest_review.as_mut() {
+            rev.summary = truncate_utf8_bytes(&rev.summary, 256);
+            rev.findings.clear();
+        }
+    }
+
+    // Stage 1: Halve feature list until serialized row fits or features is empty.
+    while !team.features.is_empty()
+        && serde_json::to_vec(&team).map(|b| b.len()).unwrap_or(usize::MAX) > max_bytes
+    {
+        let keep = team.features.len() / 2;
+        team.features.truncate(keep);
+    }
+
+    // Stage 2: If STILL over budget (e.g. huge `role_bindings`, `missing_providers`,
+    // `unresolved_roles`, `pending_merge`, `publish_receipt`, or non-empty `combo_test_cmd`),
+    // drop all non-essential collections and optional blobs while keeping identity, status,
+    // approval_id, and the exact integration proposal 5-tuple intact.
+    if serde_json::to_vec(&team).map(|b| b.len()).unwrap_or(usize::MAX) > max_bytes {
+        team.role_bindings.clear();
+        team.required_roles.clear();
+        team.unresolved_roles.clear();
+        team.missing_providers.clear();
+        team.pending_merge = None;
+        team.publish_receipt = None;
+        team.combo_test_cmd = None;
+        team.lead_trigger = None;
+        team.template_id = None;
+        team.selected_feature_id = None;
+        team.goal = truncate_utf8_bytes(&team.goal, 128);
+        if let Some(err) = team.error.take() {
+            team.error = Some(truncate_utf8_bytes(&err, 128));
+        }
+        if let Some(prop) = team.integration_proposal.as_mut() {
+            prop.diff_stat.clear();
+            prop.test_output.clear();
+            prop.combo_test_cmd = None;
+            prop.feature_commits.clear();
+            prop.publish_ref = None;
+            prop.publish_auth_id = None;
+            prop.publisher_id = None;
+            prop.target_branch = truncate_utf8_bytes(&prop.target_branch, 128);
+            prop.candidate_branch = truncate_utf8_bytes(&prop.candidate_branch, 128);
+        }
+    }
+
+    // Stage 3: Absolute hard floor for extreme budgets (still preserving identity, status,
+    // approval_id, and integration proposal 5-tuple hashes).
+    if serde_json::to_vec(&team).map(|b| b.len()).unwrap_or(usize::MAX) > max_bytes {
+        team.goal = "[摘要截断]".to_string();
+        team.error = None;
+        team.loop_policy = truncate_utf8_bytes(&team.loop_policy, 64);
+        team.target_branch = truncate_utf8_bytes(&team.target_branch, 64);
+        if let Some(prop) = team.integration_proposal.as_mut() {
+            prop.target_branch = truncate_utf8_bytes(&prop.target_branch, 64);
+            prop.candidate_branch = truncate_utf8_bytes(&prop.candidate_branch, 64);
+        }
+    }
+    team
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeamRun {
     pub team_id: String,
@@ -878,6 +1019,10 @@ pub struct TeamRun {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub finished_at_ms: Option<u64>,
+    /// True ONLY when this row was compacted for `v2.team.list` to stay strictly within the IPC
+    /// frame byte budget; omitted on normal rows and full `v2.team.get` reads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub list_summary_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1816,51 +1961,203 @@ impl TeamStore {
         exec_tid.map(|tid| load_team_in(&conn, &tid)).transpose()
     }
 
+    #[allow(dead_code)]
     pub fn list_teams(
         &self,
         project_id: Option<&str>,
         session_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<TeamRun>, M1Error> {
-        let conn = self.db();
-        let limit = limit.clamp(1, 200) as i64;
-        let ids: Vec<String> = match (project_id, session_id) {
-            (Some(pid), Some(sid)) => {
-                let mut st = conn.prepare(
-                    "SELECT team_id FROM team_runs WHERE project_id = ?1 AND session_id = ?2
-                     ORDER BY created_at_ms DESC LIMIT ?3",
-                )?;
-                let rows = st.query_map(params![pid, sid, limit], |r| r.get(0))?;
-                rows.collect::<Result<_, _>>()?
-            }
-            (Some(pid), None) => {
-                let mut st = conn.prepare(
-                    "SELECT team_id FROM team_runs WHERE project_id = ?1
-                     ORDER BY created_at_ms DESC LIMIT ?2",
-                )?;
-                let rows = st.query_map(params![pid, limit], |r| r.get(0))?;
-                rows.collect::<Result<_, _>>()?
-            }
-            (None, Some(sid)) => {
-                let mut st = conn.prepare(
-                    "SELECT team_id FROM team_runs WHERE session_id = ?1
-                     ORDER BY created_at_ms DESC LIMIT ?2",
-                )?;
-                let rows = st.query_map(params![sid, limit], |r| r.get(0))?;
-                rows.collect::<Result<_, _>>()?
-            }
-            (None, None) => {
-                let mut st =
-                    conn.prepare("SELECT team_id FROM team_runs ORDER BY created_at_ms DESC LIMIT ?1")?;
-                let rows = st.query_map([limit], |r| r.get(0))?;
-                rows.collect::<Result<_, _>>()?
-            }
-        };
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            out.push(load_team_in(&conn, &id)?);
+        let (teams, _) = self.list_teams_filtered(project_id, session_id, None, 0, limit)?;
+        Ok(teams)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_teams_filtered(
+        &self,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+        statuses: Option<&[TeamRunStatus]>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<TeamRun>, bool), M1Error> {
+        let page = self.list_teams_page_budgeted(
+            project_id,
+            session_id,
+            statuses,
+            None,
+            offset,
+            limit,
+            MAX_TEAM_LIST_RESPONSE_BYTES,
+        )?;
+        Ok((page.teams, page.has_more))
+    }
+
+    /// Paginated, optionally status-filtered team listing with:
+    /// - Deterministic `(created_at_ms DESC, team_id ASC)` ordering
+    /// - Keyset cursor continuation (`cursor`) so concurrent mutations/completions in earlier pages
+    ///   NEVER shift or skip older rows at page boundaries (while retaining backward-compatible
+    ///   `offset` when `cursor` is omitted)
+    /// - Strict serialized JSON byte budget (`max_bytes`) so a single page NEVER exceeds the 4 MiB
+    ///   local IPC frame limit (`ERR_RESPONSE_TOO_LARGE`); if the very first row alone exceeds the
+    ///   budget, returns a locatable compacted summary for that row and advances the cursor cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_teams_page_budgeted(
+        &self,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+        statuses: Option<&[TeamRunStatus]>,
+        cursor: Option<&TeamListCursor>,
+        offset: usize,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<TeamListPage, M1Error> {
+        if matches!(statuses, Some([])) {
+            return Ok(TeamListPage {
+                teams: Vec::new(),
+                has_more: false,
+                next_offset: None,
+                next_cursor: None,
+            });
         }
-        Ok(out)
+        if let Some(c) = cursor
+            && (c.team_id.is_empty() || c.team_id.len() > 256 || c.team_id.contains('\0'))
+        {
+            return Err(M1Error::new(ErrorCode::InvalidArgument, "invalid team list cursor.team_id"));
+        }
+        let conn = self.db();
+        let limit = limit.clamp(1, 200);
+        let limit_plus_one = (limit + 1) as i64;
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX / 2);
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(pid) = project_id {
+            bind_vals.push(rusqlite::types::Value::from(pid.to_string()));
+            clauses.push(format!("project_id = ?{}", bind_vals.len()));
+        }
+        if let Some(sid) = session_id {
+            bind_vals.push(rusqlite::types::Value::from(sid.to_string()));
+            clauses.push(format!("session_id = ?{}", bind_vals.len()));
+        }
+        if let Some(st_slice) = statuses {
+            let mut seen = HashSet::new();
+            let mut placeholders = Vec::new();
+            for st in st_slice {
+                let s = st.as_str();
+                if seen.insert(s) {
+                    bind_vals.push(rusqlite::types::Value::from(s.to_string()));
+                    placeholders.push(format!("?{}", bind_vals.len()));
+                }
+            }
+            if !placeholders.is_empty() {
+                clauses.push(format!("status IN ({})", placeholders.join(", ")));
+            }
+        }
+        if let Some(c) = cursor {
+            bind_vals.push(rusqlite::types::Value::from(c.created_at_ms));
+            let ts_idx = bind_vals.len();
+            bind_vals.push(rusqlite::types::Value::from(c.team_id.clone()));
+            let id_idx = bind_vals.len();
+            clauses.push(format!(
+                "(created_at_ms < ?{ts_idx} OR (created_at_ms = ?{ts_idx} AND team_id > ?{id_idx}))"
+            ));
+        }
+
+        let where_sql =
+            if clauses.is_empty() { String::new() } else { format!("WHERE {} ", clauses.join(" AND ")) };
+        let sql = if cursor.is_some() {
+            bind_vals.push(rusqlite::types::Value::from(limit_plus_one));
+            let limit_idx = bind_vals.len();
+            format!(
+                "SELECT team_id FROM team_runs {where_sql}ORDER BY created_at_ms DESC, team_id ASC LIMIT ?{limit_idx}"
+            )
+        } else {
+            bind_vals.push(rusqlite::types::Value::from(limit_plus_one));
+            let limit_idx = bind_vals.len();
+            bind_vals.push(rusqlite::types::Value::from(offset_i64));
+            let offset_idx = bind_vals.len();
+            format!(
+                "SELECT team_id FROM team_runs {where_sql}ORDER BY created_at_ms DESC, team_id ASC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+            )
+        };
+
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(bind_vals), |r| r.get(0))?;
+        let mut ids: Vec<String> = rows.collect::<Result<_, _>>()?;
+        let more_beyond_limit = ids.len() > limit;
+        if more_beyond_limit {
+            ids.truncate(limit);
+        }
+
+        let envelope_overhead = 512usize;
+        let effective_budget = max_bytes.max(envelope_overhead + 512);
+        let mut accumulated_bytes = envelope_overhead;
+        let mut out = Vec::with_capacity(ids.len());
+        let mut stopped_by_budget = false;
+
+        for (idx, id) in ids.iter().enumerate() {
+            let mut team = load_team_in(&conn, id)?;
+            let team_bytes = serde_json::to_vec(&team)?.len() + 1;
+            if !out.is_empty() && accumulated_bytes.saturating_add(team_bytes) > effective_budget {
+                stopped_by_budget = true;
+                break;
+            }
+            if out.is_empty() && accumulated_bytes.saturating_add(team_bytes) > effective_budget {
+                team = compact_team_for_list(team, effective_budget.saturating_sub(envelope_overhead));
+                let compacted_bytes = serde_json::to_vec(&team)?.len() + 1;
+                accumulated_bytes = accumulated_bytes.saturating_add(compacted_bytes);
+                out.push(team);
+                if idx + 1 < ids.len() {
+                    stopped_by_budget = true;
+                    break;
+                }
+            } else {
+                accumulated_bytes = accumulated_bytes.saturating_add(team_bytes);
+                out.push(team);
+            }
+        }
+
+        let build_page = |teams: Vec<TeamRun>, stopped: bool| -> TeamListPage {
+            let has_more = stopped || more_beyond_limit;
+            let next_cursor = if has_more {
+                teams.last().map(|t| TeamListCursor {
+                    created_at_ms: t.created_at_ms as i64,
+                    team_id: t.team_id.clone(),
+                })
+            } else {
+                None
+            };
+            let next_offset =
+                if has_more && cursor.is_none() { Some(offset.saturating_add(teams.len())) } else { None };
+            TeamListPage { teams, has_more, next_offset, next_cursor }
+        };
+
+        // Final full-response verification (INCLUDING `next_cursor` & `next_offset` in the exact
+        // serialized JSON envelope): guarantees final response bytes <= `effective_budget`!
+        let mut page = build_page(out, stopped_by_budget);
+        while page.teams.len() > 1 && serde_json::to_vec(&page)?.len() > effective_budget {
+            let mut trimmed = page.teams;
+            trimmed.pop();
+            stopped_by_budget = true;
+            page = build_page(trimmed, stopped_by_budget);
+        }
+        if page.teams.len() == 1 && serde_json::to_vec(&page)?.len() > effective_budget {
+            let empty_envelope = TeamListPage {
+                teams: Vec::new(),
+                has_more: page.has_more,
+                next_offset: page.next_offset,
+                next_cursor: page.next_cursor.clone(),
+            };
+            let empty_len = serde_json::to_vec(&empty_envelope)?.len();
+            let row_budget = effective_budget.saturating_sub(empty_len);
+            let only = page.teams.pop().unwrap();
+            let compacted = compact_team_for_list(only, row_budget);
+            page = build_page(vec![compacted], stopped_by_budget);
+        }
+
+        Ok(page)
     }
 
     /// Teams needing orchestration, approval reconciliation, worker stop reconciliation, or pending merge reconciliation on startup.
@@ -6888,6 +7185,7 @@ fn map_team_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TeamRun, M1Err
         created_at_ms: r.get::<_, i64>(33)?.max(0) as u64,
         updated_at_ms: r.get::<_, i64>(34)?.max(0) as u64,
         finished_at_ms: r.get::<_, Option<i64>>(35)?.map(|v| v.max(0) as u64),
+        list_summary_truncated: false,
     }))
 }
 
@@ -8760,5 +9058,411 @@ mod tests {
             drained.iter().any(|m| m.content.contains("LEGACY_V6_STEER")),
             "migrated v6 staged input MUST be drained into replacement worker: {drained:?}"
         );
+    }
+
+    #[test]
+    fn list_teams_filtered_supports_status_filter_and_stable_pagination_past_200() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TeamStore::open(dir.path()).unwrap();
+
+        // Insert 205 teams into ONE single session (`sess-single`) where the oldest (index 0, 205th
+        // newest) is `awaiting_integration`, plus 13 sibling sessions where the 13th sibling also
+        // holds an `awaiting_integration` team, plus same-millisecond ties to verify deterministic
+        // `(created_at_ms DESC, team_id ASC)` paging across boundaries.
+        {
+            let conn = store.db();
+            let insert_row = |tid: &str, sess: &str, status: &str, ts: i64| {
+                conn.execute(
+                    "INSERT INTO team_runs (
+                        team_id, project_id, policy_version, session_id, goal, template_id,
+                        loop_policy, combo_test_cmd, selected_feature_id, role_bindings_json,
+                        max_review_rounds, budget_cap_usd, target_branch, status,
+                        missing_providers_json, integration_proposal_json, pending_merge_json,
+                        approval_id, needs_resume, error, version, created_at_ms, updated_at_ms,
+                        finished_at_ms
+                    ) VALUES (
+                        ?1, 'proj-1', 1, ?2, ?1, NULL,
+                        'per_feature_review', NULL, NULL, '{}',
+                        3, 20.0, 'main', ?3,
+                        '[]', NULL, NULL,
+                        NULL, 0, NULL, 1, ?4, ?4, NULL
+                    )",
+                    params![tid, sess, status, ts],
+                )
+                .unwrap();
+            };
+
+            // Oldest team in sess-single (#205 newest) is awaiting_integration
+            insert_row("team-single-000", "sess-single", "awaiting_integration", 1000);
+            for i in 1..205 {
+                let tid = format!("team-single-{i:03}");
+                // Give indices 100..105 identical timestamps to test deterministic tie-breaking across page boundary
+                let ts = if (100..=105).contains(&i) { 5000 } else { 1000 + i as i64 * 10 };
+                insert_row(&tid, "sess-single", "completed", ts);
+            }
+            for s in 1..=13 {
+                let sess = format!("sess-sib-{s:02}");
+                let tid = format!("team-sib-{s:02}");
+                let st = if s == 13 { "awaiting_integration" } else { "completed" };
+                insert_row(&tid, &sess, st, 500 - s as i64);
+            }
+        }
+
+        // 1) Status filter MUST immediately surface BOTH the 205th team in `sess-single` AND
+        // the 13th sibling session's `awaiting_integration` team!
+        let (awaiting, awaiting_more) = store
+            .list_teams_filtered(Some("proj-1"), None, Some(&[TeamRunStatus::AwaitingIntegration]), 0, 200)
+            .unwrap();
+        assert!(!awaiting_more);
+        let awaiting_ids: Vec<&str> = awaiting.iter().map(|t| t.team_id.as_str()).collect();
+        assert_eq!(awaiting_ids, vec!["team-single-000", "team-sib-13"]);
+
+        // 2) Full offset pagination over `sess-single` MUST return all 205 rows with zero duplicates
+        // or skips across the identical-timestamp boundary.
+        let mut collected = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let (page, has_more) =
+                store.list_teams_filtered(Some("proj-1"), Some("sess-single"), None, offset, 100).unwrap();
+            assert!(!page.is_empty());
+            offset += page.len();
+            collected.extend(page.into_iter().map(|t| t.team_id));
+            if !has_more {
+                break;
+            }
+        }
+        assert_eq!(collected.len(), 205);
+        let unique: HashSet<&str> = collected.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), 205, "pagination across >200 rows & ties must not duplicate or skip");
+        assert_eq!(collected.last().map(String::as_str), Some("team-single-000"));
+
+        // 3) Empty statuses filter returns empty cleanly.
+        let (empty, empty_more) = store.list_teams_filtered(Some("proj-1"), None, Some(&[]), 0, 50).unwrap();
+        assert!(empty.is_empty() && !empty_more);
+    }
+
+    #[test]
+    fn list_teams_page_budgeted_respects_frame_limit_and_keyset_cursor_under_shrinking_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TeamStore::open(dir.path()).unwrap();
+
+        // 1) Large-page byte budget test: 60 large completed teams (~75 KiB each -> >4.5 MiB total)
+        // + 1 oldest `awaiting_integration` team. With `MAX_TEAM_LIST_RESPONSE_BYTES` (2 MiB < 4 MiB
+        // `MAX_LOCAL_FRAME`), every page MUST stay strictly below 4 MiB and cursor-paging MUST reach
+        // all 61 teams including the oldest `awaiting_integration` team!
+        let big_goal = format!("12 features {}", "x".repeat(6000));
+        let big_desc = "y".repeat(6000);
+        {
+            let conn = store.db();
+            for i in 0..61 {
+                let tid = format!("team-big-{i:03}");
+                let status = if i == 0 { "awaiting_integration" } else { "completed" };
+                let ts = 10_000 + i as i64 * 10;
+                conn.execute(
+                    "INSERT INTO team_runs (
+                        team_id, project_id, policy_version, session_id, goal, template_id,
+                        loop_policy, combo_test_cmd, selected_feature_id, role_bindings_json,
+                        max_review_rounds, budget_cap_usd, target_branch, status,
+                        missing_providers_json, integration_proposal_json, pending_merge_json,
+                        approval_id, needs_resume, error, version, created_at_ms, updated_at_ms,
+                        finished_at_ms
+                    ) VALUES (
+                        ?1, 'proj-big', 1, 'sess-big', ?2, NULL,
+                        'per_feature_review', NULL, NULL, '{}',
+                        3, 20.0, 'main', ?3,
+                        '[]', NULL, NULL,
+                        NULL, 0, NULL, 1, ?4, ?4, NULL
+                    )",
+                    params![tid, big_goal, status, ts],
+                )
+                .unwrap();
+                for f in 0..12 {
+                    conn.execute(
+                        "INSERT INTO team_features (
+                            team_id, feature_id, ord, title, description, role, status,
+                            current_round, max_rounds, implementer_worker_id, reviewer_worker_id,
+                            active_execution_id, base_sha, commit_sha, diff_ref, diff_stat,
+                            test_log, latest_review_json, error, updated_at_ms
+                        ) VALUES (
+                            ?1, ?2, ?3, ?4, ?5, 'implementer', 'passed',
+                            1, 3, NULL, NULL,
+                            NULL, NULL, NULL, NULL, NULL,
+                            NULL, NULL, NULL, ?6
+                        )",
+                        params![tid, format!("f-{f:02}"), f as i64, format!("Feature {f}"), big_desc, ts],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        let mut seen_big = Vec::new();
+        let mut cursor: Option<TeamListCursor> = None;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            let page = store
+                .list_teams_page_budgeted(
+                    Some("proj-big"),
+                    None,
+                    None,
+                    cursor.as_ref(),
+                    0,
+                    200,
+                    MAX_TEAM_LIST_RESPONSE_BYTES,
+                )
+                .unwrap();
+            let serialized = serde_json::to_vec(&page).unwrap();
+            assert!(
+                serialized.len() <= MAX_TEAM_LIST_RESPONSE_BYTES,
+                "every v2.team.list page (including cursor) MUST stay <= 2 MiB budget, got {}",
+                serialized.len()
+            );
+            assert!(!page.teams.is_empty());
+            if pages == 1 {
+                assert!(page.has_more, "61 x ~75 KiB teams MUST split across pages");
+                assert_eq!(
+                    page.next_offset,
+                    Some(page.teams.len()),
+                    "next_offset must advance by actual returned count, not requested limit"
+                );
+            }
+            seen_big.extend(page.teams.into_iter().map(|t| t.team_id));
+            if !page.has_more {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            cursor = page.next_cursor;
+            assert!(cursor.is_some());
+        }
+        assert!(pages >= 2, "must split into multiple frame-safe pages");
+        assert_eq!(seen_big.len(), 61);
+        assert_eq!(seen_big.last().map(String::as_str), Some("team-big-000"));
+
+        // 2) Single oversized row with EMPTY features & >2 MiB non-feature top-level fields
+        // (`combo_test_cmd` = 2.6 MiB ASCII + large `role_bindings`) MUST STILL compact strictly
+        // <= 2 MiB (and <= tight 8 KiB budget), set `list_summary_truncated = true`, preserve
+        // identity + approval_id + integration_proposal 5-tuple, and allow paging to the next row!
+        let huge_cmd = "a".repeat(2_600_000);
+        let huge_prop = IntegrationProposal {
+            target_branch: "main".into(),
+            candidate_branch: "wovra/team-huge-cmd/cand".into(),
+            candidate_sha: "c".repeat(40),
+            expected_target_sha: "d".repeat(40),
+            policy_version: 7,
+            diff_stat: "z".repeat(400_000),
+            diff_total_bytes: 1234,
+            diff_complete: true,
+            diff_object_sha256: "e".repeat(64),
+            combo_test_cmd: Some(huge_cmd.clone()),
+            tests_run: true,
+            tests_passed: true,
+            test_digest: Some("f".repeat(64)),
+            test_output: "w".repeat(400_000),
+            feature_commits: Vec::new(),
+            publish_ref: None,
+            publish_auth_id: None,
+            publisher_id: None,
+            send_gen: None,
+            approved_at_ms: None,
+            merged_sha: None,
+        };
+        let huge_prop_json = serde_json::to_string(&huge_prop).unwrap();
+        let mut huge_bindings = BTreeMap::new();
+        for k in 0..400 {
+            huge_bindings.insert(
+                format!("role_{k:03}"),
+                RoleRuntimeBinding {
+                    alias: Some(format!("alias_{k:03}")),
+                    harness: "codex".into(),
+                    model: "m".repeat(1000),
+                    effort: Some("high".into()),
+                },
+            );
+        }
+        let huge_bindings_json = serde_json::to_string(&huge_bindings).unwrap();
+        {
+            let conn = store.db();
+            conn.execute(
+                "INSERT INTO team_runs (
+                    team_id, project_id, policy_version, session_id, goal, template_id,
+                    loop_policy, combo_test_cmd, selected_feature_id, role_bindings_json,
+                    max_review_rounds, budget_cap_usd, target_branch, status,
+                    missing_providers_json, integration_proposal_json, pending_merge_json,
+                    approval_id, needs_resume, error, version, created_at_ms, updated_at_ms,
+                    finished_at_ms
+                ) VALUES (
+                    'team-huge-cmd', 'proj-huge', 7, 'sess-huge', 'Huge top-level row', NULL,
+                    'per_feature_review', ?1, NULL, ?2,
+                    3, 20.0, 'main', 'awaiting_integration',
+                    '[]', ?3, NULL,
+                    'ap-huge-1', 0, NULL, 9, 50000, 50000, NULL
+                )",
+                params![huge_cmd, huge_bindings_json, huge_prop_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO team_runs (
+                    team_id, project_id, policy_version, session_id, goal, template_id,
+                    loop_policy, combo_test_cmd, selected_feature_id, role_bindings_json,
+                    max_review_rounds, budget_cap_usd, target_branch, status,
+                    missing_providers_json, integration_proposal_json, pending_merge_json,
+                    approval_id, needs_resume, error, version, created_at_ms, updated_at_ms,
+                    finished_at_ms
+                ) VALUES (
+                    'team-after-huge', 'proj-huge', 7, 'sess-huge', 'Next awaiting team', NULL,
+                    'per_feature_review', NULL, NULL, '{}',
+                    3, 20.0, 'main', 'awaiting_integration',
+                    '[]', NULL, NULL,
+                    NULL, 0, NULL, 1, 40000, 40000, NULL
+                )",
+                [],
+            )
+            .unwrap();
+        }
+
+        // First assert at the real 2 MiB budget: final response (including cursor) <= 2 MiB!
+        let p_huge_1 = store
+            .list_teams_page_budgeted(
+                Some("proj-huge"),
+                None,
+                None,
+                None,
+                0,
+                200,
+                MAX_TEAM_LIST_RESPONSE_BYTES,
+            )
+            .unwrap();
+        assert_eq!(p_huge_1.teams.len(), 1);
+        assert_eq!(p_huge_1.teams[0].team_id, "team-huge-cmd");
+        assert!(p_huge_1.teams[0].list_summary_truncated);
+        assert_eq!(p_huge_1.teams[0].approval_id.as_deref(), Some("ap-huge-1"));
+        let kept_prop = p_huge_1.teams[0]
+            .integration_proposal
+            .as_ref()
+            .expect("integration proposal 5-tuple must survive compaction");
+        assert_eq!(kept_prop.candidate_sha, "c".repeat(40));
+        assert_eq!(kept_prop.expected_target_sha, "d".repeat(40));
+        assert_eq!(kept_prop.diff_object_sha256, "e".repeat(64));
+        assert_eq!(kept_prop.test_digest.as_deref(), Some("f".repeat(64).as_str()));
+        assert_eq!(kept_prop.policy_version, 7);
+        assert!(p_huge_1.has_more);
+        let p_huge_1_bytes = serde_json::to_vec(&p_huge_1).unwrap().len();
+        assert!(
+            p_huge_1_bytes <= MAX_TEAM_LIST_RESPONSE_BYTES,
+            "full serialized page with huge non-feature fields MUST be <= 2 MiB, got {p_huge_1_bytes}"
+        );
+        // Cursor advances cleanly to the next awaiting team!
+        let p_huge_2 = store
+            .list_teams_page_budgeted(
+                Some("proj-huge"),
+                None,
+                None,
+                p_huge_1.next_cursor.as_ref(),
+                0,
+                200,
+                MAX_TEAM_LIST_RESPONSE_BYTES,
+            )
+            .unwrap();
+        assert_eq!(p_huge_2.teams.len(), 1);
+        assert_eq!(p_huge_2.teams[0].team_id, "team-after-huge");
+        assert!(!p_huge_2.teams[0].list_summary_truncated);
+        assert!(!p_huge_2.has_more);
+
+        // Also assert at an extreme 8 KiB budget that full response (including cursor) <= 8 KiB!
+        let tiny_budget = 8 * 1024;
+        let p_tiny_1 =
+            store.list_teams_page_budgeted(Some("proj-huge"), None, None, None, 0, 200, tiny_budget).unwrap();
+        let p_tiny_1_bytes = serde_json::to_vec(&p_tiny_1).unwrap().len();
+        assert!(
+            p_tiny_1_bytes <= tiny_budget,
+            "full serialized response must stay <= tight budget: {p_tiny_1_bytes} <= {tiny_budget}"
+        );
+        assert_eq!(p_tiny_1.teams[0].team_id, "team-huge-cmd");
+        assert!(p_tiny_1.teams[0].list_summary_truncated);
+        assert!(p_tiny_1.has_more);
+        let p_tiny_2 = store
+            .list_teams_page_budgeted(
+                Some("proj-huge"),
+                None,
+                None,
+                p_tiny_1.next_cursor.as_ref(),
+                0,
+                200,
+                tiny_budget,
+            )
+            .unwrap();
+        assert_eq!(p_tiny_2.teams.len(), 1);
+        assert_eq!(p_tiny_2.teams[0].team_id, "team-after-huge");
+
+        // 3) Keyset cursor under shrinking non-terminal set (P2): 201 non-terminal teams where the
+        // oldest (#201) is `awaiting_integration`. After reading page 1 (200 rows), team #1 becomes
+        // `completed` (shrinking the filtered set to 200). Page 2 using `next_cursor` MUST still
+        // return the unchanged 201st `awaiting_integration` team!
+        {
+            let conn = store.db();
+            for i in 0..201 {
+                let tid = format!("team-shrink-{i:03}");
+                let status = if i == 0 { "awaiting_integration" } else { "running" };
+                let ts = 20_000 + i as i64 * 10;
+                conn.execute(
+                    "INSERT INTO team_runs (
+                        team_id, project_id, policy_version, session_id, goal, template_id,
+                        loop_policy, combo_test_cmd, selected_feature_id, role_bindings_json,
+                        max_review_rounds, budget_cap_usd, target_branch, status,
+                        missing_providers_json, integration_proposal_json, pending_merge_json,
+                        approval_id, needs_resume, error, version, created_at_ms, updated_at_ms,
+                        finished_at_ms
+                    ) VALUES (
+                        ?1, 'proj-shrink', 1, 'sess-shrink', ?1, NULL,
+                        'per_feature_review', NULL, NULL, '{}',
+                        3, 20.0, 'main', ?2,
+                        '[]', NULL, NULL,
+                        NULL, 0, NULL, 1, ?3, ?3, NULL
+                    )",
+                    params![tid, status, ts],
+                )
+                .unwrap();
+            }
+        }
+        let non_term = [TeamRunStatus::Running, TeamRunStatus::AwaitingIntegration];
+        let shrink_p1 = store
+            .list_teams_page_budgeted(
+                Some("proj-shrink"),
+                None,
+                Some(&non_term),
+                None,
+                0,
+                200,
+                MAX_TEAM_LIST_RESPONSE_BYTES,
+            )
+            .unwrap();
+        assert_eq!(shrink_p1.teams.len(), 200);
+        assert!(shrink_p1.has_more);
+        let c1 = shrink_p1.next_cursor.clone().expect("must emit keyset next_cursor");
+
+        // Now complete the newest team (`team-shrink-200`) between page 1 and page 2!
+        {
+            let conn = store.db();
+            conn.execute("UPDATE team_runs SET status = 'completed' WHERE team_id = 'team-shrink-200'", [])
+                .unwrap();
+        }
+        // Keyset cursor still returns `team-shrink-000` (unlike OFFSET 200 which would return empty!)
+        let shrink_p2 = store
+            .list_teams_page_budgeted(
+                Some("proj-shrink"),
+                None,
+                Some(&non_term),
+                Some(&c1),
+                0,
+                200,
+                MAX_TEAM_LIST_RESPONSE_BYTES,
+            )
+            .unwrap();
+        assert_eq!(
+            shrink_p2.teams.iter().map(|t| t.team_id.as_str()).collect::<Vec<_>>(),
+            vec!["team-shrink-000"]
+        );
+        assert!(!shrink_p2.has_more);
     }
 }

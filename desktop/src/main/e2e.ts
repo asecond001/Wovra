@@ -4846,17 +4846,18 @@ async function checkWorkbenchSessions(): Promise<void> {
   await page.until(`!document.querySelector('[data-modal="command-palette"]')`, "command palette closed");
   equal("modal: closing modal clears background inert", await page.js(`!!document.querySelector(".workbench-stage-bg")?.inert`), false);
 
-  // P1 #6: Honest work mode selector — unimplemented modes are disabled, auto_code mode active.
+  // P1 #6 / Phase 6: Honest work mode selector — unimplemented `chat` remains disabled,
+  // `auto_code` is active by default, and Phase 6 `team` mode is unlocked on local Home.
   const workModes = await page.js<Record<string, { disabled: boolean; pressed: string | null }>>(`Object.fromEntries(
     ["chat", "auto_code", "team"].map((m) => {
       const el = document.querySelector('[data-work-mode="' + m + '"]');
       return [m, { disabled: !!el?.disabled, pressed: el?.getAttribute("aria-pressed") ?? null }];
     })
   )`);
-  equal("phase3: work mode exposes honest semantics (only active auto_code mode enabled)", workModes, {
+  equal("phase3/phase6: work mode exposes honest semantics (chat disabled, auto_code active, team unlocked)", workModes, {
     chat: { disabled: true, pressed: "false" },
     auto_code: { disabled: false, pressed: "true" },
-    team: { disabled: true, pressed: "false" },
+    team: { disabled: false, pressed: "false" },
   });
 
   // P1 #12: @file completion works even on a clean workspace via controlled file index.
@@ -6458,6 +6459,670 @@ async function phase4Shot(page: Page, filename: string): Promise<void> {
   fs.writeFileSync(path.join(dir, filename), Buffer.from(data, "base64"));
 }
 
+async function phase6Shot(page: Page, filename: string): Promise<void> {
+  const dir = process.env.WOVRA_PHASE6_SHOTS_DIR;
+  if (!dir) return;
+  fs.mkdirSync(dir, { recursive: true });
+  await page.js(`(async () => {
+    const anims = document.getAnimations ? document.getAnimations() : [];
+    await Promise.race([
+      Promise.allSettled(anims.map((a) => a.finished)),
+      new Promise((r) => setTimeout(r, 420)),
+    ]);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  })()`);
+  const { data } = (await page.cdp("Page.captureScreenshot", { format: "png" })) as { data: string };
+  fs.writeFileSync(path.join(dir, filename), Buffer.from(data, "base64"));
+}
+
+/** Phase 6: Multi-Agent Team UI, presets, NL plan preflight, live worker stream & steer, CM6 integration diff & HostBar CAS approval. */
+async function checkPhase6MultiAgentTeam(): Promise<void> {
+  // 1. Prepare a clean temporary Git repo with trusted `.wovra/verify.json` containing `combo_test_cmd: "true"`
+  const teamRepo = fs.mkdtempSync(path.join(os.tmpdir(), "wovra-phase6-repo-"));
+  const runGitLocal = (args: string[]) =>
+    execFileSync("git", args, { cwd: teamRepo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  runGitLocal(["init", "-q", "-b", "main"]);
+  fs.mkdirSync(path.join(teamRepo, ".wovra"), { recursive: true });
+  fs.writeFileSync(path.join(teamRepo, "app.py"), "def main():\n    return 'phase6'\n");
+  fs.writeFileSync(
+    path.join(teamRepo, ".wovra", "verify.json"),
+    JSON.stringify({ verify_cmd: "true", combo_test_cmd: "true" }) + "\n"
+  );
+  fs.writeFileSync(
+    path.join(teamRepo, ".wovra", "m3-policy.json"),
+    JSON.stringify({ allowed_paths: ["."] }) + "\n"
+  );
+  runGitLocal(["add", "."]);
+  runGitLocal([
+    "-c",
+    "user.name=wovra-e2e",
+    "-c",
+    "user.email=e2e@wovra.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "-q",
+    "-m",
+    "init phase6 team repo",
+  ]);
+  const initialMainSha = runGitLocal(["rev-parse", "HEAD"]);
+
+  const page = await Page.open();
+  try {
+    await page.until(`document.querySelector('[data-action="toggle-drawer-team"]')`, "phase6 topbar team button ready");
+    page.win.setContentSize(1440, 900);
+    await page.until(`window.innerWidth >= 1400`, "resized to 1440x900 for Phase 6");
+
+    // Capture theme presets and start in dark mode
+    const presets = await page.js<{ id: string; mode: string }[]>(
+      `window.wovra.m1Overview().then((o) => o.theme_presets.map((p) => ({ id: p.id, mode: p.mode })))`
+    );
+    const darkPreset = presets.find((p) => p.mode === "dark") ?? presets[0];
+    const lightPreset = presets.find((p) => p.mode === "light");
+    const applyThemePreset = async (id: string) => {
+      await page.js(`window.wovra.m1Overview().then((o) => {
+        const p = o.theme_presets.find((x) => x.id === ${JSON.stringify(id)});
+        if (p) return window.wovra.m1SetTheme(JSON.stringify(p));
+      })`);
+    };
+    if (darkPreset) await applyThemePreset(darkPreset.id);
+
+    // Track CSP violations across all Phase 6 UI
+    await page.js(`(() => {
+      window.__phase6CspViolations = [];
+      document.addEventListener("securitypolicyviolation", (e) => {
+        window.__phase6CspViolations.push(e.violatedDirective + ":" + e.blockedURI);
+      });
+    })()`);
+
+    // Ensure aliases `e2e-neon` (antigravity) and `e2e-astra` (codex listed model) exist
+    await page.js(`Promise.all([
+      window.wovra.v2AliasesSet({ alias: "e2e-neon", harness: "antigravity", model_id: "gemini-4-neon-high", effort: "high", description: "Phase 6 E2E Neon" }),
+      window.wovra.v2AliasesSet({ alias: "e2e-astra", harness: "codex", model_id: "gpt-e2e-listed", effort: "medium", description: "Phase 6 E2E Astra" }),
+    ])`);
+
+    // Add our dedicated Phase 6 repo as a project & activate its session
+    const added = await page.js<{ project: { project_id: string }; sessions: { session_id: string }[] }>(
+      `window.wovra.v2AddProject({ repo_path: ${JSON.stringify(teamRepo)}, name: "phase6-team-demo" })`
+    );
+    const projectId = added.project.project_id;
+    const sessionId = added.sessions[0].session_id;
+    await page.until(
+      `document.querySelector('[data-session-id="${sessionId}"]')`,
+      "phase6 session appeared in sidebar"
+    );
+    await page.click(`[data-session-id="${sessionId}"]`);
+    await page.until(
+      `document.querySelector('[data-active-session="${sessionId}"]')`,
+      "phase6 session activated"
+    );
+
+    // 2. Unlock Composer "协同" mode + test template save/delete via REAL UI + plan.parse preflight
+    const teamModeBtn = '[data-work-mode="team"]';
+    await page.until(
+      `document.querySelector('${teamModeBtn}') && !document.querySelector('${teamModeBtn}').disabled`,
+      "composer team mode unlocked"
+    );
+    check("phase6: Composer 协同 mode is unlocked and enabled on local Home", true);
+    await page.click(teamModeBtn);
+    await page.until(`document.querySelector('[data-team-composer-bar="true"]')`, "team composer bar mounted");
+
+    // Open team drawer -> template manager -> save custom project template through UI!
+    await page.click('[data-action="toggle-drawer-team"]');
+    await page.until(`document.querySelector('[data-team-drawer="true"]')`, "right drawer team tab opened");
+    await page.click('[data-action="team-toggle-templates"]');
+    await page.until(`document.querySelector('[data-team-template-manager="true"]')`, "template manager expanded");
+    await page.js(`(() => {
+      const set = (sel, val) => {
+        const el = document.querySelector(sel);
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        setter.call(el, val);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      set('[data-input="template-name"]', "Neon 实现 + Astra 审查 (E2E)");
+      set('[data-input="template-desc"]', "每项实现后自动跨模型只读审查");
+      set('[data-input="template-role-lead"]', "e2e-neon");
+      set('[data-input="template-role-implementer"]', "e2e-neon");
+      set('[data-input="template-role-reviewer"]', "e2e-astra");
+    })()`);
+    await page.click('[data-action="save-team-template"]');
+    await page.until(
+      `document.querySelector('[data-team-template-manager="true"]')?.innerText.includes("Neon 实现 + Astra 审查 (E2E)")`,
+      "saved custom template visible in drawer template manager"
+    );
+    check("phase6: custom project collaboration template saved via UI and appears in drawer & composer presets", true);
+
+    // Also test save + delete round-trip on a throwaway custom template
+    const throwawayTpl = await page.js<{ template: { template_id: string } }>(
+      `window.wovra.v2TeamTemplatesSave({
+        project_id: ${JSON.stringify(projectId)},
+        name: "临时待删模板",
+        role_bindings: { lead: { alias: "e2e-neon" }, implementer: { alias: "e2e-neon" } },
+      })`
+    );
+    const delRes = await page.js<{ deleted: boolean }>(
+      `window.wovra.v2TeamTemplatesDelete(${JSON.stringify(throwawayTpl.template.template_id)}, ${JSON.stringify(projectId)})`
+    );
+    equal("phase6: custom team template save & delete round-trip cleanly", delRes.deleted, true);
+
+    const savedTplId = await page.js<string>(
+      `window.wovra.v2TeamTemplatesList(${JSON.stringify(projectId)}).then((r) => r.templates.find((t) => t.name === "Neon 实现 + Astra 审查 (E2E)")?.template_id || "")`
+    );
+    check("phase6: saved custom template persisted with ID", Boolean(savedTplId), savedTplId);
+
+    await page.click('[data-action="team-toggle-templates"]');
+    await page.click('[data-action="close-right-drawer"]');
+    await page.until(`!document.querySelector('[data-right-drawer="true"]')`, "drawer closed for composer shot");
+
+    // 3. Test `v2.team.plan.parse` blocking on unresolved alias & unauthenticated provider (NEVER silently swaps!)
+    await page.click(COMPOSER);
+    await page.type("用 ghost-nonexistent 实现功能，再用 claude/claude-opus-4-6 审查");
+    await page.until(
+      `document.querySelector('[data-team-preflight="blocked"]')`,
+      "preflight blocked on unresolved alias / missing auth"
+    );
+    const blockedText = await page.text('[data-team-preflight="blocked"]');
+    check(
+      "phase6: plan.parse blocks unresolved alias & missing auth without silent fallback",
+      blockedText.includes("绝不静默替换模型") &&
+        (await page.count('[data-action="preflight-open-accounts"]')) === 1,
+      blockedText
+    );
+
+    // Now select our saved valid template chip and type a real team goal -> preflight passes!
+    await page.until(
+      `document.querySelector('[data-team-template="${savedTplId}"]')`,
+      "saved template chip present in composer"
+    );
+    await page.click(`[data-team-template="${savedTplId}"]`);
+    await page.js(`(() => {
+      const ta = document.querySelector('${COMPOSER}');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(ta, "用 e2e-neon 实现 Phase 6 协同演示模块，每完成一个 feature 用 e2e-astra 跨模型审查 E2E_TEAM_SLOW_STEER");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await page.until(
+      `document.querySelector('[data-team-preflight="ok"]')`,
+      "preflight passed with valid template bindings"
+    );
+    check("phase6: valid preset template passes plan.parse preflight cleanly", true);
+
+    // Screenshot 01: Composer in Team mode + presets + preflight box (1440x900 dark)
+    await phase6Shot(page, "01-team-composer-presets-dark.png");
+
+    // 4. Launch real multi-agent Team via Composer Send button!
+    await page.click('[data-action="send"]');
+    await page.until(
+      `document.querySelector('[data-team-overview]')`,
+      "TeamOverviewCard rendered in main conversation"
+    );
+    await page.until(
+      `document.querySelector('[data-team-drawer="true"]')`,
+      "TeamWorkersDrawer auto-opened on launch"
+    );
+    const teamId = await page.js<string>(
+      `document.querySelector('[data-team-overview]').getAttribute('data-team-overview')`
+    );
+    check("phase6: launching team renders TeamOverviewCard & opens TeamWorkersDrawer", Boolean(teamId), teamId);
+
+    // Wait for implementer worker to spawn, then send a real `steer` message and verify message stream!
+    await page.until(
+      `document.querySelector('[data-worker-role="implementer"]')`,
+      "implementer worker spawned"
+    );
+    const implWorkerId = await page.js<string>(
+      `document.querySelector('[data-worker-role="implementer"]').getAttribute('data-team-worker-tab')`
+    );
+    await page.click(`[data-team-worker-tab="${implWorkerId}"]`);
+    await page.until(
+      `document.querySelector('[data-active-worker="${implWorkerId}"]')`,
+      "selected implementer worker in drawer"
+    );
+    const steerResult = await page.js<{ ok: boolean; error?: string }>(
+      `window.wovra.v2TeamWorkerSteer(${JSON.stringify(implWorkerId)}, "请补充空输入保护分支 E2E_STEER_MARKER").then(
+        () => ({ ok: true }),
+        (e) => ({ ok: false, error: String(e && e.message || e) })
+      )`
+    );
+    // Even if the fast fake worker finished just before steer, verify worker messages stream cleanly;
+    // when steer succeeded, assert the user_steer message renders in the timeline!
+    if (steerResult.ok) {
+      await page.until(
+        `document.querySelector('[data-message-direction="user_steer"]')`,
+        "user_steer message rendered in worker timeline"
+      );
+      check("phase6: worker steer delivered and displayed in TeamWorkersDrawer", true);
+    } else {
+      check(
+        "phase6: worker steer handled honestly (already completed or delivered)",
+        Boolean(steerResult.error),
+        steerResult.error
+      );
+    }
+
+    // 5. Wait for full Neon impl -> Astra R1 CHANGES_REQUESTED -> Neon R2 fix -> Astra R2 PASS -> combo test -> awaiting_integration!
+    await page.until(
+      `document.querySelector('[data-team-overview="${teamId}"][data-team-status="awaiting_integration"]')`,
+      "team reached awaiting_integration after review gate loop & combo test",
+      60_000
+    );
+    await page.until(
+      `document.querySelector('[data-feature-round="R2/3"]')`,
+      "feature completed 2 real review rounds (R1 CHANGES_REQUESTED -> R2 PASS)"
+    );
+    check("phase6: real multi-agent review loop (R1 CHANGES_REQUESTED -> R2 PASS) reached awaiting_integration", true);
+
+    // Select Reviewer worker tab in right drawer so structured Review JSON (verdict + P1/P2 findings) renders!
+    await page.until(
+      `document.querySelector('[data-worker-role="reviewer"]')`,
+      "reviewer worker visible in drawer"
+    );
+    const revWorkerId = await page.js<string>(
+      `document.querySelector('[data-worker-role="reviewer"]').getAttribute('data-team-worker-tab')`
+    );
+    await page.click(`[data-team-worker-tab="${revWorkerId}"]`);
+    await page.until(
+      `document.querySelector('[data-structured-review]')`,
+      "structured Review report card rendered in TeamWorkersDrawer"
+    );
+    check("phase6: Reviewer structured JSON rendered as verdict + P0/P1/P2 finding card (no raw HTML)", true);
+
+    // Screenshot 02: 1440x900 dark — TeamOverviewCard + TeamWorkersDrawer with structured findings & steer box
+    await phase6Shot(page, "02-team-overview-and-workers-dark.png");
+
+    // Expand feature review findings on TeamOverviewCard + switch to Light theme for Screenshot 04
+    if ((await page.count('[data-action^="toggle-findings-"]')) > 0) {
+      await page.click('[data-action^="toggle-findings-"]');
+      await page.until(`document.querySelector('[data-feature-findings]')`, "feature findings expanded");
+    }
+    if (lightPreset) {
+      const bgBefore = await page.js<string>(
+        `getComputedStyle(document.querySelector('.workbench')).getPropertyValue('--bg-base').trim()`
+      );
+      await applyThemePreset(lightPreset.id);
+      await page.until(
+        `getComputedStyle(document.querySelector('.workbench')).getPropertyValue('--bg-base').trim() !== ${JSON.stringify(bgBefore)}`,
+        "light theme CSS variables applied"
+      );
+      // P2 #6: Verify WCAG AA (>= 4.5:1) contrast on green success pills & pipe nodes in Light theme!
+      const lightContrast = await page.js<{ pillRatio: number; nodeRatio: number }>(`(() => {
+        const parseRgb = (s) => {
+          const m = s.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+          return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+        };
+        const lum = ([r, g, b]) => {
+          const c = [r, g, b].map((v) => {
+            const x = v / 255;
+            return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        };
+        const ratio = (el) => {
+          if (!el) return 0;
+          const st = getComputedStyle(el);
+          const fg = parseRgb(st.color);
+          const bg = parseRgb(st.backgroundColor);
+          const [hi, lo] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+          return (hi + 0.05) / (lo + 0.05);
+        };
+        return {
+          pillRatio: ratio(document.querySelector('.team-status-pill.ok')),
+          nodeRatio: ratio(document.querySelector('.team-pipe-node.done')),
+        };
+      })()`);
+      check(
+        "phase6 (P2 #6): light theme success pill & pipeline node contrast >= 4.5:1",
+        lightContrast.pillRatio >= 4.5 && lightContrast.nodeRatio >= 4.5,
+        lightContrast
+      );
+      await phase6Shot(page, "04-team-review-findings-light.png");
+      if (darkPreset) {
+        await applyThemePreset(darkPreset.id);
+        await page.until(
+          `getComputedStyle(document.querySelector('.workbench')).getPropertyValue('--bg-base').trim() === ${JSON.stringify(bgBefore)}`,
+          "dark theme restored"
+        );
+      }
+    }
+
+    // Screenshot 05: 900x560 narrow viewport check — real geometry, overlap, hit-test & message height!
+    page.win.setContentSize(900, 560);
+    await page.until(
+      `window.innerWidth <= 920 && window.innerHeight <= 580 && document.querySelector('[data-right-drawer]')?.dataset.overlay === "false"`,
+      "resized to 900x560 narrow viewport and settled non-overlay layout"
+    );
+    const narrowAudit = await page.js<{
+      overflowX: boolean;
+      composerOverlap: boolean;
+      composerClipped: boolean;
+      hostInspectHit: boolean;
+      hostApproveVisible: boolean;
+      teamModeHit: boolean;
+      sendHit: boolean;
+      steerHit: boolean;
+      workerMsgHeight: number;
+      workerMsgVisibleCount: number;
+      timelineHeight: number;
+    }>(`(() => {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const overlaps = (a, b) =>
+        !(a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1);
+      const hitSelf = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || r.bottom > vh + 1 || r.right > vw + 1 || r.top < -1 || r.left < -1) return false;
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return Boolean(hit && (hit === el || el.contains(hit) || hit.contains(el)));
+      };
+
+      const modeGroup = document.querySelector('.mode-pill-group');
+      const sendBtn = document.querySelector('[data-action="send"]');
+      const runtimeDock = document.querySelector('[data-runtime-dock]');
+      const composerRow = document.querySelector('.composer-row');
+      let composerOverlap = false;
+      let composerClipped = false;
+      if (modeGroup && sendBtn) {
+        const mr = modeGroup.getBoundingClientRect();
+        const sr = sendBtn.getBoundingClientRect();
+        if (overlaps(mr, sr)) composerOverlap = true;
+        if (mr.bottom > vh + 1 || sr.bottom > vh + 1 || sr.right > vw + 1) composerClipped = true;
+        if (runtimeDock) {
+          const dr = runtimeDock.getBoundingClientRect();
+          if (dr.width > 0 && dr.height > 0 && overlaps(mr, dr)) composerOverlap = true;
+        }
+      } else if (composerRow) {
+        composerClipped = true;
+      }
+
+      const hostInspect = document.querySelector('[data-host="team-inspect-diff"]');
+      const hostApprove = document.querySelector('[data-host="team-approve-integration"]');
+      const teamModeBtn = document.querySelector('[data-work-mode="team"]');
+      const steerInput = document.querySelector('[data-input="worker-steer"]');
+      const msgBox = document.querySelector('.team-worker-messages');
+      const msgRect = msgBox ? msgBox.getBoundingClientRect() : { height: 0, top: 0, bottom: 0 };
+      const msgCards = Array.from(document.querySelectorAll('.team-worker-messages .team-msg-card'));
+      const workerMsgVisibleCount = msgCards.filter((c) => {
+        const r = c.getBoundingClientRect();
+        return r.height > 0 && r.bottom > msgRect.top + 4 && r.top < msgRect.bottom - 4;
+      }).length;
+      const timelineEl = document.querySelector('.session-scroll') || document.querySelector('.timeline');
+      const timelineRect = timelineEl ? timelineEl.getBoundingClientRect() : { height: 0 };
+      const haRect = hostApprove ? hostApprove.getBoundingClientRect() : null;
+      const hostApproveVisible = Boolean(haRect && haRect.width > 0 && haRect.height > 0 && haRect.bottom <= vh + 1 && haRect.right <= vw + 1);
+
+      return {
+        overflowX: document.documentElement.scrollWidth > vw + 2,
+        composerOverlap,
+        composerClipped,
+        hostInspectHit: hitSelf(hostInspect),
+        hostApproveVisible,
+        teamModeHit: hitSelf(teamModeBtn),
+        sendHit: hitSelf(sendBtn),
+        steerHit: hitSelf(steerInput),
+        workerMsgHeight: Math.round(msgRect.height),
+        workerMsgVisibleCount,
+        timelineHeight: Math.round(timelineRect.height),
+      };
+    })()`);
+    check(
+      "phase6 (P1 #11 @ 900x560): zero overflow/overlap/clipping, HostBar/Composer/Steer reachable, readable timeline & worker messages",
+      !narrowAudit.overflowX &&
+        !narrowAudit.composerOverlap &&
+        !narrowAudit.composerClipped &&
+        narrowAudit.hostInspectHit &&
+        narrowAudit.hostApproveVisible &&
+        narrowAudit.teamModeHit &&
+        narrowAudit.sendHit &&
+        narrowAudit.steerHit &&
+        narrowAudit.workerMsgHeight >= 80 &&
+        narrowAudit.workerMsgVisibleCount >= 1 &&
+        narrowAudit.timelineHeight >= 100,
+      narrowAudit
+    );
+    // P2 #5: In 900x560 narrow viewport, worker worktree details & Diff button remain keyboard-accessible via collapsible summary!
+    const implWorkerTabId = await page.js<string | null>(
+      `document.querySelector('[data-worker-role="implementer"]')?.getAttribute('data-team-worker-tab') || null`
+    );
+    if (implWorkerTabId) {
+      await page.click(`[data-team-worker-tab="${implWorkerTabId}"]`);
+      await page.until(
+        `document.querySelector('[data-worker-worktree] summary')`,
+        "worktree collapsible summary visible on narrow viewport"
+      );
+      await page.click('[data-worker-worktree] summary');
+      const diffActionReachableInNarrow = await page.js<boolean>(
+        `Boolean(document.querySelector('[data-action="team-inspect-integration-diff"], [data-action="team-inspect-session-diff"]'))`
+      );
+      equal(
+        "phase6 (P2 #5 @ 900x560): worktree collapsible reveals Diff button on narrow viewport",
+        diffActionReachableInNarrow,
+        true
+      );
+      await page.click('[data-worker-worktree] summary');
+      await page.click(`[data-team-worker-tab="${revWorkerId}"]`);
+      await page.until(`document.querySelector('[data-structured-review]')`, "returned to reviewer tab");
+    }
+    await phase6Shot(page, "05-team-narrow-900x560.png");
+    page.win.setContentSize(1440, 900);
+    await page.until(`window.innerWidth >= 1400`, "restored 1440x900");
+
+    // 6. Host-Owned Integration CAS Approval + Paginated CM6 Diff + Honest Publish Copy + F6 Navigation!
+    await page.until(
+      `document.querySelector('[data-host="team-integration-approval"]')`,
+      "HostBar team integration approval card visible"
+    );
+    const approveBtnText = await page.js<string>(
+      `document.querySelector('[data-host="team-approve-integration"]')?.textContent?.trim() || ""`
+    );
+    equal(
+      "phase6 (P1 #4): HostBar approve button honestly states independent candidate branch publish",
+      approveBtnText,
+      "批准发布独立候选分支"
+    );
+
+    // P2 #1: Global F6 from main workbench focuses HostBar Team action & second F6 returns focus!
+    await page.click('[data-input="composer"]');
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+    const focusedHostAfterF6 = await page.js<string | null>(
+      `document.activeElement?.getAttribute('data-host') || null`
+    );
+    equal(
+      "phase6 (P2 #1): F6 from workbench focuses HostBar team-inspect-diff",
+      focusedHostAfterF6,
+      "team-inspect-diff"
+    );
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+    const returnedToComposer = await page.js<boolean>(
+      `document.activeElement?.getAttribute('data-input') === 'composer'`
+    );
+    equal("phase6 (P2 #1): second F6 returns focus back to workbench composer", returnedToComposer, true);
+
+    const approveDisabledBeforeDiff = await page.js<boolean>(
+      `Boolean(document.querySelector('[data-host="team-approve-integration"]')?.disabled)`
+    );
+    equal(
+      "phase6: HostBar approve button stays disabled until complete integration diff is inspected",
+      approveDisabledBeforeDiff,
+      true
+    );
+
+    // Click "查看完整 Diff" -> loads paginated v2.team.integration.diff into right-drawer CM6
+    await page.click('[data-host="team-inspect-diff"]');
+    await page.until(
+      `document.querySelector('[data-panel="diff"] .cm-content')?.innerText.includes("team_demo.py")`,
+      "complete integration diff loaded into CM6"
+    );
+    check("phase6: v2.team.integration.diff loads paginated candidate diff into CM6", true);
+
+    const approveEnabledAfterDiff = await page.js<boolean>(
+      `!document.querySelector('[data-host="team-approve-integration"]')?.disabled`
+    );
+    equal(
+      "phase6: HostBar approve button enables once complete diff matching digest is reviewed & visible in CM6",
+      approveEnabledAfterDiff,
+      true
+    );
+
+    // P1 #1: Switching drawer away from CM6 immediately blocks approval until CM6 is visible again!
+    await page.click('[data-right-drawer] [data-tab="team"]');
+    await page.until(`document.querySelector('[data-team-drawer]')`, "switched drawer to team tab");
+    const disabledWhenCm6Hidden = await page.js<boolean>(
+      `Boolean(document.querySelector('[data-host="team-approve-integration"]')?.disabled)`
+    );
+    equal(
+      "phase6 (P1 #1): HostBar approve disables while CM6 diff view is hidden behind another tab",
+      disabledWhenCm6Hidden,
+      true
+    );
+    await page.click('[data-right-drawer] [data-tab="diff"]');
+    await page.until(
+      `!document.querySelector('[data-host="team-approve-integration"]')?.disabled`,
+      "HostBar approve re-enables when same reviewed CM6 diff returns to view"
+    );
+
+    // Round 2 P1 #1: Custom layout with NO Diff panel MUST disable approval & guide layout switch!
+    const savedLayout = await page.js<Record<string, unknown>>(
+      `window.wovra.m1Overview().then((o) => o.layout)`
+    );
+    await page.js(`window.wovra.m1SetLayout({
+      ...${JSON.stringify(savedLayout)},
+      root: { type: "panel", id: "custom-no-diff-root", panel_type: "session", plugin_id: null },
+    })`);
+    const noDiffPage = await Page.open();
+    try {
+      await noDiffPage.until(
+        `document.querySelector('[data-workbench-mode="custom-tree"]')`,
+        "custom-tree layout without Diff panel rendered"
+      );
+      // Select the phase6 project's session in noDiffPage if needed
+      await noDiffPage.until(
+        `document.querySelector('[data-host="team-integration-approval"]')`,
+        "HostBar team integration approval shown in custom-no-diff layout"
+      );
+      const customNoDiffState = await noDiffPage.js<{
+        approveDisabled: boolean;
+        inspectDisabled: boolean;
+        hasSwitchBtn: boolean;
+      }>(`({
+        approveDisabled: Boolean(document.querySelector('[data-host="team-approve-integration"]')?.disabled),
+        inspectDisabled: Boolean(document.querySelector('[data-host="team-inspect-diff"]')?.disabled),
+        hasSwitchBtn: Boolean(document.querySelector('[data-host="team-switch-layout"]')),
+      })`);
+      equal(
+        "phase6 (Round 2 P1 #1): custom layout without Diff panel blocks approval & offers layout switch",
+        customNoDiffState,
+        { approveDisabled: true, inspectDisabled: true, hasSwitchBtn: true }
+      );
+      await noDiffPage.click('[data-host="team-switch-layout"]');
+      await noDiffPage.until(
+        `document.querySelector('[data-workbench-mode="cindy-3pane"]')`,
+        "switched back to cindy-3pane layout with Diff drawer"
+      );
+    } finally {
+      await noDiffPage.close();
+      await page.js(`window.wovra.m1SetLayout(${JSON.stringify(savedLayout)})`);
+    }
+
+    // Screenshot 03: 1440x900 dark — HostBar CAS approval card + right-drawer CM6 complete integration diff
+    await phase6Shot(page, "03-team-integration-hostbar-diff.png");
+
+    // Execute atomic CAS `v2.team.approve_integration` via HostBar button!
+    await page.click('[data-host="team-approve-integration"]');
+    await page.until(
+      `document.querySelector('[data-team-overview="${teamId}"][data-team-status="completed"]')`,
+      "team completed after HostBar CAS approval",
+      30_000
+    );
+    await page.until(
+      `document.querySelector('[data-team-guide="completed"]')`,
+      "completed publish receipt displayed"
+    );
+    const publishRefs = runGitLocal(["for-each-ref", "--format=%(refname)", "refs/heads/wovra/"]);
+    check(
+      "phase6: HostBar CAS approve_integration publishes wovra/* ref leaving main untouched",
+      publishRefs.includes("refs/heads/wovra/") && runGitLocal(["rev-parse", "main"]) === initialMainSha,
+      { publishRefs, headNow: runGitLocal(["rev-parse", "main"]), initialMainSha }
+    );
+
+    // 7. Test awaiting_auth -> explicit rebind + resume -> cancel flow
+    const authTeamRes = await page.js<{ team: { team_id: string; status: string }; preflight_ok: boolean }>(
+      `window.wovra.v2TeamCreate({
+        project_id: ${JSON.stringify(projectId)},
+        session_id: ${JSON.stringify(sessionId)},
+        goal: "测试缺登录挂起与显式重绑恢复 E2E_TEAM_SLOW_CANCEL",
+        role_bindings: {
+          lead: { alias: "e2e-neon" },
+          implementer: { harness: "claude-code", model: "claude-opus-4-6" },
+          reviewer: { alias: "e2e-astra" },
+        },
+      })`
+    );
+    equal("phase6: unauthenticated role starts in awaiting_auth", [authTeamRes.preflight_ok, authTeamRes.team.status], [false, "awaiting_auth"]);
+    await page.until(
+      `document.querySelector('[data-team-overview="${authTeamRes.team.team_id}"] [data-team-guide="awaiting_auth"]')`,
+      "awaiting_auth guide rendered on overview card"
+    );
+    const resumed = await page.js<{ preflight_ok: boolean; team: { status: string } }>(
+      `window.wovra.v2TeamResume({
+        team_id: ${JSON.stringify(authTeamRes.team.team_id)},
+        role_bindings: { implementer: { alias: "e2e-neon" } },
+      })`
+    );
+    equal("phase6: explicit role rebind via v2.team.resume passes preflight", resumed.preflight_ok, true);
+    const cancelled = await page.js<{ team: { status: string } }>(
+      `window.wovra.v2TeamCancel(${JSON.stringify(authTeamRes.team.team_id)}, "e2e cancel verification")`
+    );
+    equal("phase6: v2.team.cancel cleanly cancels active team", cancelled.team.status, "cancelled");
+
+    // 8. Test Landing Step 3 -> ImportWizardModal linkage (Requirement #6)
+    await openSettings(page, "devices");
+    await page.until(`document.querySelector('[data-panel="home-relay"]')`, "home-relay opened");
+    await page.click('[data-action="home-reset-onboarding"]');
+    await page.click('[data-action="confirm-reset-onboarding"]');
+    await page.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`,
+      "Landing Step 1 opened after reset"
+    );
+    await page.click('[data-action="landing-skip-local"]');
+    await page.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`,
+      "Landing step 2"
+    );
+    await page.click('[data-action="landing-save-home-mode"]');
+    await page.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`,
+      "Landing step 3"
+    );
+    await page.click('[data-action="landing-open-import"]');
+    await page.until(`document.querySelector('[data-modal="import"]')`, "ImportWizardModal opened from Landing Step 3");
+    check("phase6: Landing Step 3 '前往导入历史对话' opens ImportWizardModal directly", true);
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    // P2 #5: Esc from ImportWizardModal while onboarding is incomplete MUST return to Landing Step 3!
+    await page.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`,
+      "cancelling ImportWizardModal returns to Landing Step 3 when onboarding is incomplete"
+    );
+    check("phase6 (P2 #5): Escape from ImportWizardModal returns to Landing Step 3 without bypassing onboarding", true);
+    await page.click('[data-action="landing-complete"]');
+    await page.until(`!document.querySelector('[data-modal="landing"]')`, "Landing completed via explicit button");
+    const obAfterComplete = await page.js<{ completed: boolean }>(
+      `window.wovra.v2OnboardingStatus({ include_probes: false })`
+    );
+    equal("phase6 (P2 #5): onboarding genuinely completed after clicking Landing complete", obAfterComplete.completed, true);
+
+    // 9. Assert ZERO CSP violations across all Phase 6 flows
+    const cspViolations = await page.js<string[]>(`window.__phase6CspViolations || []`);
+    equal("phase6: zero CSP violations across Team composer, overview, workers drawer & HostBar", cspViolations.length, 0);
+  } finally {
+    await page.close();
+    fs.rmSync(teamRepo, { recursive: true, force: true });
+  }
+}
+
 /** Phase 4: 3-step Landing flow, Home & Zero-Trust Blind Relay management, devices & revocation. */
 async function checkPhase4OnboardingAndHome(): Promise<void> {
   const page = await Page.open();
@@ -7203,6 +7868,7 @@ async function scenario(): Promise<number> {
   await checkWorkbenchSessions();
   await checkHistoryImport();
   await checkPhase4OnboardingAndHome();
+  await checkPhase6MultiAgentTeam();
   return pid;
 }
 

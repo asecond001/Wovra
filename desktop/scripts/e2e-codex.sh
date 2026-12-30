@@ -28,6 +28,29 @@ while [ $# -gt 0 ]; do
 done
 prompt=$(cat)
 case "$prompt" in
+  *"[WOVRA_TEAM_ROLE="*)
+    role=$(printf '%s\n' "$prompt" | sed -n 's/.*\[WOVRA_TEAM_ROLE=\([^]]*\)\].*/\1/p' | head -n 1)
+    round=$(printf '%s\n' "$prompt" | sed -n 's/.*\[WOVRA_TEAM_ROUND=\([^]]*\)\].*/\1/p' | head -n 1)
+    echo '{"type":"turn.started"}'
+    if [ "$role" = "reviewer" ]; then
+      case "${round:-1}" in
+        1|1/*)
+          cat >"$last_message" <<'REV1'
+{"verdict":"CHANGES_REQUESTED","summary":"第 1 轮审查发现 1 项 P1 阻断项与 1 项 P2 建议，需修复后复审。","findings":[{"severity":"P1","file":"team_demo.py","line":3,"issue":"缺少空输入边界保护与回归说明","suggestion":"补充空字符串保护分支并重跑验证"},{"severity":"P2","file":"team_demo.py","line":1,"issue":"可补充模块注释说明适用场景","suggestion":"完善文件头 docstring"}]}
+REV1
+          ;;
+        *)
+          cat >"$last_message" <<'REV2'
+{"verdict":"PASS","summary":"第 2 轮复审通过：P1 问题已闭环，仅余 1 条 P2 优化建议。","findings":[{"severity":"P2","file":"team_demo.py","line":6,"issue":"后续可按需增加国际化文案支持","suggestion":"保持接口兼容，后续迭代补充"}]}
+REV2
+          ;;
+      esac
+    else
+      echo "codex team worker $role round=${round:-1}" >"$last_message"
+    fi
+    echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":10}}'
+    exit 0
+    ;;
   *"## Message to answer now"*)
     effort=$(sed -n 's/^model_reasoning_effort = "\(.*\)"$/\1/p' "$CODEX_HOME/config.toml")
     handoff=

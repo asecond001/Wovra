@@ -13,6 +13,9 @@ tmp_dir=$(mktemp -d /tmp/wovra-desktop-e2e.XXXXXX)
 pids="$tmp_dir/wovrad.pids"
 main_pids="$tmp_dir/wovrad-main.pids"
 sock="$tmp_dir/run/wovrad.sock"
+keychain_file=
+keychain_default_before=
+keychain_list_before=
 electron_pid=
 watchdog_pid=
 
@@ -41,7 +44,24 @@ cleanup() {
       fi
     done <"$pids"
   fi
+  if [ -n "$keychain_file" ]; then
+    if [ "$(uname -s)" = "Darwin" ] && [ -f "$keychain_file" ]; then
+      security delete-keychain "$keychain_file" 2>/dev/null || true
+    fi
+    rm -f "$keychain_file"
+  fi
   rm -rf "$tmp_dir"
+  if [ "$(uname -s)" = "Darwin" ] && [ -n "$keychain_file" ]; then
+    if ! after_default=$(security default-keychain -d user 2>/dev/null) \
+       || ! after_list=$(security list-keychains -d user 2>/dev/null) \
+       || [ -z "$after_default" ] || [ -z "$after_list" ]; then
+      echo "verify-desktop: ERROR failed to read back host macOS keychain settings during cleanup!" >&2
+      status=1
+    elif [ "$after_default" != "$keychain_default_before" ] || [ "$after_list" != "$keychain_list_before" ]; then
+      echo "verify-desktop: ERROR host macOS keychain settings changed during E2E!" >&2
+      status=1
+    fi
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -58,6 +78,34 @@ if [ ! -f "$sample" ]; then
 fi
 mkdir -p "$tmp_dir/data" "$tmp_dir/workspace" "$tmp_dir/home"
 cp "$sample" "$tmp_dir/data/replica-100k.db"
+
+# On macOS, strictly require `security` and a standalone ephemeral Keychain file inside `$tmp_dir`
+# without ever modifying the host user's default-keychain or search list (`WOVRA_KEYCHAIN_FILE`).
+if [ "$(uname -s)" = "Darwin" ]; then
+  if ! command -v security >/dev/null 2>&1; then
+    echo "verify-desktop: macOS 'security' binary is required for isolated E2E keychain" >&2
+    exit 1
+  fi
+  if ! keychain_default_before=$(security default-keychain -d user) \
+     || ! keychain_list_before=$(security list-keychains -d user) \
+     || [ -z "$keychain_default_before" ] || [ -z "$keychain_list_before" ]; then
+    echo "verify-desktop: failed to snapshot host macOS keychain settings; aborting" >&2
+    exit 1
+  fi
+  mkdir -p "$tmp_dir/keychain"
+  chmod 700 "$tmp_dir/keychain"
+  keychain_file="$tmp_dir/keychain/wovra-e2e.keychain-db"
+  security create-keychain -p "wovra-e2e" "$keychain_file"
+  security set-keychain-settings "$keychain_file"
+  if ! after_create_default=$(security default-keychain -d user) \
+     || ! after_create_list=$(security list-keychains -d user) \
+     || [ -z "$after_create_default" ] || [ -z "$after_create_list" ] \
+     || [ "$after_create_default" != "$keychain_default_before" ] \
+     || [ "$after_create_list" != "$keychain_list_before" ]; then
+    echo "verify-desktop: refusing to continue because create-keychain altered or could not verify user keychain settings" >&2
+    exit 1
+  fi
+fi
 
 # Scratch workspace: the terminal and task checks never touch a real repository.
 # Includes trusted `.wovra/verify.json` (verify_cmd only, no combo_test_cmd) and
@@ -99,6 +147,13 @@ esac
 # Histories of other tools are looked for in the home directory: never in that of the user.
 export HOME="$tmp_dir/home"
 unset XDG_CONFIG_HOME
+if [ "\$(uname -s)" = "Darwin" ]; then
+  if [ -z "$keychain_file" ]; then
+    echo "verify-desktop: missing isolated WOVRA_KEYCHAIN_FILE on macOS" >&2
+    exit 1
+  fi
+  export WOVRA_KEYCHAIN_FILE="$keychain_file"
+fi
 exec "$wovrad" "\$@"
 LAUNCHER
 chmod 700 "$launcher"

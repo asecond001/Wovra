@@ -2272,6 +2272,7 @@ impl TeamOrchestrator {
         }))
     }
 
+    #[allow(dead_code)]
     pub fn list_teams(
         &self,
         project_id: Option<&str>,
@@ -2279,6 +2280,26 @@ impl TeamOrchestrator {
         limit: usize,
     ) -> Result<Vec<TeamRun>, M1Error> {
         self.team_store.list_teams(project_id, session_id, limit)
+    }
+
+    pub fn list_teams_page(
+        &self,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+        statuses: Option<&[TeamRunStatus]>,
+        cursor: Option<&crate::team_store::TeamListCursor>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<crate::team_store::TeamListPage, M1Error> {
+        self.team_store.list_teams_page_budgeted(
+            project_id,
+            session_id,
+            statuses,
+            cursor,
+            offset,
+            limit,
+            crate::team_store::MAX_TEAM_LIST_RESPONSE_BYTES,
+        )
     }
 
     // ------------------------------------------------------------------ Worker Intervention
