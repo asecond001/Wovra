@@ -46,6 +46,7 @@ import {
 } from "./diffState";
 import { decodeDraft, DraftStore, type PendingSend } from "./draft";
 import { errorText } from "./errors";
+import { ImportWizardModal } from "./ImportWizardModal";
 import { FleetPanel } from "./FleetPanel";
 import {
   beginProjectGitRefresh,
@@ -116,6 +117,7 @@ const MIN_CANVAS_PX = 380;
 type ActiveModal =
   | { kind: "settings"; tab: SettingsTab }
   | { kind: "palette" }
+  | { kind: "import" }
   | null;
 
 interface StatusNotice {
@@ -450,6 +452,9 @@ export function App() {
     (tab: SettingsTab) => openModal({ kind: "settings", tab }),
     [openModal]
   );
+
+  // Phase 5: history import. Only a Home of this computer can read the histories on it.
+  const openImport = useCallback(() => openModal({ kind: "import" }), [openModal]);
 
   // P2 #8: Keyboard bridge allowing users inside a modal to jump into `.host-stack` approvals
   // via `F6` (or the modal's jump button) and return focus cleanly back to the modal via `F6`/`Escape`.
@@ -1800,6 +1805,14 @@ export function App() {
               添加项目
             </button>
           )}
+          <button
+            type="button"
+            className="empty-import"
+            data-action="open-import-empty"
+            onClick={openImport}
+          >
+            导入 Claude Code / Codex / Lody / Cindy 历史
+          </button>
         </div>
       );
     }
@@ -1993,6 +2006,7 @@ export function App() {
             onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
             onOpenPalette={() => openModal({ kind: "palette" })}
             onOpenSettings={openSettingsTo}
+            onOpenImport={openImport}
           />
         );
       case "diff":
@@ -2361,6 +2375,7 @@ export function App() {
                   onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
                   onOpenPalette={() => openModal({ kind: "palette" })}
                   onOpenSettings={openSettingsTo}
+                  onOpenImport={openImport}
                 />
               )}
 
@@ -2390,6 +2405,7 @@ export function App() {
           open={settingsOpen}
           activeTab={settingsTab}
           onSelectTab={(tab) => openSettingsTo(tab)}
+          onOpenImport={pairedRemote ? undefined : openImport}
           onClose={closeModal}
           overview={overview}
           buddyId={buddy}
@@ -2416,6 +2432,21 @@ export function App() {
           onChooseLayout={chooseLayout}
           onToggleReduceMotion={toggleReduceMotion}
           onScrubWal={scrubWal}
+          onStatus={setStatus}
+          hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
+          onJumpToHostBar={jumpToHostBar}
+        />
+
+        <ImportWizardModal
+          open={activeModal?.kind === "import"}
+          projects={v2Projects}
+          reduceMotion={reduceMotion}
+          onClose={closeModal}
+          onImported={loadV2Workspace}
+          onOpenSession={(sid) => {
+            closeModal();
+            setActiveSessionId(sid);
+          }}
           onStatus={setStatus}
           hasHostApproval={approvals.length > 0 || Boolean(detail && pendingBinding(detail))}
           onJumpToHostBar={jumpToHostBar}

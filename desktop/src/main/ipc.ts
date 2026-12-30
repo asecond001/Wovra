@@ -46,6 +46,8 @@ export const testHooks: {
   afterList?: () => Promise<void>;
   diffChunk?: (c: DiffChunk) => DiffChunk;
   logChunk?: (c: TextChunk) => TextChunk;
+  /** Sees what wovrad found, before the page does. */
+  importScan?: (found: unknown) => unknown;
   sampleDiff?: (s: { lines: number; bytes: number; diff: string }) => {
     lines: number;
     bytes: number;
@@ -665,4 +667,36 @@ export function registerIpcHandlers(): void {
     )
   );
   handle("wovra:v2:ptyList", 0, () => withDaemon((s) => s.exec.m1Call("v2.pty.list")));
+
+  // -------------------------------------------------------------- History import (Phase 5)
+  handle("wovra:v2:pickImportPath", 1, async (kind) => {
+    const what = v.v2ImportPathKind(kind);
+    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const res = await dialog.showOpenDialog(win, {
+      title: what === "file" ? "选择导出的历史文件" : "选择历史记录所在的目录",
+      // The usual places all begin with a dot.
+      properties: [what === "file" ? "openFile" : "openDirectory", "showHiddenFiles"],
+    });
+    return { path: res.canceled ? null : (res.filePaths[0] ?? null) };
+  });
+  // Whole histories are read, which may take minutes: never on the connection others poll on.
+  const callImport = (method: string, params: Record<string, unknown>) =>
+    withDaemon((s) => s.exec.m1Call(method, params, 15 * MINUTE));
+  handle("wovra:v2:importScan", 1, async (input) => {
+    const found = await callImport("v2.import.scan", { ...v.v2ImportScan(input) });
+    return testHooks.importScan?.(found) ?? found;
+  });
+  handle("wovra:v2:importPreview", 1, (input) =>
+    callImport("v2.import.preview", { ...v.v2ImportPreview(input) })
+  );
+  handle("wovra:v2:importExecute", 1, (selections) =>
+    callImport("v2.import.execute", { selections: v.v2ImportSelections(selections) })
+  );
+  handle("wovra:v2:importTurns", 3, (sessionId, limit, cursor) =>
+    callV2("v2.import.turns", {
+      session_id: v.id(sessionId, "sessionId"),
+      ...(limit === undefined ? {} : { limit: v.int(limit, "limit", 1, 200) }),
+      ...(cursor === undefined ? {} : v.v2ImportCursor(cursor)),
+    })
+  );
 }

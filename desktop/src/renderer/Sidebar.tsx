@@ -43,6 +43,7 @@ export function Sidebar({
   onToggleSensitivity,
   onOpenPalette,
   onOpenSettings,
+  onOpenImport,
 }: {
   collapsed: boolean;
   closing?: boolean;
@@ -64,6 +65,7 @@ export function Sidebar({
   onToggleSensitivity: (project: V2Project) => void;
   onOpenPalette: () => void;
   onOpenSettings: (tab: SettingsTab) => void;
+  onOpenImport: () => void;
 }) {
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
 
@@ -265,6 +267,19 @@ export function Sidebar({
           <span className={`sidebar-status-dot ${homeTone}${homeTone === "ok" ? "" : " status-pulse"}`} />
           <span className="sidebar-capsule-text">{homeLabel}</span>
           {m3ModeAlert && <span className="count-badge warn">!</span>}
+        </button>
+
+        <button
+          type="button"
+          className="sidebar-capsule"
+          data-action="open-import"
+          title="导入 Claude Code / Codex / Lody / Cindy 的历史对话"
+          onClick={onOpenImport}
+        >
+          <svg className="sidebar-import-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 2.5v7M5 6.75 8 9.75l3-3M2.75 10.5v1.75c0 .7.55 1.25 1.25 1.25h8c.7 0 1.25-.55 1.25-1.25V10.5" />
+          </svg>
+          <span className="sidebar-capsule-text">导入历史</span>
         </button>
 
         <div className="sidebar-footer-row">

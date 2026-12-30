@@ -157,6 +157,13 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
   v2PtyKill: (ptyId, projectId) => ipcRenderer.invoke("wovra:v2:ptyKill", ptyId, projectId),
   v2PtyList: () => ipcRenderer.invoke("wovra:v2:ptyList"),
 
+  v2PickImportPath: (kind) => ipcRenderer.invoke("wovra:v2:pickImportPath", kind),
+  v2ImportScan: (input) => ipcRenderer.invoke("wovra:v2:importScan", input),
+  v2ImportPreview: (input) => ipcRenderer.invoke("wovra:v2:importPreview", input),
+  v2ImportExecute: (selections) => ipcRenderer.invoke("wovra:v2:importExecute", selections),
+  v2ImportTurns: (sessionId, limit, cursor) =>
+    ipcRenderer.invoke("wovra:v2:importTurns", sessionId, limit, cursor),
+
   onV2Event: (listener) => {
     v2EventListeners.add(listener);
     return () => {
