@@ -3,7 +3,9 @@ import { test } from "node:test";
 import {
   beginProjectGitRefresh,
   initialProjectGitState,
+  matchesExpectedWorkDir,
   resolveProjectGitRefresh,
+  verifyV2ResponseWorkDir,
   WORKSPACE_FILE_INDEX_LIMIT,
 } from "../src/renderer/gitState";
 import type { V2GitSnapshot } from "../shared/types";
@@ -106,4 +108,29 @@ test("gitState isolates same project across different worktrees and rejects out-
   });
   assert.equal(state.files.length, WORKSPACE_FILE_INDEX_LIMIT);
   assert.equal(state.filesTruncated, true);
+});
+
+test("verifyV2ResponseWorkDir rejects missing/empty work_dir and mid-request worktree rebinds (Round 6 P2 #3)", () => {
+  // 1. Missing work_dir on a succeeded v2 response with an expected worktree -> REJECTED
+  const missing = verifyV2ResponseWorkDir({ work_dir: undefined }, "/repo/.wt/a");
+  assert.equal(missing.ok, false);
+  assert.equal(matchesExpectedWorkDir(undefined, "/repo/.wt/a"), false);
+
+  // 2. Empty or whitespace-only work_dir -> REJECTED
+  const empty = verifyV2ResponseWorkDir({ work_dir: "" }, "/repo/.wt/a");
+  assert.equal(empty.ok, false);
+  const blank = verifyV2ResponseWorkDir({ work_dir: "   " }, "/repo/.wt/a");
+  assert.equal(blank.ok, false);
+
+  // 3. Mid-request worktree rebind (expected /repo/.wt/a, backend ran in /repo/.wt/b) -> REJECTED
+  const rebound = verifyV2ResponseWorkDir({ work_dir: "/repo/.wt/b" }, "/repo/.wt/a");
+  assert.equal(rebound.ok, false);
+  if (!rebound.ok) assert.equal(rebound.returned, "/repo/.wt/b");
+
+  // 4. Exact match (ignoring trailing slash) -> ACCEPTED
+  assert.equal(verifyV2ResponseWorkDir({ work_dir: "/repo/.wt/a/" }, "/repo/.wt/a").ok, true);
+
+  // 5. Legacy no-project path (`expected = null`) stays compatible even without work_dir
+  assert.equal(verifyV2ResponseWorkDir({ work_dir: undefined }, null).ok, true);
+  assert.equal(matchesExpectedWorkDir(undefined, null), true);
 });

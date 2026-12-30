@@ -8,6 +8,7 @@ import {
   beginDiffRequestState,
   beginWorkspaceDiffState,
   cancelWorkspaceDiffState,
+  extractUnifiedDiffPaths,
   initialDiffState,
   MAX_UNTRACKED_DISPLAY,
   resolveExplicitDiffState,
@@ -403,4 +404,102 @@ test("diffState cleanVerified rejects missing status_ok, before.truncated=true, 
   );
   assert.equal(r3.cleanVerified, false);
   assert.equal(r3.source.state, "incomplete");
+});
+
+test("extractUnifiedDiffPaths ignores hunk body ---/+++ lines so omitted submodules cannot be spoofed (Round 6 P1 #1)", () => {
+  // Deleting `-- libs/sub` produces `--- libs/sub` inside the @@ hunk;
+  // adding `++ b/libs/sub` produces `+++ b/libs/sub` inside the @@ hunk.
+  // Neither may EVER be mistaken for a file header covering submodule `libs/sub`!
+  const spoofDiff = [
+    "diff --git a/a.txt b/a.txt",
+    "--- a/a.txt",
+    "+++ b/a.txt",
+    "@@ -1,2 +1,2 @@",
+    "--- libs/sub",
+    "+++ b/libs/sub",
+    " context line",
+    "",
+  ].join("\n");
+
+  const parsed = extractUnifiedDiffPaths(spoofDiff);
+  assert.equal(parsed.uncertain, false);
+  assert.equal(parsed.paths.has("a.txt"), true);
+  assert.equal(parsed.paths.has("libs/sub"), false);
+
+  const mixedSnap = gitSnap({
+    status_short: [" M a.txt", " M libs/sub"],
+    changed_files: ["a.txt", "libs/sub"],
+    total_changed_count: 2,
+    total_untracked_count: 0,
+  });
+  const res = resolveWorkspaceDiffState(
+    beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 1, "/r"),
+    {
+      projectId: "p1",
+      worktreeDir: "/r",
+      generation: 1,
+      projectName: "Demo",
+      unstaged: { exit_code: 0, stdout: spoofDiff, stderr: "" },
+      staged: { exit_code: 0, stdout: "", stderr: "" },
+      beforeStatus: mixedSnap,
+      afterStatus: mixedSnap,
+    }
+  );
+  assert.equal(res.source.state, "incomplete");
+  assert.deepEqual(res.omittedTrackedStatusShort, [" M libs/sub"]);
+});
+
+test("diffState cleanVerified requires explicit zero counts on BEFORE snapshot too (Round 6 P2 #2)", () => {
+  const cleanAfter = gitSnap({ total_changed_count: 0, total_untracked_count: 0 });
+
+  // 1. `before.total_changed_count` missing -> cleanVerified=false
+  const beforeMissingChanged = { ...gitSnap(), total_changed_count: undefined } as unknown as V2GitSnapshot;
+  const r1 = resolveWorkspaceDiffState(
+    beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 1, "/r"),
+    {
+      projectId: "p1",
+      worktreeDir: "/r",
+      generation: 1,
+      projectName: "Demo",
+      unstaged: { exit_code: 0, stdout: "", stderr: "" },
+      staged: { exit_code: 0, stdout: "", stderr: "" },
+      beforeStatus: beforeMissingChanged,
+      afterStatus: cleanAfter,
+    }
+  );
+  assert.equal(r1.cleanVerified, false);
+
+  // 2. `before.total_untracked_count` missing -> cleanVerified=false
+  const beforeMissingUntracked = { ...gitSnap(), total_untracked_count: undefined } as unknown as V2GitSnapshot;
+  const r2 = resolveWorkspaceDiffState(
+    beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 2, "/r"),
+    {
+      projectId: "p1",
+      worktreeDir: "/r",
+      generation: 2,
+      projectName: "Demo",
+      unstaged: { exit_code: 0, stdout: "", stderr: "" },
+      staged: { exit_code: 0, stdout: "", stderr: "" },
+      beforeStatus: beforeMissingUntracked,
+      afterStatus: cleanAfter,
+    }
+  );
+  assert.equal(r2.cleanVerified, false);
+
+  // 3. `before.total_changed_count` non-zero (even with same digest & clean after) -> cleanVerified=false
+  const beforeNonZero = gitSnap({ total_changed_count: 1, total_untracked_count: 0 });
+  const r3 = resolveWorkspaceDiffState(
+    beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 3, "/r"),
+    {
+      projectId: "p1",
+      worktreeDir: "/r",
+      generation: 3,
+      projectName: "Demo",
+      unstaged: { exit_code: 0, stdout: "", stderr: "" },
+      staged: { exit_code: 0, stdout: "", stderr: "" },
+      beforeStatus: beforeNonZero,
+      afterStatus: cleanAfter,
+    }
+  );
+  assert.equal(r3.cleanVerified, false);
 });

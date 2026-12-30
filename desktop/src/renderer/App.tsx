@@ -50,7 +50,9 @@ import { FleetPanel } from "./FleetPanel";
 import {
   beginProjectGitRefresh,
   initialProjectGitState,
+  matchesExpectedWorkDir,
   resolveProjectGitRefresh,
+  verifyV2ResponseWorkDir,
   type ProjectGitState,
 } from "./gitState";
 import {
@@ -314,18 +316,10 @@ export function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // P2 #4: Verify backend-resolved `work_dir` matches the requested session scope; on drift,
-  // discard stale snapshots and trigger a rate-limited workspace metadata resync.
+  // P2 #4 / Round 6 P2 #3: Strictly verify backend-resolved `work_dir` on every v2 response;
+  // missing, empty, or mismatched `work_dir` discards stale snapshots and triggers metadata resync.
   const loadV2WorkspaceRef = useRef<(() => Promise<void>) | null>(null);
   const workDirSyncRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
-  const matchesWorkDir = useCallback(
-    (returned: string | null | undefined, expected: string | null | undefined): boolean => {
-      if (!returned || !expected) return true;
-      const norm = (p: string) => p.replace(/\/+$/, "") || "/";
-      return norm(returned) === norm(expected);
-    },
-    []
-  );
   const resyncOnWorkDirMismatch = useCallback((key: string) => {
     const now = Date.now();
     if (workDirSyncRef.current.key === key && now - workDirSyncRef.current.at < 1500) return;
@@ -357,13 +351,15 @@ export function App() {
           .m1ExecTerminal("find . -type f -maxdepth 4", projectId, sessionId)
           .catch(() => null),
       ]);
-      // Round 5 P2 #4: Verify BOTH `gitRes.work_dir` and `findRes.work_dir` match the requested worktree.
-      if (gitRes?.work_dir && !matchesWorkDir(gitRes.work_dir, worktreeDir)) {
-        resyncOnWorkDirMismatch(`${projectId}:${worktreeDir ?? ""}->${gitRes.work_dir}`);
+      // Round 6 P2 #3: Require non-empty matching `work_dir` on BOTH `gitRes` and `findRes`.
+      const gitDirCheck = verifyV2ResponseWorkDir(gitRes, worktreeDir);
+      if (!gitDirCheck.ok) {
+        resyncOnWorkDirMismatch(`${projectId}:${worktreeDir ?? ""}->${gitDirCheck.returned}`);
         return;
       }
-      if (findRes?.work_dir && !matchesWorkDir(findRes.work_dir, worktreeDir)) {
-        resyncOnWorkDirMismatch(`${projectId}:find:${worktreeDir ?? ""}->${findRes.work_dir}`);
+      const findDirCheck = verifyV2ResponseWorkDir(findRes, worktreeDir);
+      if (!findDirCheck.ok) {
+        resyncOnWorkDirMismatch(`${projectId}:find:${worktreeDir ?? ""}->${findDirCheck.returned}`);
         return;
       }
       setGitState((prev) =>
@@ -377,7 +373,7 @@ export function App() {
         })
       );
     },
-    [matchesWorkDir, resyncOnWorkDirMismatch]
+    [resyncOnWorkDirMismatch]
   );
 
   useEffect(() => {
@@ -1500,14 +1496,15 @@ export function App() {
           return null;
         });
       if (generation !== diffGenRef.current) return;
-      // P2 #4: Discard & refresh session metadata if backend `work_dir` diverges from requested scope.
-      if (beforeRes?.work_dir && !matchesWorkDir(beforeRes.work_dir, worktreeDir)) {
+      // Round 6 P2 #3: Require non-empty matching `work_dir` on `beforeRes` when succeeded.
+      const beforeDirCheck = verifyV2ResponseWorkDir(beforeRes, worktreeDir);
+      if (!beforeDirCheck.ok) {
         setDiffState((prev) => {
           const next = cancelWorkspaceDiffState(prev, ++diffGenRef.current);
           diffStateRef.current = next;
           return next;
         });
-        resyncOnWorkDirMismatch(`${projId}:${worktreeDir ?? ""}->${beforeRes.work_dir}`);
+        resyncOnWorkDirMismatch(`${projId}:${worktreeDir ?? ""}->${beforeDirCheck.returned}`);
         return;
       }
 
@@ -1524,19 +1521,20 @@ export function App() {
       ]);
       if (generation !== diffGenRef.current) return;
 
-      // Round 5 P2 #4: Verify `work_dir` returned by unstaged diff, staged diff, and `find`.
-      const execMismatchDir = [
-        "work_dir" in unstaged ? unstaged.work_dir : undefined,
-        "work_dir" in staged ? staged.work_dir : undefined,
-        findRes?.work_dir,
-      ].find((d) => d && !matchesWorkDir(d, worktreeDir));
-      if (execMismatchDir) {
+      // Round 6 P2 #3: Require non-empty matching `work_dir` on unstaged diff, staged diff, and `find`.
+      const execChecks = [
+        !("error" in unstaged) ? verifyV2ResponseWorkDir(unstaged, worktreeDir) : { ok: true as const },
+        !("error" in staged) ? verifyV2ResponseWorkDir(staged, worktreeDir) : { ok: true as const },
+        verifyV2ResponseWorkDir(findRes, worktreeDir),
+      ];
+      const execFailed = execChecks.find((c) => !c.ok);
+      if (execFailed && !execFailed.ok) {
         setDiffState((prev) => {
           const next = cancelWorkspaceDiffState(prev, ++diffGenRef.current);
           diffStateRef.current = next;
           return next;
         });
-        resyncOnWorkDirMismatch(`${projId}:diff:${worktreeDir ?? ""}->${execMismatchDir}`);
+        resyncOnWorkDirMismatch(`${projId}:diff:${worktreeDir ?? ""}->${execFailed.returned}`);
         return;
       }
 
@@ -1549,19 +1547,17 @@ export function App() {
           return null;
         });
       if (generation !== diffGenRef.current) return;
-      if (
-        (afterRes?.work_dir && !matchesWorkDir(afterRes.work_dir, worktreeDir)) ||
-        (beforeRes?.work_dir &&
-          afterRes?.work_dir &&
-          !matchesWorkDir(beforeRes.work_dir, afterRes.work_dir))
-      ) {
+      const afterDirCheck = verifyV2ResponseWorkDir(afterRes, worktreeDir);
+      const crossDirMismatch =
+        beforeRes && afterRes && !matchesExpectedWorkDir(afterRes.work_dir, beforeRes.work_dir);
+      if (!afterDirCheck.ok || crossDirMismatch) {
         setDiffState((prev) => {
           const next = cancelWorkspaceDiffState(prev, ++diffGenRef.current);
           diffStateRef.current = next;
           return next;
         });
         resyncOnWorkDirMismatch(
-          `${projId}:${worktreeDir ?? ""}->${afterRes?.work_dir ?? beforeRes?.work_dir ?? ""}`
+          `${projId}:${worktreeDir ?? ""}->${!afterDirCheck.ok ? afterDirCheck.returned : (afterRes?.work_dir ?? "<missing>")}`
         );
         return;
       }
@@ -1592,7 +1588,7 @@ export function App() {
         })
       );
     },
-    [activeProjectId, activeProjectMeta?.name, matchesWorkDir, resyncOnWorkDirMismatch]
+    [activeProjectId, activeProjectMeta?.name, resyncOnWorkDirMismatch]
   );
 
   // P1 #1 / #3 / #4: Single coordinated project & worktree switch + drawer lifecycle effect.

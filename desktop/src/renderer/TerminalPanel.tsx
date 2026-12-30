@@ -4,6 +4,7 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { withScopedStyleNonce } from "./cspNonce";
 import { errorText } from "./errors";
+import { verifyV2ResponseWorkDir } from "./gitState";
 import { useIme } from "./ime";
 import { useSlidingIndicator } from "./motion";
 import { encodeBase64, plainText, type PtyStore } from "./ptyStore";
@@ -51,15 +52,10 @@ export interface TerminalState {
   clear(): void;
 }
 
-function normalizeScopeDir(dir: string | null | undefined): string {
-  if (!dir) return "";
-  return dir.replace(/\/+$/, "") || "/";
-}
-
 /**
  * Read-only commands of the active `(projectId, worktreeDir)` on screen. Isolates output
  * history per worktree so switching worktrees inside the same project never mixes command output (P2 #5),
- * and rejects responses whose backend `work_dir` diverges from the requested worktree (Round 5 P2 #4).
+ * and requires a non-empty matching `work_dir` on v2 responses (Round 5 P2 #4, Round 6 P2 #3).
  */
 export function useTerminal(
   projectId: string | null,
@@ -92,14 +88,13 @@ export function useTerminal(
           projectId ?? undefined,
           projectId && sessionId ? sessionId : undefined
         );
-        if (
-          out.work_dir &&
-          worktreeDir &&
-          normalizeScopeDir(out.work_dir) !== normalizeScopeDir(worktreeDir)
-        ) {
-          append([`[工作树已变更 (${out.work_dir})，已丢弃跨目录输出并同步会话]`]);
-          onWorkDirMismatch?.(out.work_dir);
-          return false;
+        if (projectId !== null) {
+          const dirCheck = verifyV2ResponseWorkDir(out, worktreeDir);
+          if (!dirCheck.ok) {
+            append([`[工作树校验失败 (${dirCheck.returned})，已丢弃跨目录输出并同步会话]`]);
+            onWorkDirMismatch?.(dirCheck.returned);
+            return false;
+          }
         }
         append([
           ...(out.stdout ? [out.stdout.trimEnd()] : []),

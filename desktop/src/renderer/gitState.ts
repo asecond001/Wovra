@@ -3,6 +3,41 @@ import type { V2GitSnapshot } from "../shared/types";
 export const WORKSPACE_FILE_INDEX_LIMIT = 500;
 export const WORKSPACE_FILE_INDEX_DEPTH = 4;
 
+export function normalizeWorkDir(dir: string): string {
+  const trimmed = dir.trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/\/+$/, "") || "/";
+}
+
+/**
+ * Strict worktree directory verification for v2 responses (Round 6 P2 #3):
+ * - When `expected` is null/empty (legacy no-project `m1.terminal.exec` path), returns `true`.
+ * - When `expected` is a non-empty worktree path, `returned` MUST be a non-empty string whose
+ *   normalized path matches `expected`; missing (`undefined`/`null`) or empty `work_dir` is
+ *   strictly rejected so v2 callers never bypass verification on omitted fields.
+ */
+export function matchesExpectedWorkDir(
+  returned: string | null | undefined,
+  expected: string | null | undefined
+): boolean {
+  const exp = expected ? normalizeWorkDir(expected) : "";
+  if (!exp) return true;
+  if (typeof returned !== "string") return false;
+  const act = normalizeWorkDir(returned);
+  if (!act) return false;
+  return act === exp;
+}
+
+export function verifyV2ResponseWorkDir(
+  response: { work_dir?: string | null } | null | undefined,
+  expected: string | null | undefined
+): { ok: true } | { ok: false; returned: string } {
+  if (!response) return { ok: true };
+  if (matchesExpectedWorkDir(response.work_dir, expected)) return { ok: true };
+  const raw = typeof response.work_dir === "string" ? response.work_dir.trim() : "";
+  return { ok: false, returned: raw || "<missing work_dir>" };
+}
+
 /**
  * Atomic `(projectId, worktreeDir, seq)` state machine for Git status, branch,
  * changed files, untracked files, and controlled `@file` completion index (P1 #4 & P1 #5).

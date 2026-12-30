@@ -376,8 +376,11 @@ export function resolveWorkspaceDiffState(
 
   // Reconcile `trackedStatusShort` against actual file paths covered in the combined unified diff.
   // Any tracked item missing from unified diff (e.g. modified git submodule alongside normal file edits)
-  // MUST force `incomplete` and be surfaced explicitly to the user (Round 5 P1 #2)!
-  const coveredDiffPaths = combined ? extractUnifiedDiffPaths(combined) : new Set<string>();
+  // MUST force `incomplete` and be surfaced explicitly to the user (Round 5 P1 #2, Round 6 P1 #1)!
+  const parsedDiffPaths = combined
+    ? extractUnifiedDiffPaths(combined)
+    : { paths: new Set<string>(), uncertain: false };
+  const coveredDiffPaths = parsedDiffPaths.paths;
   const omittedTrackedStatusShort = combined
     ? trackedStatusShort.filter((line) => {
         const paths = extractStatusLinePaths(line);
@@ -387,6 +390,9 @@ export function resolveWorkspaceDiffState(
     : [];
 
   const warnings: string[] = [...errors];
+  if (parsedDiffPaths.uncertain) {
+    warnings.push("工作区 Diff 包含无法确认文件路径的头部片段，无法保证完整性。");
+  }
   if (diffTruncated) {
     warnings.push("工作区 Diff 接近或超过只读终端 1 MiB 输出上限，内容可能不完整，请谨慎审阅。");
   }
@@ -420,6 +426,7 @@ export function resolveWorkspaceDiffState(
     errors.length > 0 ||
     snapshotDrifted ||
     statusTruncated ||
+    parsedDiffPaths.uncertain ||
     omittedTrackedStatusShort.length > 0;
   const hasTrackedNonUnified =
     !combined && (trackedStatusShort.length > 0 || totalChangedCount > untrackedTotalCount);
@@ -516,24 +523,14 @@ export function resolveWorkspaceDiffState(
     };
   }
 
-  // Strictly verified clean: explicit is_git_repo=true, status_ok===true, truncated===false on BOTH
-  // before & after, non-empty matching status_digest, 0 changed, 0 untracked!
+  // Strictly verified clean: apply identical explicit check to BOTH `before` and `after` snapshots!
   const cleanVerified =
-    isGitRepoVerified &&
-    beforeOk &&
-    afterOk &&
-    before?.truncated === false &&
-    after?.truncated === false &&
-    typeof before?.status_digest === "string" &&
-    before.status_digest.length > 0 &&
-    typeof after?.status_digest === "string" &&
-    after.status_digest.length > 0 &&
-    before.status_digest === after.status_digest &&
-    !incomplete &&
-    typeof after?.total_changed_count === "number" &&
-    after.total_changed_count === 0 &&
-    typeof after?.total_untracked_count === "number" &&
-    after.total_untracked_count === 0;
+    isSnapshotVerifiedClean(before) &&
+    isSnapshotVerifiedClean(after) &&
+    before!.status_digest === after!.status_digest &&
+    before!.head_sha === after!.head_sha &&
+    Boolean(before!.unborn_head) === Boolean(after!.unborn_head) &&
+    !incomplete;
 
   return {
     ...prev,
@@ -549,6 +546,22 @@ export function resolveWorkspaceDiffState(
     warning: warnings.length > 0 ? warnings.join("；") : null,
     source: EMPTY_DIFF,
   };
+}
+
+function isSnapshotVerifiedClean(snap: V2GitSnapshot | null): boolean {
+  return Boolean(
+    snap &&
+      snap.is_git_repo === true &&
+      snap.status_ok === true &&
+      !snap.status_error &&
+      snap.truncated === false &&
+      typeof snap.status_digest === "string" &&
+      snap.status_digest.length > 0 &&
+      typeof snap.total_changed_count === "number" &&
+      snap.total_changed_count === 0 &&
+      typeof snap.total_untracked_count === "number" &&
+      snap.total_untracked_count === 0
+  );
 }
 
 function unquoteGitPath(raw: string): string {
@@ -578,29 +591,170 @@ function extractStatusLinePaths(line: string): string[] {
   return [unquoteGitPath(rest).replace(/\/+$/, "")].filter(Boolean);
 }
 
-function extractUnifiedDiffPaths(diffText: string): Set<string> {
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+/**
+ * Header/hunk state-machine parser for unified git diffs (Round 6 P1 #1).
+ * Only collects `--- `/`+++ ` (and rename/copy/binary) paths while inside a file header opened by
+ * `diff --git `. Once `@@ ` enters a hunk body, ALL body lines (including deleted `-- libs/sub`
+ * rendered as `--- libs/sub` or added `++ b/libs/sub` rendered as `+++ b/libs/sub`) are strictly
+ * ignored until the hunk finishes and a new `diff --git ` header starts.
+ */
+export function extractUnifiedDiffPaths(diffText: string): {
+  paths: Set<string>;
+  uncertain: boolean;
+} {
   const paths = new Set<string>();
+  let uncertain = false;
+  let mode: "idle" | "header" | "hunk" | "between_hunks" = "idle";
+  let hunkOldLeft = 0;
+  let hunkNewLeft = 0;
+  let currentFileHasPath = true;
+
   const lines = diffText.split(/\r?\n/);
   for (const line of lines) {
+    if (mode === "hunk") {
+      if (hunkOldLeft > 0 || hunkNewLeft > 0) {
+        if (line.startsWith(" ")) {
+          if (hunkOldLeft > 0) hunkOldLeft--;
+          if (hunkNewLeft > 0) hunkNewLeft--;
+          continue;
+        }
+        if (line.startsWith("-")) {
+          if (hunkOldLeft > 0) hunkOldLeft--;
+          continue;
+        }
+        if (line.startsWith("+")) {
+          if (hunkNewLeft > 0) hunkNewLeft--;
+          continue;
+        }
+        if (line.startsWith("\\")) {
+          continue;
+        }
+        // Real hunk body lines ALWAYS begin with ' ', '-', '+', or '\\'.
+        // A column-0 `diff --git `, `@@ `, or section marker cleanly ends the previous hunk.
+        if (
+          line.startsWith("diff --git ") ||
+          line === WORKSPACE_SECTION_UNSTAGED ||
+          line === WORKSPACE_SECTION_STAGED ||
+          HUNK_HEADER_RE.test(line)
+        ) {
+          hunkOldLeft = 0;
+          hunkNewLeft = 0;
+          mode = "between_hunks";
+        } else {
+          continue;
+        }
+      } else {
+        mode = "between_hunks";
+      }
+    }
+
+    if (line === WORKSPACE_SECTION_UNSTAGED || line === WORKSPACE_SECTION_STAGED) {
+      if (!currentFileHasPath) uncertain = true;
+      currentFileHasPath = true;
+      mode = "idle";
+      continue;
+    }
+
     if (line.startsWith("diff --git ")) {
+      if (!currentFileHasPath) uncertain = true;
+      mode = "header";
+      hunkOldLeft = 0;
+      hunkNewLeft = 0;
+      currentFileHasPath = false;
+
       const rest = line.slice("diff --git ".length).trim();
       const quoted = /^"([^"]+)"\s+"([^"]+)"$/.exec(rest);
       if (quoted) {
-        paths.add(stripDiffPrefix(quoted[1]));
-        paths.add(stripDiffPrefix(quoted[2]));
+        const a = stripDiffPrefix(quoted[1]);
+        const b = stripDiffPrefix(quoted[2]);
+        if (a) {
+          paths.add(a);
+          currentFileHasPath = true;
+        }
+        if (b) {
+          paths.add(b);
+          currentFileHasPath = true;
+        }
       } else {
         const bIdx = rest.lastIndexOf(" b/");
         if (bIdx > 0) {
-          paths.add(stripDiffPrefix(rest.slice(0, bIdx)));
-          paths.add(stripDiffPrefix(rest.slice(bIdx + 1)));
+          const a = stripDiffPrefix(rest.slice(0, bIdx));
+          const b = stripDiffPrefix(rest.slice(bIdx + 1));
+          if (a) {
+            paths.add(a);
+            currentFileHasPath = true;
+          }
+          if (b) {
+            paths.add(b);
+            currentFileHasPath = true;
+          }
         }
       }
-    } else if (line.startsWith("--- ") && !line.startsWith("--- /dev/null")) {
-      paths.add(stripDiffPrefix(line.slice(4)));
-    } else if (line.startsWith("+++ ") && !line.startsWith("+++ /dev/null")) {
-      paths.add(stripDiffPrefix(line.slice(4)));
+      continue;
+    }
+
+    if (mode === "header") {
+      const hunkMatch = HUNK_HEADER_RE.exec(line);
+      if (hunkMatch) {
+        hunkOldLeft = hunkMatch[2] === undefined ? 1 : Number(hunkMatch[2]);
+        hunkNewLeft = hunkMatch[4] === undefined ? 1 : Number(hunkMatch[4]);
+        mode = "hunk";
+        continue;
+      }
+      if (line.startsWith("--- ") && !line.startsWith("--- /dev/null")) {
+        const p = stripDiffPrefix(line.slice(4));
+        if (p) {
+          paths.add(p);
+          currentFileHasPath = true;
+        }
+      } else if (line.startsWith("+++ ") && !line.startsWith("+++ /dev/null")) {
+        const p = stripDiffPrefix(line.slice(4));
+        if (p) {
+          paths.add(p);
+          currentFileHasPath = true;
+        }
+      } else if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
+        const p = stripDiffPrefix(line.slice(line.indexOf("from ") + 5));
+        if (p) {
+          paths.add(p);
+          currentFileHasPath = true;
+        }
+      } else if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
+        const p = stripDiffPrefix(line.slice(line.indexOf("to ") + 3));
+        if (p) {
+          paths.add(p);
+          currentFileHasPath = true;
+        }
+      } else if (line.startsWith("Binary files ")) {
+        const m = /^Binary files (.+) and (.+) differ$/.exec(line);
+        if (m) {
+          for (const raw of [m[1], m[2]]) {
+            if (raw !== "/dev/null") {
+              const p = stripDiffPrefix(raw);
+              if (p) {
+                paths.add(p);
+                currentFileHasPath = true;
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (mode === "between_hunks") {
+      const hunkMatch = HUNK_HEADER_RE.exec(line);
+      if (hunkMatch) {
+        hunkOldLeft = hunkMatch[2] === undefined ? 1 : Number(hunkMatch[2]);
+        hunkNewLeft = hunkMatch[4] === undefined ? 1 : Number(hunkMatch[4]);
+        mode = "hunk";
+      }
     }
   }
+
+  if (!currentFileHasPath) uncertain = true;
   paths.delete("");
-  return paths;
+  return { paths, uncertain };
 }
