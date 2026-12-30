@@ -2031,6 +2031,21 @@ impl V2Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Returns ALL distinct `graph_id`s ever linked to a team approval (`team_id IS NOT NULL`),
+    /// used on startup to isolate team graphs from generic `M1Engine::resume_accepted_graphs` (#2).
+    pub fn list_all_team_approval_graph_ids(&self) -> Result<std::collections::HashSet<String>, M1Error> {
+        let conn = self.db();
+        let mut st = conn.prepare(
+            "SELECT DISTINCT graph_id FROM v2_approvals
+             WHERE team_id IS NOT NULL AND graph_id IS NOT NULL",
+        )?;
+        let mut out = std::collections::HashSet::new();
+        for row in st.query_map([], |r| r.get::<_, String>(0))? {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
     /// Invalidates a specific approval by `approval_id` if still `pending` or `approved` (#4).
     pub fn drop_approval_by_id(&self, approval_id: &str) -> Result<bool, M1Error> {
         let n = self.db().execute(

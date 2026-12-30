@@ -173,10 +173,26 @@ impl V2Manager {
         }
     }
 
-    /// Goes on with messages and multi-agent teams from before a restart, once the engine has done the same.
+    /// Returns ALL graph IDs owned by multi-agent teams so startup recovery isolates them from
+    /// generic `M1Engine::resume_accepted_graphs` until team stopping/approval reconciliation finishes (#2).
+    pub fn team_graph_ids(&self) -> Result<std::collections::HashSet<String>, M1Error> {
+        let mut ids = self.store.list_all_team_approval_graph_ids()?;
+        if let Some(t) = &self.teams {
+            ids.extend(t.all_known_graph_ids()?);
+        }
+        Ok(ids)
+    }
+
+    /// Goes on with messages and multi-agent teams from before a restart, once non-team graphs have resumed.
     pub fn resume_turns(&self) -> Result<(), M1Error> {
+        let _ = self.resume_turns_and_teams()?;
+        Ok(())
+    }
+
+    /// Resumes turns and reconciles/resumes multi-agent teams, returning accepted team graph IDs started (#2).
+    pub fn resume_turns_and_teams(&self) -> Result<Vec<String>, M1Error> {
         self.turns.as_ref().map_or(Ok(()), TurnRunner::resume)?;
-        self.teams.as_ref().map_or(Ok(()), TeamOrchestrator::resume)
+        self.teams.as_ref().map_or(Ok(Vec::new()), TeamOrchestrator::resume)
     }
 
     pub fn active_team_blockers(&self) -> Result<Vec<Value>, M1Error> {
@@ -193,6 +209,10 @@ impl V2Manager {
         if let Some(t) = &self.teams {
             t.inject_stop_timeout_once_for_test(enabled);
         }
+    }
+
+    pub fn team_start_graph_count_for_test(&self, graph_id: &str) -> u64 {
+        self.teams.as_ref().map_or(0, |t| t.start_graph_call_count_for_test(graph_id))
     }
 
     pub fn shutdown(&self) {

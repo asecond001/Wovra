@@ -128,11 +128,9 @@ async fn run(config: DaemonConfig) -> Result<(), String> {
         .map_err(|e| format!("cannot bind {}: {e}", socket_path.display()))?;
     // Only a daemon that clients can reach continues work accepted before a restart.
     // A replica has accepted nothing itself.
-    let resumed = match state.engine() {
-        Some(engine) => engine.resume_accepted_graphs().map_err(|e| e.to_string())?,
-        None => Default::default(),
-    };
-    state.resume_turns().map_err(|e| e.to_string())?;
+    // #2: Unified startup recovery isolates team graphs from generic M1 resume until
+    // team-wide stopping/approval reconciliation finishes!
+    let resumed = state.resume_on_startup().map_err(|e| e.to_string())?;
     let mut ready = serde_json::json!({
         "status": "ready",
         "pid": std::process::id(),
