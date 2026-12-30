@@ -503,3 +503,90 @@ test("diffState cleanVerified requires explicit zero counts on BEFORE snapshot t
   );
   assert.equal(r3.cleanVerified, false);
 });
+
+test("extractUnifiedDiffPaths preserves literal a/ on rename/copy and rejects ambiguous diff --git guessing (Round 7 P1 #1)", () => {
+  // 1. Pure rename into literal directory `a/libs/sub` alongside omitted submodule `libs/sub`:
+  // `rename to a/libs/sub` has NO git prefix and MUST NOT strip `a/` into `libs/sub`!
+  const renameDiff = [
+    "diff --git a/old b/a/libs/sub",
+    "similarity index 100%",
+    "rename from old",
+    "rename to a/libs/sub",
+    "",
+  ].join("\n");
+  const parsedRename = extractUnifiedDiffPaths(renameDiff);
+  assert.equal(parsedRename.uncertain, false);
+  assert.equal(parsedRename.paths.has("a/libs/sub"), true);
+  assert.equal(parsedRename.paths.has("libs/sub"), false);
+
+  const renameSnap = gitSnap({
+    status_short: ["R  old -> a/libs/sub", " M libs/sub"],
+    changed_files: ["a/libs/sub", "libs/sub"],
+    total_changed_count: 2,
+    total_untracked_count: 0,
+  });
+  const renameRes = resolveWorkspaceDiffState(
+    beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 1, "/r"),
+    {
+      projectId: "p1",
+      worktreeDir: "/r",
+      generation: 1,
+      projectName: "Demo",
+      unstaged: { exit_code: 0, stdout: "", stderr: "" },
+      staged: { exit_code: 0, stdout: renameDiff, stderr: "" },
+      beforeStatus: renameSnap,
+      afterStatus: renameSnap,
+    }
+  );
+  assert.equal(renameRes.source.state, "incomplete");
+  assert.deepEqual(renameRes.omittedTrackedStatusShort, [" M libs/sub"]);
+
+  // 2. Normal file named `"dir b/libs/sub"` modified alongside omitted submodule `libs/sub`:
+  // `diff --git a/dir b/libs/sub b/dir b/libs/sub` MUST NOT guess `libs/sub` via `lastIndexOf(" b/")`!
+  const spacePathDiff = [
+    "diff --git a/dir b/libs/sub b/dir b/libs/sub",
+    "--- a/dir b/libs/sub",
+    "+++ b/dir b/libs/sub",
+    "@@ -1 +1 @@",
+    "-old",
+    "+new",
+    "",
+  ].join("\n");
+  const parsedSpace = extractUnifiedDiffPaths(spacePathDiff);
+  assert.equal(parsedSpace.uncertain, false);
+  assert.equal(parsedSpace.paths.has("dir b/libs/sub"), true);
+  assert.equal(parsedSpace.paths.has("libs/sub"), false);
+
+  const spaceSnap = gitSnap({
+    status_short: [" M dir b/libs/sub", " M libs/sub"],
+    changed_files: ["dir b/libs/sub", "libs/sub"],
+    total_changed_count: 2,
+    total_untracked_count: 0,
+  });
+  const spaceRes = resolveWorkspaceDiffState(
+    beginWorkspaceDiffState(initialDiffState("p1", "/r"), "p1", 2, "/r"),
+    {
+      projectId: "p1",
+      worktreeDir: "/r",
+      generation: 2,
+      projectName: "Demo",
+      unstaged: { exit_code: 0, stdout: spacePathDiff, stderr: "" },
+      staged: { exit_code: 0, stdout: "", stderr: "" },
+      beforeStatus: spaceSnap,
+      afterStatus: spaceSnap,
+    }
+  );
+  assert.equal(spaceRes.source.state, "incomplete");
+  assert.deepEqual(spaceRes.omittedTrackedStatusShort, [" M libs/sub"]);
+
+  // 3. Ambiguous `diff --git` with NO `---`/`+++` or `rename`/`copy` headers -> uncertain=true & no guessed path
+  const ambiguousModeOnly = [
+    "diff --git a/dir b/libs/sub b/dir b/libs/sub",
+    "old mode 100644",
+    "new mode 100755",
+    "",
+  ].join("\n");
+  const parsedAmb = extractUnifiedDiffPaths(ambiguousModeOnly);
+  assert.equal(parsedAmb.uncertain, true);
+  assert.equal(parsedAmb.paths.has("libs/sub"), false);
+});

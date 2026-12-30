@@ -133,4 +133,11 @@ test("verifyV2ResponseWorkDir rejects missing/empty work_dir and mid-request wor
   // 5. Legacy no-project path (`expected = null`) stays compatible even without work_dir
   assert.equal(verifyV2ResponseWorkDir({ work_dir: undefined }, null).ok, true);
   assert.equal(matchesExpectedWorkDir(undefined, null), true);
+
+  // 6. POSIX trailing-space paths are preserved and rejected bidirectionally (Round 7 P2 #2)
+  assert.equal(matchesExpectedWorkDir("/repo/a ", "/repo/a"), false);
+  assert.equal(matchesExpectedWorkDir("/repo/a", "/repo/a "), false);
+  assert.equal(verifyV2ResponseWorkDir({ work_dir: "/repo/a " }, "/repo/a").ok, false);
+  assert.equal(verifyV2ResponseWorkDir({ work_dir: "/repo/a" }, "/repo/a ").ok, false);
+  assert.equal(matchesExpectedWorkDir("/repo/a /", "/repo/a "), true);
 });

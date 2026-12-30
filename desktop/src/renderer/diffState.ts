@@ -565,21 +565,21 @@ function isSnapshotVerifiedClean(snap: V2GitSnapshot | null): boolean {
 }
 
 function unquoteGitPath(raw: string): string {
-  const s = raw.trim();
-  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
-    return s.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    return raw.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
   }
-  return s;
+  return raw;
 }
 
-function stripDiffPrefix(raw: string): string {
-  const clean = unquoteGitPath(raw).replace(/\/+$/, "");
-  if (clean.startsWith("a/") || clean.startsWith("b/")) return clean.slice(2);
-  return clean;
+function stripDiffLinePath(raw: string, prefix: "a/" | "b/"): string {
+  const withoutTab = raw.endsWith("\t") && !raw.startsWith('"') ? raw.slice(0, -1) : raw;
+  const clean = unquoteGitPath(withoutTab);
+  const stripped = clean.startsWith(prefix) ? clean.slice(2) : clean;
+  return stripped.replace(/\/+$/, "");
 }
 
 function extractStatusLinePaths(line: string): string[] {
-  const rest = line.slice(3).trim();
+  const rest = line.slice(3);
   if (!rest) return [];
   const arrow = rest.indexOf(" -> ");
   if (arrow >= 0) {
@@ -594,11 +594,13 @@ function extractStatusLinePaths(line: string): string[] {
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 /**
- * Header/hunk state-machine parser for unified git diffs (Round 6 P1 #1).
- * Only collects `--- `/`+++ ` (and rename/copy/binary) paths while inside a file header opened by
- * `diff --git `. Once `@@ ` enters a hunk body, ALL body lines (including deleted `-- libs/sub`
- * rendered as `--- libs/sub` or added `++ b/libs/sub` rendered as `+++ b/libs/sub`) are strictly
- * ignored until the hunk finishes and a new `diff --git ` header starts.
+ * Header/hunk state-machine parser for unified git diffs (Round 6 P1 #1, Round 7 P1 #1).
+ * - Resolves real paths per file block: prefers explicit `---`/`+++`, `rename`/`copy` (without
+ *   stripping literal `a/`/`b/` dirs!), or unambiguous `Binary files` headers.
+ * - Falls back to `diff --git` ONLY when unambiguous (quoted pair or single `" b/"` with matching
+ *   `a/<p>` and `b/<p>`); never guesses with `lastIndexOf(" b/")` on paths like `"dir b/libs/sub"`.
+ * - Once `@@ ` enters a hunk body, ALL body lines are ignored until the next file/hunk header.
+ * - Marks `uncertain = true` if a file block has no unambiguous path.
  */
 export function extractUnifiedDiffPaths(diffText: string): {
   paths: Set<string>;
@@ -609,7 +611,23 @@ export function extractUnifiedDiffPaths(diffText: string): {
   let mode: "idle" | "header" | "hunk" | "between_hunks" = "idle";
   let hunkOldLeft = 0;
   let hunkNewLeft = 0;
-  let currentFileHasPath = true;
+  let inFile = false;
+  let explicitPaths: string[] = [];
+  let headerFallbackPaths: string[] = [];
+
+  const flushFile = () => {
+    if (!inFile) return;
+    if (explicitPaths.length > 0) {
+      for (const p of explicitPaths) paths.add(p);
+    } else if (headerFallbackPaths.length > 0) {
+      for (const p of headerFallbackPaths) paths.add(p);
+    } else {
+      uncertain = true;
+    }
+    inFile = false;
+    explicitPaths = [];
+    headerFallbackPaths = [];
+  };
 
   const lines = diffText.split(/\r?\n/);
   for (const line of lines) {
@@ -651,44 +669,35 @@ export function extractUnifiedDiffPaths(diffText: string): {
     }
 
     if (line === WORKSPACE_SECTION_UNSTAGED || line === WORKSPACE_SECTION_STAGED) {
-      if (!currentFileHasPath) uncertain = true;
-      currentFileHasPath = true;
+      flushFile();
       mode = "idle";
       continue;
     }
 
     if (line.startsWith("diff --git ")) {
-      if (!currentFileHasPath) uncertain = true;
+      flushFile();
+      inFile = true;
       mode = "header";
       hunkOldLeft = 0;
       hunkNewLeft = 0;
-      currentFileHasPath = false;
 
-      const rest = line.slice("diff --git ".length).trim();
-      const quoted = /^"([^"]+)"\s+"([^"]+)"$/.exec(rest);
+      const rest = line.slice("diff --git ".length);
+      const quoted = /^"((?:[^"\\]|\\.)+)" "((?:[^"\\]|\\.)+)"$/.exec(rest);
       if (quoted) {
-        const a = stripDiffPrefix(quoted[1]);
-        const b = stripDiffPrefix(quoted[2]);
-        if (a) {
-          paths.add(a);
-          currentFileHasPath = true;
-        }
-        if (b) {
-          paths.add(b);
-          currentFileHasPath = true;
-        }
-      } else {
-        const bIdx = rest.lastIndexOf(" b/");
-        if (bIdx > 0) {
-          const a = stripDiffPrefix(rest.slice(0, bIdx));
-          const b = stripDiffPrefix(rest.slice(bIdx + 1));
-          if (a) {
-            paths.add(a);
-            currentFileHasPath = true;
-          }
-          if (b) {
-            paths.add(b);
-            currentFileHasPath = true;
+        const a = stripDiffLinePath(`"${quoted[1]}"`, "a/");
+        const b = stripDiffLinePath(`"${quoted[2]}"`, "b/");
+        if (a) headerFallbackPaths.push(a);
+        if (b) headerFallbackPaths.push(b);
+      } else if (rest.startsWith("a/")) {
+        const firstB = rest.indexOf(" b/");
+        const lastB = rest.lastIndexOf(" b/");
+        // Only accept unquoted `diff --git` fallback when there is EXACTLY ONE `" b/"`
+        // AND both sides name the exact same path (zero space ambiguity!).
+        if (firstB > 2 && firstB === lastB) {
+          const left = rest.slice(2, firstB).replace(/\/+$/, "");
+          const right = rest.slice(firstB + 3).replace(/\/+$/, "");
+          if (left && left === right) {
+            headerFallbackPaths.push(left);
           }
         }
       }
@@ -704,40 +713,38 @@ export function extractUnifiedDiffPaths(diffText: string): {
         continue;
       }
       if (line.startsWith("--- ") && !line.startsWith("--- /dev/null")) {
-        const p = stripDiffPrefix(line.slice(4));
-        if (p) {
-          paths.add(p);
-          currentFileHasPath = true;
-        }
+        const p = stripDiffLinePath(line.slice(4), "a/");
+        if (p) explicitPaths.push(p);
       } else if (line.startsWith("+++ ") && !line.startsWith("+++ /dev/null")) {
-        const p = stripDiffPrefix(line.slice(4));
-        if (p) {
-          paths.add(p);
-          currentFileHasPath = true;
-        }
-      } else if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
-        const p = stripDiffPrefix(line.slice(line.indexOf("from ") + 5));
-        if (p) {
-          paths.add(p);
-          currentFileHasPath = true;
-        }
-      } else if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
-        const p = stripDiffPrefix(line.slice(line.indexOf("to ") + 3));
-        if (p) {
-          paths.add(p);
-          currentFileHasPath = true;
-        }
-      } else if (line.startsWith("Binary files ")) {
-        const m = /^Binary files (.+) and (.+) differ$/.exec(line);
-        if (m) {
-          for (const raw of [m[1], m[2]]) {
-            if (raw !== "/dev/null") {
-              const p = stripDiffPrefix(raw);
-              if (p) {
-                paths.add(p);
-                currentFileHasPath = true;
-              }
-            }
+        const p = stripDiffLinePath(line.slice(4), "b/");
+        if (p) explicitPaths.push(p);
+      } else if (line.startsWith("rename from ")) {
+        // Extended rename/copy headers carry raw repo-relative paths (NO git `a/`/`b/` prefix!).
+        const p = unquoteGitPath(line.slice("rename from ".length)).replace(/\/+$/, "");
+        if (p) explicitPaths.push(p);
+      } else if (line.startsWith("rename to ")) {
+        const p = unquoteGitPath(line.slice("rename to ".length)).replace(/\/+$/, "");
+        if (p) explicitPaths.push(p);
+      } else if (line.startsWith("copy from ")) {
+        const p = unquoteGitPath(line.slice("copy from ".length)).replace(/\/+$/, "");
+        if (p) explicitPaths.push(p);
+      } else if (line.startsWith("copy to ")) {
+        const p = unquoteGitPath(line.slice("copy to ".length)).replace(/\/+$/, "");
+        if (p) explicitPaths.push(p);
+      } else if (line.startsWith("Binary files ") && line.endsWith(" differ")) {
+        const inner = line.slice("Binary files ".length, -" differ".length);
+        const firstAnd = inner.indexOf(" and ");
+        const lastAnd = inner.lastIndexOf(" and ");
+        if (firstAnd > 0 && firstAnd === lastAnd) {
+          const leftRaw = inner.slice(0, firstAnd);
+          const rightRaw = inner.slice(firstAnd + 5);
+          if (leftRaw !== "/dev/null") {
+            const p = stripDiffLinePath(leftRaw, "a/");
+            if (p) explicitPaths.push(p);
+          }
+          if (rightRaw !== "/dev/null") {
+            const p = stripDiffLinePath(rightRaw, "b/");
+            if (p) explicitPaths.push(p);
           }
         }
       }
@@ -754,7 +761,7 @@ export function extractUnifiedDiffPaths(diffText: string): {
     }
   }
 
-  if (!currentFileHasPath) uncertain = true;
+  flushFile();
   paths.delete("");
   return { paths, uncertain };
 }

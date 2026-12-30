@@ -4,17 +4,17 @@ export const WORKSPACE_FILE_INDEX_LIMIT = 500;
 export const WORKSPACE_FILE_INDEX_DEPTH = 4;
 
 export function normalizeWorkDir(dir: string): string {
-  const trimmed = dir.trim();
-  if (!trimmed) return "";
-  return trimmed.replace(/\/+$/, "") || "/";
+  if (dir.trim().length === 0) return "";
+  const stripped = dir.replace(/[/\\]+$/, "");
+  return stripped || dir[0];
 }
 
 /**
- * Strict worktree directory verification for v2 responses (Round 6 P2 #3):
+ * Strict worktree directory verification for v2 responses (Round 6 P2 #3, Round 7 P2 #2):
  * - When `expected` is null/empty (legacy no-project `m1.terminal.exec` path), returns `true`.
  * - When `expected` is a non-empty worktree path, `returned` MUST be a non-empty string whose
- *   normalized path matches `expected`; missing (`undefined`/`null`) or empty `work_dir` is
- *   strictly rejected so v2 callers never bypass verification on omitted fields.
+ *   normalized path (stripping trailing `/` or `\` ONLY, preserving real trailing spaces in POSIX
+ *   paths) matches `expected`; missing (`undefined`/`null`) or whitespace-only `work_dir` is rejected.
  */
 export function matchesExpectedWorkDir(
   returned: string | null | undefined,
@@ -34,7 +34,10 @@ export function verifyV2ResponseWorkDir(
 ): { ok: true } | { ok: false; returned: string } {
   if (!response) return { ok: true };
   if (matchesExpectedWorkDir(response.work_dir, expected)) return { ok: true };
-  const raw = typeof response.work_dir === "string" ? response.work_dir.trim() : "";
+  const raw =
+    typeof response.work_dir === "string" && response.work_dir.trim().length > 0
+      ? response.work_dir
+      : "";
   return { ok: false, returned: raw || "<missing work_dir>" };
 }
 
