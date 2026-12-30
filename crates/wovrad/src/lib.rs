@@ -262,7 +262,6 @@ pub struct DaemonState {
     m2: Arc<m2_rpc::M2HomeManager>,
     m3: Arc<m3_rpc::M3Manager>,
     v2: Arc<v2_rpc::V2Manager>,
-    v2_store: Arc<v2_store::V2Store>,
     events: Arc<EventBus>,
     socket_path: PathBuf,
     state_root: PathBuf,
@@ -329,7 +328,7 @@ impl DaemonState {
             remote_identity: config.remote_home_identity.as_deref(),
         };
         let _not_running = RoleGuard::claim(&state_root, &binding, config.mode)?;
-        Ok(shared_sessions::adopt_confirmed(&state_root, &binding, config.workspace_dir.as_deref())?)
+        Ok(shared_sessions::adopt(&state_root, &binding, config.workspace_dir.as_deref())?)
     }
 
     /// Settles the role first, before anything is opened for writing, then opens the replica.
@@ -498,7 +497,6 @@ impl DaemonState {
             m2,
             m3,
             v2,
-            v2_store,
             events,
             socket_path: config.socket_path,
             state_root,
@@ -538,11 +536,10 @@ impl DaemonState {
         self.mode
     }
 
-    /// Writes the role of this daemon down, and the name of its Home, and makes final what it took
-    /// over from an earlier version. See `open_launching`.
+    /// Writes the role of this daemon down, and the name of its Home.
+    /// See `open_launching`.
     pub fn keep_role(&self) -> Result<(), M1Error> {
-        self.role.lock().unwrap_or_else(|e| e.into_inner()).keep()?;
-        self.v2_store.keep_adopted()
+        self.role.lock().unwrap_or_else(|e| e.into_inner()).keep()
     }
 
     pub fn state_root(&self) -> &Path {

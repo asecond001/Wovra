@@ -419,26 +419,22 @@ fn read_record(path: &Path) -> Result<Option<RoleRecord>, M1Error> {
     }
 }
 
-/// The only binding that had a role under this state root before there was a database of sessions for
-/// each, named like its record. Later versions wrote the name of its Home down in the same launch in
-/// which they gave a binding its own database. So whoever has either of them has either taken the
-/// shared one over then, or was refused it.
-pub(crate) fn only_early_binding(state_root: &Path) -> Result<Option<String>, M1Error> {
-    let entries = |dir: &str| match fs::read_dir(state_root.join(dir)) {
-        Ok(all) => all.map(|e| Ok(e?.path())).collect::<io::Result<Vec<_>>>(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(e),
-    };
-    // A copy that is still marked is from a launch that failed.
-    let own_database = |dir: &PathBuf| !dir.join("workbench_v2.db.adopting").exists();
-    if entries("workbench")?.iter().any(own_database) {
-        return Ok(None);
+/// The bindings whose roles under this state root may be from when all shared one database of
+/// sessions, named like their records. A Home that is named was so later. Without a name it is
+/// uncertain, and so is a record that cannot be read.
+pub(crate) fn early_bindings(state_root: &Path) -> Result<Vec<String>, M1Error> {
+    let mut found = vec![];
+    for entry in fs::read_dir(state_root.join("roles"))? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".role.json"));
+        if let Some(name) = name
+            && !matches!(read_record(&path), Ok(Some(RoleRecord { home_id: Some(_), .. })))
+        {
+            found.push(name.to_owned());
+        }
     }
-    let name = |p: &PathBuf| Some(p.file_name()?.to_str()?.strip_suffix(".role.json")?.to_owned());
-    let records: Vec<_> = entries("roles")?.into_iter().filter_map(|p| Some((name(&p)?, p))).collect();
-    let [(stem, path)] = &records[..] else { return Ok(None) };
-    let early = matches!(read_record(path), Ok(Some(RoleRecord { home_id: None, .. })));
-    Ok(early.then(|| stem.clone()))
+    found.sort();
+    Ok(found)
 }
 
 pub(crate) fn write_json(path: &Path, record: &impl Serialize) -> Result<(), M1Error> {

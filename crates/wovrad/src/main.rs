@@ -29,8 +29,9 @@ which is never replaced by a local one while it is offline. A state directory ke
 it was first used with.
 
 --adopt-shared-sessions starts no daemon. The first builds kept the sessions of all accounts in
-one database. Where nothing proves whose they are, wovrad leaves them alone. This confirms that
-they belong to the account and workspace named, which must not be running, and moves them there.
+one database, which wovrad never uses by itself, as nothing proves whose they are. This confirms
+that they belong to the account and workspace named, which must not be running, and moves them
+there. It is refused if only others were seen here before, or if a program has the database open.
 Conversations it already has are never replaced, and the original is kept.";
 
 /// How often postponed erasure and directory removal are tried again.

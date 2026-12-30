@@ -183,46 +183,39 @@ fn titles(db: &std::path::Path) -> Vec<String> {
 }
 
 #[test]
-fn the_shared_database_waits_for_a_launch_that_succeeds() {
-    let it = Shared::new(true);
-    let before = it.files();
-    // Whoever comes first, it is hers. A launch that fails leaves everything as it was.
-    fs::write(&it.env.sock, "notes").unwrap();
-    for account in ["bob", "alice", "alice"] {
-        assert!(refused(it.of(account)).contains("ERR_SOCKET_PATH_TAKEN"));
-        assert!(it.files() == before, "{account}");
+fn a_launch_never_uses_or_changes_the_shared_database() {
+    for early in [false, true] {
+        let it = Shared::new(early);
+        let before = it.files();
+        fs::write(&it.env.sock, "notes").unwrap();
+        assert!(refused(it.of("bob")).contains("ERR_SOCKET_PATH_TAKEN"));
+        fs::remove_file(&it.env.sock).unwrap();
+        for lost in ["nothing", "database", "directory"] {
+            match (lost, it.workbenches()) {
+                ("database", all) => fs::remove_file(&all[0]).unwrap(),
+                ("directory", all) => fs::remove_dir_all(all[0].parent().unwrap()).unwrap(),
+                _ => {}
+            }
+            Daemon::spawn(it.of("bob")).stop();
+            assert_eq!(titles(&it.workbenches()[0]), ["主对话"], "{lost}");
+            assert!(it.files() == before, "{lost}");
+        }
+        Daemon::spawn(it.of("alice")).stop();
+        assert!(it.workbenches().iter().all(|p| titles(p) == ["主对话"]));
+        assert!(it.files() == before);
     }
-    fs::remove_file(&it.env.sock).unwrap();
-    Daemon::spawn(it.of("bob")).stop();
-    assert!(it.files() == before);
-    let out = it.adopt("bob");
-    assert!(!out.status.success() && String::from_utf8(out.stderr).unwrap().contains("ERR_SHARED_SESSIONS"));
-    Daemon::spawn(it.of("alice")).stop();
-    let mut all: Vec<_> = it.workbenches().iter().map(|p| titles(p)).collect();
-    all.sort();
-    assert_eq!(all, [["of alice"], ["主对话"]]);
-    // What is kept is complete, also what had only been in the log.
-    assert!(!it.db.exists() && !it.log().exists());
-    assert_eq!(titles(&it.state.join("workbench_v2.db.migrated")), ["of alice"]);
 }
 
 #[test]
-fn a_role_from_after_the_shared_database_was_refused_proves_nothing() {
-    let it = Shared::new(false);
+fn the_shared_database_is_not_given_to_others_without_a_launch_before() {
+    let it = Shared::new(true);
     let before = it.files();
-    fs::write(&it.env.sock, "notes").unwrap();
-    assert!(refused(it.of("bob")).contains("ERR_SOCKET_PATH_TAKEN"));
-    fs::remove_file(&it.env.sock).unwrap();
-    for lost in ["nothing", "database", "directory"] {
-        match (lost, it.workbenches()) {
-            ("database", all) => fs::remove_file(&all[0]).unwrap(),
-            ("directory", all) => fs::remove_dir_all(all[0].parent().unwrap()).unwrap(),
-            _ => {}
-        }
-        Daemon::spawn(it.of("bob")).stop();
-        assert_eq!(titles(&it.workbenches()[0]), ["主对话"], "{lost}");
-        assert!(it.files() == before, "{lost}");
-    }
+    let out = it.adopt("bob");
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("ERR_SHARED_SESSIONS"));
+    assert!(it.files() == before);
+    assert!(it.adopt("alice").status.success());
+    assert_eq!(titles(&it.workbenches()[0]), ["of alice"]);
 }
 
 #[test]
@@ -276,7 +269,6 @@ fn conversations_a_workspace_has_are_never_replaced() {
     let it = Shared::new(false);
     Daemon::spawn(it.of("alice")).stop();
     let own = it.workbenches().remove(0);
-    let before = it.files();
     let conn = rusqlite::Connection::open(&own).unwrap();
     conn.execute_batch(
         "INSERT INTO v2_sessions (session_id, project_id, title, created_at_ms, updated_at_ms)
@@ -288,11 +280,11 @@ fn conversations_a_workspace_has_are_never_replaced() {
     assert!(!out.status.success());
     assert!(String::from_utf8(out.stderr).unwrap().contains("ERR_SHARED_SESSIONS"));
     assert_eq!(titles(&own), ["new", "主对话"]);
-    assert!(it.files() == before);
+    assert_eq!(titles(&it.db), ["of alice"]);
     // Said explicitly by moving them away, the shared ones are used. A log that was left behind
     // is not taken for theirs.
     let conn = rusqlite::Connection::open(&own).unwrap();
-    conn.execute_batch("PRAGMA wal_autocheckpoint = 0; UPDATE v2_sessions SET title = 'left behind';")
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; UPDATE v2_sessions SET title = 'left behind';")
         .unwrap();
     let log = own.with_file_name("workbench_v2.db-wal");
     let left = fs::read(&log).unwrap();
