@@ -27,11 +27,11 @@ use crate::{
         CollaborationTemplate, DEFAULT_MAX_REVIEW_ROUNDS, ExpectedTeam, FeatureAdvance, FeatureCommitRef,
         FeatureWorkerSlot, HARD_MAX_REVIEW_ROUNDS, IntegrationProposal, MissingProviderDetail,
         NewExecutionIntentInput, NewTeamFeatureInput, NewTeamRunInput, NewTeamWorkerInput, OwnedBranchRecord,
-        PendingInputAction, ProposalSnapshot, ReviewFinding, ReviewReport, ReviewVerdict, RoleRuntimeBinding,
-        SCRUB_KEEP_KEYS, SaveTemplateInput, TeamExecutionRecord, TeamFeature, TeamFeatureStatus,
-        TeamGeneration, TeamRun, TeamRunStatus, TeamStore, TeamWorker, TeamWorkerMessage, TeamWorkerStatus,
-        UnresolvedRoleSlot, WorkspaceMode, WorktreeOwnershipUpdate, compute_publish_binding_digest,
-        validate_loop_policy,
+        PendingInputAction, ProposalSnapshot, ReviewClaim, ReviewFinding, ReviewReport, ReviewVerdict,
+        RoleRuntimeBinding, SCRUB_KEEP_KEYS, SaveTemplateInput, TeamExecutionRecord, TeamFeature,
+        TeamFeatureStatus, TeamGeneration, TeamRun, TeamRunStatus, TeamStore, TeamWorker, TeamWorkerMessage,
+        TeamWorkerStatus, UnresolvedRoleSlot, WorkspaceMode, WorktreeOwnershipUpdate,
+        compute_publish_binding_digest, validate_loop_policy,
     },
     v2_store::{
         ApprovalRecord, ApprovalRequest, DEFAULT_TASK_BUDGET_USD, MAX_TASK_BUDGET_USD, NewSessionInput,
@@ -4102,6 +4102,14 @@ impl TeamOrchestrator {
                 eprintln!("wovrad: worker {} was stopped meanwhile: {e}", worker.worker_id);
                 Ok(false)
             }
+            // What it has done is of something else. That is for the user to look at.
+            Err(e) if e.message().contains("ERR_EXECUTION_OWNERSHIP_MISMATCH") => {
+                let freeze = || self.team_store.freeze_mismatched_worker(worker, &e.to_string());
+                if let Some(frozen) = self.once_storage_works(freeze)? {
+                    self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+                }
+                Ok(false)
+            }
             res => res,
         }
     }
@@ -4476,7 +4484,7 @@ impl TeamOrchestrator {
                     &steer_ids,
                     max_steer_id,
                     WorkspaceMode::ReadOnlySnapshot,
-                    None,
+                    Takes::Any,
                 ) {
                     Ok(WorkerTurnOutcome::Completed(e, out)) => break (*e, out),
                     Ok(WorkerTurnOutcome::WaitingForApproval)
@@ -4794,7 +4802,7 @@ impl TeamOrchestrator {
                     &steer_ids,
                     max_steer_id,
                     WorkspaceMode::ReadOnlySnapshot,
-                    None,
+                    Takes::Any,
                 ) {
                     Ok(WorkerTurnOutcome::Completed(e, out)) => break (*e, out),
                     Ok(WorkerTurnOutcome::WaitingForApproval)
@@ -5441,7 +5449,7 @@ impl TeamOrchestrator {
                     &steer_ids,
                     max_steer_id,
                     WorkspaceMode::WriteSubset,
-                    None,
+                    Takes::Any,
                 ) {
                     Ok(WorkerTurnOutcome::Completed(e, o)) => break (*e, o),
                     Ok(WorkerTurnOutcome::WaitingForApproval)
@@ -5649,10 +5657,17 @@ impl TeamOrchestrator {
         self.fire_stage_hook("before_reviewer_admitted");
 
         // What has been claimed is only watched and settled, also if the implementer has been paused.
-        let claimed = self.team_store.claimed_review(&team.team_id, &feature.feature_id)?;
-        let (claimed, admitted) = match claimed {
-            Some((reviewer, exec)) => (Some(exec), Ok((reviewer, false))),
-            None => (None, self.admit_reviewer(team, project, feature, rev_rb, &impl_worker)),
+        // And what does not belong to this review is neither that nor replaced by a new one.
+        let (current, admitted) = match self.team_store.claim_review(&team.team_id, &feature.feature_id)? {
+            ReviewClaim::Claimed(reviewer, exec) => (Some(*exec), Ok((*reviewer, false))),
+            ReviewClaim::Open(exec) => {
+                (Some(*exec), self.admit_reviewer(team, project, feature, rev_rb, &impl_worker))
+            }
+            ReviewClaim::New => (None, self.admit_reviewer(team, project, feature, rev_rb, &impl_worker)),
+            ReviewClaim::Conflict(frozen) => {
+                self.emit_team_updated(&frozen, "awaiting_user_reconcile");
+                return Ok(false);
+            }
         };
         let (reviewer_worker, spawned_now) = match admitted {
             Ok(admitted) => admitted,
@@ -5671,7 +5686,7 @@ impl TeamOrchestrator {
             worktree_path,
             reviewer_worker.clone(),
             spawned_now,
-            claimed,
+            current,
         );
         self.unless_superseded(team, &reviewer_worker, res)
     }
@@ -5712,8 +5727,8 @@ impl TeamOrchestrator {
         )
     }
 
-    /// What the reviewer that [`Self::run_review_gate`] has chosen does. If a review is `claimed`,
-    /// that is only watched and settled.
+    /// What the reviewer that [`Self::run_review_gate`] has chosen does: goes on with the `current`
+    /// review, and only with that, or else starts a new one.
     #[allow(clippy::too_many_arguments)]
     fn run_reviewer(
         &self,
@@ -5724,7 +5739,7 @@ impl TeamOrchestrator {
         worktree_path: PathBuf,
         reviewer_worker: TeamWorker,
         spawned_now: bool,
-        claimed: Option<TeamExecutionRecord>,
+        current: Option<TeamExecutionRecord>,
     ) -> Result<bool, M1Error> {
         let repo_dir = PathBuf::from(&project.repo_path);
         if spawned_now {
@@ -5748,16 +5763,7 @@ impl TeamOrchestrator {
         }
 
         // Preserve round number if resuming an already-bound review execution (#1).
-        let claimed_id = claimed.as_ref().map(|e| e.execution_id.clone());
-        let existing_exec = match claimed {
-            Some(claimed) => Some(claimed),
-            None => self.team_store.active_execution_for_worker(&reviewer_worker.worker_id)?,
-        };
-        let review_round = existing_exec
-            .as_ref()
-            .filter(|e| e.phase == "review")
-            .map(|e| e.round)
-            .unwrap_or(feature.current_round + 1);
+        let review_round = current.as_ref().map_or(feature.current_round + 1, |e| e.round);
 
         let diff_ref = feature.diff_ref.as_deref().unwrap_or("HEAD~1..HEAD");
         // #16 & #17: Streaming bounded Reviewer diff preview with concurrent stderr drain + exit-code check!
@@ -5770,7 +5776,7 @@ impl TeamOrchestrator {
             ""
         };
 
-        if existing_exec.is_none() {
+        if current.is_none() {
             let req_msg = self.team_store.append_worker_message(
                 &reviewer_worker.worker_id,
                 &team.team_id,
@@ -5838,7 +5844,7 @@ impl TeamOrchestrator {
                     &steer_ids,
                     max_steer_id,
                     WorkspaceMode::ReadOnlySnapshot,
-                    claimed_id.as_deref(),
+                    current.as_ref().map_or(Takes::New, |e| Takes::Only(&e.execution_id)),
                 ) {
                     Ok(o) => break o,
                     Err(e) if is_steer_cas_conflict(&e) && attempt < MAX_STEER_CAS_RETRIES => {
@@ -5849,6 +5855,8 @@ impl TeamOrchestrator {
                 }
             }
         };
+
+        self.fire_stage_hook("after_review_turn");
 
         let main_head_after = git_rev_parse_head(&repo_dir)?;
         let main_status_after = run_git(&repo_dir, &["status", "--porcelain"], None)?.stdout;
@@ -6672,8 +6680,8 @@ impl TeamOrchestrator {
         Ok(false)
     }
 
-    /// Has `worker` do something, or goes on with what it does. With `only`, just with that execution:
-    /// nothing new is given to it.
+    /// Has `worker` do something, or goes on with what it does. What it may be doing already is
+    /// up to `takes`.
     #[allow(clippy::too_many_arguments)]
     fn execute_worker_turn(
         &self,
@@ -6688,7 +6696,7 @@ impl TeamOrchestrator {
         steer_ids: &[i64],
         expected_max_steer_id: i64,
         workspace_mode: WorkspaceMode,
-        only: Option<&str>,
+        takes: Takes<'_>,
     ) -> Result<WorkerTurnOutcome, M1Error> {
         // #6: Pre-execution full 5-field binding & permission consistency verification!
         validate_worker_workspace_mode(&worker.role, workspace_mode)?;
@@ -6727,9 +6735,20 @@ impl TeamOrchestrator {
         // #1 & #2: Check for an existing open execution for this worker FIRST!
         // NEVER blindly create a new graph on get_graph error — transition to `awaiting_user` reconciling!
         let existing = self.team_store.active_execution_for_worker(&worker.worker_id)?;
-        if only.is_some_and(|id| existing.as_ref().is_none_or(|e| e.execution_id != id)) {
+        match (takes, &existing) {
             // Stopped meanwhile. Whoever did that goes on with the team.
-            return Ok(WorkerTurnOutcome::Stopped);
+            (Takes::Only(_), None) => return Ok(WorkerTurnOutcome::Stopped),
+            (Takes::Only(id), Some(e)) if e.execution_id == id => {}
+            (Takes::Any, _) | (Takes::New, None) => {}
+            (_, Some(e)) => {
+                return Err(M1Error::new(
+                    ErrorCode::VersionConflict,
+                    format!(
+                        "ERR_EXECUTION_OWNERSHIP_MISMATCH: worker {:?} is doing {:?}, not {takes:?}",
+                        worker.worker_id, e.execution_id
+                    ),
+                ));
+            }
         }
         let exec = if let Some(existing) = existing {
             let g = match self.m1.get_graph(&existing.graph_id) {
@@ -8639,6 +8658,17 @@ struct WorkerTurnOutput {
     summary: String,
     log: String,
     changed_files: Vec<String>,
+}
+
+/// What a worker may be doing already when it is to do something.
+#[derive(Debug, Clone, Copy)]
+enum Takes<'a> {
+    /// Whatever it is, which it goes on with, or nothing.
+    Any,
+    /// Nothing.
+    New,
+    /// This execution, which it goes on with.
+    Only(&'a str),
 }
 
 enum WorkerTurnOutcome {

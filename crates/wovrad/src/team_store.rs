@@ -1592,6 +1592,17 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
             }
         }
 
+        if version < 8 {
+            // There was no register of the graphs. What is being done then is not to look as if it
+            // were of nobody.
+            tx.execute(
+                "INSERT OR IGNORE INTO team_graphs (graph_id, team_id, created_at_ms)
+                 SELECT e.graph_id, e.team_id, e.created_at_ms FROM team_executions e
+                 JOIN team_runs t ON t.team_id = e.team_id ORDER BY e.created_at_ms",
+                [],
+            )?;
+        }
+
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
     // The intents to publish keep theirs: it is part of what was signed.
@@ -5438,26 +5449,81 @@ impl TeamStore {
         id.map(|eid| load_execution_in(&conn, &eid)).transpose()
     }
 
-    /// The review of a feature that has been claimed and is not settled, with its reviewer. Its graph
-    /// may have been started, so it is to be settled whatever the implementer does by now.
-    pub fn claimed_review(
+    /// What there is of a review of a feature, looked at and, if it does not belong together, frozen
+    /// in one transaction.
+    pub fn claim_review(&self, team_id: &str, feature_id: &str) -> Result<ReviewClaim, M1Error> {
+        self.write(|tx| {
+            let team = load_team_in(tx, team_id)?;
+            let feature = team.features.iter().find(|f| f.feature_id == feature_id);
+            let feature = feature.filter(|f| f.status == TeamFeatureStatus::Reviewing);
+            let (Some(feature), TeamRunStatus::Running) = (feature, team.status) else {
+                return Ok(ReviewClaim::New); // which is refused then
+            };
+            let reviewer = feature.reviewer_worker_id.as_deref();
+            let reviewer = reviewer.map(|id| load_worker_in(tx, id)).transpose()?;
+            let mut st = tx.prepare(
+                "SELECT execution_id FROM team_executions
+                 WHERE status IN ('intent', 'pending_approval', 'starting', 'running')
+                   AND (worker_id = ?3 OR graph_id = ?4 OR execution_id = ?5
+                        OR (team_id = ?1 AND feature_id = ?2))
+                 ORDER BY created_at_ms ASC, execution_id ASC",
+            )?;
+            let of = params![
+                team_id,
+                feature_id,
+                feature.reviewer_worker_id,
+                reviewer.as_ref().and_then(|w| w.active_graph_id.as_deref()),
+                feature.active_execution_id,
+            ];
+            let ids: Vec<String> = st.query_map(of, |r| r.get(0))?.collect::<Result<_, _>>()?;
+            let mut open = ids.iter().map(|id| load_execution_in(tx, id)).collect::<Result<Vec<_>, _>>()?;
+            let why = match (&open[..], reviewer) {
+                ([], _) => return Ok(ReviewClaim::New),
+                ([exec], Some(reviewer)) => match review_mismatch(tx, &team, feature_id, exec, &reviewer)? {
+                    None => {
+                        let exec = Box::new(open.remove(0));
+                        return Ok(if matches!(exec.status.as_str(), "starting" | "running") {
+                            ReviewClaim::Claimed(Box::new(reviewer), exec)
+                        } else {
+                            ReviewClaim::Open(exec)
+                        });
+                    }
+                    Some(why) => why,
+                },
+                ([_], None) => "it has no reviewer".to_owned(),
+                _ => format!("{} executions are open", open.len()),
+            };
+            let why = ownership_mismatch(&format!("review of {feature_id:?} ({}): {why}", ids.join(", ")));
+            let own: Vec<_> = open.iter().filter(|e| e.team_id == team_id).collect();
+            freeze_executions_in(tx, team_id, Some(feature_id), &own, &why.to_string())?;
+            Ok(ReviewClaim::Conflict(Box::new(load_team_in(tx, team_id)?)))
+        })
+    }
+
+    /// Freezes what `worker` is doing, which turned out to belong to something else. `None` if it does
+    /// nothing any more or the team has been stopped.
+    pub fn freeze_mismatched_worker(
         &self,
-        team_id: &str,
-        feature_id: &str,
-    ) -> Result<Option<(TeamWorker, TeamExecutionRecord)>, M1Error> {
-        let sql = "SELECT w.worker_id, e.execution_id
-                   FROM team_features f
-                   JOIN team_workers w ON w.worker_id = f.reviewer_worker_id AND w.team_id = f.team_id
-                     AND w.feature_id = f.feature_id AND w.role = 'reviewer'
-                   JOIN team_executions e ON e.worker_id = w.worker_id AND e.team_id = f.team_id
-                     AND e.feature_id = f.feature_id AND e.graph_id = w.active_graph_id
-                   JOIN team_graphs g ON g.graph_id = e.graph_id AND g.team_id = f.team_id
-                   WHERE f.team_id = ?1 AND f.feature_id = ?2 AND f.status = 'reviewing'
-                     AND e.phase = 'review' AND e.status IN ('starting', 'running')";
-        let conn = self.db();
-        let ids = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
-        let found = conn.query_row(sql, [team_id, feature_id], ids).optional()?;
-        found.map(|(w, e)| Ok((load_worker_in(&conn, &w)?, load_execution_in(&conn, &e)?))).transpose()
+        worker: &TeamWorker,
+        why: &str,
+    ) -> Result<Option<TeamRun>, M1Error> {
+        self.write(|tx| {
+            let team = load_team_in(tx, &worker.team_id)?;
+            let mut st = tx.prepare(
+                "SELECT execution_id FROM team_executions WHERE worker_id = ?1 AND team_id = ?2
+                   AND status IN ('intent', 'pending_approval', 'starting', 'running')",
+            )?;
+            let ids: Vec<String> = st
+                .query_map([&worker.worker_id, &worker.team_id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            if ids.is_empty() || !team.status.is_active() {
+                return Ok(None);
+            }
+            let open = ids.iter().map(|id| load_execution_in(tx, id)).collect::<Result<Vec<_>, _>>()?;
+            let open: Vec<_> = open.iter().collect();
+            freeze_executions_in(tx, &team.team_id, worker.feature_id.as_deref(), &open, why)?;
+            Ok(Some(load_team_in(tx, &team.team_id)?))
+        })
     }
 
     pub fn list_open_executions(&self, team_id: &str) -> Result<Vec<TeamExecutionRecord>, M1Error> {
@@ -5794,16 +5860,8 @@ impl TeamStore {
                     ),
                 ));
             }
-            if let Some(fid) = exec.feature_id.as_deref()
-                && let Some(feat) = cur.features.iter().find(|f| f.feature_id == fid)
-                && (feat.status == TeamFeatureStatus::Cancelled
-                    || feat.active_execution_id.as_deref() != Some(execution_id))
-            {
-                return Err(M1Error::new(
-                    ErrorCode::VersionConflict,
-                    format!("ERR_EXECUTION_STALE: feature {fid:?} no longer owns execution {execution_id:?}"),
-                ));
-            }
+            let target = feature_update.as_ref().map(|f| f.feature_id);
+            require_owned(tx, &cur, &exec, &worker, target)?;
 
             tx.execute(
                 "UPDATE team_executions SET status = ?2, result_json = ?3, updated_at_ms = ?4
@@ -5936,19 +5994,8 @@ impl TeamStore {
                     ),
                 ));
             }
-            if let Some(fid) = exec.feature_id.as_deref()
-                && let Some(feat) = cur.features.iter().find(|f| f.feature_id == fid)
-                && (feat.status == TeamFeatureStatus::Cancelled
-                    || feat.active_execution_id.as_deref() != Some(execution_id))
-            {
-                return Err(M1Error::new(
-                    ErrorCode::VersionConflict,
-                    format!(
-                        "ERR_EXECUTION_STALE: feature {fid:?} is {:?} (active_exec={:?}), refusing late settlement",
-                        feat.status, feat.active_execution_id
-                    ),
-                ));
-            }
+            let target = feature_update.as_ref().map(|f| f.feature_id);
+            require_owned(tx, &cur, &exec, &worker, target)?;
             tx.execute(
                 "UPDATE team_executions
                  SET status = 'settled', result_commit_sha = ?2, result_tree_sha = ?3,
@@ -6936,6 +6983,132 @@ pub struct FeatureAdvance<'a> {
     pub test_log: Option<&'a str>,
     pub latest_review: Option<&'a ReviewReport>,
     pub error: Option<&'a str>,
+}
+
+/// What there is of a review of a feature: see [`TeamStore::claim_review`].
+#[derive(Debug)]
+pub enum ReviewClaim {
+    /// Nothing, so it may be given to a reviewer.
+    New,
+    /// One that has not been claimed: it waits for its approval or was not finished being given out.
+    Open(Box<TeamExecutionRecord>),
+    /// One that has been claimed, with its reviewer. Its graph may have been started, so it is to be
+    /// settled whatever the implementer does by now.
+    Claimed(Box<TeamWorker>, Box<TeamExecutionRecord>),
+    /// Something that does not belong together. The team, which is frozen now, waits for the user.
+    Conflict(Box<TeamRun>),
+}
+
+/// That something belongs to another feature, worker or team than it is used for.
+fn ownership_mismatch(why: &str) -> M1Error {
+    M1Error::new(ErrorCode::VersionConflict, format!("ERR_EXECUTION_OWNERSHIP_MISMATCH: {why}"))
+}
+
+/// Why `exec` is not the review of a feature by `reviewer`, if so.
+fn review_mismatch(
+    conn: &Connection,
+    team: &TeamRun,
+    feature_id: &str,
+    exec: &TeamExecutionRecord,
+    reviewer: &TeamWorker,
+) -> Result<Option<String>, M1Error> {
+    let feature = team.features.iter().find(|f| f.feature_id == feature_id);
+    let Some(feature) = feature else { return Ok(Some("there is no such feature".into())) };
+    let owner: Option<String> = conn
+        .query_row("SELECT team_id FROM team_graphs WHERE graph_id = ?1", [&exec.graph_id], |r| r.get(0))
+        .optional()?;
+    let (id, is) = (Some(feature_id), |x: &Option<String>, y: &str| x.as_deref() == Some(y));
+    let wrong = [
+        (exec.team_id != team.team_id, "the team of the execution"),
+        (exec.feature_id.as_deref() != id, "the feature of the execution"),
+        (exec.phase != "review", "the phase of the execution"),
+        (exec.worker_id != reviewer.worker_id, "the worker of the execution"),
+        (!is(&feature.reviewer_worker_id, &reviewer.worker_id), "the reviewer of the feature"),
+        (!is(&feature.active_execution_id, &exec.execution_id), "the execution of the feature"),
+        (feature.status != TeamFeatureStatus::Reviewing, "the status of the feature"),
+        (reviewer.role != "reviewer", "the role of the reviewer"),
+        (reviewer.team_id != team.team_id, "the team of the reviewer"),
+        (reviewer.feature_id.as_deref() != id, "the feature of the reviewer"),
+        (!is(&reviewer.active_graph_id, &exec.graph_id), "the graph of the reviewer"),
+        (!is(&owner, &team.team_id), "the team of the graph"),
+    ];
+    Ok(wrong.iter().find(|(wrong, _)| *wrong).map(|(_, what)| format!("{what} is another one")))
+}
+
+/// That what `worker` has done in `exec` may be settled, and written to the feature `target`.
+fn require_owned(
+    tx: &Transaction<'_>,
+    team: &TeamRun,
+    exec: &TeamExecutionRecord,
+    worker: &TeamWorker,
+    target: Option<&str>,
+) -> Result<(), M1Error> {
+    let id = &exec.execution_id;
+    let is_review = exec.phase == "review" || worker.role == "reviewer";
+    let Some(feature_id) = exec.feature_id.as_deref() else {
+        if target.is_none() && !is_review {
+            return Ok(());
+        }
+        return Err(ownership_mismatch(&format!("execution {id:?} is of no feature, not of {target:?}")));
+    };
+    if target.is_some_and(|t| t != feature_id) {
+        return Err(ownership_mismatch(&format!("execution {id:?} is of {feature_id:?}, not of {target:?}")));
+    }
+    let Some(feature) = team.features.iter().find(|f| f.feature_id == feature_id) else {
+        return Err(ownership_mismatch(&format!("execution {id:?} is of {feature_id:?}, which is unknown")));
+    };
+    let is_active = feature.active_execution_id.as_deref() == Some(id);
+    if feature.status == TeamFeatureStatus::Cancelled || (!is_active && !is_review) {
+        return Err(M1Error::new(
+            ErrorCode::VersionConflict,
+            format!(
+                "ERR_EXECUTION_STALE: feature {feature_id:?} is {:?} (active_exec={:?}), refusing late settlement of {id:?}",
+                feature.status, feature.active_execution_id
+            ),
+        ));
+    }
+    if is_review && let Some(why) = review_mismatch(tx, team, feature_id, exec, worker)? {
+        return Err(ownership_mismatch(&format!("review {id:?} of {feature_id:?}: {why}")));
+    }
+    Ok(())
+}
+
+/// Leaves `open` executions of a team, their workers and `feature_id` as they are for the user to
+/// look at: nothing of it is dispatched or settled any more.
+fn freeze_executions_in(
+    tx: &Transaction<'_>,
+    team_id: &str,
+    feature_id: Option<&str>,
+    open: &[&TeamExecutionRecord],
+    why: &str,
+) -> Result<(), M1Error> {
+    let (now, why) = (now_wall_ms() as i64, scrub(why));
+    for exec in open {
+        tx.execute(
+            "UPDATE team_executions SET status = 'reconciling', updated_at_ms = ?2 WHERE execution_id = ?1",
+            params![exec.execution_id, now],
+        )?;
+        tx.execute(
+            "UPDATE team_workers SET
+               active_graph_id = COALESCE(active_graph_id, ?3),
+               status = CASE WHEN status IN ('discarded','cancelled','completed','failed') THEN status ELSE 'stopping' END,
+               updated_at_ms = ?2
+             WHERE worker_id = ?1 AND team_id = ?4",
+            params![exec.worker_id, now, exec.graph_id, team_id],
+        )?;
+    }
+    tx.execute(
+        "UPDATE team_features SET status = 'awaiting_user',
+           active_execution_id = COALESCE(active_execution_id, ?5), error = ?3, updated_at_ms = ?4
+         WHERE team_id = ?1 AND feature_id = ?2 AND status != 'cancelled'",
+        params![team_id, feature_id, why, now, open.first().map(|e| e.execution_id.as_str())],
+    )?;
+    tx.execute(
+        "UPDATE team_runs SET status = 'awaiting_user', approval_id = NULL, error = ?2,
+           needs_resume = 0, version = version + 1, updated_at_ms = ?3 WHERE team_id = ?1",
+        params![team_id, why, now],
+    )?;
+    Ok(())
 }
 
 fn superseded(why: String) -> M1Error {
@@ -8538,41 +8711,101 @@ mod tests {
         assert!(err.message().contains("ERR_EXECUTION_NOT_BOUND"), "{err}");
 
         // Finalize -> settle with atomic Reviewer bounce (#5)!
-        assert!(store.claimed_review(&team.team_id, "f1").unwrap().is_none(), "not claimed yet");
-        let (bound, _) = store.finalize_execution_intent(&intent.execution_id, 1, None, 0, false).unwrap();
-        // It is the claimed review only if all of it belongs together.
-        assert!(store.claimed_review(&team.team_id, "f1").unwrap().is_none(), "its graph is not registered");
         store.register_team_graph("g-rev-1", &team.team_id).unwrap();
-        let claimed = || store.claimed_review(&team.team_id, "f1").unwrap().map(|(w, e)| (w.worker_id, e));
-        let is_it = Some((rev_w.worker_id.clone(), bound.clone()));
-        assert_eq!(claimed(), is_it);
-        for (table, column, other) in [
-            ("team_executions", "feature_id", "f2"),
-            ("team_executions", "phase", "implement"),
-            ("team_executions", "graph_id", "g-other"),
-            ("team_executions", "status", "pending_approval"),
-            ("team_workers", "feature_id", "f2"),
-            ("team_workers", "active_graph_id", "g-other"),
-            ("team_features", "status", "fixing"),
+        let claim = || store.claim_review(&team.team_id, "f1").unwrap();
+        assert!(matches!(claim(), ReviewClaim::Open(e) if e.execution_id == intent.execution_id));
+        let (bound, _) = store.finalize_execution_intent(&intent.execution_id, 1, None, 0, false).unwrap();
+        // It is the claimed review only if all of it belongs together. If not, it is neither settled
+        // nor taken for none, but frozen.
+        let is_claimed =
+            || matches!(claim(), ReviewClaim::Claimed(w, e) if w.worker_id == rev_w.worker_id && *e == bound);
+        assert!(is_claimed());
+        let advance = |feature_id| {
+            Some(FeatureAdvance {
+                feature_id,
+                status: TeamFeatureStatus::Passed,
+                current_round: Some(1),
+                base_sha: None,
+                commit_sha: None,
+                diff_ref: None,
+                diff_stat: None,
+                test_log: None,
+                latest_review: None,
+                error: None,
+            })
+        };
+        let settle = |feature_id| {
+            let (id, status) = (&bound.execution_id, TeamWorkerStatus::Waiting);
+            store
+                .settle_execution_and_advance(
+                    id,
+                    status,
+                    None,
+                    None,
+                    None,
+                    None,
+                    advance(feature_id),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap_err()
+                .to_string()
+        };
+        let fail = || {
+            let (id, status) = (&bound.execution_id, TeamWorkerStatus::Failed);
+            store
+                .fail_execution_and_advance(id, status, None, advance("f1"), None, None)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(settle("f2").contains("ERR_EXECUTION_OWNERSHIP_MISMATCH"));
+        store
+            .db()
+            .execute_batch(
+                "CREATE TEMP TABLE runs AS SELECT * FROM team_runs;
+                 CREATE TEMP TABLE features AS SELECT * FROM team_features;
+                 CREATE TEMP TABLE workers AS SELECT * FROM team_workers;
+                 CREATE TEMP TABLE executions AS SELECT * FROM team_executions;
+                 CREATE TEMP TABLE graphs AS SELECT * FROM team_graphs;",
+            )
+            .unwrap();
+        for wrong in [
+            "UPDATE team_executions SET feature_id = 'f2'",
+            "UPDATE team_executions SET feature_id = NULL",
+            "UPDATE team_executions SET phase = 'implement'",
+            "UPDATE team_features SET active_execution_id = NULL",
+            "UPDATE team_features SET active_execution_id = 'exec-other'",
+            "UPDATE team_features SET reviewer_worker_id = implementer_worker_id",
+            "UPDATE team_workers SET feature_id = 'f2' WHERE role = 'reviewer'",
+            "UPDATE team_workers SET role = 'tester' WHERE role = 'reviewer'",
+            "DELETE FROM team_graphs",
         ] {
-            let id = if table == "team_executions" { &bound.execution_id } else { &rev_w.worker_id };
-            let key = match table {
-                "team_executions" => "execution_id",
-                "team_workers" => "worker_id",
-                _ => "reviewer_worker_id",
-            };
-            let was: String = store
+            assert!(store.db().execute(wrong, []).unwrap() > 0, "{wrong}");
+            for refused in [settle("f1"), fail()] {
+                assert!(refused.contains("ERR_EXECUTION_OWNERSHIP_MISMATCH"), "{wrong}: {refused}");
+            }
+            let ReviewClaim::Conflict(frozen) = claim() else { panic!("{wrong}") };
+            assert_eq!(frozen.status, TeamRunStatus::AwaitingUser, "{wrong}");
+            assert_eq!(frozen.features[0].status, TeamFeatureStatus::AwaitingUser, "{wrong}");
+            assert_eq!(
+                load_execution_in(&store.db(), &bound.execution_id).unwrap().status,
+                "reconciling",
+                "{wrong}"
+            );
+            store
                 .db()
-                .query_row(&format!("SELECT {column} FROM {table} WHERE {key} = ?1"), [id], |r| r.get(0))
+                .execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     REPLACE INTO team_runs SELECT * FROM runs;
+                     REPLACE INTO team_workers SELECT * FROM workers;
+                     REPLACE INTO team_features SELECT * FROM features;
+                     REPLACE INTO team_executions SELECT * FROM executions;
+                     REPLACE INTO team_graphs SELECT * FROM graphs;
+                     PRAGMA foreign_keys = ON;",
+                )
                 .unwrap();
-            let set = |to: &str| {
-                let sql = format!("UPDATE {table} SET {column} = ?2 WHERE {key} = ?1");
-                assert_eq!(store.db().execute(&sql, [id, to]).unwrap(), 1);
-            };
-            set(other);
-            assert_eq!(claimed(), None, "{table}.{column}");
-            set(&was);
-            assert_eq!(claimed(), is_it, "{table}.{column}");
+            assert!(is_claimed(), "{wrong}");
         }
         let (_, _, bounce_msg) = store
             .settle_execution_and_advance(

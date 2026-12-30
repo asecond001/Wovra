@@ -10224,16 +10224,25 @@ async fn a_replaced_implementer_that_is_being_discarded_is_not_reviewed() {
     let graph: String = teams.query_row(last, [&id], |r| r.get(0)).unwrap();
 
     // The reviewer goes on in the middle of the discard, which waits until the driver is done with it.
-    let (go_on, done) = (held.go_on.0.clone(), Signal::default());
+    // It would not wait for a graph that is started, only then to fail.
+    let (go_on, exited, in_time) = (held.go_on.0.clone(), Signal::default(), Signal::default());
+    let (exit, ok, done) = (exited.clone(), in_time.clone(), Signal::default());
     d.state.set_team_stage_hook_for_test(Some(Arc::new(move |at: &str| match at {
         "after_begin_discard_stop" => {
             go_on.set();
-            done.hold();
+            if done.hold() && exit.is_set() {
+                ok.set();
+            }
         }
-        "after_driver_exit" | "before_standard_graph_start" => done.set(),
+        "after_driver_exit" => {
+            exit.set();
+            done.set();
+        }
+        "before_standard_graph_start" => done.set(),
         _ => {}
     })));
     let gone = d.ok("v2.team.worker.discard", json!({ "worker_id": old })).await;
+    assert!(in_time.is_set(), "the driver was not done before the discard went on: {gone}");
     assert_eq!(gone["worktree_removed"], true, "{gone}");
     d.state.set_team_stage_hook_for_test(None);
     let done = d.wait_team_status(&id, &["awaiting_integration"]).await;
@@ -10247,17 +10256,12 @@ async fn a_replaced_implementer_that_is_being_discarded_is_not_reviewed() {
     d.stop().await;
 }
 
-/// A review that waits for its approval may be approved while the implementer is paused. Then it is
-/// started, and so it is settled too, without waiting for the implementer.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_approved_review_is_settled_while_its_implementer_is_paused() {
-    let w = World::new();
-    let mut d = w.start().await;
-    d.state.enable_team_start_graph_tracking_for_test(true);
+/// A strict team whose review waits for its approval, and whose driver has ended.
+async fn strict_review(d: &mut Running) -> (String, Value, Value) {
     d.ok("v2.project.update", json!({ "project_id": "proj-default", "sensitivity": "high_sensitivity" }))
         .await;
     let goal = "用 astra 实现 strict-f1，用 astra 审查 SCENARIO_STRICT_SINGLE";
-    let id = create_team(&mut d, goal, &["strict-f1"], "per_feature_review").await;
+    let id = create_team(d, goal, &["strict-f1"], "per_feature_review").await;
     // The plan, the implementer and the turn of the lead.
     let exited = Signal::default();
     for turn in 0..3 {
@@ -10281,6 +10285,17 @@ async fn an_approved_review_is_settled_while_its_implementer_is_paused() {
     assert_eq!(find(&now, "features", "feature_id", "strict-f1")["status"], "reviewing", "{now}");
     let approval = d.pending_approvals().await.remove(0);
     assert!(approval["title"].as_str().unwrap().contains("[reviewer]"), "{approval}");
+    (id, now, approval)
+}
+
+/// A review that waits for its approval may be approved while the implementer is paused. Then it is
+/// started, and so it is settled too, without waiting for the implementer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_review_is_settled_while_its_implementer_is_paused() {
+    let w = World::new();
+    let mut d = w.start().await;
+    d.state.enable_team_start_graph_tracking_for_test(true);
+    let (id, now, approval) = strict_review(&mut d).await;
     let worker = find(&now, "workers", "role", "implementer")["worker_id"].clone();
     d.ok("v2.team.worker.pause", json!({ "worker_id": worker })).await;
     d.decide_approval(&approval, true).await;
@@ -10307,5 +10322,61 @@ async fn an_approved_review_is_settled_while_its_implementer_is_paused() {
     d.wait_team_status(&id, &["awaiting_approval"]).await;
     let approval = d.pending_approvals().await.remove(0);
     assert!(approval["title"].as_str().unwrap().contains("[lead]"), "{approval}");
+    d.stop().await;
+}
+
+/// A review that does not belong to its feature, or whose graph does not to the team, is not taken
+/// for none, which would start another one, nor settled. It is left for the user.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_that_belongs_to_something_else_is_left_to_the_user() {
+    let w = World::new();
+    let mut d = w.start().await;
+    d.state.enable_team_start_graph_tracking_for_test(true);
+    for stage in ["before_reviewer_admitted", "after_review_turn"] {
+        for wrong in [
+            "UPDATE team_executions SET feature_id = 'f2' WHERE team_id = ?1 AND phase = 'review'",
+            "UPDATE team_executions SET phase = 'implement' WHERE team_id = ?1 AND phase = 'review'",
+            "UPDATE team_features SET active_execution_id = NULL WHERE team_id = ?1",
+            "DELETE FROM team_graphs WHERE graph_id IN
+               (SELECT graph_id FROM team_executions WHERE team_id = ?1 AND phase = 'review')",
+        ] {
+            let context = format!("{stage}: {wrong}");
+            let (id, _, approval) = strict_review(&mut d).await;
+            let teams = rusqlite::Connection::open(find_db(&w.dir().join("state"), "teams_v2.db")).unwrap();
+            teams.busy_timeout(Duration::from_secs(5)).unwrap();
+            let review =
+                "SELECT execution_id, graph_id FROM team_executions WHERE team_id = ?1 AND phase = 'review'";
+            let (exec, graph): (String, String) =
+                teams.query_row(review, [&id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let count = |table: &str| -> i64 {
+                let sql = format!("SELECT COUNT(*) FROM {table} WHERE team_id = ?1");
+                teams.query_row(&sql, [&id], |r| r.get(0)).unwrap()
+            };
+            let held = hold_driver(&d, None, stage, 1);
+            d.decide_approval(&approval, true).await;
+            held.there.wait(&context).await;
+            assert_eq!(teams.execute(wrong, [&id]).unwrap(), 1, "{context}");
+            let before = (count("team_executions"), count("team_graphs"));
+            held.go_on.0.set();
+            held.exited.wait(&context).await;
+            let now = d.ok("v2.team.get", json!({ "team_id": id })).await;
+            assert_eq!(now["team"]["status"], "awaiting_user", "{context}: {now}");
+            let error = now["team"]["error"].as_str().unwrap_or_default();
+            assert!(error.contains("ERR_EXECUTION_OWNERSHIP_MISMATCH"), "{context}: {now}");
+            let feature = find(&now, "features", "feature_id", "strict-f1");
+            assert_eq!(feature["status"], "awaiting_user", "{context}: {now}");
+            assert!(feature["latest_review"].is_null(), "{context}: {now}");
+            let status = "SELECT status FROM team_executions WHERE execution_id = ?1";
+            let status: String = teams.query_row(status, [&exec], |r| r.get(0)).unwrap();
+            assert_eq!(status, "reconciling", "{context}");
+            assert_eq!((count("team_executions"), count("team_graphs")), before, "{context}");
+            assert_eq!(d.state.team_start_graph_count_for_test(&graph), 1, "{context}");
+            assert!(d.pending_approvals().await.is_empty(), "{context}");
+            d.state.set_team_stage_hook_for_test(None);
+            // The user can end it.
+            let ended = d.ok("v2.team.cancel", json!({ "team_id": id })).await;
+            assert_eq!(ended["team"]["status"], "cancelled", "{context}: {ended}");
+        }
+    }
     d.stop().await;
 }
