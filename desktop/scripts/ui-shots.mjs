@@ -404,7 +404,7 @@ async function capture(app) {
   await safe(() => type(""));
 
   for (const [name, text, trigger] of [
-    ["composer-menu", "@", '[data-action="composer-menu"],[data-action="composer-more"]'],
+    ["composer-menu", "@", '[data-action="composer-menu"],[data-action="composer-more"],[data-action="composer-add"]'],
     ["model", "/model ", 'button[data-select="model"],[data-action="select-model"],[data-action="model-picker"]'],
   ]) {
     const menu = '[data-mention-popover],[role="listbox"],[role="menu"],[data-model-picker],[data-composer-menu]';
@@ -420,9 +420,15 @@ async function capture(app) {
   await safe(() => dismiss("close-command-palette", palette));
 
   const teamMode = '[data-work-mode="team"]';
-  await scene("team-composer", () => click(teamMode),
+  await scene("team-composer", async () => {
+    if (!await has(teamMode)) await click(action("composer-add"));
+    await click(teamMode);
+    await type("用 neon 实现文章列表的分页加载，完成后用 codex 审查");
+    await see('[data-team-preflight="ok"],[data-team-preflight="blocked"]', 6000);
+  },
     () => see('[data-team-composer-bar],' + teamMode + '[aria-pressed="true"]'));
-  if (await has('[data-work-mode="auto_code"]')) await safe(() => click('[data-work-mode="auto_code"]'));
+  await safe(() => type(""));
+  await safe(() => click(action("team-mode-off") + ',[data-work-mode="auto_code"]'));
   if (storyId) await safe(() => select(storyId));
   for (const id of ["diff", "terminal", "team", "workers"]) {
     await scene(id, async () => {

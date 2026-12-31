@@ -138,10 +138,10 @@ function CodeBlock({ lang, code, tokens }: { lang: string; code: string; tokens:
   return (
     <div className="md-code-block" data-code-lang={lang || "text"}>
       <div className="md-code-head">
-        <span className="md-code-lang">{lang || "text"}</span>
+        <span className="md-code-lang">{lang}</span>
         <button
           type="button"
-          className="ghost md-copy-btn"
+          className="md-copy-btn"
           data-action="copy-code"
           onClick={copy}
         >
@@ -162,6 +162,33 @@ function CodeBlock({ lang, code, tokens }: { lang: string; code: string; tokens:
         </code>
       </pre>
     </div>
+  );
+}
+
+/** The app opens no pages of others, so a link is copied. Its target is always to be seen. */
+function Link({ href, label }: { href: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <a
+      className="md-link"
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={href}
+      onClick={(e) => {
+        e.preventDefault();
+        void navigator.clipboard?.writeText(href).then(
+          () => {
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1600);
+          },
+          () => undefined
+        );
+      }}
+    >
+      {label}
+      {copied && <span className="md-link-copied">已复制链接</span>}
+    </a>
   );
 }
 
@@ -198,21 +225,7 @@ function Inlines({ nodes }: { nodes: InlineNode[] }) {
             );
           case "link":
             return (
-              <a
-                key={i}
-                className="md-link"
-                href={node.href}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={node.href}
-                onClick={(e) => {
-                  // Renderer denies external navigation under ADR-002; copy URL cleanly instead.
-                  e.preventDefault();
-                  void navigator.clipboard?.writeText(node.href).catch(() => undefined);
-                }}
-              >
-                {node.label}
-              </a>
+              <Link key={i} href={node.href} label={node.label} />
             );
         }
       })}

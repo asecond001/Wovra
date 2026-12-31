@@ -84,7 +84,7 @@ export function buildMentionCandidates(
           id: `file:${file}`,
           kind: "file",
           label: file,
-          detail: "工作区文件",
+          detail: "",
           insertText: `@${file} `,
         });
       }
