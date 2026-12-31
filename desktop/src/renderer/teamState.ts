@@ -1465,7 +1465,7 @@ export function checkTeamIntegrationApproval(opts: {
     return {
       ready: false,
       binding: null,
-      blockReason: "组合测试未通过，不能批准合并",
+      blockReason: "组合测试未通过，不能批准发布",
       diffReviewed: false,
     };
   }
@@ -1473,7 +1473,7 @@ export function checkTeamIntegrationApproval(opts: {
     return {
       ready: false,
       binding: null,
-      blockReason: "变更内容超出完整审阅上限，不能批准合并",
+      blockReason: "变更内容超出完整审阅上限，不能批准发布",
       diffReviewed: false,
     };
   }
@@ -1481,7 +1481,7 @@ export function checkTeamIntegrationApproval(opts: {
     return {
       ready: false,
       binding: null,
-      blockReason: "候选缺少必要的校验信息，不能批准合并",
+      blockReason: "候选缺少必要的校验信息，不能批准发布",
       diffReviewed: false,
     };
   }
@@ -1489,7 +1489,7 @@ export function checkTeamIntegrationApproval(opts: {
     return {
       ready: false,
       binding: null,
-      blockReason: "候选缺少变更校验摘要，不能批准合并",
+      blockReason: "候选缺少变更校验摘要，不能批准发布",
       diffReviewed: false,
     };
   }
@@ -1533,7 +1533,7 @@ export function checkTeamIntegrationApproval(opts: {
     return {
       ready: false,
       binding: null,
-      blockReason: "请先查看完整变更后再批准合并",
+      blockReason: "请先查看完整变更后再批准发布",
       diffReviewed: false,
     };
   }
@@ -1556,7 +1556,7 @@ export function checkTeamIntegrationApproval(opts: {
     return {
       ready: false,
       binding: null,
-      blockReason: "完整变更尚未加载完成，暂不能批准合并",
+      blockReason: "完整变更尚未加载完成，暂不能批准发布",
       diffReviewed: false,
     };
   }
@@ -2051,13 +2051,13 @@ export function describeTeamError(err: unknown): string {
     return `批准信息与当前候选不一致，已拒绝执行 (${raw})`;
   }
   if (raw.includes("ERR_COMBO_TEST_REQUIRED")) {
-    return `缺少通过的组合测试结果，不能批准合并 (${raw})`;
+    return `缺少通过的组合测试结果，不能批准发布 (${raw})`;
   }
   if (raw.includes("ERR_DIFF_INCOMPLETE") || raw.includes("ERR_DIFF_TRUNCATED")) {
-    return `变更内容不完整或超出审阅上限，不能批准合并 (${raw})`;
+    return `变更内容不完整或超出审阅上限，不能批准发布 (${raw})`;
   }
   if (raw.includes("ERR_DIFF_DECODE_FAILED")) {
-    return `变更内容无法正常解码，不能批准合并 (${raw})`;
+    return `变更内容无法正常解码，不能批准发布 (${raw})`;
   }
   if (isPendingInputActionRequiredError(raw)) {
     return `仍有未送达的指令，切换模型时请先选择迁移或丢弃 (${raw})`;

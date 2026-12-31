@@ -2213,7 +2213,7 @@ async function checkIntegration(page: Page, graphId: string): Promise<void> {
   page.win.setContentSize(900, 560);
   await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for merge scroll gate");
   await page.until(
-    `document.querySelector('[data-host="approve"]')?.disabled === true && document.querySelector('[data-host="approval-block"]')?.textContent?.includes("看完后可批准")`,
+    `document.querySelector('[data-host="approve"]')?.disabled === true && document.querySelector('[data-host="approval-block"]')?.textContent?.includes("向下滚动查看全文后可批准")`,
     "overflowing merge approval card blocks approve at 900x560 until scrolled"
   );
   await page.js(`(() => { const s = document.querySelector('[data-host="approval"] [data-host-scroll="true"]'); if (s) s.scrollTop = s.scrollHeight; })()`);
@@ -6207,18 +6207,29 @@ async function checkWorkbenchSessions(): Promise<void> {
     [fs.realpathSync(second), "工作目录里的所有文件"]
   );
   equal("approval: a short message is shown whole", await page.count(`${bar} [data-approval-abridged]`), 0);
-  // P2 #8: Keyboard reachability from an open Settings modal directly to HostBar strict-approve button and back!
+  // P2 #8 + Astra final #1: Keyboard reachability from an open Settings modal lands on the card
+  // heading (NEVER on a decision button); Tab still reaches buttons and F6/Esc returns focus.
   await openSettings(page, "general");
   await page.until(`document.querySelector('[data-modal="settings"] [data-action="jump-to-hostbar"]')`, "hostbar jump button visible");
   await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
   await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
-  await page.until(`!!document.activeElement?.closest(".host-stack")`, "F6 focused HostBar approval button");
+  await page.until(`!!document.activeElement?.closest(".host-stack")`, "F6 focused HostBar approval heading");
   const hostFocused = await page.js<string | null>(`document.activeElement?.getAttribute("data-host") ?? null`);
-  equal("modal: F6 jumps keyboard focus directly to HostBar strict-approve button", hostFocused, "strict-approve");
+  equal("modal: F6 jumps keyboard focus to HostBar heading (never a decision button)", hostFocused, "strict-approval-heading");
+  // Tab from heading walks into interactive HostBar controls, and Escape returns to the modal.
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  await page.until(`!!document.activeElement?.closest(".host-stack") && document.activeElement?.getAttribute("data-host") !== "strict-approval-heading"`, "Tab moved inside HostBar");
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.until(`!!document.activeElement?.closest('[data-modal="settings"]')`, "Escape returned focus to settings modal");
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+  await page.until(`!!document.activeElement?.closest(".host-stack")`, "F6 focused HostBar again");
   await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
   await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
   await page.until(`!!document.activeElement?.closest('[data-modal="settings"]')`, "F6 returned focus to settings modal");
-  check("modal: F6 returns keyboard focus back into open modal", true);
+  check("modal: F6/Esc returns keyboard focus back into open modal", true);
   await closeSettings(page);
   await openImportWizard(page);
   await page.until(`document.activeElement?.closest('[data-modal="import"]')`, "import wizard open");
@@ -6229,11 +6240,15 @@ async function checkWorkbenchSessions(): Promise<void> {
   await f6();
   await page.until(`document.activeElement?.closest(".host-stack")`, "F6 from the import wizard");
   equal(
-    "modal: the import wizard covers no approval, and F6 leads there and back",
+    "modal: the import wizard covers no approval, and F6 leads to heading (not approve) and back",
     await page.js(`(() => {
-      const el = document.querySelector('${bar} [data-host="strict-approve"]');
-      const r = el.getBoundingClientRect();
-      return [document.activeElement === el, el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))];
+      const heading = document.querySelector('${bar} [data-host="strict-approval-heading"]');
+      const approve = document.querySelector('${bar} [data-host="strict-approve"]');
+      const r = approve.getBoundingClientRect();
+      return [
+        document.activeElement === heading,
+        approve.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)),
+      ];
     })()`),
     [true, true]
   );
@@ -6293,7 +6308,7 @@ async function checkWorkbenchSessions(): Promise<void> {
     return {
       approveDisabled: Boolean(document.querySelector('${bar} [data-host="strict-approve"]')?.disabled),
       rejectDisabled: Boolean(document.querySelector('${bar} [data-host="strict-reject"]')?.disabled),
-      hasReadHint: Boolean(document.querySelector('${bar} [data-host="strict-read-hint"]')?.textContent?.includes("看完后可批准")),
+      hasReadHint: Boolean(document.querySelector('${bar} [data-host="strict-read-hint"]')?.textContent?.includes("向下滚动查看全文后可批准")),
       fullTextMatches: document.querySelector('${bar} [data-approval-body]')?.textContent === ${JSON.stringify(long)},
       policyHiddenInDetails: !mainText.includes("策略版本") && Boolean(card?.querySelector('[data-host="strict-details"] [data-binding="policy_version"]')),
       timelineHeight: Math.round(timelineEl?.getBoundingClientRect().height ?? 0),
@@ -6367,9 +6382,9 @@ async function checkWorkbenchSessions(): Promise<void> {
   );
   await shot(page, "worker-form");
   await page.click('[data-form="task"] [type="submit"]');
-  await page.until(`document.querySelector('${bar}').innerText.includes("另有 1 项待批准")`, "a second question");
+  await page.until(`document.querySelector('[data-host="approval-queue-toggle"]')?.textContent?.includes("还有 1 项待批准")`, "a second question collapsed into queue row");
   await asks("会被撤回的问题");
-  check("approval: the oldest question comes first", true);
+  check("approval: the oldest question comes first and stays latched when a second arrives", true);
   await open(sid);
   await page.click('[data-turn-status="awaiting_approval"] [data-action="cancel-turn"]');
   await page.until(
@@ -8178,7 +8193,7 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
     await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for Card 4 scroll gate");
     await page.click('[data-host="team-integration-details"] summary');
     await page.until(
-      `document.querySelector('[data-host="team-approve-integration"]')?.disabled === true && document.querySelector('[data-host="team-approval-block"]')?.textContent?.includes("看完后可批准")`,
+      `document.querySelector('[data-host="team-approve-integration"]')?.disabled === true && document.querySelector('[data-host="team-approval-block"]')?.textContent?.includes("向下滚动查看全文后可批准")`,
       "overflowing team integration card blocks approve at 900x560 until scrolled"
     );
     const card4TimelineHeight = await page.js<number>(
@@ -8440,10 +8455,59 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         })`
       );
       await page.until(
-        `document.querySelector('[data-host="strict-approval"]')?.innerText.includes("另有 1 项待批准")`,
-        "team approval queued behind non-team message"
+        `document.querySelector('[data-host="approval-queue-toggle"]')?.textContent?.includes("还有 1 项待批准")`,
+        "team approval queued behind non-team message in collapsed switcher row"
       );
-      // Click real "查看批准" button in TeamWorkersDrawer -> promotes team card ahead of earlier message & focuses heading (NEVER approve/reject!).
+
+      // Astra final #2: When B arrives while viewing A, A is NOT displaced; only ONE set of decision
+      // buttons exists at top; the collapsed switcher lists B's type/title with ZERO approve/reject buttons.
+      const queueSnapshot = await page.js<{
+        activeStillA: boolean;
+        decisionGroupCount: number;
+        queueToggleText: string;
+      }>(`(() => ({
+        activeStillA: Boolean(document.querySelector('[data-host="strict-approval"] .host-approval-title')?.textContent?.includes("排在前面的高敏消息")),
+        decisionGroupCount: document.querySelectorAll('.host-stack [data-host="strict-approve"], .host-stack [data-host="team-approve-integration"], .host-stack [data-host="approve"]').length,
+        queueToggleText: document.querySelector('[data-host="approval-queue-toggle"]')?.textContent?.trim() ?? "",
+      }))()`);
+      equal(
+        "phase6 (single-card deck): arriving B never displaces A and only one decision button set exists",
+        queueSnapshot,
+        {
+          activeStillA: true,
+          decisionGroupCount: 1,
+          queueToggleText: "▸还有 1 项待批准",
+        }
+      );
+      await page.click('[data-host="approval-queue-toggle"]');
+      await page.until(`document.querySelector('[data-host="approval-queue-list"]')`, "queue list expanded");
+      const queueListAudit = await page.js<{
+        itemCount: number;
+        hasTypeAndTitle: boolean;
+        hasDecisionButtonsInList: boolean;
+      }>(`(() => {
+        const list = document.querySelector('[data-host="approval-queue-list"]');
+        const items = list ? [...list.querySelectorAll('[data-host="approval-queue-item"]')] : [];
+        const text = list?.textContent ?? "";
+        return {
+          itemCount: items.length,
+          hasTypeAndTitle: text.includes("协同执行") && text.includes("审查文章列表分页边界"),
+          hasDecisionButtonsInList: Boolean(
+            list?.querySelector('[data-host="strict-approve"], [data-host="strict-reject"], [data-host="team-approve-integration"], [data-host="approve"]') ||
+            text.includes("批准执行") ||
+            text.includes("拒绝")
+          ),
+        };
+      })()`);
+      equal(
+        "phase6 (single-card deck): expanded queue lists type + title with zero approve/reject buttons",
+        queueListAudit,
+        { itemCount: 1, hasTypeAndTitle: true, hasDecisionButtonsInList: false }
+      );
+      await page.click('[data-host="approval-queue-toggle"]');
+
+      // Astra final #1 (Entry 1 — Right drawer "查看批准"): promotes team card B ahead of message A,
+      // focuses heading (NEVER decision buttons), and triggers fresh 700ms anti-misclick guard.
       if (await page.js<boolean>(`Boolean(document.querySelector('[data-right-drawer="true"] [data-tab="team"]'))`)) {
         await page.click('[data-right-drawer="true"] [data-tab="team"]');
       } else {
@@ -8473,6 +8537,7 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         promotedGoal: string;
         approveDisabledImmediately: boolean;
         rejectDisabledImmediately: boolean;
+        decisionGroupCount: number;
       }>(`(() => {
         const active = document.activeElement;
         const attr = active?.getAttribute("data-host") ?? null;
@@ -8482,10 +8547,11 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
           promotedGoal: document.querySelector('[data-host="strict-approval"] [data-binding="team_goal"]')?.textContent?.trim() ?? "",
           approveDisabledImmediately: Boolean(document.querySelector('[data-host="strict-approve"]')?.disabled),
           rejectDisabledImmediately: Boolean(document.querySelector('[data-host="strict-reject"]')?.disabled),
+          decisionGroupCount: document.querySelectorAll('.host-stack [data-host="strict-approve"], .host-stack [data-host="team-approve-integration"], .host-stack [data-host="approve"]').length,
         };
       })()`);
       equal(
-        "phase6 (onViewApproval): clicking 查看批准 in right drawer promotes team strict card ahead of earlier message, focuses heading (not decision buttons), and keeps 700ms guard",
+        "phase6 (Entry 1 — right drawer 查看批准): promotes team card B, focuses heading (never decision buttons), keeps 700ms guard and single decision set",
         focusAfterView,
         {
           focusedAttr: "strict-approval-heading",
@@ -8493,8 +8559,10 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
           promotedGoal: "审查文章列表分页边界",
           approveDisabledImmediately: true,
           rejectDisabledImmediately: true,
+          decisionGroupCount: 1,
         }
       );
+
       // Missing target shows "没有找到待批准的内容" and stays on current card.
       await page.js(`(() => {
         const el = document.querySelector('[data-team-drawer="true"]');
@@ -8532,6 +8600,96 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         "team approval unlocks after retrying full body load"
       );
 
+      // Astra final #1 (Entry 2 — Turn message "查看并批准"): switches precisely back to message A,
+      // focuses heading (never decision buttons), and resets 700ms guard.
+      await page.click('[data-turn-status="awaiting_approval"] [data-action="review-turn"]');
+      await page.until(
+        `document.querySelector('[data-host="strict-approval"] .host-approval-title')?.textContent?.includes("排在前面的高敏消息")`,
+        "turn review button switched HostBar back to message A"
+      );
+      const focusAfterTurnJump = await page.js<{
+        focusedAttr: string | null;
+        activeTitle: string;
+        decisionGroupCount: number;
+        approveDisabledImmediately: boolean;
+      }>(`(() => ({
+        focusedAttr: document.activeElement?.getAttribute("data-host") ?? null,
+        activeTitle: document.querySelector('[data-host="strict-approval"] .host-approval-title')?.textContent?.trim() ?? "",
+        decisionGroupCount: document.querySelectorAll('.host-stack [data-host="strict-approve"], .host-stack [data-host="team-approve-integration"], .host-stack [data-host="approve"]').length,
+        approveDisabledImmediately: Boolean(document.querySelector('[data-host="strict-approve"]')?.disabled),
+      }))()`);
+      equal(
+        "phase6 (Entry 2 — turn 查看并批准): switches precisely to message A, focuses heading, and resets 700ms guard",
+        focusAfterTurnJump,
+        {
+          focusedAttr: "strict-approval-heading",
+          activeTitle: "排在前面的高敏消息",
+          decisionGroupCount: 1,
+          approveDisabledImmediately: true,
+        }
+      );
+
+      // Astra final #1 (Entry 3 — TeamOverviewCard "查看并批准"): switches precisely back to team card B,
+      // focuses heading (never decision buttons), and resets 700ms guard.
+      await page.click(`[data-team-overview="${strictTeamRes.team.team_id}"] [data-action="team-jump-hostbar"]`);
+      await page.until(
+        `document.querySelector('[data-host="strict-approval"] [data-binding="team_goal"]')?.textContent?.includes("审查文章列表分页边界")`,
+        "team overview button switched HostBar back to team card B"
+      );
+      const focusAfterOverviewJump = await page.js<{
+        focusedAttr: string | null;
+        promotedGoal: string;
+        decisionGroupCount: number;
+        approveDisabledImmediately: boolean;
+      }>(`(() => ({
+        focusedAttr: document.activeElement?.getAttribute("data-host") ?? null,
+        promotedGoal: document.querySelector('[data-host="strict-approval"] [data-binding="team_goal"]')?.textContent?.trim() ?? "",
+        decisionGroupCount: document.querySelectorAll('.host-stack [data-host="strict-approve"], .host-stack [data-host="team-approve-integration"], .host-stack [data-host="approve"]').length,
+        approveDisabledImmediately: Boolean(document.querySelector('[data-host="strict-approve"]')?.disabled),
+      }))()`);
+      equal(
+        "phase6 (Entry 3 — TeamOverviewCard 查看并批准): switches precisely to team card B, focuses heading, and resets 700ms guard",
+        focusAfterOverviewJump,
+        {
+          focusedAttr: "strict-approval-heading",
+          promotedGoal: "审查文章列表分页边界",
+          decisionGroupCount: 1,
+          approveDisabledImmediately: true,
+        }
+      );
+
+      // Astra final #1 (Entry 4 — Global F6 from composer): focuses heading (never decision buttons),
+      // Tab walks to interactive HostBar controls, and Escape returns focus to composer.
+      await page.click('[data-input="composer"]');
+      await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+      await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
+      const focusAfterF6OnStrict = await page.js<string | null>(
+        `document.activeElement?.getAttribute("data-host") ?? null`
+      );
+      equal(
+        "phase6 (Entry 4 — F6): jumps to current card heading (never a decision button)",
+        focusAfterF6OnStrict,
+        "strict-approval-heading"
+      );
+      await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+      await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+      equal(
+        "phase6 (Entry 4 — Tab after F6): reaches interactive control inside HostBar",
+        await page.js<boolean>(`Boolean(document.activeElement?.closest(".host-stack") && document.activeElement?.getAttribute("data-host") !== "strict-approval-heading")`),
+        true
+      );
+      await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      equal(
+        "phase6 (Entry 4 — Escape after F6): returns focus to composer",
+        await page.js<boolean>(`document.activeElement?.getAttribute("data-input") === "composer"`),
+        true
+      );
+      await page.until(
+        `document.querySelector('[data-host="strict-approve"]:not(:disabled)')`,
+        "team approval unlocks after full body load"
+      );
+
       // Astra P2 #5 + P1 #2 (Card 2 — High-sensitivity team execution at 900x560):
       // Effort renders in Chinese ("中等", not "medium"); overflowing card blocks approve until scrolled to end.
       const teamModelText = await page.text('[data-host="strict-approval"] [data-binding="model"]');
@@ -8544,7 +8702,7 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for Card 2 scroll gate");
       await page.click('[data-host="strict-details"] summary');
       await page.until(
-        `document.querySelector('[data-host="strict-approve"]')?.disabled === true && document.querySelector('[data-host="strict-read-hint"]')?.textContent?.includes("看完后可批准")`,
+        `document.querySelector('[data-host="strict-approve"]')?.disabled === true && document.querySelector('[data-host="strict-read-hint"]')?.textContent?.includes("向下滚动查看全文后可批准")`,
         "overflowing team strict approval blocks approve at 900x560 until scrolled"
       );
       const card2TimelineHeight = await page.js<number>(
@@ -8651,6 +8809,87 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         `window.wovra.v2UpdateProject({ project_id: ${JSON.stringify(projectId)}, sensitivity: "standard", subscription_mode: "smooth_attended" })`
       );
       await page.until(`!document.querySelector('[data-host="strict-approval"]')`, "strict team approval cleared");
+    }
+
+    // 7c. Astra final #3: In an empty conversation at 900x560 with a 6-line draft, expanding a long
+    // error detail toast MUST stay strictly above the composer (0px overlap) with internal scrolling.
+    if (!(await page.js<boolean>(`Boolean(document.querySelector('[data-action="sidebar-new-chat"]'))`))) {
+      await page.click('[data-action="toggle-sidebar"]');
+      await page.until(`document.querySelector('[data-action="sidebar-new-chat"]')`, "sidebar opened for empty toast test");
+    }
+    await page.click('[data-action="sidebar-new-chat"]');
+    await page.until(`document.querySelector('.session-col[data-empty="true"]')`, "empty conversation ready");
+    page.win.setContentSize(900, 560);
+    await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for empty toast test");
+    await page.js(`(() => {
+      const el = document.querySelector('[data-input="composer"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(el, "第一行草稿内容\\n第二行草稿内容\\n第三行草稿内容\\n第四行草稿内容\\n第五行草稿内容\\n第六行草稿内容");
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    ipcMain.removeHandler("wovra:v2:updateSession");
+    ipcMain.handle("wovra:v2:updateSession", async (event) => {
+      assertTrustedSender(event);
+      throw new Error(
+        `ERR_E2E_LONG_DETAIL: 模拟长错误详情\n${Array.from({ length: 18 }, (_, i) => `详细堆栈行 #${i + 1}: /workspace/repo/src/module_${i + 1}.ts:${100 + i}`).join("\n")}`
+      );
+    });
+    try {
+      await page.click('[data-action="rename-session"]');
+      await page.until(`document.querySelector('[data-input="rename-session"]')`, "rename input open");
+      await page.js(`(() => {
+        const el = document.querySelector('[data-input="rename-session"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        setter.call(el, "触发长错误详情");
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await page.enter();
+      await page.until(`document.querySelector('[data-toast="error"] .error-toast-details summary')`, "long error toast visible");
+      await page.click('[data-toast="error"] .error-toast-details summary');
+      await page.until(`document.querySelector('[data-toast="error"] .error-toast-details[open]')`, "long error detail expanded");
+      await sleep(120);
+      const toastLayout = await page.js<{
+        toastBottom: number;
+        composerTop: number;
+        overlapPx: number;
+        detailScrollable: boolean;
+        detailVisibleHeight: number;
+      }>(`(() => {
+        const toast = document.querySelector('[data-toast="error"]');
+        const composer = document.querySelector('.cv-composer') || document.querySelector('.cv-box');
+        const pre = document.querySelector('[data-toast-detail="true"]');
+        const tr = toast.getBoundingClientRect();
+        const cr = composer.getBoundingClientRect();
+        return {
+          toastBottom: Math.round(tr.bottom),
+          composerTop: Math.round(cr.top),
+          overlapPx: Math.round(tr.bottom - cr.top),
+          detailScrollable: Boolean(pre && pre.scrollHeight > pre.clientHeight),
+          detailVisibleHeight: Math.round(pre?.getBoundingClientRect().height ?? 0),
+        };
+      })()`);
+      check(
+        "phase6 (Astra final #3 @ 900x560 empty + 6-line draft): expanded long error toast never overlaps composer and scrolls detail internally",
+        toastLayout.overlapPx <= 0 && toastLayout.detailScrollable && toastLayout.detailVisibleHeight >= 14,
+        toastLayout
+      );
+      await page.click('[data-toast="error"] .error-toast-close');
+      await page.until(`!document.querySelector('[data-toast="error"]')`, "error toast closed");
+    } finally {
+      ipcMain.removeHandler("wovra:v2:updateSession");
+      ipcMain.handle("wovra:v2:updateSession", (event, input) => {
+        assertTrustedSender(event);
+        return withDaemon((s) => s.m1.m1Call("v2.session.update", input));
+      });
+      await page.js(`(() => {
+        const el = document.querySelector('[data-input="composer"]');
+        if (!el) return;
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+        setter.call(el, "");
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      page.win.setContentSize(1440, 900);
+      await page.until(`window.innerWidth >= 1400`, "restored 1440x900 after empty toast test");
     }
 
     // 8. Test Landing Step 3 -> ImportWizardModal linkage (Requirement #6)

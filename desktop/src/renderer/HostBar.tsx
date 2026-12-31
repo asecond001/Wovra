@@ -97,6 +97,106 @@ export function prioritizeApproval(
   return [approvals[idx], ...approvals.slice(0, idx), ...approvals.slice(idx + 1)];
 }
 
+export type HostApprovalKind = "strict" | "integration" | "merge";
+
+export interface HostApprovalQueueItem {
+  /** Stable identity across all approval card types: `strict:<id>` | `integration:<id>` | `merge:<id>`. */
+  key: string;
+  kind: HostApprovalKind;
+  /** Short Chinese type badge shown in the collapsed approval switcher list. */
+  typeLabel: string;
+  /** Human-readable title shown in the collapsed approval switcher list. */
+  title: string;
+  /** Wait start timestamp used to default to the oldest waiting approval. */
+  createdAtMs: number;
+  approvalId?: string;
+  turnId?: string | null;
+  teamId?: string | null;
+  graphId?: string | null;
+}
+
+/**
+ * Selects the single expanded approval card and the remaining collapsed items:
+ * - Defaults to the oldest waiting approval across all types.
+ * - Keeps the user's currently viewed card latched so newly arriving approvals never displace it.
+ * - Falls back to the oldest remaining item when the active card is resolved or disappears.
+ */
+export function resolveActiveHostApproval(
+  items: readonly HostApprovalQueueItem[],
+  activeKey: string | null
+): {
+  active: HostApprovalQueueItem | null;
+  others: HostApprovalQueueItem[];
+  ordered: HostApprovalQueueItem[];
+} {
+  if (items.length === 0) {
+    return { active: null, others: [], ordered: [] };
+  }
+  const sorted = [...items].sort((a, b) => {
+    if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+    return a.key.localeCompare(b.key);
+  });
+  const active = (activeKey ? sorted.find((item) => item.key === activeKey) : null) ?? sorted[0];
+  const others = sorted.filter((item) => item.key !== active.key);
+  return { active, others, ordered: [active, ...others] };
+}
+
+/** Compact collapsed switcher row for additional pending approvals (never renders decision buttons). */
+export function HostApprovalQueueBar({
+  items,
+  onSelect,
+}: {
+  items: HostApprovalQueueItem[];
+  onSelect: (key: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (items.length === 0) setOpen(false);
+  }, [items.length]);
+
+  if (items.length === 0) return null;
+
+  return (
+    <div className="host-queue-bar" data-host="approval-queue">
+      <button
+        type="button"
+        className="host-queue-toggle"
+        data-host="approval-queue-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="host-queue-chevron" aria-hidden="true">
+          {open ? "▾" : "▸"}
+        </span>
+        <span>还有 {items.length} 项待批准</span>
+      </button>
+      {open && (
+        <div className="host-queue-list" data-host="approval-queue-list" role="list">
+          {items.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="listitem"
+              className="host-queue-item"
+              data-host="approval-queue-item"
+              data-host-queue-key={item.key}
+              data-host-queue-kind={item.kind}
+              onClick={() => {
+                setOpen(false);
+                onSelect(item.key);
+              }}
+            >
+              <span className="host-queue-type">{item.typeLabel}</span>
+              <span className="host-queue-title">{item.title}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Formats allowed_paths honestly: only reports read-only when it is strictly `[.wovra-readonly-sentinel]`. */
 export function formatAllowedPaths(paths: readonly string[]): string {
   if (paths.length === 0) return "未提供允许修改的范围";
@@ -572,6 +672,7 @@ function HostApprovalCard({
   name,
   scrollRef,
   innerRef,
+  dataMergeApproval,
   body,
   footer,
 }: {
@@ -579,6 +680,7 @@ function HostApprovalCard({
   name: string;
   scrollRef: React.RefObject<HTMLDivElement | null>;
   innerRef: React.RefObject<HTMLDivElement | null>;
+  dataMergeApproval?: string;
   body: ReactNode;
   footer: ReactNode;
 }) {
@@ -586,6 +688,7 @@ function HostApprovalCard({
     <div
       className={`host-alert host-${tone} host-approval-card`}
       data-host={name}
+      data-merge-approval={dataMergeApproval}
       role="alert"
     >
       <div className="host-approval-scroll" ref={scrollRef} data-host-scroll="true">
@@ -673,6 +776,8 @@ export function HostApprovalBar({
   review,
   diffText,
   busy,
+  activationKey = 0,
+  mode = "both",
   onApprove,
   onInspect,
   onRecheck,
@@ -683,6 +788,8 @@ export function HostApprovalBar({
   review: DiffReview;
   diffText?: string | null;
   busy: boolean;
+  activationKey?: number;
+  mode?: "both" | "approval" | "outcome";
   onApprove: (binding: ApprovalBinding) => void;
   onInspect: () => void;
   onRecheck?: () => void;
@@ -695,12 +802,23 @@ export function HostApprovalBar({
   const integration = detail?.id === summary.id ? detail.integration : null;
   const status = integration?.status ?? summary.integration_status;
   const paused = isPausedMergeStatus(status);
-  const fileListKey = `${summary.id}:${integration?.candidate_id ?? ""}`;
+  const cardActivation = `${summary.id}:${integration?.candidate_id ?? ""}:${activationKey}`;
+  const [readable, setReadable] = useState<string | null>(null);
 
   useEffect(() => {
     setExpandedFiles(false);
     setDetailsOpen(false);
-  }, [fileListKey]);
+  }, [cardActivation]);
+
+  const showApprovalCard = Boolean(binding || status === "unverified");
+  const renderApprovalCard = showApprovalCard && mode !== "outcome";
+
+  useEffect(() => {
+    if (!renderApprovalCard) return;
+    setReadable(null);
+    const timer = window.setTimeout(() => setReadable(cardActivation), READING_TIME_MS);
+    return () => window.clearTimeout(timer);
+  }, [cardActivation, renderApprovalCard]);
 
   const effectiveDiff = (diffText ?? integration?.diff ?? "").trim();
   const diffSummary = useMemo(
@@ -708,10 +826,8 @@ export function HostApprovalBar({
     [effectiveDiff]
   );
 
-  const showApprovalCard = Boolean(binding || status === "unverified");
   const scrollKey = [
-    summary.id,
-    integration?.candidate_id ?? "",
+    cardActivation,
     binding?.candidate_sha ?? "",
     status ?? "",
     effectiveDiff.length,
@@ -719,13 +835,17 @@ export function HostApprovalBar({
     expandedFiles ? "1" : "0",
     detailsOpen ? "1" : "0",
   ].join("|");
-  const { scrollRef, innerRef, needsScroll } = useScrollToEndGate(scrollKey, showApprovalCard);
+  const { scrollRef, innerRef, needsScroll } = useScrollToEndGate(scrollKey, renderApprovalCard);
+
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [cardActivation, scrollRef]);
 
   const outcome = status && status !== "verified_candidate" ? describeOutcome(status) : null;
 
   // Non-paused outcomes without an open approval render a single status banner.
   if (!showApprovalCard) {
-    if (!outcome) return null;
+    if (mode === "approval" || !outcome) return null;
     return (
       <HostAlert tone={outcome.tone} name="integration">
         <strong data-outcome={status}>{outcome.text}</strong>
@@ -745,6 +865,7 @@ export function HostApprovalBar({
       </HostAlert>
     );
   }
+  if (!renderApprovalCard) return null;
 
   const blocked = approvalBlock(summary, detail, review, effectiveDiff);
   const foreign = isForeign(summary, target);
@@ -780,18 +901,20 @@ export function HostApprovalBar({
         : null;
 
   const tone: Tone = paused || !binding ? "warn" : "pending";
-  const footerReason = !paused ? (blocked ?? (needsScroll ? "看完后可批准" : null)) : null;
+  const timingLocked = readable !== cardActivation;
+  const footerReason = !paused ? (blocked ?? (needsScroll ? "向下滚动查看全文后可批准" : null)) : null;
 
   return (
     <HostApprovalCard
       tone={tone}
       name="approval"
+      dataMergeApproval={summary.id}
       scrollRef={scrollRef}
       innerRef={innerRef}
       body={
         <>
           <div className="host-approval-head">
-            <strong>
+            <strong tabIndex={-1} data-host="merge-approval-heading">
               {paused && outcome ? (
                 <span data-outcome={status}>{outcome.text}</span>
               ) : (
@@ -923,6 +1046,7 @@ export function HostApprovalBar({
               data-host="approve"
               disabled={
                 busy ||
+                timingLocked ||
                 paused ||
                 !binding ||
                 blocked !== null ||
@@ -953,12 +1077,13 @@ export function approvalDecision(a: V2Approval, approve: boolean): V2ApprovalDec
 
 const READING_TIME_MS = 700;
 
-/** The next task of a sensitive project that needs the user's approval, oldest first. */
+/** The active task of a sensitive project that needs the user's approval. */
 export function HostStrictApprovalBar({
   approvals,
   projects,
   teams = [],
   busy,
+  activationKey = 0,
   onRead,
   onDecide,
 }: {
@@ -966,6 +1091,7 @@ export function HostStrictApprovalBar({
   projects: V2Project[];
   teams?: V2TeamRun[];
   busy: boolean;
+  activationKey?: number;
   /** All of the text an approval is about. */
   onRead: (approvalId: string) => Promise<string>;
   onDecide: (decision: V2ApprovalDecision) => void;
@@ -974,17 +1100,20 @@ export function HostStrictApprovalBar({
   const id = a?.approval_id ?? null;
   const abridged = Boolean(a?.abridged);
   const isTeam = Boolean(a?.team_id);
+  const cardActivation = id ? `${id}:${activationKey}` : null;
 
   // The next one appears where the last one was. A click meant for that must not decide it.
   const [readable, setReadable] = useState<string | null>(null);
   useEffect(() => {
-    const timer = window.setTimeout(() => setReadable(id), READING_TIME_MS);
+    setReadable(null);
+    if (!cardActivation) return;
+    const timer = window.setTimeout(() => setReadable(cardActivation), READING_TIME_MS);
     return () => window.clearTimeout(timer);
-  }, [id]);
+  }, [cardActivation]);
 
   // Automatically fetch full text whenever content is abridged so the user never approves unseen text.
   const [read, setRead] = useState<{
-    id: string;
+    key: string;
     status: "loading" | "loaded" | "error";
     text: string;
   } | null>(null);
@@ -993,35 +1122,35 @@ export function HostStrictApprovalBar({
 
   useEffect(() => {
     setDetailsOpen(false);
-  }, [id]);
+  }, [cardActivation]);
 
   useEffect(() => {
-    if (!id || !abridged) return;
+    if (!id || !cardActivation || !abridged) return;
     let cancelled = false;
-    setRead({ id, status: "loading", text: "" });
+    setRead({ key: cardActivation, status: "loading", text: "" });
     void onRead(id)
       .then((text) => {
-        if (!cancelled) setRead({ id, status: "loaded", text });
+        if (!cancelled) setRead({ key: cardActivation, status: "loaded", text });
       })
       .catch((err) => {
         if (!cancelled) {
-          setRead({ id, status: "error", text: `读取全文失败：${errorText(err)}` });
+          setRead({ key: cardActivation, status: "error", text: `读取全文失败：${errorText(err)}` });
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [id, abridged, retrySeq, onRead]);
+  }, [id, cardActivation, abridged, retrySeq, onRead]);
 
-  const full = read?.id === id ? read : null;
+  const full = read?.key === cardActivation ? read : null;
   const teamCtx =
     a && isTeam
       ? parseTeamStrictContext(a, full?.status === "loaded" ? full.text : null, teams)
       : null;
 
-  const scrollKey = a
+  const scrollKey = a && cardActivation
     ? [
-        a.approval_id,
+        cardActivation,
         full?.status ?? "none",
         full?.text.length ?? 0,
         teamCtx?.goal ?? a.title,
@@ -1030,6 +1159,10 @@ export function HostStrictApprovalBar({
     : "";
   const { scrollRef, innerRef, needsScroll } = useScrollToEndGate(scrollKey, Boolean(a));
 
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [cardActivation, scrollRef]);
+
   if (!a) return null;
 
   const project = projects.find((p) => p.project_id === a.project_id);
@@ -1037,7 +1170,7 @@ export function HostStrictApprovalBar({
   const allowedLabel = formatAllowedPaths(a.allowed_paths);
   const modelDisplay = formatModelWithEffort(a.harness, a.model, a.effort);
 
-  const timingLocked = readable !== a.approval_id;
+  const timingLocked = readable !== cardActivation;
   const fullLoaded = !abridged || full?.status === "loaded";
   const approveLocked = busy || timingLocked || !scopeValid || !fullLoaded || needsScroll;
   const rejectLocked = busy || timingLocked;
@@ -1049,7 +1182,7 @@ export function HostStrictApprovalBar({
         ? "原文读取失败，请重试后再批准"
         : "正在读取原文，读取完成后可批准"
       : needsScroll
-        ? "看完后可批准"
+        ? "向下滚动查看全文后可批准"
         : null;
 
   return (
@@ -1066,9 +1199,6 @@ export function HostStrictApprovalBar({
                 ? "待批准：协同执行"
                 : `待批准：${a.turn_id ? "回复消息" : "执行任务"}`}
             </strong>
-            {approvals.length > 1 && (
-              <span className="host-dim">另有 {approvals.length - 1} 项待批准</span>
-            )}
           </div>
 
           {isTeam && teamCtx ? (
@@ -1258,10 +1388,9 @@ export function HostStrictApprovalBar({
  * the binding tuple (`team_id`, `candidate_sha`, `expected_target_sha`, `test_digest`, `policy_version`).
  */
 export function HostTeamIntegrationBar({
-  teams,
+  team,
   activeProjectId,
   activeSessionId,
-  preferredTeamId,
   projects,
   reviewedDiff,
   mountedCm6Proof,
@@ -1270,14 +1399,13 @@ export function HostTeamIntegrationBar({
   currentDiffGen,
   busy,
   error,
-  onSelectTeam,
+  activationKey = 0,
   onInspectDiff,
   onApprove,
 }: {
-  teams: V2TeamRun[];
+  team: V2TeamRun | null;
   activeProjectId: string | null;
   activeSessionId: string | null;
-  preferredTeamId: string | null;
   projects: V2Project[];
   reviewedDiff: TeamIntegrationReviewedDiff | null;
   mountedCm6Proof: Cm6MountedProof | null;
@@ -1286,35 +1414,38 @@ export function HostTeamIntegrationBar({
   currentDiffGen: number;
   busy: boolean;
   error: string | null;
-  onSelectTeam: (teamId: string) => void;
+  activationKey?: number;
   onInspectDiff: (team: V2TeamRun) => void;
   onApprove: (team: V2TeamRun, binding: V2TeamApproveIntegrationInput) => void;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const proposal =
+    team &&
+    activeProjectId &&
+    team.project_id === activeProjectId &&
+    team.status === "awaiting_integration"
+      ? (team.integration_proposal ?? null)
+      : null;
+  const cardActivation =
+    team && proposal ? `${team.team_id}:${proposal.candidate_sha}:${activationKey}` : null;
 
-  const awaiting = activeProjectId
-    ? teams.filter(
-        (t) =>
-          t.project_id === activeProjectId &&
-          t.status === "awaiting_integration" &&
-          Boolean(t.integration_proposal)
-      )
-    : [];
-  const team = preferredTeamId
-    ? (awaiting.find((t) => t.team_id === preferredTeamId) ?? null)
-    : null;
-  const proposal = team?.integration_proposal ?? null;
+  const [readable, setReadable] = useState<string | null>(null);
+  useEffect(() => {
+    setReadable(null);
+    if (!cardActivation) return;
+    const timer = window.setTimeout(() => setReadable(cardActivation), READING_TIME_MS);
+    return () => window.clearTimeout(timer);
+  }, [cardActivation]);
 
   useEffect(() => {
     setDetailsOpen(false);
-  }, [team?.team_id, proposal?.candidate_sha]);
+  }, [cardActivation]);
 
   const scrollKey =
-    team && proposal
+    team && proposal && cardActivation
       ? [
-          team.team_id,
+          cardActivation,
           team.version,
-          proposal.candidate_sha,
           proposal.diff_stat?.length ?? 0,
           detailsOpen ? "1" : "0",
           error ?? "",
@@ -1325,30 +1456,11 @@ export function HostTeamIntegrationBar({
     Boolean(team && proposal)
   );
 
-  if (!activeProjectId || awaiting.length === 0) return null;
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [cardActivation, scrollRef]);
 
-  if (!team || !proposal) {
-    const first = awaiting[0];
-    return (
-      <HostAlert tone="pending" name="team-integration-approval">
-        <div className="host-approval-head">
-          <strong tabIndex={-1} data-host="team-integration-heading">
-            有 {awaiting.length} 项协同变更待批准发布
-          </strong>
-        </div>
-        <div className="host-actions">
-          <button
-            type="button"
-            className="host-secondary"
-            data-host="team-select-awaiting"
-            onClick={() => onSelectTeam(first.team_id)}
-          >
-            查看
-          </button>
-        </div>
-      </HostAlert>
-    );
-  }
+  if (!activeProjectId || !team || !proposal) return null;
 
   const project = projects.find((p) => p.project_id === team.project_id) ?? null;
   const check = checkTeamIntegrationApproval({
@@ -1366,7 +1478,8 @@ export function HostTeamIntegrationBar({
   const statSummary = formatDiffStatSummary(proposal.diff_stat || "");
   const shortCandidateBranch = shortRefName(proposal.candidate_branch);
   const shortTargetBranch = shortRefName(proposal.target_branch);
-  const blockReason = check.blockReason ?? (needsScroll ? "看完后可批准" : null);
+  const timingLocked = readable !== cardActivation;
+  const blockReason = check.blockReason ?? (needsScroll ? "向下滚动查看全文后可批准" : null);
 
   return (
     <HostApprovalCard
@@ -1379,7 +1492,6 @@ export function HostTeamIntegrationBar({
           <div className="host-approval-head">
             <strong tabIndex={-1} data-host="team-integration-heading">
               待批准发布协同候选分支
-              {awaiting.length > 1 ? `（另有 ${awaiting.length - 1} 项）` : ""}
             </strong>
             <span className="host-dim">发布为独立分支，目标基线保持不变</span>
           </div>
@@ -1458,7 +1570,7 @@ export function HostTeamIntegrationBar({
             type="button"
             className="host-approve"
             data-host="team-approve-integration"
-            disabled={busy || !check.ready || !check.binding || needsScroll}
+            disabled={busy || timingLocked || !check.ready || !check.binding || needsScroll}
             onClick={() => check.binding && onApprove(team, check.binding)}
           >
             {busy ? "正在发布…" : "批准发布独立候选分支"}
@@ -1523,7 +1635,7 @@ export function HostUpdateBar({
     return (
       <HostAlert tone="warn" name="update-active-tasks-guard">
         <div className="host-approval-head">
-          <strong data-host="update-status" data-update-phase={state.phase}>
+          <strong tabIndex={-1} data-host="update-status" data-update-phase={state.phase}>
             {state.availableVersion
               ? `新版本 v${state.availableVersion} 已就绪，有 ${state.activeTasks.length} 个任务正在运行`
               : `有 ${state.activeTasks.length} 个任务正在运行，已暂停重启`}

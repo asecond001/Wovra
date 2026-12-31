@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import type {
   ApprovalBinding,
   CreatedTask,
@@ -67,12 +67,16 @@ import {
   describeOutcome,
   HostAlert,
   HostApprovalBar,
+  HostApprovalQueueBar,
   HostStrictApprovalBar,
   HostTeamIntegrationBar,
   HostUpdateBar,
+  parseTeamStrictContext,
   pendingBinding,
-  prioritizeApproval,
+  resolveActiveHostApproval,
   type DiffReview,
+  type HostApprovalKind,
+  type HostApprovalQueueItem,
 } from "./HostBar";
 import { useIme } from "./ime";
 import { LandingFlow } from "./LandingFlow";
@@ -491,11 +495,19 @@ export function App() {
   const approvalsRef = useRef<V2Approval[]>(approvals);
   approvalsRef.current = approvals;
   const drawerOverlayRef = useRef<boolean>(false);
-  const [prioritizedApprovalId, setPrioritizedApprovalId] = useState<string | null>(null);
+  const workbenchStageRef = useRef<HTMLDivElement | null>(null);
+  const [toastBounds, setToastBounds] = useState<{ top: number; maxHeight: number } | null>(null);
+  const [activeApprovalKey, setActiveApprovalKey] = useState<string | null>(null);
+  const activeApprovalKeyRef = useRef<string | null>(null);
+  activeApprovalKeyRef.current = activeApprovalKey;
+  const [approvalActivationSeq, setApprovalActivationSeq] = useState(0);
+  const hostApprovalItemsRef = useRef<HostApprovalQueueItem[]>([]);
   const [pendingApprovalFocus, setPendingApprovalFocus] = useState<{
-    kind: "strict" | "integration";
-    teamId: string;
+    key: string;
+    kind: HostApprovalKind;
+    teamId?: string;
     approvalId?: string;
+    graphId?: string;
     seq: number;
   } | null>(null);
   const [pendingTeamOverviewFocus, setPendingTeamOverviewFocus] = useState<{
@@ -1077,38 +1089,45 @@ export function App() {
     closeModal();
   }, [openModal, closeModal]);
 
-  // P2 #1: Global F6 keyboard bridge between workbench/modals and `.host-stack` approvals,
-  // prioritizing the active Team integration action and scrolling the focused control into view.
+  // Safe HostBar focus target selector: ONLY focuses a card heading, "查看变更", or non-decision
+  // control — NEVER focuses decision buttons ("批准执行", "拒绝", "批准发布", "批准合并", "重启安装").
+  const findSafeHostFocusTarget = useCallback((stack: HTMLElement | null): HTMLElement | null => {
+    if (!stack) return null;
+    const selectors = [
+      '[data-host="team-integration-approval"] [data-host="team-inspect-diff"]:not(:disabled)',
+      '[data-host="team-integration-approval"] [data-host="team-integration-heading"]',
+      '[data-host="strict-approval"] [data-host="strict-approval-heading"]',
+      '[data-host="approval"] [data-host="inspect-candidate"]:not(:disabled)',
+      '[data-host="approval"] [data-host="merge-approval-heading"]',
+      '[data-host="approval-queue-toggle"]:not(:disabled)',
+      '[data-host="update-active-tasks-guard"] [data-action="update-defer-install"]:not(:disabled)',
+      '[data-host="update-active-tasks-guard"] [data-host="update-status"]',
+      '[data-host="connection"] [data-action="retry-connection"]:not(:disabled)',
+      '[data-host="event-stream"] [data-action="retry-connection"]:not(:disabled)',
+      '[data-host="m3-global-home-mode"] [data-action="m3-open-fleet"]:not(:disabled)',
+      '[data-host="waiting"] button:not(:disabled)',
+    ];
+    for (const sel of selectors) {
+      const el = stack.querySelector<HTMLElement>(sel);
+      if (el) return el;
+    }
+    return null;
+  }, []);
+
+  // Global F6 keyboard bridge between workbench/modals and `.host-stack`:
+  // lands on the current card heading or "查看变更" (never a decision button); Tab reaches buttons,
+  // and Escape or a second F6 returns focus to the previous element.
   const jumpToHostBar = useCallback(() => {
     const stack = hostStackRef.current;
-    if (!stack) return;
-    const teamScope =
-      (selectedTeamIdRef.current
-        ? stack.querySelector<HTMLElement>(
-            `[data-team-integration-binding="${selectedTeamIdRef.current}"]`
-          )?.closest<HTMLElement>('[data-host="team-integration-approval"]')
-        : null) ?? stack.querySelector<HTMLElement>('[data-host="team-integration-approval"]');
-
-    const target =
-      teamScope?.querySelector<HTMLElement>('[data-host="team-approve-integration"]:not(:disabled)') ??
-      teamScope?.querySelector<HTMLElement>('[data-host="team-inspect-diff"]:not(:disabled)') ??
-      teamScope?.querySelector<HTMLElement>('[data-host="team-select-awaiting"]:not(:disabled)') ??
-      stack.querySelector<HTMLElement>('[data-host="strict-approve"]:not(:disabled)') ??
-      stack.querySelector<HTMLElement>('[data-host="approve"]:not(:disabled)') ??
-      stack.querySelector<HTMLElement>(
-        '[data-host]:not([data-host="update"]) button:not(:disabled), [data-host]:not([data-host="update"]) input:not(:disabled)'
-      ) ??
-      stack.querySelector<HTMLElement>(
-        'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])'
-      );
-    if (!target) return;
+    const target = findSafeHostFocusTarget(stack);
+    if (!stack || !target) return;
     const cur = document.activeElement;
     if (cur instanceof HTMLElement && !stack.contains(cur)) {
       modalReturnFocusRef.current = cur;
     }
     target.scrollIntoView({ block: "nearest", inline: "nearest" });
     target.focus();
-  }, []);
+  }, [findSafeHostFocusTarget]);
 
   // Global keyboard shortcuts: ⌘K (Command Palette), ⌘B (Toggle Sidebar), ⌘, (Settings), F6 (HostBar bridge)
   useEffect(() => {
@@ -1132,7 +1151,7 @@ export function App() {
           }
           return;
         }
-        if (stack?.querySelector('button:not(:disabled), input:not(:disabled)')) {
+        if (findSafeHostFocusTarget(stack)) {
           e.preventDefault();
           jumpToHostBar();
           return;
@@ -1166,7 +1185,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeModal, closeModal, openModal, jumpToHostBar]);
+  }, [activeModal, closeModal, openModal, jumpToHostBar, findSafeHostFocusTarget]);
 
   /** The copy of another Home: projects, sessions, turns and approvals are only over there. */
   const pairedRef = useRef(false);
@@ -3514,53 +3533,225 @@ export function App() {
     [loadTeamTemplates, selectedTemplateId]
   );
 
-  const orderedApprovals = useMemo(
-    () => prioritizeApproval(approvals, prioritizedApprovalId),
-    [approvals, prioritizedApprovalId]
+  const standaloneSummaryStatus =
+    standaloneSummary && detail?.id === standaloneSummary.id
+      ? (detail.integration?.status ?? standaloneSummary.integration_status)
+      : standaloneSummary?.integration_status;
+
+  const standaloneSummaryNeedsApproval = Boolean(
+    overview &&
+      standaloneSummary &&
+      (pendingBinding(standaloneSummary) || standaloneSummaryStatus === "unverified")
   );
 
-  useEffect(() => {
-    if (prioritizedApprovalId && !approvals.some((a) => a.approval_id === prioritizedApprovalId)) {
-      setPrioritizedApprovalId(null);
+  // Unified pending approval deck: strict approvals, team integration publish, and standalone task merges
+  // are managed in one sorted queue so at most ONE approval card is expanded at the top at any time.
+  const hostApprovalItems = useMemo<HostApprovalQueueItem[]>(() => {
+    const compactTitle = (raw: string | null | undefined, fallback: string): string => {
+      const line = (raw ?? "")
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find((s) => s.length > 0);
+      if (!line) return fallback;
+      return line.length > 72 ? `${line.slice(0, 71)}…` : line;
+    };
+
+    const items: HostApprovalQueueItem[] = [];
+
+    for (const a of approvals) {
+      const isTeam = Boolean(a.team_id);
+      const title = isTeam
+        ? compactTitle(parseTeamStrictContext(a, null, teams).goal, "协同执行")
+        : compactTitle(a.title, a.turn_id ? "回复消息" : "执行任务");
+      items.push({
+        key: `strict:${a.approval_id}`,
+        kind: "strict",
+        typeLabel: isTeam ? "协同执行" : a.turn_id ? "回复消息" : "高敏任务",
+        title,
+        createdAtMs: a.created_at_ms,
+        approvalId: a.approval_id,
+        turnId: a.turn_id,
+        teamId: a.team_id ?? null,
+        graphId: a.graph_id,
+      });
     }
-  }, [approvals, prioritizedApprovalId]);
+
+    if (activeProjectId) {
+      for (const t of teams) {
+        if (
+          t.project_id === activeProjectId &&
+          t.status === "awaiting_integration" &&
+          Boolean(t.integration_proposal)
+        ) {
+          items.push({
+            key: `integration:${t.team_id}`,
+            kind: "integration",
+            typeLabel: "协同发布",
+            title: compactTitle(t.goal, "协同候选分支"),
+            createdAtMs: t.updated_at_ms || t.created_at_ms,
+            teamId: t.team_id,
+          });
+        }
+      }
+    }
+
+    if (overview) {
+      const mergeSeen = new Set<string>();
+      const pushMerge = (g: GraphSummary, statusOverride?: string | null) => {
+        if (mergeSeen.has(g.id)) return;
+        const st = statusOverride ?? g.integration_status;
+        if (!pendingBinding(g) && st !== "unverified") return;
+        mergeSeen.add(g.id);
+        items.push({
+          key: `merge:${g.id}`,
+          kind: "merge",
+          typeLabel: "任务合并",
+          title: compactTitle(g.title, "当前任务"),
+          createdAtMs: g.updated_at_ms || g.created_at_ms,
+          graphId: g.id,
+        });
+      };
+      if (standaloneSummary) pushMerge(standaloneSummary, standaloneSummaryStatus);
+      for (const g of standalonePending) pushMerge(g);
+    }
+
+    return items;
+  }, [
+    approvals,
+    teams,
+    activeProjectId,
+    overview,
+    standaloneSummary,
+    standaloneSummaryStatus,
+    standalonePending,
+  ]);
+  hostApprovalItemsRef.current = hostApprovalItems;
+
+  const { active: activeHostApproval, others: otherHostApprovals } = useMemo(
+    () => resolveActiveHostApproval(hostApprovalItems, activeApprovalKey),
+    [hostApprovalItems, activeApprovalKey]
+  );
+
+  // Latch the currently displayed card before paint so newly arriving approvals never displace it;
+  // when the active card disappears or switches, bump activation seq to recalculate 700ms & scroll gates.
+  useLayoutEffect(() => {
+    const nextKey = activeHostApproval?.key ?? null;
+    if (nextKey !== activeApprovalKey) {
+      setActiveApprovalKey(nextKey);
+      if (nextKey !== null) {
+        setApprovalActivationSeq((n) => n + 1);
+      }
+    }
+  }, [activeHostApproval?.key, activeApprovalKey]);
+
+  useEffect(() => {
+    if (
+      activeHostApproval?.kind === "merge" &&
+      activeHostApproval.graphId &&
+      selectedGraphId !== activeHostApproval.graphId
+    ) {
+      setSelectedGraphId(activeHostApproval.graphId);
+    }
+  }, [activeHostApproval, selectedGraphId]);
+
+  const activeStrictApproval = useMemo(
+    () =>
+      activeHostApproval?.kind === "strict"
+        ? (approvals.find((a) => a.approval_id === activeHostApproval.approvalId) ?? null)
+        : null,
+    [activeHostApproval, approvals]
+  );
+
+  const activeIntegrationTeam = useMemo(
+    () =>
+      activeHostApproval?.kind === "integration"
+        ? (teams.find((t) => t.team_id === activeHostApproval.teamId) ?? null)
+        : null,
+    [activeHostApproval, teams]
+  );
+
+  const activeMergeSummary = useMemo(() => {
+    if (activeHostApproval?.kind !== "merge" || !activeHostApproval.graphId) return null;
+    if (standaloneSummary?.id === activeHostApproval.graphId) return standaloneSummary;
+    return standaloneGraphs.find((g) => g.id === activeHostApproval.graphId) ?? null;
+  }, [activeHostApproval, standaloneSummary, standaloneGraphs]);
+
+  type ApprovalTargetQuery =
+    | { kind: "strict"; teamId: string }
+    | { kind: "integration"; teamId: string }
+    | { kind: "turn"; turnId: string; approvalId?: string | null; graphId?: string | null }
+    | { kind: "key"; key: string };
+
+  const focusApprovalTarget = useCallback((query: ApprovalTargetQuery) => {
+    const items = hostApprovalItemsRef.current;
+    let match: HostApprovalQueueItem | undefined;
+    if (query.kind === "key") {
+      match = items.find((i) => i.key === query.key);
+    } else if (query.kind === "strict") {
+      match = items.find((i) => i.kind === "strict" && i.teamId === query.teamId);
+    } else if (query.kind === "integration") {
+      match = items.find((i) => i.kind === "integration" && i.teamId === query.teamId);
+    } else {
+      match =
+        (query.approvalId
+          ? items.find((i) => i.kind === "strict" && i.approvalId === query.approvalId)
+          : undefined) ??
+        items.find((i) => i.kind === "strict" && i.turnId === query.turnId) ??
+        (query.graphId
+          ? items.find((i) => i.kind === "strict" && i.graphId === query.graphId)
+          : undefined);
+    }
+
+    if (!match) {
+      setStatus("没有找到待批准的内容", "notice");
+      return;
+    }
+
+    const cur = document.activeElement;
+    if (cur instanceof HTMLElement && !hostStackRef.current?.contains(cur)) {
+      modalReturnFocusRef.current = cur;
+    }
+
+    if (match.kind === "integration" && match.teamId) {
+      dispatchTeamStore({ type: "SELECT_TEAM", teamId: match.teamId });
+    } else if (match.kind === "merge" && match.graphId) {
+      setSelectedGraphId(match.graphId);
+    }
+
+    if (match.key !== activeApprovalKeyRef.current) {
+      setActiveApprovalKey(match.key);
+      setApprovalActivationSeq((n) => n + 1);
+    }
+
+    setPendingApprovalFocus({
+      key: match.key,
+      kind: match.kind,
+      approvalId: match.approvalId,
+      teamId: match.teamId ?? undefined,
+      graphId: match.graphId ?? undefined,
+      seq: ++approvalFocusSeqRef.current,
+    });
+  }, []);
 
   const handleViewApproval = useCallback(
     (teamId: string, kind: "strict" | "integration") => {
-      if (kind === "strict") {
-        const match = approvalsRef.current.find((a) => a.team_id === teamId);
-        if (!match) {
-          setStatus("没有找到待批准的内容", "notice");
-          return;
-        }
-        setPrioritizedApprovalId(match.approval_id);
-        setPendingApprovalFocus({
-          kind: "strict",
-          teamId,
-          approvalId: match.approval_id,
-          seq: ++approvalFocusSeqRef.current,
-        });
-        return;
-      }
-      const match = teamsRef.current.find(
-        (t) =>
-          t.team_id === teamId &&
-          t.project_id === activeProjectIdRef.current &&
-          t.status === "awaiting_integration" &&
-          Boolean(t.integration_proposal)
-      );
-      if (!match) {
-        setStatus("没有找到待批准的内容", "notice");
-        return;
-      }
-      dispatchTeamStore({ type: "SELECT_TEAM", teamId: match.team_id });
-      setPendingApprovalFocus({
-        kind: "integration",
-        teamId: match.team_id,
-        seq: ++approvalFocusSeqRef.current,
-      });
+      focusApprovalTarget({ kind, teamId });
     },
-    []
+    [focusApprovalTarget]
+  );
+
+  const handleViewTurnApproval = useCallback(
+    (turnId: string, graphId?: string | null) => {
+      focusApprovalTarget({ kind: "turn", turnId, graphId });
+    },
+    [focusApprovalTarget]
+  );
+
+  const handleSelectQueuedApproval = useCallback(
+    (key: string) => {
+      focusApprovalTarget({ kind: "key", key });
+    },
+    [focusApprovalTarget]
   );
 
   const handleOpenTeamConversation = useCallback(
@@ -3618,19 +3809,21 @@ export function App() {
     [lists]
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!pendingApprovalFocus) return;
-    if (pendingApprovalFocus.kind === "strict") {
-      if (orderedApprovals[0]?.approval_id !== pendingApprovalFocus.approvalId) return;
-      const frame = window.requestAnimationFrame(() => {
-        const card = hostStackRef.current?.querySelector<HTMLElement>(
-          '[data-host="strict-approval"]'
-        );
+    if (activeHostApproval?.key !== pendingApprovalFocus.key) return;
+    const tryFocus = (): boolean => {
+      const stack = hostStackRef.current;
+      if (!stack) return false;
+      if (pendingApprovalFocus.kind === "strict") {
+        const card = stack.querySelector<HTMLElement>('[data-host="strict-approval"]');
         if (
           !card ||
-          !card.querySelector(`[data-strict-approval="${CSS.escape(pendingApprovalFocus.approvalId ?? "")}"]`)
+          !card.querySelector(
+            `[data-strict-approval="${CSS.escape(pendingApprovalFocus.approvalId ?? "")}"]`
+          )
         ) {
-          return;
+          return false;
         }
         const scrollBox = card.querySelector<HTMLElement>('[data-host-scroll="true"]');
         if (scrollBox) scrollBox.scrollTop = 0;
@@ -3638,43 +3831,58 @@ export function App() {
         const heading = card.querySelector<HTMLElement>('[data-host="strict-approval-heading"]');
         heading?.focus();
         setPendingApprovalFocus(null);
-      });
-      const timer = window.setTimeout(() => setPendingApprovalFocus(null), 3_000);
-      return () => {
-        window.cancelAnimationFrame(frame);
-        window.clearTimeout(timer);
-      };
-    }
-
-    const frame = window.requestAnimationFrame(() => {
-      const card = hostStackRef.current?.querySelector<HTMLElement>(
-        '[data-host="team-integration-approval"]'
-      );
-      if (
-        !card ||
-        !card.querySelector(
-          `[data-team-integration-binding="${CSS.escape(pendingApprovalFocus.teamId)}"]`
-        )
-      ) {
-        return;
+        return true;
       }
+
+      if (pendingApprovalFocus.kind === "integration") {
+        const card = stack.querySelector<HTMLElement>('[data-host="team-integration-approval"]');
+        if (
+          !card ||
+          !card.querySelector(
+            `[data-team-integration-binding="${CSS.escape(pendingApprovalFocus.teamId ?? "")}"]`
+          )
+        ) {
+          return false;
+        }
+        const scrollBox = card.querySelector<HTMLElement>('[data-host-scroll="true"]');
+        if (scrollBox) scrollBox.scrollTop = 0;
+        card.scrollIntoView({ block: "nearest" });
+        // Focus "查看变更" or the card heading — NEVER the approve button.
+        const inspectBtn = card.querySelector<HTMLButtonElement>(
+          '[data-host="team-inspect-diff"]:not(:disabled)'
+        );
+        const heading = card.querySelector<HTMLElement>('[data-host="team-integration-heading"]');
+        (inspectBtn ?? heading)?.focus();
+        setPendingApprovalFocus(null);
+        return true;
+      }
+
+      const card = stack.querySelector<HTMLElement>(
+        `[data-host="approval"][data-merge-approval="${CSS.escape(pendingApprovalFocus.graphId ?? "")}"]`
+      );
+      if (!card) return false;
       const scrollBox = card.querySelector<HTMLElement>('[data-host-scroll="true"]');
       if (scrollBox) scrollBox.scrollTop = 0;
       card.scrollIntoView({ block: "nearest" });
-      // Focus "查看变更" or the card heading — NEVER the approve button.
       const inspectBtn = card.querySelector<HTMLButtonElement>(
-        '[data-host="team-inspect-diff"]:not(:disabled)'
+        '[data-host="inspect-candidate"]:not(:disabled)'
       );
-      const heading = card.querySelector<HTMLElement>('[data-host="team-integration-heading"]');
+      const heading = card.querySelector<HTMLElement>('[data-host="merge-approval-heading"]');
       (inspectBtn ?? heading)?.focus();
       setPendingApprovalFocus(null);
+      return true;
+    };
+
+    if (tryFocus()) return;
+    const frame = window.requestAnimationFrame(() => {
+      void tryFocus();
     });
     const timer = window.setTimeout(() => setPendingApprovalFocus(null), 3_000);
     return () => {
       window.cancelAnimationFrame(frame);
       window.clearTimeout(timer);
     };
-  }, [pendingApprovalFocus, orderedApprovals, selectedTeamId, teams]);
+  }, [pendingApprovalFocus, activeHostApproval, activeStrictApproval, activeIntegrationTeam, activeMergeSummary]);
 
   const sessionTeams = useMemo(
     () => teams.filter((t) => t.project_id === activeProjectId && t.session_id === activeSessionId),
@@ -3725,25 +3933,17 @@ export function App() {
     () => countActiveTeamWorkers(teams, allLoadedTeamWorkers, activeProjectId),
     [teams, allLoadedTeamWorkers, activeProjectId]
   );
-  const hasTeamIntegrationPending = useMemo(
-    () =>
-      Boolean(activeProjectId) &&
-      teams.some(
-        (t) =>
-          t.project_id === activeProjectId &&
-          t.status === "awaiting_integration" &&
-          t.integration_proposal
-      ),
-    [teams, activeProjectId]
-  );
-  const hasAnyHostApproval =
-    approvals.length > 0 ||
-    Boolean(standaloneSummary && detail && detail.id === standaloneSummary.id && pendingBinding(detail)) ||
-    hasTeamIntegrationPending;
+  const hasAnyHostApproval = hostApprovalItems.length > 0;
 
   const buddy = buddyId ?? overview?.buddies[0]?.id ?? "";
   const pendingProposals = overview?.pending_proposal_total ?? 0;
-  const waitingElsewhere = standalonePending.filter((g) => g.id !== standaloneSummary?.id);
+  const queuedMergeGraphIds = useMemo(
+    () => new Set(hostApprovalItems.filter((i) => i.kind === "merge" && i.graphId).map((i) => i.graphId!)),
+    [hostApprovalItems]
+  );
+  const waitingElsewhere = standalonePending.filter(
+    (g) => g.id !== standaloneSummary?.id && !queuedMergeGraphIds.has(g.id)
+  );
   const waitingTotal = Math.max(
     waitingElsewhere.length,
     standalonePendingTotal - (standalonePending.length - waitingElsewhere.length)
@@ -3787,6 +3987,105 @@ export function App() {
     }, delay);
     return () => window.clearTimeout(timer);
   }, [visibleErrorToast, toastExpanded, toastHovered]);
+
+  // Dynamically bound `.error-toast` above the actual composer top edge (no hardcoded height),
+  // so expanding long error details in an empty 900x560 conversation with a multi-line draft
+  // scrolls internally and never overlaps the input box.
+  useLayoutEffect(() => {
+    if (!visibleErrorToast) {
+      setToastBounds(null);
+      return;
+    }
+    const stage = workbenchStageRef.current;
+    if (!stage) return;
+
+    const measure = () => {
+      const stageRect = stage.getBoundingClientRect();
+      if (stageRect.height <= 0) return;
+      const topbar = stage.querySelector<HTMLElement>(".main-topbar");
+      const baseTop = topbar
+        ? Math.max(8, Math.ceil(topbar.getBoundingClientRect().bottom - stageRect.top) + 6)
+        : 46;
+      const composer =
+        stage.querySelector<HTMLElement>(".cv-composer") ??
+        stage.querySelector<HTMLElement>(".cv-box") ??
+        stage.querySelector<HTMLElement>('[data-input="composer"]');
+
+      let top = baseTop;
+      let maxHeight: number;
+      if (composer) {
+        const composerTop = Math.floor(composer.getBoundingClientRect().top - stageRect.top);
+        const margin = 8;
+        const available = composerTop - baseTop - margin;
+        if (available >= 44) {
+          maxHeight = Math.min(260, available);
+        } else {
+          // Very tight vertical room: keep the toast strictly above the composer top edge.
+          top = Math.max(4, Math.min(baseTop, composerTop - 44 - margin));
+          maxHeight = Math.max(28, composerTop - top - margin);
+        }
+      } else {
+        maxHeight = Math.max(44, Math.min(260, Math.floor(stageRect.height - baseTop - 16)));
+      }
+
+      setToastBounds((prev) =>
+        prev && prev.top === top && prev.maxHeight === maxHeight ? prev : { top, maxHeight }
+      );
+    };
+
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    const observed = new Set<Element>();
+    const syncObserved = () => {
+      if (!ro) return;
+      const targets = [
+        stage,
+        hostStackRef.current,
+        stage.querySelector(".main-topbar"),
+        stage.querySelector(".session-col"),
+        stage.querySelector(".cv-composer"),
+        stage.querySelector(".cv-box"),
+        stage.querySelector('[data-input="composer"]'),
+      ].filter((el): el is Element => Boolean(el));
+      for (const el of targets) {
+        if (!observed.has(el)) {
+          observed.add(el);
+          ro.observe(el);
+        }
+      }
+    };
+
+    syncObserved();
+    measure();
+    const raf = window.requestAnimationFrame(() => {
+      syncObserved();
+      measure();
+    });
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            syncObserved();
+            measure();
+          })
+        : null;
+    const canvasBody = stage.querySelector(".cindy-canvas-body") ?? stage;
+    mo?.observe(canvasBody, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-empty"] });
+    window.addEventListener("resize", measure);
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener("resize", measure);
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }, [
+    visibleErrorToast,
+    toastExpanded,
+    activeSessionId,
+    drawerOpen,
+    drawerWidth,
+    sidebarCollapsed,
+    windowWidth,
+  ]);
 
   // P2 #15: Sidebar mounted exit lifecycle (immediate unmount under narrow viewport so docked drawer fits side-by-side).
   const [sidebarRendered, setSidebarRendered] = useState(!sidebarCollapsed);
@@ -3895,6 +4194,8 @@ export function App() {
         onOpenTeamDrawer={openTeamDrawerTo}
         onOpenAccountsSettings={() => openSettingsTo("accounts")}
         onJumpToHostBar={jumpToHostBar}
+        onViewTurnApproval={handleViewTurnApproval}
+        onViewTeamApproval={handleViewApproval}
         onInspectTeamIntegrationDiff={(t) => void inspectTeamIntegrationDiff(t)}
         onResumeTeam={handleResumeTeam}
         onTeamUserDecision={handleTeamUserDecision}
@@ -4231,35 +4532,73 @@ export function App() {
             </details>
           </HostAlert>
         )}
-        <HostStrictApprovalBar
-          approvals={orderedApprovals}
-          projects={v2Projects}
-          teams={teams}
-          busy={approvalBusy}
-          onRead={readApprovalBody}
-          onDecide={(d) => void decideApproval(d)}
+        {activeHostApproval?.kind === "strict" && activeStrictApproval && (
+          <HostStrictApprovalBar
+            approvals={[activeStrictApproval]}
+            projects={v2Projects}
+            teams={teams}
+            busy={approvalBusy}
+            activationKey={approvalActivationSeq}
+            onRead={readApprovalBody}
+            onDecide={(d) => void decideApproval(d)}
+          />
+        )}
+        {activeHostApproval?.kind === "integration" && activeIntegrationTeam && (
+          <HostTeamIntegrationBar
+            team={activeIntegrationTeam}
+            activeProjectId={activeProjectId}
+            activeSessionId={activeSessionId}
+            projects={v2Projects}
+            reviewedDiff={teamReviewedDiff}
+            mountedCm6Proof={mountedCm6Proof}
+            diffSurfaceAvailable={diffSurfaceAvailable}
+            diffVisible={teamDiffVisibleInCm6}
+            currentDiffGen={diffState.generation}
+            busy={teamBusy}
+            error={teamIntegrationError}
+            activationKey={approvalActivationSeq}
+            onInspectDiff={(t) => void inspectTeamIntegrationDiff(t)}
+            onApprove={(t, binding) => void handleApproveTeamIntegration(t, binding)}
+          />
+        )}
+        {overview && activeHostApproval?.kind === "merge" && activeMergeSummary && (
+          <HostApprovalBar
+            summary={activeMergeSummary}
+            detail={detail}
+            target={{
+              account: overview.account_id,
+              repoIdentity:
+                activeProjectMeta && activeProjectMeta.repo_path === activeMergeSummary.repo_path
+                  ? activeMergeSummary.repo_identity
+                  : overview.repo_identity,
+              repoPath: activeProjectMeta?.repo_path ?? overview.workspace_dir,
+            }}
+            review={review}
+            diffText={candidateDiffText}
+            busy={graphBusy}
+            activationKey={approvalActivationSeq}
+            mode="approval"
+            onApprove={(binding) => void integrate(activeMergeSummary.id, binding)}
+            onRecheck={() => void integrate(activeMergeSummary.id, null)}
+            onInspect={() => {
+              if (!candidate?.candidate_id) return;
+              const source: DiffSource = {
+                title: `待合并变更 · ${activeMergeSummary.title || "当前任务"}`,
+                text: candidate.diff,
+                state: candidate.diff_truncated ? "preview" : "complete",
+                totalBytes: candidate.diff_total_bytes,
+                target: { graphId: activeMergeSummary.id, candidateId: candidate.candidate_id },
+              };
+              openDiff(source);
+              if (candidate.diff_truncated) void loadFullDiff(source);
+            }}
+          />
+        )}
+        <HostApprovalQueueBar
+          items={otherHostApprovals}
+          onSelect={handleSelectQueuedApproval}
         />
-        <HostTeamIntegrationBar
-          teams={teams}
-          activeProjectId={activeProjectId}
-          activeSessionId={activeSessionId}
-          preferredTeamId={selectedTeamId}
-          projects={v2Projects}
-          reviewedDiff={teamReviewedDiff}
-          mountedCm6Proof={mountedCm6Proof}
-          diffSurfaceAvailable={diffSurfaceAvailable}
-          diffVisible={teamDiffVisibleInCm6}
-          currentDiffGen={diffState.generation}
-          busy={teamBusy}
-          error={teamIntegrationError}
-          onSelectTeam={(tid) => {
-            dispatchTeamStore({ type: "SELECT_TEAM", teamId: tid });
-            openDrawerTo("team");
-          }}
-          onInspectDiff={(t) => void inspectTeamIntegrationDiff(t)}
-          onApprove={(t, binding) => void handleApproveTeamIntegration(t, binding)}
-        />
-        {overview && standaloneSummary && (
+        {overview && standaloneSummary && !standaloneSummaryNeedsApproval && (
           <HostApprovalBar
             summary={standaloneSummary}
             detail={detail}
@@ -4274,20 +4613,10 @@ export function App() {
             review={review}
             diffText={candidateDiffText}
             busy={graphBusy}
+            mode="outcome"
             onApprove={(binding) => void integrate(standaloneSummary.id, binding)}
             onRecheck={() => void integrate(standaloneSummary.id, null)}
-            onInspect={() => {
-              if (!candidate?.candidate_id) return;
-              const source: DiffSource = {
-                title: `待合并变更 · ${standaloneSummary.title || "当前任务"}`,
-                text: candidate.diff,
-                state: candidate.diff_truncated ? "preview" : "complete",
-                totalBytes: candidate.diff_total_bytes,
-                target: { graphId: standaloneSummary.id, candidateId: candidate.candidate_id },
-              };
-              openDiff(source);
-              if (candidate.diff_truncated) void loadFullDiff(source);
-            }}
+            onInspect={() => undefined}
           />
         )}
         {waitingElsewhere.length > 0 && (
@@ -4313,6 +4642,7 @@ export function App() {
       </div>
 
       <div
+        ref={workbenchStageRef}
         className="workbench-stage"
         data-right-drawer-open={!pairedRemote && drawerOpen ? "true" : "false"}
       >
@@ -4605,11 +4935,14 @@ export function App() {
         {visibleErrorToast && (
           <div
             className={`error-toast motion-popover${visibleErrorToast.tone === "notice" ? " info-toast" : ""}`}
-            style={
-              !pairedRemote && drawerOpen && !drawerOverlay
+            style={{
+              ...(!pairedRemote && drawerOpen && !drawerOverlay
                 ? { right: `${Math.min(drawerWidth, drawerMaxWidthPx) + 12}px` }
-                : undefined
-            }
+                : {}),
+              ...(toastBounds
+                ? { top: `${toastBounds.top}px`, maxHeight: `${toastBounds.maxHeight}px` }
+                : {}),
+            }}
             role={visibleErrorToast.tone === "notice" ? "status" : "alert"}
             data-toast={visibleErrorToast.tone}
             onMouseEnter={() => setToastHovered(true)}

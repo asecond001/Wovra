@@ -286,6 +286,8 @@ export function SessionPanel({
   onOpenTeamDrawer,
   onOpenAccountsSettings,
   onJumpToHostBar,
+  onViewTurnApproval,
+  onViewTeamApproval,
   onInspectTeamIntegrationDiff,
   onResumeTeam,
   onTeamUserDecision,
@@ -344,6 +346,8 @@ export function SessionPanel({
   onOpenTeamDrawer?: (teamId?: string, workerId?: string) => void;
   onOpenAccountsSettings?: () => void;
   onJumpToHostBar?: () => void;
+  onViewTurnApproval?: (turnId: string, graphId?: string | null) => void;
+  onViewTeamApproval?: (teamId: string, kind: "strict" | "integration") => void;
   onInspectTeamIntegrationDiff?: (team: V2TeamRun) => void;
   onResumeTeam?: (
     teamId: string,
@@ -692,7 +696,14 @@ export function SessionPanel({
                   onCancelTurn={(id) => void cancelTurn(id)}
                   onHandoff={(id) => void toggleHandoff(id)}
                   onOpenGraph={onOpenGraph}
-                  onApprove={onJumpToHostBar}
+                  onApprove={
+                    row.kind === "turn"
+                      ? () =>
+                          onViewTurnApproval
+                            ? onViewTurnApproval(row.turn.turn_id, row.turn.graph_id)
+                            : onJumpToHostBar?.()
+                      : onJumpToHostBar
+                  }
                   onLogin={onOpenAccountsSettings}
                   onRetryWithModel={retryWithAnotherModel}
                   onResend={putBack}
@@ -727,6 +738,7 @@ export function SessionPanel({
                 onOpenWorkersDrawer={(tid, wid) => onOpenTeamDrawer(tid, wid)}
                 onOpenAccountsSettings={onOpenAccountsSettings}
                 onJumpToHostBar={onJumpToHostBar}
+                onViewApproval={onViewTeamApproval}
                 onInspectIntegrationDiff={onInspectTeamIntegrationDiff}
                 onResumeTeam={onResumeTeam}
                 onUserDecision={onTeamUserDecision}

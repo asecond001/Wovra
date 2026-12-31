@@ -50,6 +50,7 @@ export interface TeamOverviewCardProps {
   onOpenWorkersDrawer: (teamId: string, workerId?: string) => void;
   onOpenAccountsSettings: () => void;
   onJumpToHostBar: () => void;
+  onViewApproval?: (teamId: string, kind: "strict" | "integration") => void;
   onInspectIntegrationDiff: (team: V2TeamRun) => void;
   onResumeTeam: (
     teamId: string,
@@ -134,6 +135,7 @@ export function TeamOverviewCard({
   onOpenWorkersDrawer,
   onOpenAccountsSettings,
   onJumpToHostBar,
+  onViewApproval,
   onInspectIntegrationDiff,
   onResumeTeam,
   onUserDecision,
@@ -503,7 +505,12 @@ export function TeamOverviewCard({
           <div className="cv-actions">
             <strong>有任务要你批准后才执行</strong>
             <span className="cv-spring" />
-            <button type="button" className="cv-btn" data-action="team-jump-hostbar" onClick={onJumpToHostBar}>
+            <button
+              type="button"
+              className="cv-btn"
+              data-action="team-jump-hostbar"
+              onClick={() => (onViewApproval ? onViewApproval(team.team_id, "strict") : onJumpToHostBar())}
+            >
               查看并批准
             </button>
           </div>
@@ -573,7 +580,12 @@ export function TeamOverviewCard({
             >
               查看变更
             </button>
-            <button type="button" className="cv-btn" data-action="team-jump-hostbar" onClick={onJumpToHostBar}>
+            <button
+              type="button"
+              className="cv-btn"
+              data-action="team-jump-hostbar"
+              onClick={() => (onViewApproval ? onViewApproval(team.team_id, "integration") : onJumpToHostBar())}
+            >
               去批准
             </button>
           </div>

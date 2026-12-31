@@ -20,6 +20,8 @@ import {
   parseTeamStrictContext,
   parseUnifiedDiffSummary,
   prioritizeApproval,
+  resolveActiveHostApproval,
+  type HostApprovalQueueItem,
 } from "../src/renderer/HostBar";
 import type {
   GraphDetail,
@@ -460,5 +462,46 @@ test("HostBar helpers format readonly sentinel, team context, diff summaries, pa
   assert.deepEqual(
     prioritizeApproval([ap("a1"), ap("a2")], "missing").map((x) => x.approval_id),
     ["a1", "a2"]
+  );
+
+  // Unified approval queue selector: oldest waiting by default, sticky active card so new arrivals
+  // never displace what the user is viewing, and clean fallback when the active item resolves.
+  const qItem = (
+    key: string,
+    kind: HostApprovalQueueItem["kind"],
+    createdAtMs: number
+  ): HostApprovalQueueItem => ({
+    key,
+    kind,
+    typeLabel: kind === "strict" ? "协同执行" : kind === "integration" ? "协同发布" : "任务合并",
+    title: key,
+    createdAtMs,
+  });
+  const qA = qItem("strict:a1", "strict", 200);
+  const qB = qItem("integration:t1", "integration", 100);
+  const qC = qItem("merge:g1", "merge", 300);
+
+  // Empty queue returns null.
+  assert.deepEqual(resolveActiveHostApproval([], null), { active: null, others: [], ordered: [] });
+  // No latched key picks oldest waiting across all types (qB at t=100).
+  const initial = resolveActiveHostApproval([qA, qB, qC], null);
+  assert.equal(initial.active?.key, "integration:t1");
+  assert.deepEqual(
+    initial.others.map((i) => i.key),
+    ["strict:a1", "merge:g1"]
+  );
+  // While viewing qA (latched), an even older or newer arrival qB/qC NEVER displaces qA.
+  const latched = resolveActiveHostApproval([qA, qB, qC], "strict:a1");
+  assert.equal(latched.active?.key, "strict:a1");
+  assert.deepEqual(
+    latched.others.map((i) => i.key),
+    ["integration:t1", "merge:g1"]
+  );
+  // Once latched qA disappears, falls back to the oldest remaining item (qB).
+  const afterResolve = resolveActiveHostApproval([qC, qB], "strict:a1");
+  assert.equal(afterResolve.active?.key, "integration:t1");
+  assert.deepEqual(
+    afterResolve.others.map((i) => i.key),
+    ["merge:g1"]
   );
 });
