@@ -1195,6 +1195,159 @@ async function checkThemeAndLayout(page: Page): Promise<void> {
   equal("layout preset persisted", saved.preset_id, "code-review");
 }
 
+/** An edit must never lose text: neither the end of a long one nor the old one when saving fails. */
+async function checkMemoryEdits(page: Page): Promise<void> {
+  type Stored = { id: string; title: string; content: string };
+  const stored = async (title: string) =>
+    ((await withDaemon((s) => s.m1.m1Call("m1.memory.list", { limit: 100 }))) as { memories: Stored[] }).memories.filter(
+      (m) => m.title === title
+    );
+  const pendingOf = async (title: string) =>
+    ((await withDaemon((s) => s.m1.m1Call("m1.overview"))) as M1Overview).proposals.filter(
+      (p) => p.title === title && String(p.status).toLowerCase() === "pending"
+    ).length;
+  const add = async (title: string, content: string): Promise<string> => {
+    await page.js(`window.wovra.m1ProposeMemory({ scope: { kind: "user" }, title: ${JSON.stringify(title)}, content: ${JSON.stringify(content)} })
+      .then((p) => window.wovra.m1ApproveProposal(p.id, p.version, p.content_digest))`);
+    const [m] = await stored(title);
+    await page.until(`document.querySelector('[data-memory="${m.id}"] [data-action="edit-memory"]:not(:disabled)')`, `${title} listed`);
+    return m.id;
+  };
+  const edit = async (id: string, content: string, tail: string) => {
+    await page.click(`[data-memory="${id}"] [data-action="edit-memory"]`);
+    await page.until(`document.querySelector('[data-memory="${id}"] [data-memory-input="edit"]')`, "editor open");
+    const shown = await page.js<string>(`document.querySelector('[data-memory-input="edit"]').value`);
+    await page.js(`(() => { const e = document.querySelector('[data-memory-input="edit"]'); e.focus(); e.setSelectionRange(e.value.length, e.value.length); })()`);
+    await page.type(tail);
+    await page.until(`document.querySelector('[data-memory-input="edit"]').value.endsWith(${JSON.stringify(tail)})`, "typed");
+    return shown === content;
+  };
+  const save = () => page.click('[data-action="save-memory-edit"]');
+  const problem = (id: string) =>
+    page.until(`document.querySelector('[data-memory="${id}"] [data-memory-problem]')`, "the problem is shown with the memory");
+
+  await openSettings(page, "memory");
+  for (const [title, content] of [
+    ["长中文", `${"每次修改分页逻辑，都要检查断网重试。\n".repeat(60)}  末尾标记中文`],
+    ["长英文", `${"Always run the whole suite before merging. ".repeat(60)}end-marker-english `],
+  ]) {
+    const id = await add(title, content);
+    const row = `document.querySelector('[data-memory="${id}"]')`;
+    await page.click(`[data-memory="${id}"] [data-action="toggle-memory"]`);
+    await page.until(`${row}.querySelector("[data-memory-text]").dataset.clamp === "false"`, "expanded");
+    equal(
+      `memory: ${title} is expanded and edited as a whole`,
+      [
+        Buffer.byteLength(content) > 1000,
+        await page.js<boolean>(`${row}.querySelector("[data-memory-text]").textContent === ${JSON.stringify(content)}`),
+        await edit(id, content, "+改"),
+      ],
+      [true, true, true]
+    );
+    await save();
+    await page.until(`!${row}`, "old text replaced");
+    const now = await stored(title);
+    check(
+      `memory: ${title} is stored byte for byte after an edit`,
+      now.length === 1 && Buffer.from(now[0].content).equals(Buffer.from(`${content}+改`)),
+      { count: now.length, bytes: now.map((m) => Buffer.byteLength(m.content)), wanted: Buffer.byteLength(content) + 4 }
+    );
+  }
+
+  // Whatever fails, the old text stays, and nobody is left with two unawares.
+  const text = `${"失败时必须保留的内容。".repeat(50)}尾`;
+  const title = "写入失败";
+  const id = await add(title, text);
+  try {
+    for (const step of ["propose", "approve"] as const) {
+      testHooks.memoryWrite = (method) => {
+        if (method === step) throw new Error("ERR_STORAGE: disk full");
+      };
+      await edit(id, text, step);
+      await save();
+      await problem(id);
+      const now = await stored(title);
+      equal(
+        `memory: a failed ${step} keeps the old text, the draft and no second one`,
+        [
+          now.map((m) => [m.id, m.content === text]),
+          await pendingOf(title),
+          await page.js<boolean>(`document.querySelector('[data-memory-input="edit"]').value.endsWith("${step}")`),
+        ],
+        [[[id, true]], 0, true]
+      );
+      testHooks.memoryWrite = undefined;
+      await page.click(`[data-memory="${id}"] .set-form .set-actions button`);
+    }
+
+    // The new text cannot be read back: the old one is not deleted, and the user is told of both.
+    testHooks.memoryWrite = (method) => {
+      if (method === "approve") {
+        testHooks.afterList = async () => {
+          throw new Error("ERR_STORAGE: read failed");
+        };
+      }
+      check("memory: nothing is deleted before the new text was read back", method !== "delete");
+    };
+    await edit(id, text, "未核对");
+    await save();
+    await problem(id);
+    testHooks.afterList = undefined;
+    testHooks.memoryWrite = undefined;
+    const unread = await stored(title);
+    equal("memory: without reading it back the old text stays", [unread.length, unread.some((m) => m.id === id && m.content === text)], [2, true]);
+    await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: unread.find((m) => m.id !== id)!.id }));
+
+    testHooks.memoryWrite = (method) => {
+      if (method === "delete") throw new Error("ERR_STORAGE: busy");
+    };
+    await edit(id, text, "删不掉");
+    await save();
+    await problem(id);
+    testHooks.memoryWrite = undefined;
+    const two = await stored(title);
+    equal(
+      "memory: if the old text cannot be deleted both are there and the user is told",
+      [
+        two.length,
+        (await page.text(`[data-memory="${id}"] [data-memory-problem]`)).includes("没有删除"),
+        await page.js<boolean>(`(() => {
+          const r = document.querySelector("[data-memory-problem]").getBoundingClientRect();
+          const v = document.querySelector(".settings-content-body").getBoundingClientRect();
+          return r.top >= v.top && r.bottom <= v.bottom;
+        })()`),
+      ],
+      [2, true, true]
+    );
+    for (const m of two) await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: m.id }));
+  } finally {
+    testHooks.memoryWrite = undefined;
+    testHooks.afterList = undefined;
+  }
+
+  // Deleted in another window while it is being edited: the draft stays, nothing is brought back.
+  const other = await add("别处删除", text);
+  await edit(other, text, "我的修改");
+  await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: other }));
+  await save();
+  await problem(other);
+  equal(
+    "memory: an edit does not bring back what was deleted elsewhere, and keeps the user's words",
+    [
+      (await stored("别处删除")).length,
+      await page.js<boolean>(`document.querySelector('[data-memory-input="edit"]').value.endsWith("我的修改")`),
+      await page.js<boolean>(`document.querySelector('[data-action="save-memory-edit"]').disabled`),
+    ],
+    [0, true, true]
+  );
+  await page.click(`[data-memory="${other}"] .set-form .set-actions button`);
+  await page.until(`!document.querySelector('[data-memory="${other}"]')`, "deleted memory leaves with its draft");
+  for (const name of ["长中文", "长英文"]) {
+    for (const m of await stored(name)) await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: m.id }));
+  }
+  await closeSettings(page);
+}
+
 async function checkMemory(page: Page): Promise<void> {
   await openSettings(page, "memory");
   const p = await page.js<{ id: string; version: number; content_digest: string }>(
@@ -1215,6 +1368,7 @@ async function checkMemory(page: Page): Promise<void> {
   await page.click(`[data-proposal="${p.id}"] [data-action="approve-proposal"]`);
   await page.until(`document.querySelector("[data-memory]")?.innerText.includes("合入前必须跑组合测试")`, "memory listed");
   await page.click('[data-memory] [data-action="edit-memory"]');
+  await page.until(`document.querySelector('[data-memory-input="edit"]')`, "editor open");
   await page.js(`document.querySelector('[data-memory-input="edit"]').select()`);
   await page.type("合入前必须跑全部测试");
   await page.click('[data-action="save-memory-edit"]');
@@ -3115,6 +3269,14 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
         return [on("m2-session"), on("m2-role"), on("m2-access-mode")];
       })()`),
       [["main"], ["read", "submit"], ["only"]]
+    );
+    const deciding = () =>
+      page.js<string[]>(`["device", "roles", "access"].map((k) =>
+        document.querySelector('[data-m2-pairing="pair-iphone-1"] [data-m2="decision-' + k + '"]').textContent)`);
+    equal("m2 ui: the decision says which device gets what", (await deciding()).slice(1), ["可以查看对话、发送消息", "workspace「主对话」"]);
+    check(
+      "m2 ui: conversations are listed under their project",
+      await page.js<boolean>(`[...document.querySelectorAll('[data-m2-pairing="pair-iphone-1"] [data-m2-session]')].every((e) => e.closest("[data-m2-project]"))`)
     );
     await page.click('[data-m2-pairing="pair-iphone-1"] [data-m2-session="main"]');
     await page.until(
@@ -7417,7 +7579,21 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
         return;
       }
       if (req.url?.startsWith("/v1/devices")) {
-        res.end(JSON.stringify({ v: 1, devices: [] }));
+        if (req.url === "/v1/devices/revoke_conditional") {
+          res.end(JSON.stringify({ found: true, key_matched: true }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            v: 1,
+            devices: Array.from({ length: 8 }, (_, i) => ({
+              device_id: `acct-${i}`,
+              display_name: `账号设备 ${i}`,
+              platform: "ios",
+              role: "ios_companion",
+            })),
+          })
+        );
         return;
       }
       if (req.url === "/v1/auth/signout") {
@@ -7501,8 +7677,33 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     // Signing out asks first, then opens the setup again.
     await openSettings(page, "devices");
     await page.until(`document.querySelector('[data-panel="home-relay"]').innerText.includes("e2e@example.com")`, "account shown");
+    // Many devices push the account far down; what is asked has to appear where it was asked for.
+    const inView = (selector: string) =>
+      page.js<[boolean, boolean, string]>(`(() => {
+        const box = document.querySelector(${JSON.stringify(selector)}).closest(".set-confirm");
+        const r = box.getBoundingClientRect();
+        const v = document.querySelector(".settings-content-body").getBoundingClientRect();
+        return [r.top >= v.top && r.bottom <= v.bottom, box.contains(document.activeElement), box.querySelector("span").textContent];
+      })()`);
+    page.win.setContentSize(900, 560);
+    await page.until(`window.innerHeight <= 580 && document.querySelector('[data-action="revoke-device-acct-7"]')`, "devices of the account listed");
+    await page.click('[data-action="revoke-device-acct-7"]');
+    const removing = await inView('[data-action="confirm-revoke-acct-7"]');
+    check(
+      "phase4: removing a device from the account says that its pairings stay and how to end them",
+      removing[0] && removing[1] && ["账号设备 7", "只会删除账号中的记录", "仍能访问", "要彻底断开"].every((t) => removing[2].includes(t)),
+      removing
+    );
     await page.click('[data-action="home-reset-onboarding"]');
     await page.until(`document.querySelector('[data-action="confirm-reset-onboarding"]')`, "sign-out asks first");
+    const leaving = await inView('[data-action="confirm-reset-onboarding"]');
+    check(
+      "phase4: signing out asks in view, with the focus, naming the account and what follows",
+      leaving[0] && leaving[1] && ["e2e@example.com", "登录凭据会被清除", "已有配对会保留"].every((t) => leaving[2].includes(t)),
+      leaving
+    );
+    page.win.setContentSize(1440, 900);
+    await page.until(`window.innerWidth >= 1400`, "size restored");
     equal(
       "phase4: nothing is signed out before it is confirmed",
       await page.js(`window.wovra.v2OnboardingStatus({ include_probes: false }).then((o) => o.auth_mode)`),
@@ -7739,6 +7940,7 @@ async function scenario(): Promise<number> {
   await checkDiff(first);
   await checkThemeAndLayout(first);
   await checkMemory(first);
+  await checkMemoryEdits(first);
 
   const { graph_id } = await first.js<{ graph_id: string }>(
     `window.wovra.m1SetupDemoGraph("semantic_conflict").then(async (g) => {

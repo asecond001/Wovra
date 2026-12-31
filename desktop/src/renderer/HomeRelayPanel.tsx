@@ -24,7 +24,7 @@ import {
   shouldUpdateRevocationReport,
 } from "./onboardingState";
 import { encodeQr } from "./qr";
-import { Notice, Row, Section, Switch } from "./settingsUi";
+import { Confirm, Notice, Row, Section, Switch } from "./settingsUi";
 
 export interface HomeRelayPanelProps {
   modalSessionId?: number;
@@ -115,7 +115,7 @@ export function HomeRelayPanel({
   const [revocationReport, setRevocationReport] = useState<V2HomeRevokeDeviceResult | null>(null);
 
   // Onboarding reset confirm
-  const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmReset, setConfirmReset] = useState<"account" | "cleanup" | null>(null);
 
   // Names of removed devices, for the report that outlives their row
   const removedNamesRef = useRef(new Map<string, string>());
@@ -475,6 +475,9 @@ export function HomeRelayPanel({
       setConfirmRevoke(null);
       await loadDevicesPage(0, false);
       if (res.revoked) onStatus(`已移除 ${confirm.name}`);
+      else if (confirm.targetSource === "account" && res.account === "revoked") {
+        onStatus(`已从账号移除 ${confirm.name}`);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       const msg = errorText(err);
@@ -501,7 +504,7 @@ export function HomeRelayPanel({
       if (!mountedRef.current) return;
       succeeded = true;
       onOnboardingChange?.(next);
-      setConfirmReset(false);
+      setConfirmReset(null);
       await refreshHome();
       if (!mountedRef.current) return;
       onStatus("已退出 Wovra 账号");
@@ -514,7 +517,7 @@ export function HomeRelayPanel({
       await onRefreshOnboardingAndHomeRef.current?.();
     } finally {
       if (mountedRef.current) {
-        if (!succeeded) setConfirmReset(false);
+        if (!succeeded) setConfirmReset(null);
         setBusy(false);
       }
     }
@@ -554,17 +557,28 @@ export function HomeRelayPanel({
     removedNamesRef.current.get(deviceId) ||
     deviceId;
 
-  const confirmBox = (confirm: PendingRevokeConfirm, action: string) => (
-    <div className="set-confirm" role="alert">
-      <span>
-        {confirm.targetSource === "account"
-          ? `从 Wovra 账号中移除 ${confirm.name}？`
-          : `移除 ${confirm.name}？它会立即断开，再次使用需要重新配对。`}
-      </span>
-      <div className="set-actions">
-        <button type="button" className="set-btn" onClick={() => setConfirmRevoke(null)}>
-          取消
-        </button>
+  /** wovrad touches only the account then: whoever is paired with the device goes on letting it in. */
+  const accountOnly = (source: V2RevokeTargetSource) => source === "account";
+  const isPairedHere = (deviceId: string, paired?: ReadonlySet<string>) =>
+    paired?.has(deviceId) === true ||
+    directoryRows.some(
+      (r) => r.device.device_id === deviceId && r.sources.includes("home") && !r.device.revoked
+    );
+  const afterAccountRemoval = (deviceId: string, paired?: ReadonlySet<string>) =>
+    homeStatus?.daemon_role_mode === "paired-remote"
+      ? `它可能仍能访问对话。要彻底断开，请在${homeStatus.remote?.target.display_name ? ` ${homeStatus.remote.target.display_name} ` : "保存对话的设备"}上移除它。`
+      : isPairedHere(deviceId, paired)
+        ? "它仍能访问这台电脑上的对话。要彻底断开，还要在「已配对的设备」中移除它。"
+        : "它没有与这台电脑配对。如果与其他设备配对过，它仍能访问那里的对话，要彻底断开，请在那台设备上移除它。";
+
+  const confirmBox = (
+    confirm: PendingRevokeConfirm,
+    action: string,
+    paired?: ReadonlySet<string>
+  ) => (
+    <Confirm
+      onCancel={() => setConfirmRevoke(null)}
+      action={
         <button
           type="button"
           className="set-btn"
@@ -573,10 +587,14 @@ export function HomeRelayPanel({
           disabled={busy || directoryStale}
           onClick={() => void handleRevokeDevice(confirm)}
         >
-          移除
+          {accountOnly(confirm.targetSource) ? "从账号移除" : "移除"}
         </button>
-      </div>
-    </div>
+      }
+    >
+      {accountOnly(confirm.targetSource)
+        ? `从账号移除 ${confirm.name}？只会删除账号中的记录。${afterAccountRemoval(confirm.deviceId, paired)}`
+        : `移除 ${confirm.name}？它会立即断开，再次使用需要重新配对。`}
+    </Confirm>
   );
 
   const hasKeyConflict = (row: DirectoryDeviceRow) =>
@@ -586,7 +604,7 @@ export function HomeRelayPanel({
     );
 
   /** The button, the confirmation and the warning for one row, bound to its key and its source. */
-  const removalFor = (row: DirectoryDeviceRow) => {
+  const removalFor = (row: DirectoryDeviceRow, paired?: ReadonlySet<string>) => {
     const d = row.device;
     const key = d.ed25519_pubkey ?? null;
     const confirming = isConfirming(row.targetSource, d.device_id, key);
@@ -608,12 +626,12 @@ export function HomeRelayPanel({
             })
           }
         >
-          移除
+          {accountOnly(row.targetSource) ? "从账号移除" : "移除"}
         </button>
       ),
       confirm:
         confirming && confirmRevoke
-          ? confirmBox(confirmRevoke, `confirm-revoke-${d.device_id}`)
+          ? confirmBox(confirmRevoke, `confirm-revoke-${d.device_id}`, paired)
           : null,
       warning: hasKeyConflict(row) ? (
         <div className="set-note" data-tone="warn" data-device-key-conflict="true">
@@ -625,9 +643,9 @@ export function HomeRelayPanel({
     };
   };
 
-  const directoryRow = (row: DirectoryDeviceRow) => {
+  const directoryRow = (row: DirectoryDeviceRow, paired: ReadonlySet<string>) => {
     const d = row.device;
-    const removal = removalFor(row);
+    const removal = removalFor(row, paired);
     const isSelf = d.device_id === thisDeviceId;
     return (
       <Row
@@ -672,7 +690,7 @@ export function HomeRelayPanel({
       );
       return row ? removalFor(row) : null;
     },
-    others: (shown, withSelf) =>
+    others: (shown, paired, withSelf) =>
       directoryRows
         .filter((row) => {
           if (row.device.device_id === thisDeviceId) return withSelf;
@@ -688,7 +706,7 @@ export function HomeRelayPanel({
           // who still gets in; anywhere else the user has to know that it might.
           return badge === "active" || homeStatus?.daemon_role_mode === "paired-remote";
         })
-        .map(directoryRow),
+        .map((row) => directoryRow(row, paired)),
     after: nextOffset !== null && !directoryStale && (
       <button
         type="button"
@@ -803,6 +821,33 @@ export function HomeRelayPanel({
     </Row>
   );
 
+  const accountName =
+    onboarding?.account?.email ?? onboarding?.account?.display_name ?? "Wovra 账号";
+  const resetBox = (
+    <Confirm
+      onCancel={() => setConfirmReset(null)}
+      action={
+        <button
+          type="button"
+          className="set-btn"
+          data-kind="danger"
+          data-action="confirm-reset-onboarding"
+          disabled={busy}
+          onClick={() => void handleResetOnboarding()}
+        >
+          {signedIn ? "退出登录" : "清除"}
+        </button>
+      }
+    >
+      {signedIn
+        ? `退出 ${accountName}？这台电脑上的登录凭据会被清除，并重新开始设置。`
+        : "清除旧的登录凭据？这台电脑会重新开始设置。"}
+      {homeStatus?.home_mode === "remote_self_hosted_home"
+        ? `与 ${homeName} 的连接会断开。`
+        : "对话和已有配对会保留。"}
+    </Confirm>
+  );
+
   return (
     <div
       className="set"
@@ -837,43 +882,24 @@ export function HomeRelayPanel({
         </Notice>
       )}
       {onboarding?.session_cleanup_pending && (
-        <Notice
-          data-home-cleanup-pending="true"
-          actions={
-            !confirmReset && (
-              <button
-                type="button"
-                className="set-btn"
-                data-action="home-retry-cleanup"
-                disabled={busy}
-                onClick={() => setConfirmReset(true)}
-              >
-                立即清除
-              </button>
-            )
-          }
-        >
-          这台电脑上还留有旧的登录凭据
-        </Notice>
-      )}
-      {confirmReset && (
-        <div className="set-confirm" role="alert">
-          <span>退出 Wovra 账号？这台电脑上的登录凭据会被清除，对话会保留。</span>
-          <div className="set-actions">
-            <button type="button" className="set-btn" onClick={() => setConfirmReset(false)}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="set-btn"
-              data-kind="danger"
-              data-action="confirm-reset-onboarding"
-              disabled={busy}
-              onClick={() => void handleResetOnboarding()}
-            >
-              退出登录
-            </button>
+        <div className="set-notice" data-tone="warn" role="alert" data-home-cleanup-pending="true">
+          <div className="set-row">
+            <div className="set-row-text">这台电脑上还留有旧的登录凭据</div>
+            {confirmReset !== "cleanup" && (
+              <div className="set-row-control">
+                <button
+                  type="button"
+                  className="set-btn"
+                  data-action="home-retry-cleanup"
+                  disabled={busy}
+                  onClick={() => setConfirmReset("cleanup")}
+                >
+                  立即清除
+                </button>
+              </div>
+            )}
           </div>
+          {confirmReset === "cleanup" && resetBox}
         </div>
       )}
       {breakdown &&
@@ -1021,17 +1047,18 @@ export function HomeRelayPanel({
             label="Wovra 账号"
             note={onboarding?.account?.session === "expired" ? "登录已过期，请退出后重新登录" : undefined}
             tone="warn"
+            below={confirmReset === "account" && resetBox}
           >
             <span className="set-value">
               {onboarding?.account?.email ?? onboarding?.account?.display_name ?? "已登录"}
             </span>
-            {!confirmReset && (
+            {confirmReset !== "account" && (
               <button
                 type="button"
                 className="set-btn"
                 data-action="home-reset-onboarding"
                 disabled={busy}
-                onClick={() => setConfirmReset(true)}
+                onClick={() => setConfirmReset("account")}
               >
                 退出登录
               </button>

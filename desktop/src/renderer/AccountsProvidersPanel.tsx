@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { V2ProviderId, V2ProviderQuota, V2ProviderStatus } from "../shared/types";
 import { errorText } from "./errors";
-import { Row, Section } from "./settingsUi";
+import { Confirm, Row, Section } from "./settingsUi";
 
 const LOGIN_ERRORS: Record<string, string> = {
   ERR_LOGIN_FAILED: "登录没有完成，请重试",
@@ -194,16 +194,9 @@ export function AccountsProvidersPanel({
                       </div>
                     ))}
                   {confirmLogout === p.provider && (
-                    <div className="set-confirm" role="alert">
-                      <span>退出后，这台电脑上的 {PROVIDER_NAMES[p.provider]} 也会退出登录。</span>
-                      <div className="set-actions">
-                        <button
-                          type="button"
-                          className="set-btn"
-                          onClick={() => setConfirmLogout(null)}
-                        >
-                          取消
-                        </button>
+                    <Confirm
+                      onCancel={() => setConfirmLogout(null)}
+                      action={
                         <button
                           type="button"
                           className="set-btn"
@@ -214,8 +207,11 @@ export function AccountsProvidersPanel({
                         >
                           退出登录
                         </button>
-                      </div>
-                    </div>
+                      }
+                    >
+                      退出 {p.account_label ?? PROVIDER_NAMES[p.provider]}？这台电脑上的{" "}
+                      {PROVIDER_NAMES[p.provider]} 也会退出登录。
+                    </Confirm>
                   )}
                 </>
               }

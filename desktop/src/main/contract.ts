@@ -194,6 +194,7 @@ function memory(m: Obj): MemoryEntry {
     scope: obj(m.scope) as MemoryEntry["scope"],
     title: str(m.title),
     content: str(m.content),
+    content_truncated: m.content_truncated === true,
     version: num(m.version),
     expires_at_ms: expiry(m.expires_at_ms),
     deleted: m.deleted === true,

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { M1Overview, MemoryEntry, MemoryScope, MemoryScopeInput, V2Project } from "../shared/types";
 import { errorText } from "./errors";
 import { usePages } from "./pages";
-import { Row, Section } from "./settingsUi";
+import { Confirm, Notice, Row, Section } from "./settingsUi";
 import "./settings.css";
 
 type ScopeKind = MemoryScopeInput["kind"];
@@ -19,7 +19,8 @@ export const EMPTY_MEMORY_FORM: MemoryForm = { scope: "project", title: "", cont
 const MAX_TITLE = 200;
 const MAX_CONTENT = 8 * 1024;
 const encoder = new TextEncoder();
-const fits = (text: string, max: number) => encoder.encode(text.trim()).length <= max;
+const fits = (text: string, max: number, trimmed = true) =>
+  encoder.encode(trimmed ? text.trim() : text).length <= max;
 
 const TooLong = () => (
   <span className="set-note" data-tone="warn" data-memory-too-long>
@@ -64,6 +65,19 @@ function scopeInput(scope: MemoryScope, workspaceId: string): MemoryScopeInput |
  */
 const proposer = (by: string) => (/^user\b/.test(by) ? null : `${by} 想记住`);
 
+/** The line breaks of `original`, which a text field turns into plain ones. */
+const withLineBreaksOf = (original: string, text: string) =>
+  original.includes("\r\n") && !/(^|[^\r])\n/.test(original)
+    ? text.replace(/\r?\n/g, "\r\n")
+    : text;
+
+/** How an edit ended when it was not simply saved. `at` is the memory it is shown with. */
+interface EditProblem {
+  at: string;
+  text: string;
+  detail?: string;
+}
+
 const isLong = (text: string) => text.length > 160 || text.split("\n").length > 3;
 
 interface Expiring {
@@ -102,9 +116,11 @@ interface Cache {
   key: string;
   /** Full text of shortened proposals, by the version it was read at. */
   fullText: Record<string, Expiring & { content: string; linked_memory_id: string | null }>;
+  /** Whole memories that the overview shortens and the pages do not have yet. */
+  memories: Record<string, MemoryEntry>;
 }
 
-const emptyCache = (key: string): Cache => ({ key, fullText: {} });
+const emptyCache = (key: string): Cache => ({ key, fullText: {}, memories: {} });
 
 /**
  * wovrad's `memory_revision`, as far as this window knows it: from the overview or from a
@@ -161,7 +177,14 @@ export function MemoryPanel({
 }) {
   const [busy, setBusy] = useState(false);
   const [adding, setAdding] = useState(false);
-  const [editing, setEditing] = useState<{ id: string; content: string } | null>(null);
+  const [editing, setEditing] = useState<{
+    /** The whole memory as it was read when the edit began. */
+    base: MemoryEntry;
+    content: string;
+    /** It was changed or deleted elsewhere since: nothing may be saved over that. */
+    conflict: boolean;
+  } | null>(null);
+  const [problem, setProblem] = useState<EditProblem | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
 
@@ -172,7 +195,7 @@ export function MemoryPanel({
   const keyAt = (rev: number) => `${rev}:${view}`;
   const cacheKey = keyAt(revision);
   const [cache, setCache] = useState<Cache>(() => emptyCache(cacheKey));
-  const { fullText } = cache.key === cacheKey ? cache : emptyCache(cacheKey);
+  const { fullText, memories: whole } = cache.key === cacheKey ? cache : emptyCache(cacheKey);
   const generation = useRef(0);
   const invalidate = () => {
     generation.current++;
@@ -213,12 +236,19 @@ export function MemoryPanel({
   const [expiries, setExpiries] = useState(0);
   const older = usePages(`${revision}:${expiries}:${owner}`, listMemories, onStatus);
   const listed = useMemo(() => {
-    const byId = new Map([...older.items, ...overview.memories].map((m) => [m.id, m]));
+    const byId = new Map(overview.memories.map((m) => [m.id, m]));
+    // The overview shortens long texts and the pages do not, so of one version the whole text wins.
+    for (const m of [...older.items, ...Object.values(whole)]) {
+      const has = byId.get(m.id);
+      if (!has || m.version > has.version || (m.version === has.version && has.content_truncated)) {
+        byId.set(m.id, m);
+      }
+    }
     // Overview order first, then the older pages.
     return [...new Set([...overview.memories, ...older.items].map((m) => m.id))].map(
       (id) => byId.get(id)!
     );
-  }, [older.items, overview.memories]);
+  }, [older.items, overview.memories, whole]);
   const memories = listed.filter(isAlive);
   // Whether there is more than the overview shows is known only after asking for it.
   const { loadMore } = older;
@@ -336,21 +366,183 @@ export function MemoryPanel({
       return p.status === "deduplicated" ? "已有相同的记忆" : "已添加记忆";
     });
 
-  /** A memory cannot be changed in place: the new text is saved first, then the old is deleted. */
-  const change = (m: MemoryEntry, next: string) =>
-    run("修改记忆", async () => {
-      const target = scopeInput(m.scope, overview.workspace_id);
-      if (!target) throw new Error("这条记忆不能修改");
-      const p = await save({ scope: target, title: m.title, content: next.trim() });
-      setEditing(null);
-      if (p.status === "deduplicated") {
-        return p.linked_memory_id === m.id ? "内容没有变化" : "已有相同的记忆，没有修改";
+  /** The whole memory as wovrad has it now, or null if there is none any more. */
+  const findMemory = async (id: string) => {
+    for (let cursor: string | null = null; ; ) {
+      const page = await window.wovra.m1ListMemories(cursor);
+      const entry = page.memories.find((m) => m.id === id && isAlive(m)) ?? null;
+      if (entry?.content_truncated) throw new Error("没有读到全文");
+      if (entry || page.next_cursor === null || page.next_cursor === cursor) {
+        return { entry, memory_revision: page.memory_revision };
       }
-      const r = await window.wovra.m1DeleteMemory(m.id);
-      if (!r.logical_deleted) return "已保存新内容，但旧记忆没有删除，请手动删除";
-      setGone((prev) => new Set(prev).add(m.id));
-      return "已修改记忆";
+      cursor = page.next_cursor;
+    }
+  };
+
+  const toggle = async (m: MemoryEntry, show: boolean) => {
+    if (show && m.content_truncated) {
+      if (busy) return;
+      setBusy(true);
+      try {
+        const read = await readInto(findMemory(m.id), (c, { entry }) => ({
+          memories: entry ? { ...c.memories, [m.id]: entry } : c.memories,
+        }));
+        if (!read?.entry) {
+          onStatus("内容刚刚变过，请重新查看");
+          return;
+        }
+      } catch (err) {
+        onStatus(`读取记忆失败: ${errorText(err)}`);
+        return;
+      } finally {
+        setBusy(false);
+      }
+    }
+    setOpen((prev) => {
+      const next = new Set(prev);
+      if (show) next.add(m.id);
+      else next.delete(m.id);
+      return next;
     });
+  };
+
+  /** Starts from what wovrad has at this moment, never from what the list shows. */
+  const startEdit = async (id: string) => {
+    if (busy) return;
+    setBusy(true);
+    setConfirmDelete(null);
+    setProblem(null);
+    try {
+      const { entry } = await findMemory(id);
+      if (entry) {
+        setEditing({ base: entry, content: entry.content, conflict: false });
+      } else {
+        await refresh().catch(() => undefined);
+        onStatus("这条记忆已在别处删除");
+      }
+    } catch (err) {
+      setProblem({ at: id, text: "没有读到全文，暂时不能编辑，请重试", detail: errorText(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /**
+   * A memory cannot be changed in place: the new text is saved and read back first, and only then
+   * the old one is deleted. Whatever fails on the way, the old one stays, and whoever ends up with
+   * both is told so.
+   */
+  const replace = async (
+    base: MemoryEntry,
+    content: string
+  ): Promise<{ closed: boolean; conflict?: boolean; problem?: EditProblem; done?: string }> => {
+    const kept = (text: string, err?: unknown) => ({
+      closed: false,
+      problem: { at: base.id, text, detail: err === undefined ? undefined : errorText(err) },
+    });
+    const both = (text: string, err?: unknown) => ({ ...kept(text, err), closed: true });
+    const same = (now: MemoryEntry | null) =>
+      now !== null &&
+      now.version === base.version &&
+      now.title === base.title &&
+      now.content === base.content;
+
+    const target = scopeInput(base.scope, overview.workspace_id);
+    if (!target) return kept("这条记忆不能修改");
+    try {
+      if (!same((await findMemory(base.id)).entry)) {
+        return {
+          ...kept("这条记忆已在别处修改或删除，没有保存。请复制需要的内容，取消后重新编辑"),
+          conflict: true,
+        };
+      }
+    } catch (err) {
+      return kept("无法核对原来的内容，没有保存，请重试", err);
+    }
+
+    const title = base.title || [...content.trim().split("\n")[0].trim()].slice(0, 40).join("");
+    invalidate();
+    let p;
+    try {
+      p = await window.wovra.m1ProposeMemory({ scope: target, title, content });
+    } catch (err) {
+      return kept("没有保存，原来的记忆还在，请重试", err);
+    }
+    if (p.status === "pending") {
+      let failed: unknown = null;
+      await window.wovra
+        .m1ApproveProposal(p.id, p.version, p.content_digest)
+        .catch((err: unknown) => (failed = err));
+      try {
+        // Also after an error, as the reply may have been all that was lost.
+        p = await window.wovra.m1GetProposal(p.id);
+      } catch (err) {
+        return both("无法确认新内容是否已保存，这条旧内容没有删除。请核对，如有两条请删除一条", err);
+      }
+      if (p.status === "pending") {
+        await window.wovra.m1RejectProposal(p.id, p.version).catch(() => undefined);
+        return kept("没有保存，原来的记忆还在，请重试", failed ?? undefined);
+      }
+    }
+    if (p.status === "deduplicated") {
+      return kept(
+        p.linked_memory_id === base.id
+          ? "只有大小写或首尾空白不同，没有保存"
+          : "已有相同的记忆，没有保存"
+      );
+    }
+
+    const savedId = p.linked_memory_id;
+    try {
+      const saved = savedId ? (await findMemory(savedId)).entry : null;
+      if (
+        !saved ||
+        saved.content !== content ||
+        saved.title !== title ||
+        JSON.stringify(saved.scope) !== JSON.stringify(base.scope)
+      ) {
+        return both("新内容没有完整保存，这条旧内容没有删除。请核对，如有两条请删除一条");
+      }
+      if (!same((await findMemory(base.id)).entry)) {
+        return {
+          closed: true,
+          problem: {
+            at: saved.id,
+            text: "保存期间，原来的记忆在别处被修改或删除。新内容已另存为这一条，请核对",
+          },
+        };
+      }
+    } catch (err) {
+      return both("新内容已保存但无法核对，这条旧内容没有删除。请核对后删除其中一条", err);
+    }
+
+    let failed: unknown;
+    try {
+      if ((await window.wovra.m1DeleteMemory(base.id)).logical_deleted) {
+        setGone((prev) => new Set(prev).add(base.id));
+        return { closed: true, done: "已修改记忆" };
+      }
+    } catch (err) {
+      failed = err;
+    }
+    return both("新内容已另存为一条，这条旧内容没有删除。请删除不需要的一条", failed);
+  };
+
+  const change = async (base: MemoryEntry, draft: string) => {
+    if (busy) return;
+    setBusy(true);
+    setProblem(null);
+    try {
+      const end = await replace(base, withLineBreaksOf(base.content, draft));
+      await refresh().catch(() => undefined); // the regular poll reports failures
+      if (end.closed) setEditing(null);
+      else if (end.conflict) setEditing((prev) => prev && { ...prev, conflict: true });
+      setProblem(end.problem ?? null);
+      if (end.done) onStatus(end.done);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const remove = (m: MemoryEntry) =>
     run("删除记忆", async () => {
@@ -403,10 +595,24 @@ export function MemoryPanel({
     ...known.map((p) => [p.project_id, p.name] as const),
     ...(project ? [[project.project_id, project.name] as const] : []),
   ]);
-  const shown = memories.filter((m) => !m.deleted && !m.logical_deleted && !gone.has(m.id));
+  const kept = memories.filter((m) => !m.deleted && !m.logical_deleted && !gone.has(m.id));
+  // What is being edited stays, or a deletion elsewhere would take the user's own words along.
+  const shown =
+    editing && !kept.some((m) => m.id === editing.base.id) ? [editing.base, ...kept] : kept;
+  // Saving can add a row above it, so it is brought back into view when it moves too.
+  const problemRow = problem ? shown.findIndex((m) => m.id === problem.at) : -1;
+  useEffect(() => {
+    if (problem) document.querySelector("[data-memory-problem]")?.scrollIntoView({ block: "nearest" });
+  }, [problem, problemRow]);
+  const problemNotice = problem && (
+    <Notice tone="error" data-memory-problem detail={problem.detail}>
+      {problem.text}
+    </Notice>
+  );
 
   return (
     <div className="set set-panel" data-panel="memory">
+      {problem && !shown.some((m) => m.id === problem.at) && problemNotice}
       {pending.length > 0 && (
         <Section title="等待确认">
           {pending.map(({ p, textKey, expired }) => {
@@ -555,9 +761,11 @@ export function MemoryPanel({
           <div className="set-empty">{older.done ? "还没有记忆" : "正在加载…"}</div>
         )}
         {shown.map((m) => {
-          const draft = editing?.id === m.id ? editing.content : null;
+          const edited = editing?.base.id === m.id ? editing : null;
+          const draft = edited ? edited.content : null;
           const confirming = confirmDelete === m.id;
-          const clamped = isLong(m.content) && !open.has(m.id);
+          const long = m.content_truncated || isLong(m.content);
+          const clamped = m.content_truncated || (long && !open.has(m.id));
           return (
             <Row
               key={m.id}
@@ -568,36 +776,25 @@ export function MemoryPanel({
                 draft === null ? (
                   <>
                     <p className="set-text" data-memory-text data-clamp={clamped}>
-                      {m.content}
+                      {m.content_truncated ? `${m.content}…` : m.content}
                     </p>
-                    {isLong(m.content) && (
+                    {long && (
                       <button
                         type="button"
                         className="set-btn"
                         data-kind="plain"
                         aria-expanded={!clamped}
-                        onClick={() =>
-                          setOpen((prev) => {
-                            const next = new Set(prev);
-                            if (!next.delete(m.id)) next.add(m.id);
-                            return next;
-                          })
-                        }
+                        data-action="toggle-memory"
+                        disabled={busy}
+                        onClick={() => void toggle(m, clamped)}
                       >
                         {clamped ? "展开" : "收起"}
                       </button>
                     )}
                     {confirming && (
-                      <div className="set-confirm" role="alert">
-                        <span>删除「{m.title || "未命名"}」？删除后无法找回。</span>
-                        <div className="set-actions">
-                          <button
-                            type="button"
-                            className="set-btn"
-                            onClick={() => setConfirmDelete(null)}
-                          >
-                            取消
-                          </button>
+                      <Confirm
+                        onCancel={() => setConfirmDelete(null)}
+                        action={
                           <button
                             type="button"
                             className="set-btn"
@@ -608,9 +805,12 @@ export function MemoryPanel({
                           >
                             删除
                           </button>
-                        </div>
-                      </div>
+                        }
+                      >
+                        删除「{m.title || "未命名"}」？删除后无法找回。
+                      </Confirm>
                     )}
+                    {problem?.at === m.id && problemNotice}
                   </>
                 ) : (
                   <div className="set-form">
@@ -620,11 +820,21 @@ export function MemoryPanel({
                       data-memory-input="edit"
                       value={draft}
                       autoFocus
-                      onChange={(e) => setEditing({ id: m.id, content: e.target.value })}
+                      onChange={(e) =>
+                        setEditing((prev) => prev && { ...prev, content: e.target.value })
+                      }
                     />
-                    {!fits(draft, MAX_CONTENT) && <TooLong />}
+                    {!fits(draft, MAX_CONTENT, false) && <TooLong />}
+                    {problem?.at === m.id && problemNotice}
                     <div className="set-actions">
-                      <button type="button" className="set-btn" onClick={() => setEditing(null)}>
+                      <button
+                        type="button"
+                        className="set-btn"
+                        onClick={() => {
+                          setEditing(null);
+                          setProblem(null);
+                        }}
+                      >
                         取消
                       </button>
                       <button
@@ -635,10 +845,11 @@ export function MemoryPanel({
                         disabled={
                           busy ||
                           !draft.trim() ||
-                          !fits(draft, MAX_CONTENT) ||
-                          draft.trim() === m.content.trim()
+                          edited!.conflict ||
+                          !fits(draft, MAX_CONTENT, false) ||
+                          withLineBreaksOf(edited!.base.content, draft) === edited!.base.content
                         }
-                        onClick={() => void change(m, draft)}
+                        onClick={() => void change(edited!.base, draft)}
                       >
                         保存
                       </button>
@@ -655,11 +866,8 @@ export function MemoryPanel({
                     type="button"
                     className="set-btn"
                     data-action="edit-memory"
-                    disabled={busy}
-                    onClick={() => {
-                      setConfirmDelete(null);
-                      setEditing({ id: m.id, content: m.content });
-                    }}
+                    disabled={busy || editing !== null}
+                    onClick={() => void startEdit(m.id)}
                   >
                     编辑
                   </button>

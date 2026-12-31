@@ -267,7 +267,9 @@ export interface MemoryEntry {
   id: string;
   scope: MemoryScope;
   title: string;
+  /** The overview shortens long content; the full text comes from `m1ListMemories`. */
   content: string;
+  content_truncated: boolean;
   version: number;
   /** From this moment on the entry must not be shown, whatever it was read with. Null: never. */
   expires_at_ms: number | null;

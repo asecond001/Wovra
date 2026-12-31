@@ -46,6 +46,8 @@ export const testHooks: {
   afterQuery?: () => Promise<void>;
   afterList?: () => Promise<void>;
   afterProposal?: () => Promise<void>;
+  /** Sees what is about to be written to the memories. May fail instead. */
+  memoryWrite?: (method: "propose" | "approve" | "delete") => void;
   diffChunk?: (c: DiffChunk) => DiffChunk;
   logChunk?: (c: TextChunk) => TextChunk;
   /** Sees what wovrad found, before the page does. */
@@ -217,6 +219,7 @@ export function registerIpcHandlers(): void {
 
   handle("wovra:m1:proposeMemory", 1, async (input) => {
     const p = v.memoryProposal(input);
+    testHooks.memoryWrite?.("propose");
     return contract.proposal(
       await withDaemon(async (s) =>
         s.m1.m1Call("m1.memory.propose", {
@@ -245,6 +248,7 @@ export function registerIpcHandlers(): void {
       expected_version: v.version(version, "expectedVersion"),
       expected_digest: v.digest(digest, "expectedDigest"),
     };
+    testHooks.memoryWrite?.("approve");
     await withDaemon((s) => s.m1.m1Call("m1.memory.approve", params));
   });
   handle("wovra:m1:rejectProposal", 2, async (proposalId, version) => {
@@ -256,6 +260,7 @@ export function registerIpcHandlers(): void {
   });
   handle("wovra:m1:deleteMemory", 1, async (memoryId) => {
     const memory_id = v.id(memoryId, "memoryId");
+    testHooks.memoryWrite?.("delete");
     return contract.memoryDelete(
       await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id }))
     );
