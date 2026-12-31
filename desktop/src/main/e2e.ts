@@ -6,7 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { app, clipboard, dialog, powerMonitor, type BrowserWindow } from "electron";
+import { app, clipboard, dialog, ipcMain, powerMonitor, type BrowserWindow } from "electron";
 import protobuf from "protobufjs";
 import type { M3FleetStatus, M3TaskSubmitResult, DaemonRoleMode, GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest } from "../shared/types";
 import { SAFE_LAYOUT } from "../shared/layout";
@@ -45,7 +45,7 @@ import {
   updater,
   updaterTestHooks,
 } from "./updater";
-import { createWindow, openUnregisteredWindow } from "./windows";
+import { assertTrustedSender, createWindow, openUnregisteredWindow } from "./windows";
 
 /**
  * Drives the real window against a real wovrad. Input goes through the page's own
@@ -1682,6 +1682,53 @@ async function checkIntegration(page: Page, graphId: string): Promise<void> {
   testHooks.graph = savedGraphHook;
   testHooks.overview = undefined;
   await page.until(`document.querySelector('[data-host="approve"]:not(:disabled)')`, "diff restored");
+
+  // #6: Non-empty unparseable diff MUST disable merge approval; >6 files can expand to show all files.
+  testHooks.overview = (o) => ({
+    ...o,
+    graphs: o.graphs.map((x) => ({ ...x, version: x.version + 710 })),
+    pending_graphs: o.pending_graphs.map((x) => ({ ...x, version: x.version + 710 })),
+  });
+  testHooks.graph = (x) => ({
+    ...x,
+    integration: x.integration
+      ? { ...x.integration, diff: "unparseable garbage without diff --git header\n+line\n", diff_total_bytes: 52, diff_truncated: false }
+      : x.integration,
+  });
+  await page.until(
+    `document.querySelector('[data-host="approve"]')?.disabled === true && document.querySelector('[data-host="approval-block"]')?.textContent?.includes("无法解析")`,
+    "unparseable diff blocks approve"
+  );
+  check("approval (#6): non-empty unparseable diff disables merge approval", true);
+
+  const sevenFilesDiff = Array.from({ length: 7 }, (_, i) => [
+    `diff --git a/file_${i + 1}.ts b/file_${i + 1}.ts`,
+    `--- a/file_${i + 1}.ts`,
+    `+++ b/file_${i + 1}.ts`,
+    "@@ -1,1 +1,1 @@",
+    `-old_${i + 1}`,
+    `+new_${i + 1}`,
+  ].join("\n")).join("\n");
+  testHooks.overview = (o) => ({
+    ...o,
+    graphs: o.graphs.map((x) => ({ ...x, version: x.version + 720 })),
+    pending_graphs: o.pending_graphs.map((x) => ({ ...x, version: x.version + 720 })),
+  });
+  testHooks.graph = (x) => ({
+    ...x,
+    integration: x.integration
+      ? { ...x.integration, diff: sevenFilesDiff, diff_total_bytes: sevenFilesDiff.length, diff_truncated: false }
+      : x.integration,
+  });
+  await page.until(`document.querySelector('[data-host="toggle-merge-files"]')`, "expand files button shown for >6 files");
+  const countBeforeExpand = await page.count('[data-host="merge-diff-summary"] .host-file-pill');
+  await page.click('[data-host="toggle-merge-files"]');
+  await page.until(`document.querySelectorAll('[data-host="merge-diff-summary"] .host-file-pill').length === 7`, "all 7 files expanded");
+  equal("approval (#6): >6 changed files expand on click to show all files", [countBeforeExpand, await page.count('[data-host="merge-diff-summary"] .host-file-pill')], [6, 7]);
+
+  testHooks.graph = savedGraphHook;
+  testHooks.overview = undefined;
+  await page.until(`document.querySelector('[data-host="approve"]:not(:disabled)')`, "diff restored after #6");
 
   // P0 #2: A dirty or checked-out target pauses the merge: MUST disable approve and offer recheck guidance.
   for (const pausedStatus of ["working_tree_dirty", "target_checked_out"] as const) {
@@ -7208,65 +7255,160 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
     );
     equal("phase6: v2.team.cancel cleanly cancels active team", cancelled.team.status, "cancelled");
 
-    // 7b. P0 #1: High-sensitivity read-only team approval displays goal, phase, and read-only scope (no sentinel/internal IDs on main surface).
+    // 7b. P0 #1 + Lead #1 & #2: High-sensitivity team approval checks:
+    //  - (#2) Full prompt read failure blocks approve and surfaces Retry on main surface (not hidden in 详情); retry unlocks.
+    //  - (P0 #1) Read-only team displays goal, phase, and read-only scope (no sentinel/internal IDs on main surface).
+    //  - (#1) Empty allowed_paths=[] shows "未提供允许修改的范围" and disables approve.
     await page.js(
       `window.wovra.v2UpdateProject({ project_id: ${JSON.stringify(projectId)}, sensitivity: "high_sensitivity" })`
     );
-    const strictTeamRes = await page.js<{ team: { team_id: string } }>(
-      `window.wovra.v2TeamCreate({
-        project_id: ${JSON.stringify(projectId)},
-        session_id: ${JSON.stringify(sessionId)},
-        goal: "审查文章列表分页边界",
-        role_bindings: {
-          lead: { alias: "e2e-astra" },
-          implementer: { alias: "e2e-astra" },
-          reviewer: { alias: "e2e-astra" },
-        },
-      })`
-    );
-    await page.until(
-      `document.querySelector('[data-host="strict-approval"] [data-binding="team_goal"]')`,
-      "high-sensitivity team strict approval visible"
-    );
-    const teamStrictAudit = await page.js<{
-      goal: string;
-      phase: string;
-      allowedPaths: string;
-      hidesSentinelAndInternal: boolean;
-      detailsHasIdAndBody: boolean;
-    }>(`(() => {
-      const card = document.querySelector('[data-host="strict-approval"]');
-      const details = card?.querySelector('[data-host="strict-details"]');
-      const visibleText = card?.innerText ?? "";
-      const goal = card?.querySelector('[data-binding="team_goal"]')?.textContent?.trim() ?? "";
-      const phase = card?.querySelector('[data-binding="team_phase"]')?.textContent?.trim() ?? "";
-      const allowedPaths = card?.querySelector('[data-binding="allowed_paths"]')?.textContent?.trim() ?? "";
-      const hidesSentinelAndInternal =
-        !visibleText.includes(".wovra-readonly-sentinel") &&
-        !visibleText.includes("WOVRA_TEAM_") &&
-        !visibleText.includes(${JSON.stringify(strictTeamRes.team.team_id)});
-      if (details) details.open = true;
-      const detailsHasIdAndBody =
-        Boolean(card?.querySelector('[data-binding="team_id"]')?.textContent?.includes(${JSON.stringify(strictTeamRes.team.team_id)})) &&
-        Boolean(card?.querySelector('[data-approval-body]')?.textContent?.includes("WOVRA_TEAM_"));
-      return { goal, phase, allowedPaths, hidesSentinelAndInternal, detailsHasIdAndBody };
-    })()`);
-    equal(
-      "phase6 (P0 #1): read-only team strict approval shows goal, phase, and read-only scope with internal IDs/prompt inside Details",
-      teamStrictAudit,
-      {
-        goal: "审查文章列表分页边界",
-        phase: "规划",
-        allowedPaths: "只读，不修改项目文件",
-        hidesSentinelAndInternal: true,
-        detailsHasIdAndBody: true,
+    let failGetApprovalOnce = true;
+    let stripAllowedPaths = false;
+    ipcMain.removeHandler("wovra:v2:getApproval");
+    ipcMain.handle("wovra:v2:getApproval", async (event, approvalId: string) => {
+      assertTrustedSender(event);
+      if (failGetApprovalOnce) {
+        failGetApprovalOnce = false;
+        throw new Error("simulated approval body read error");
       }
-    );
-    await page.js(`window.wovra.v2TeamCancel(${JSON.stringify(strictTeamRes.team.team_id)}, "e2e strict team check done")`);
-    await page.js(
-      `window.wovra.v2UpdateProject({ project_id: ${JSON.stringify(projectId)}, sensitivity: "standard", subscription_mode: "smooth_attended" })`
-    );
-    await page.until(`!document.querySelector('[data-host="strict-approval"]')`, "strict team approval cleared");
+      return withDaemon((s) => s.m1.m1Call("v2.approval.get", { approval_id: approvalId }));
+    });
+    ipcMain.removeHandler("wovra:v2:listApprovals");
+    ipcMain.handle("wovra:v2:listApprovals", async (event, pendingOnly: boolean) => {
+      assertTrustedSender(event);
+      const res = (await withDaemon((s) =>
+        s.m1.m1Call("v2.approval.list", { pending_only: pendingOnly })
+      )) as { approvals: Array<Record<string, unknown>> };
+      if (!stripAllowedPaths) return res;
+      return {
+        ...res,
+        approvals: res.approvals.map((a) => ({ ...a, allowed_paths: [] })),
+      };
+    });
+    try {
+      const strictTeamRes = await page.js<{ team: { team_id: string } }>(
+        `window.wovra.v2TeamCreate({
+          project_id: ${JSON.stringify(projectId)},
+          session_id: ${JSON.stringify(sessionId)},
+          goal: "审查文章列表分页边界",
+          role_bindings: {
+            lead: { alias: "e2e-astra" },
+            implementer: { alias: "e2e-astra" },
+            reviewer: { alias: "e2e-astra" },
+          },
+        })`
+      );
+      await page.until(
+        `document.querySelector('[data-host="strict-approval"] [data-host="strict-team-body-status"] [data-host="strict-read-retry"]')`,
+        "team approval body read failure shows Retry on main surface"
+      );
+      await sleep(800);
+      const teamFailGate = await page.js<{
+        approveDisabled: boolean;
+        rejectDisabled: boolean;
+        retryVisible: boolean;
+      }>(`(() => {
+        const retry = document.querySelector('[data-host="strict-team-body-status"] [data-host="strict-read-retry"]');
+        const r = retry?.getBoundingClientRect();
+        return {
+          approveDisabled: Boolean(document.querySelector('[data-host="strict-approve"]')?.disabled),
+          rejectDisabled: Boolean(document.querySelector('[data-host="strict-reject"]')?.disabled),
+          retryVisible: Boolean(r && r.width > 0 && r.height > 0),
+        };
+      })()`);
+      equal(
+        "phase6 (#2): team approval blocks approve and shows main-surface Retry when full body fails to load",
+        teamFailGate,
+        { approveDisabled: true, rejectDisabled: false, retryVisible: true }
+      );
+      await page.click('[data-host="strict-team-body-status"] [data-host="strict-read-retry"]');
+      await page.until(
+        `document.querySelector('[data-host="strict-approve"]:not(:disabled)')`,
+        "team approval unlocks after retrying full body load"
+      );
+
+      const teamStrictAudit = await page.js<{
+        goal: string;
+        phase: string;
+        allowedPaths: string;
+        hidesSentinelAndInternal: boolean;
+        detailsHasIdAndBody: boolean;
+      }>(`(() => {
+        const card = document.querySelector('[data-host="strict-approval"]');
+        const details = card?.querySelector('[data-host="strict-details"]');
+        const visibleText = card?.innerText ?? "";
+        const goal = card?.querySelector('[data-binding="team_goal"]')?.textContent?.trim() ?? "";
+        const phase = card?.querySelector('[data-binding="team_phase"]')?.textContent?.trim() ?? "";
+        const allowedPaths = card?.querySelector('[data-binding="allowed_paths"]')?.textContent?.trim() ?? "";
+        const hidesSentinelAndInternal =
+          !visibleText.includes(".wovra-readonly-sentinel") &&
+          !visibleText.includes("WOVRA_TEAM_") &&
+          !visibleText.includes(${JSON.stringify(strictTeamRes.team.team_id)});
+        if (details) details.open = true;
+        const detailsHasIdAndBody =
+          Boolean(card?.querySelector('[data-binding="team_id"]')?.textContent?.includes(${JSON.stringify(strictTeamRes.team.team_id)})) &&
+          Boolean(card?.querySelector('[data-approval-body]')?.textContent?.includes("WOVRA_TEAM_"));
+        return { goal, phase, allowedPaths, hidesSentinelAndInternal, detailsHasIdAndBody };
+      })()`);
+      equal(
+        "phase6 (P0 #1): read-only team strict approval shows goal, phase, and read-only scope with internal IDs/prompt inside Details",
+        teamStrictAudit,
+        {
+          goal: "审查文章列表分页边界",
+          phase: "规划",
+          allowedPaths: "只读，不修改项目文件",
+          hidesSentinelAndInternal: true,
+          detailsHasIdAndBody: true,
+        }
+      );
+      await page.js(`window.wovra.v2TeamCancel(${JSON.stringify(strictTeamRes.team.team_id)}, "e2e strict team check done")`);
+      await page.until(`!document.querySelector('[data-host="strict-approval"]')`, "first strict team approval cleared");
+
+      // (#1) Empty allowed_paths=[] MUST show "未提供允许修改的范围" and disable approve (never claim read-only!).
+      stripAllowedPaths = true;
+      const emptyScopeTeamRes = await page.js<{ team: { team_id: string } }>(
+        `window.wovra.v2TeamCreate({
+          project_id: ${JSON.stringify(projectId)},
+          session_id: ${JSON.stringify(sessionId)},
+          goal: "验证空允许范围禁止批准",
+          role_bindings: {
+            lead: { alias: "e2e-astra" },
+            implementer: { alias: "e2e-astra" },
+            reviewer: { alias: "e2e-astra" },
+          },
+        })`
+      );
+      await page.until(
+        `document.querySelector('[data-host="strict-approval"] [data-binding="allowed_paths"]')?.textContent?.trim() === "未提供允许修改的范围"`,
+        "empty allowed_paths label shown"
+      );
+      await sleep(800);
+      equal(
+        "phase6 (#1): empty allowed_paths disables approve and never claims read-only",
+        [
+          await page.text('[data-host="strict-approval"] [data-binding="allowed_paths"]'),
+          await page.js<boolean>(`Boolean(document.querySelector('[data-host="strict-approve"]')?.disabled)`),
+          await page.js<boolean>(`Boolean(document.querySelector('[data-host="strict-reject"]')?.disabled)`),
+        ],
+        ["未提供允许修改的范围", true, false]
+      );
+      await page.js(`window.wovra.v2TeamCancel(${JSON.stringify(emptyScopeTeamRes.team.team_id)}, "e2e empty scope check done")`);
+    } finally {
+      ipcMain.removeHandler("wovra:v2:getApproval");
+      ipcMain.handle("wovra:v2:getApproval", (event, approvalId: string) => {
+        assertTrustedSender(event);
+        return withDaemon((s) => s.m1.m1Call("v2.approval.get", { approval_id: approvalId }));
+      });
+      ipcMain.removeHandler("wovra:v2:listApprovals");
+      ipcMain.handle("wovra:v2:listApprovals", (event, pendingOnly: boolean) => {
+        assertTrustedSender(event);
+        return withDaemon((s) => s.m1.m1Call("v2.approval.list", { pending_only: pendingOnly }));
+      });
+      await page.js(
+        `window.wovra.v2UpdateProject({ project_id: ${JSON.stringify(projectId)}, sensitivity: "standard", subscription_mode: "smooth_attended" })`
+      );
+      await page.until(`!document.querySelector('[data-host="strict-approval"]')`, "strict team approval cleared");
+    }
 
     // 8. Test Landing Step 3 -> ImportWizardModal linkage (Requirement #6)
     await openSettings(page, "devices");

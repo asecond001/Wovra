@@ -78,69 +78,94 @@ export function describeOutcome(status: string): { tone: Tone; text: string } {
   return OUTCOMES[status] ?? { tone: "error", text: `合并失败：${status}` };
 }
 
-/** Formats allowed_paths honestly: only reports read-only when it is strictly the readonly sentinel. */
+/** Whether `allowed_paths` names a valid execution scope (strict readonly sentinel or >=1 real path). */
+export function hasValidAllowedPaths(paths: readonly string[]): boolean {
+  if (paths.length === 0) return false;
+  if (paths.length === 1 && paths[0] === READONLY_SENTINEL) return true;
+  return paths.some((p) => p !== READONLY_SENTINEL && p.trim().length > 0);
+}
+
+/** Formats allowed_paths honestly: only reports read-only when it is strictly `[.wovra-readonly-sentinel]`. */
 export function formatAllowedPaths(paths: readonly string[]): string {
+  if (paths.length === 0) return "未提供允许修改的范围";
   if (paths.length === 1 && paths[0] === READONLY_SENTINEL) {
     return "只读，不修改项目文件";
   }
-  const real = paths.filter((p) => p !== READONLY_SENTINEL);
-  if (real.length === 0) return "只读，不修改项目文件";
+  const real = paths.filter((p) => p !== READONLY_SENTINEL && p.trim().length > 0);
+  if (real.length === 0) return "未提供允许修改的范围";
   if (real.includes(".")) return "工作目录里的所有文件";
   return real.join("、");
 }
 
-/** Extracts human-readable goal and phase for a team strict approval from live team state or prompt. */
+/**
+ * Extracts goal and phase for a team strict approval without trusting arbitrary text inside the
+ * prompt body (which can contain user/repository content):
+ * - Phase prefers the daemon-generated title prefix (`[lead]` / `[reviewer]` / `[implementer]`),
+ *   falling back ONLY to consecutive `[WOVRA_TEAM_*=...]` header lines anchored at line 0.
+ * - Goal comes ONLY from live `teams` state; if unavailable, falls back to `approval.title`
+ *   with `goalFromFallback = true` so the UI asks the user to inspect the full prompt in 详情.
+ */
 export function parseTeamStrictContext(
   approval: Pick<V2Approval, "title" | "team_id">,
   fullText: string | null,
   teams: readonly V2TeamRun[]
-): { goal: string; phase: string } {
+): { goal: string; phase: string; goalFromFallback: boolean } {
   const team = approval.team_id ? teams.find((t) => t.team_id === approval.team_id) : undefined;
-  const raw = fullText ?? "";
-  const phaseTag = raw.match(/\[WOVRA_TEAM_PHASE=([a-zA-Z0-9_-]+)\]/)?.[1]?.toLowerCase() ?? "";
-  const roleTag = raw.match(/\[WOVRA_TEAM_ROLE=([a-zA-Z0-9_-]+)\]/)?.[1]?.toLowerCase() ?? "";
-  const actionTag = raw.match(/\[WOVRA_TEAM_ACTION=([a-zA-Z0-9_-]+)\]/)?.[1]?.toLowerCase() ?? "";
-  const titleLower = approval.title.toLowerCase();
+  const titleLower = approval.title.trim().toLowerCase();
 
-  let phase = "执行";
-  if (
-    phaseTag === "planning" ||
-    phaseTag === "orchestrate" ||
-    actionTag === "plan" ||
-    actionTag === "orchestrate" ||
-    roleTag === "lead" ||
-    titleLower.startsWith("[lead]")
-  ) {
+  let phase: string | null = null;
+  if (titleLower.startsWith("[lead]")) {
     phase = "规划";
-  } else if (roleTag === "reviewer" || phaseTag === "review" || titleLower.startsWith("[reviewer]")) {
+  } else if (titleLower.startsWith("[reviewer]")) {
     phase = "审查";
-  } else if (
-    roleTag === "implementer" ||
-    actionTag === "implement" ||
-    actionTag === "fix" ||
-    titleLower.startsWith("[implementer]")
-  ) {
+  } else if (titleLower.startsWith("[implementer]")) {
     phase = "实现";
   }
 
-  let goal = team?.goal?.trim() ?? "";
-  if (!goal && raw) {
-    const goalMatch =
-      raw.match(/(?:^|\n)(?:Task\s+)?Goal:\s*(.+)/i) ??
-      raw.match(/Goal:\s*(.+)/i);
-    if (goalMatch?.[1]) {
-      goal = goalMatch[1].trim();
+  if (phase === null && fullText) {
+    const headerTags = new Map<string, string>();
+    for (const line of fullText.split(/\r?\n/)) {
+      const m = line.match(/^\[WOVRA_TEAM_([A-Z0-9_]+)=([a-zA-Z0-9_-]+)\]$/);
+      if (!m) break;
+      headerTags.set(m[1], m[2].toLowerCase());
+    }
+    const phaseTag = headerTags.get("PHASE") ?? "";
+    const roleTag = headerTags.get("ROLE") ?? "";
+    const actionTag = headerTags.get("ACTION") ?? "";
+
+    if (
+      phaseTag === "planning" ||
+      phaseTag === "orchestrate" ||
+      actionTag === "plan" ||
+      actionTag === "orchestrate" ||
+      roleTag === "lead"
+    ) {
+      phase = "规划";
+    } else if (roleTag === "reviewer" || phaseTag === "review") {
+      phase = "审查";
+    } else if (roleTag === "implementer" || actionTag === "implement" || actionTag === "fix") {
+      phase = "实现";
     }
   }
-  if (!goal) {
-    goal = approval.title.replace(/^\[[^\]]+\]\s*/, "").trim() || approval.title;
-  }
 
-  return { goal, phase };
+  const liveGoal = team?.goal?.trim() ?? "";
+  if (liveGoal) {
+    return { goal: liveGoal, phase: phase ?? "执行", goalFromFallback: false };
+  }
+  return {
+    goal: approval.title.trim() || "协同执行",
+    phase: phase ?? "执行",
+    goalFromFallback: true,
+  };
 }
+
+export type UnifiedDiffFileKind = "modified" | "added" | "deleted" | "renamed";
 
 export interface UnifiedDiffFileStat {
   path: string;
+  oldPath?: string;
+  kind: UnifiedDiffFileKind;
+  binary: boolean;
   added: number;
   removed: number;
 }
@@ -151,23 +176,161 @@ export interface UnifiedDiffSummary {
   totalRemoved: number;
 }
 
-/** Parses unified diff text into changed files and line additions/deletions. */
+/** Decodes a git C-quoted path (including octal UTF-8 escapes) or trims an unquoted path. */
+function decodeGitPath(raw: string, stripPrefix?: "a/" | "b/"): string {
+  const trimmed = raw.trim();
+  let decoded = trimmed;
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    const inner = trimmed.slice(1, -1);
+    const bytes: number[] = [];
+    for (let i = 0; i < inner.length; i += 1) {
+      const ch = inner[i];
+      if (ch === "\\" && i + 1 < inner.length) {
+        const next = inner[i + 1];
+        if (next >= "0" && next <= "7") {
+          const oct = inner.slice(i + 1, i + 4).match(/^[0-7]{1,3}/)?.[0] ?? next;
+          bytes.push(parseInt(oct, 8) & 0xff);
+          i += oct.length;
+          continue;
+        }
+        i += 1;
+        switch (next) {
+          case "a": bytes.push(0x07); break;
+          case "b": bytes.push(0x08); break;
+          case "f": bytes.push(0x0c); break;
+          case "n": bytes.push(0x0a); break;
+          case "r": bytes.push(0x0d); break;
+          case "t": bytes.push(0x09); break;
+          case "v": bytes.push(0x0b); break;
+          case "\\": bytes.push(0x5c); break;
+          case '"': bytes.push(0x22); break;
+          default: bytes.push(next.charCodeAt(0) & 0xff); break;
+        }
+      } else {
+        const encoded = new TextEncoder().encode(ch);
+        for (const b of encoded) bytes.push(b);
+      }
+    }
+    decoded = new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
+  }
+  if (stripPrefix && decoded.startsWith(stripPrefix)) {
+    return decoded.slice(stripPrefix.length);
+  }
+  return decoded;
+}
+
+/** Splits the `<left> <right>` header arguments of a `diff --git` line, handling quotes and spaces. */
+function parseDiffGitPaths(rest: string): { oldPath: string; newPath: string } {
+  const s = rest.trim();
+  if (s.startsWith('"')) {
+    let i = 1;
+    while (i < s.length) {
+      if (s[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (s[i] === '"') {
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+    const left = s.slice(0, i);
+    const right = s.slice(i).trim();
+    return {
+      oldPath: decodeGitPath(left, "a/"),
+      newPath: decodeGitPath(right, "b/"),
+    };
+  }
+  const quotedB = s.indexOf(' "b/');
+  if (quotedB > 0) {
+    return {
+      oldPath: decodeGitPath(s.slice(0, quotedB), "a/"),
+      newPath: decodeGitPath(s.slice(quotedB + 1), "b/"),
+    };
+  }
+  const unquotedB = s.lastIndexOf(" b/");
+  if (unquotedB > 0) {
+    return {
+      oldPath: decodeGitPath(s.slice(0, unquotedB), "a/"),
+      newPath: decodeGitPath(s.slice(unquotedB + 1), "b/"),
+    };
+  }
+  return { oldPath: decodeGitPath(s, "a/"), newPath: decodeGitPath(s, "b/") };
+}
+
+const HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/;
+
+/**
+ * Parses unified diff text into changed files (with added/deleted/renamed/binary flags) and
+ * line additions/deletions. Uses `@@` hunk headers to distinguish file headers from hunk bodies
+ * so added/removed lines whose content begins with `++ ` or `-- ` are counted accurately.
+ */
 export function parseUnifiedDiffSummary(diffText: string): UnifiedDiffSummary {
   const files: UnifiedDiffFileStat[] = [];
   let current: UnifiedDiffFileStat | null = null;
+  let inHunk = false;
   let totalAdded = 0;
   let totalRemoved = 0;
 
   for (const line of diffText.split(/\r?\n/)) {
     if (line.startsWith("diff --git ")) {
-      const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
-      const filePath = match ? match[2] : line.slice("diff --git ".length).trim();
-      current = { path: filePath, added: 0, removed: 0 };
+      const { oldPath, newPath } = parseDiffGitPaths(line.slice("diff --git ".length));
+      current = {
+        path: newPath || oldPath,
+        oldPath: oldPath && oldPath !== newPath ? oldPath : undefined,
+        kind: "modified",
+        binary: false,
+        added: 0,
+        removed: 0,
+      };
+      inHunk = false;
       files.push(current);
       continue;
     }
     if (!current) continue;
-    if (line.startsWith("+++ ") || line.startsWith("--- ")) continue;
+
+    if (!inHunk) {
+      if (HUNK_HEADER_RE.test(line)) {
+        inHunk = true;
+        continue;
+      }
+      if (line.startsWith("new file mode ")) {
+        current.kind = "added";
+      } else if (line.startsWith("deleted file mode ")) {
+        current.kind = "deleted";
+      } else if (line.startsWith("rename from ")) {
+        current.kind = "renamed";
+        current.oldPath = decodeGitPath(line.slice("rename from ".length));
+      } else if (line.startsWith("rename to ")) {
+        current.kind = "renamed";
+        current.path = decodeGitPath(line.slice("rename to ".length));
+      } else if (line.startsWith("GIT binary patch") || /^Binary files .+ differ$/.test(line)) {
+        current.binary = true;
+      } else if (line.startsWith("--- ")) {
+        const raw = line.slice(4);
+        const target = raw.startsWith('"') ? raw : raw.replace(/\t.*$/, "");
+        if (target.trim() === "/dev/null") {
+          current.kind = "added";
+        } else if (current.kind === "deleted" || !current.path) {
+          current.path = decodeGitPath(target, "a/");
+        }
+      } else if (line.startsWith("+++ ")) {
+        const raw = line.slice(4);
+        const target = raw.startsWith('"') ? raw : raw.replace(/\t.*$/, "");
+        if (target.trim() === "/dev/null") {
+          current.kind = "deleted";
+        } else {
+          current.path = decodeGitPath(target, "b/");
+        }
+      }
+      continue;
+    }
+
+    // Inside a hunk body: every leading `+` or `-` is a real content change (never skip `+++ ` / `--- `).
+    if (HUNK_HEADER_RE.test(line) || line.startsWith("\\ No newline at end of file")) {
+      continue;
+    }
     if (line.startsWith("+")) {
       current.added += 1;
       totalAdded += 1;
@@ -178,6 +341,27 @@ export function parseUnifiedDiffSummary(diffText: string): UnifiedDiffSummary {
   }
 
   return { files, totalAdded, totalRemoved };
+}
+
+function formatDiffFilePill(file: UnifiedDiffFileStat): string {
+  const name =
+    file.kind === "renamed" && file.oldPath && file.oldPath !== file.path
+      ? `${file.oldPath} → ${file.path}`
+      : file.path;
+  const kindTag =
+    file.kind === "added"
+      ? "新增"
+      : file.kind === "deleted"
+        ? "删除"
+        : file.kind === "renamed"
+          ? "重命名"
+          : null;
+  const prefix = kindTag ? `${kindTag} · ${name}` : name;
+  if (file.binary) return `${prefix}（二进制）`;
+  if (file.kind === "added") return `${prefix} +${file.added}`;
+  if (file.kind === "deleted") return `${prefix} -${file.removed}`;
+  if (file.kind === "renamed" && file.added === 0 && file.removed === 0) return prefix;
+  return `${prefix} +${file.added} -${file.removed}`;
 }
 
 /** Summarizes raw `git diff --stat` text into concise Chinese counts. */
@@ -207,7 +391,7 @@ export function formatDiffStatSummary(diffStat: string): string {
 
 const RAW_TASK_ID_RE = /^(?:turn|graph|task|team|exec|node|worker|m1|m3)-[a-z0-9_-]{6,}$/i;
 
-/** Resolves a human-readable label for a running task blocking an update restart. */
+/** Resolves a human-readable label for a running task blocking an update restart without guessing. */
 export function describeActiveTask(
   task: ActiveTaskRef,
   sessions: readonly V2Session[],
@@ -234,12 +418,7 @@ export function describeActiveTask(
     return rawTitle;
   }
 
-  const runningSess = sessions.find(
-    (s) => s.status === "running" || s.status === "waiting_approval"
-  );
-  if (runningSess?.title?.trim()) return runningSess.title.trim();
-
-  return "进行中的对话任务";
+  return "1 个正在进行的任务";
 }
 
 function shortRefName(ref: string | null | undefined): string {
@@ -285,7 +464,8 @@ const isPausedMergeStatus = (status: string | null | undefined): boolean =>
 export function approvalBlock(
   summary: GraphSummary,
   detail: GraphDetail | null,
-  review: DiffReview
+  review: DiffReview,
+  diffText?: string | null
 ): string | null {
   if (detail?.id !== summary.id || !detail.integration) return "正在核对候选…";
   const { integration } = detail;
@@ -320,6 +500,11 @@ export function approvalBlock(
   }
   if (review === "incomplete") return "变更信息不完整，无法批准";
   if (review === "preview") return "请先点击「查看变更」加载完整改动后再批准";
+
+  const effective = (diffText ?? integration.diff ?? "").trim();
+  if ((integration.diff_total_bytes > 0 || effective.length > 0) && parseUnifiedDiffSummary(effective).files.length === 0) {
+    return "无法解析改动文件明细，无法批准";
+  }
   return null;
 }
 
@@ -346,10 +531,16 @@ export function HostApprovalBar({
 }) {
   /** The other repository the user has explicitly accepted as the target. */
   const [confirmed, setConfirmed] = useState<string | null>(null);
+  const [expandedFiles, setExpandedFiles] = useState(false);
   const binding = pendingBinding(summary);
   const integration = detail?.id === summary.id ? detail.integration : null;
   const status = integration?.status ?? summary.integration_status;
   const paused = isPausedMergeStatus(status);
+  const fileListKey = `${summary.id}:${integration?.candidate_id ?? ""}`;
+
+  useEffect(() => {
+    setExpandedFiles(false);
+  }, [fileListKey]);
 
   const effectiveDiff = (diffText ?? integration?.diff ?? "").trim();
   const diffSummary = useMemo(
@@ -382,7 +573,7 @@ export function HostApprovalBar({
     );
   }
 
-  const blocked = approvalBlock(summary, detail, review);
+  const blocked = approvalBlock(summary, detail, review, effectiveDiff);
   const foreign = isForeign(summary, target);
   const confirmKey = JSON.stringify([summary.id, summary.repo_identity, summary.repo_path]);
   const targetSha = binding?.expected_target_sha ?? integration?.expected_target_sha ?? null;
@@ -397,8 +588,14 @@ export function HostApprovalBar({
         ? `预览：${diffSummary.files.length}+ 个文件（内容较长，请先查看完整变更）`
         : "变更内容较长，请先点击「查看变更」加载完整改动";
     }
-    if (integration.diff_total_bytes === 0) return "无文件改动（0 行）";
-    if (diffSummary.files.length === 0) return "未读取到改动文件明细";
+    if (integration.diff_total_bytes === 0 && !effectiveDiff) return "无文件改动（0 行）";
+    if (diffSummary.files.length === 0) return "无法解析改动文件明细，无法批准";
+    const hasBinary = diffSummary.files.some((f) => f.binary);
+    const hasRenamed = diffSummary.files.some((f) => f.kind === "renamed");
+    if (diffSummary.totalAdded === 0 && diffSummary.totalRemoved === 0) {
+      if (hasBinary) return `共 ${diffSummary.files.length} 个文件（含二进制文件）`;
+      if (hasRenamed) return `共 ${diffSummary.files.length} 个文件（重命名）`;
+    }
     return `共 ${diffSummary.files.length} 个文件（+${diffSummary.totalAdded} -${diffSummary.totalRemoved}）`;
   })();
 
@@ -444,13 +641,21 @@ export function HostApprovalBar({
           <span>{diffOverview}</span>
           {review === "complete" && diffSummary.files.length > 0 && (
             <div className="host-file-list">
-              {diffSummary.files.slice(0, 6).map((f) => (
-                <span key={f.path} className="host-file-pill">
-                  {f.path} +{f.added} -{f.removed}
+              {(expandedFiles ? diffSummary.files : diffSummary.files.slice(0, 6)).map((f) => (
+                <span key={`${f.kind}:${f.oldPath ?? ""}:${f.path}`} className="host-file-pill">
+                  {formatDiffFilePill(f)}
                 </span>
               ))}
               {diffSummary.files.length > 6 && (
-                <span className="host-dim">等其余 {diffSummary.files.length - 6} 个文件</span>
+                <button
+                  type="button"
+                  className="host-link"
+                  data-host="toggle-merge-files"
+                  aria-expanded={expandedFiles}
+                  onClick={() => setExpandedFiles((v) => !v)}
+                >
+                  {expandedFiles ? "收起" : `展开全部 ${diffSummary.files.length} 个文件`}
+                </button>
               )}
             </div>
           )}
@@ -666,15 +871,30 @@ export function HostStrictApprovalBar({
   if (!a) return null;
 
   const project = projects.find((p) => p.project_id === a.project_id);
+  const scopeValid = hasValidAllowedPaths(a.allowed_paths);
   const allowedLabel = formatAllowedPaths(a.allowed_paths);
   const teamCtx = isTeam
     ? parseTeamStrictContext(a, full?.status === "loaded" ? full.text : null, teams)
     : null;
 
-  const fullLoaded = !abridged || (full?.status === "loaded");
+  const timingLocked = readable !== a.approval_id;
+  const fullLoaded = !abridged || full?.status === "loaded";
   const scrolledToEnd = !needsScrollRead || readToEndId === a.approval_id;
   const waitingForFullRead = needsScrollRead && (!fullLoaded || !scrolledToEnd);
-  const approveLocked = busy || readable !== a.approval_id || waitingForFullRead;
+  const waitingForTeamBody = isTeam && abridged && !fullLoaded;
+  const approveLocked =
+    busy || timingLocked || !scopeValid || !fullLoaded || (needsScrollRead && !scrolledToEnd);
+  const rejectLocked = busy || timingLocked;
+
+  const approveBlockHint = !scopeValid
+    ? "未提供允许修改的范围，无法批准"
+    : waitingForTeamBody
+      ? full?.status === "error"
+        ? "原文读取失败，请重试后再批准"
+        : "正在读取原文，读取完成后可批准"
+      : waitingForFullRead
+        ? "看完全文后可批准"
+        : null;
 
   return (
     <HostAlert tone="pending" name="strict-approval">
@@ -695,6 +915,9 @@ export function HostStrictApprovalBar({
             <dt>协同目标</dt>
             <dd className="host-approval-title" data-binding="team_goal">
               {teamCtx.goal}
+              {teamCtx.goalFromFallback && (
+                <span className="host-dim">（请在「详情」查看原文）</span>
+              )}
             </dd>
             <dt>当前阶段</dt>
             <dd data-binding="team_phase">{teamCtx.phase}</dd>
@@ -712,6 +935,26 @@ export function HostStrictApprovalBar({
             <dt>预算上限</dt>
             <dd data-binding="budget_usd">${a.budget_usd.toFixed(2)}</dd>
           </dl>
+
+          {abridged && !fullLoaded && (
+            <div className="host-approval-more" data-host="strict-team-body-status">
+              {full?.status === "error" ? (
+                <>
+                  <span className="host-block-reason">{full.text}</span>
+                  <button
+                    type="button"
+                    className="host-link"
+                    data-host="strict-read-retry"
+                    onClick={() => setRetrySeq((n) => n + 1)}
+                  >
+                    重试
+                  </button>
+                </>
+              ) : (
+                <span className="host-dim">正在读取发送给模型的原文…</span>
+              )}
+            </div>
+          )}
 
           <details className="host-details" data-host="strict-details">
             <summary>详情</summary>
@@ -731,7 +974,6 @@ export function HostStrictApprovalBar({
                 <button
                   type="button"
                   className="host-link"
-                  data-host="strict-read-retry"
                   onClick={() => setRetrySeq((n) => n + 1)}
                 >
                   重试
@@ -810,15 +1052,15 @@ export function HostStrictApprovalBar({
       )}
 
       <div className="host-actions">
-        {waitingForFullRead && (
+        {approveBlockHint && (
           <span className="host-block-reason" data-host="strict-read-hint">
-            看完全文后可批准
+            {approveBlockHint}
           </span>
         )}
         <button
           className="host-secondary"
           data-host="strict-reject"
-          disabled={busy}
+          disabled={rejectLocked}
           onClick={() => onDecide(approvalDecision(a, false))}
         >
           拒绝
