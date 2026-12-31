@@ -7475,93 +7475,17 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   // Capture screenshot 02: Landing Step 2 Open Project (1440x900 dark)
   await phase4Shot(page, "02-landing-step2-home-relay.png");
 
-  // Verify P1 #4: Step 2 secondary remote entry -> paste Offer A then bare QrPayloadV2 B replaces ALL fields
-  // with zero leakage, shows exact security_code, refuses manual device_id input, and disables "连接".
-  await page.click('[data-action="landing-open-remote"]');
-  await page.until(`document.querySelector('[data-input="landing-remote-offer"]')`, "Step 2 remote pairing input visible");
-  await page.js(`(() => {
-    const inp = document.querySelector('[data-input="landing-remote-offer"]');
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
-    setter.call(inp, ${JSON.stringify(generatedOffer.payload)});
-    inp.dispatchEvent(new Event("input", { bubbles: true }));
-  })()`);
-  await page.click('[data-action="landing-parse-offer"]');
-  await page.until(
-    `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === ${JSON.stringify(generatedOffer.securityCode)}`,
-    "remote pairing offer A parsed with matching security_code"
-  );
-  const afterA = await page.js<{
-    hasDeviceName: boolean;
-    connectEnabled: boolean;
-    noRawFpVisible: boolean;
-  }>(`(() => {
-    const preview = document.querySelector('[data-remote-preview="true"]');
-    const btn = document.querySelector('[data-action="landing-connect-remote"]');
-    const txt = preview?.innerText ?? "";
-    return {
-      hasDeviceName: Boolean(document.querySelector('[data-remote-device-name]')?.innerText.trim()),
-      connectEnabled: Boolean(btn && !btn.disabled),
-      noRawFpVisible: !/[0-9a-f]{64}/i.test(txt),
-    };
-  })()`);
+  // Unavailable remote pairing / storage-switch controls must not appear in Landing UI.
+  const noRemoteUi = await page.js<{ openRemote: number; remoteCard: number; remoteInput: number }>(`({
+    openRemote: document.querySelectorAll('[data-action="landing-open-remote"]').length,
+    remoteCard: document.querySelectorAll('[data-home-mode-card="remote_self_hosted_home"]').length,
+    remoteInput: document.querySelectorAll('[data-input="landing-remote-offer"]').length,
+  })`);
   equal(
-    "phase4: Offer A displays device name & security_code, enables connect, and hides raw cert fingerprint",
-    afterA,
-    { hasDeviceName: true, connectEnabled: true, noRawFpVisible: true }
+    "phase4: Landing UI has no entry to connect another device",
+    noRemoteUi,
+    { openRemote: 0, remoteCard: 0, remoteInput: 0 }
   );
-
-  const bareQrB = JSON.stringify({
-    v: 2,
-    workspace_id: "ws-bare-b",
-    endpoints: { pairing_addr: "10.0.0.9:7000", sync_addr: "10.0.0.9:7001" },
-    home_cert_fp: "b".repeat(64),
-    invite_token: "inv-bare-b",
-    expires_at_ms: Date.now() + 120_000,
-    pairing_route_ticket: null,
-  });
-  await page.js(`(() => {
-    const inp = document.querySelector('[data-input="landing-remote-offer"]');
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
-    setter.call(inp, ${JSON.stringify(bareQrB)});
-    inp.dispatchEvent(new Event("input", { bubbles: true }));
-  })()`);
-  await page.click('[data-action="landing-parse-offer"]');
-  await page.until(
-    `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === "BBBB-BBBB-BBBB-BBBB-BBBB"`,
-    "bare QrPayloadV2 B parsed cleanly"
-  );
-  const afterB = await page.js<{
-    devId: string;
-    lan: string;
-    relay: string;
-    hasManualDeviceInput: boolean;
-    missingPrompt: boolean;
-    connectDisabled: boolean;
-  }>(`(() => {
-    const p = document.querySelector('[data-remote-preview="true"]');
-    return {
-      devId: p?.dataset.remoteTargetDevice ?? "LEAK",
-      lan: p?.dataset.remoteTargetLan ?? "",
-      relay: p?.dataset.remoteTargetRelay ?? "LEAK",
-      hasManualDeviceInput: Boolean(document.querySelector('[data-input="landing-remote-device-id"]')),
-      missingPrompt: (document.querySelector('[data-remote-missing-device]')?.innerText ?? "").includes("请在另一台设备上重新生成配对码"),
-      connectDisabled: Boolean(document.querySelector('[data-action="landing-connect-remote"]')?.disabled),
-    };
-  })()`);
-  equal(
-    "phase4: pasting bare QrPayloadV2 B after Offer A replaces all fields with zero leakage, disables connect, and prompts regeneration",
-    afterB,
-    {
-      devId: "",
-      lan: "10.0.0.9:7001",
-      relay: "",
-      hasManualDeviceInput: false,
-      missingPrompt: true,
-      connectDisabled: true,
-    }
-  );
-  await page.click('[data-action="landing-cancel-remote"]');
-  await page.until(`!document.querySelector('[data-landing-remote="true"]')`, "returned from remote subview to Step 2");
 
   // Step 2 -> Step 3 via continue button (sets local_embedded_home silently)
   await page.click('[data-action="landing-save-home-mode"]');
@@ -7752,7 +7676,7 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     mockAuthServer.close();
   }
 
-  // 8. Narrow 900x560 Light theme Landing ("对话保存在哪里") verification + screenshot 05.
+  // 8. Narrow 900x560 Light theme Landing verification + screenshot 05.
   if (lightPreset) {
     await openSettings(page, "appearance");
     await page.click(`[data-theme-preset="${lightPreset.id}"]`);
@@ -7768,19 +7692,11 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     await openSettings(page, "devices");
     await page.click('[data-action="open-landing-from-settings"]');
   }
-  await page.until(
-    `document.querySelector('[data-modal="landing"]')?.dataset.landingView === "storage"`,
-    "Settings opens direct '对话保存在哪里' storage switcher"
-  );
-  equal(
-    "phase4: storage switcher marks local computer as current initially",
-    await page.js<boolean>(
-      `Boolean(document.querySelector('[data-home-mode-card="local_embedded_home"] [data-current-home="true"]'))`
-    ),
-    true
-  );
+  await page.until(`document.querySelector('[data-modal="landing"]')`, "Landing reopened from Settings");
+  await page.click('[data-landing-step-tab="2"]');
+  await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`, "switched to Step 2 for narrow light check");
 
-  // Narrow 900x560 light theme fit check on storage switcher
+  // Narrow 900x560 light theme fit check on Landing Step 2
   page.win.setContentSize(900, 560);
   await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for narrow light Landing check");
   const narrowFit = await page.js<{ noOverflowX: boolean; footVisible: boolean; isLightSurface: boolean }>(`(async () => {
@@ -7889,8 +7805,10 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     await fresh2.click('[data-action="landing-go-offline"]');
     await fresh2.until(`!document.querySelector('[data-modal="landing"]')`, "pure offline completes Landing");
 
-    // Bidirectional storage switch from Settings ("更改") on a fresh daemon (no local home.db yet):
-    // local -> remote device -> back to local computer, preserving existing relay settings!
+    // Legacy remote_self_hosted_home recovery on a local daemon (no home.db yet):
+    // simulate an older version that persisted `remote_self_hosted_home` alongside a saved relay,
+    // reopen Landing, verify Step 2 shows "对话将保存在这台电脑上", and complete back to local
+    // while preserving the existing relay URL untouched!
     const preservedRelayUrl = "ws://127.0.0.1:19999";
     await fresh2.js(`window.wovra.v2HomeConfigureRelay({
       relay_url: ${JSON.stringify(preservedRelayUrl)},
@@ -7898,47 +7816,32 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
       enabled: false,
       start_home: false,
     })`);
+    await fresh2.js(`window.wovra.v2OnboardingSetHomeMode({
+      home_mode: "remote_self_hosted_home",
+      remote: {
+        device_id: "legacy-remote-home",
+        display_name: "Legacy Remote",
+        lan_addr: "192.168.1.42:7443",
+        home_cert_fp: ${JSON.stringify("a".repeat(64))},
+      },
+    })`);
     await openSettings(fresh2, "devices");
     await fresh2.until(`document.querySelector('[data-action="open-landing-from-settings"]')`, "devices tab ready on fresh daemon");
     await fresh2.click('[data-action="open-landing-from-settings"]');
     await fresh2.until(
-      `document.querySelector('[data-modal="landing"]')?.dataset.landingView === "storage"`,
-      "Settings opens direct storage switcher after onboarding completed"
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2" &&
+       (document.querySelector('[data-landing-local-recovery="true"]')?.innerText ?? "").includes("对话将保存在这台电脑上")`,
+      "Landing opens on Step 2 with local recovery notice for legacy remote_self_hosted_home"
     );
-    await fresh2.click('[data-home-mode-card="remote_self_hosted_home"]');
-    await fresh2.until(`document.querySelector('[data-input="landing-remote-offer"]')`, "storage switcher remote input visible");
-    await fresh2.js(`(() => {
-      const inp = document.querySelector('[data-input="landing-remote-offer"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
-      setter.call(inp, ${JSON.stringify(generatedOffer.payload)});
-      inp.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await fresh2.click('[data-action="landing-parse-offer"]');
+    check("phase4: legacy remote_self_hosted_home on local daemon shows local notice on Step 2", true);
+    await fresh2.click('[data-action="landing-save-home-mode"]');
     await fresh2.until(
-      `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === ${JSON.stringify(generatedOffer.securityCode)}`,
-      "storage switcher parsed pairing offer"
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`,
+      "Step 2 continue switched legacy remote back to local and advanced to Step 3"
     );
-    await fresh2.click('[data-action="landing-connect-remote"]');
-    await fresh2.until(
-      `Boolean(document.querySelector('[data-home-mode-card="remote_self_hosted_home"] [data-current-home="true"]'))`,
-      "switched to remote device and marked as current"
-    );
-    const afterRemote = await fresh2.js<{ home_mode: string | null }>(
-      `window.wovra.v2OnboardingStatus({ include_probes: false })`
-    );
-    equal("phase4: Settings storage switcher switches to remote device", afterRemote.home_mode, "remote_self_hosted_home");
-
-    await fresh2.click('[data-home-mode-card="local_embedded_home"]');
-    await fresh2.until(
-      `Boolean(document.querySelector('[data-switch-local-consequence]')) && Boolean(document.querySelector('[data-action="landing-switch-local"]'))`,
-      "switch-to-local consequence and confirm button visible"
-    );
-    await fresh2.click('[data-action="landing-switch-local"]');
-    await fresh2.until(
-      `Boolean(document.querySelector('[data-home-mode-card="local_embedded_home"] [data-current-home="true"]'))`,
-      "switched back to local computer and marked as current"
-    );
-    const afterBackLocal = await fresh2.js<{
+    await fresh2.click('[data-action="landing-complete"]');
+    await fresh2.until(`!document.querySelector('[data-modal="landing"]')`, "completed onboarding back to local");
+    const afterRecovery = await fresh2.js<{
       home_mode: string | null;
       completed: boolean;
       relayUrl: string | null;
@@ -7947,12 +7850,10 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
       window.wovra.v2HomeStatus(),
     ]).then(([ob, hs]) => ({ home_mode: ob.home_mode, completed: ob.completed, relayUrl: hs.relay?.url ?? null }))`);
     equal(
-      "phase4: Settings storage switcher switches back to local computer and preserves existing relay",
-      afterBackLocal,
+      "phase4: legacy remote_self_hosted_home recovers cleanly to local_embedded_home and preserves relay",
+      afterRecovery,
       { home_mode: "local_embedded_home", completed: true, relayUrl: preservedRelayUrl }
     );
-    await fresh2.click('[data-action="close-landing"]');
-    await fresh2.until(`!document.querySelector('[data-modal="landing"]')`, "storage switcher closed");
     await fresh2.js(`window.wovra.v2HomeConfigureRelay({ relay_url: null }).catch(() => undefined)`);
     await fresh2.close();
 

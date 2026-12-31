@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSlidingIndicator } from "./motion";
-import { BUILTIN_PLUGINS } from "./plugins";
 
 export type DrawerTab = "diff" | "team" | "workers" | "terminal" | "plugin";
 
@@ -22,7 +21,7 @@ export function RightDrawer({
   diffCount,
   teamCount = 0,
   workerCount,
-  hasNonBuiltinPlugins,
+  hasNonBuiltinPlugins = false,
   onSelectTab,
   onClose,
   onResizeWidth,
@@ -50,38 +49,8 @@ export function RightDrawer({
   const [rendered, setRendered] = useState(open);
   const [closing, setClosing] = useState(false);
   const [allowIndicatorTransition, setAllowIndicatorTransition] = useState(false);
-  const [detectedNonBuiltinPlugins, setDetectedNonBuiltinPlugins] = useState(false);
 
-  // Fallback detection only when the host shell has not yet wired `hasNonBuiltinPlugins`.
-  useEffect(() => {
-    if (!open || hasNonBuiltinPlugins !== undefined) return;
-    let cancelled = false;
-    const probe = () => {
-      void window.wovra
-        .m1Overview()
-        .then((ov) => {
-          if (!cancelled) {
-            setDetectedNonBuiltinPlugins(
-              (ov.plugins ?? []).some(
-                (p) => !BUILTIN_PLUGINS.includes(p.id) && !p.id.startsWith("builtin.")
-              )
-            );
-          }
-        })
-        .catch(() => {
-          // Ignore when daemon is paired-remote or temporarily disconnected.
-        });
-    };
-    probe();
-    const timer = window.setInterval(probe, 600);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [open, hasNonBuiltinPlugins]);
-
-  const showPluginTab =
-    (hasNonBuiltinPlugins ?? detectedNonBuiltinPlugins) || activeTab === "plugin";
+  const showPluginTab = hasNonBuiltinPlugins || activeTab === "plugin";
 
   const visibleTabs = useMemo(
     () =>

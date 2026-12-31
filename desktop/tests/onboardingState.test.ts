@@ -483,6 +483,7 @@ test("P1 #4: parsePairingOfferPayload & applyParsedRemoteOffer match real QrPayl
   if (parsedB.ok) {
     assert.equal(parsedB.data.isBareQr, true);
     assert.equal(parsedB.data.requiresDeviceId, true);
+    assert.equal(parsedB.data.securityCode, "BBBB-BBBB-BBBB-BBBB-BBBB");
     assert.equal(parsedB.data.target.device_id, "");
     assert.equal(parsedB.data.target.lan_addr, "10.0.0.8:7001");
     assert.equal(parsedB.data.target.relay_url, "");
@@ -498,10 +499,32 @@ test("P1 #4: parsePairingOfferPayload & applyParsedRemoteOffer match real QrPayl
       relay_ca_pem: "-----BEGIN CERTIFICATE-----\nSAVED\n-----END CERTIFICATE-----",
     });
     assert.equal(replacedB.deviceId, "");
+    assert.equal(replacedB.displayName, "");
     assert.equal(replacedB.relayUrl, "");
     assert.equal(replacedB.allowInsecureLoopback, false);
     assert.equal(replacedB.relayCaPem, "");
   }
+
+  // PairingOffer v1 missing `home` or `home.device_id` is rejected cleanly.
+  assert.equal(
+    parsePairingOfferPayload(
+      JSON.stringify({ v: 1, kind: "wovra.pairing_offer", qr: JSON.parse(bareQrB) }),
+      now
+    ).ok,
+    false
+  );
+  assert.equal(
+    parsePairingOfferPayload(
+      JSON.stringify({
+        v: 1,
+        kind: "wovra.pairing_offer",
+        home: { display_name: "No ID", role: "embedded_home" },
+        qr: JSON.parse(bareQrB),
+      }),
+      now
+    ).ok,
+    false
+  );
 
   // Same target (same home_cert_fp + same relay_url) PRESERVES saved CA & loopback!
   if (parsedA.ok) {
