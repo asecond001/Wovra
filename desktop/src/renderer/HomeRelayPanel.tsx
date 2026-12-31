@@ -37,8 +37,8 @@ export interface HomeRelayPanelProps {
   onOnboardingChange?: (next: V2OnboardingStatus) => void;
   onRefreshHome?: () => Promise<V2HomeStatus | null>;
   onRefreshOnboardingAndHome?: () => Promise<void>;
-  /** `step`: where the setup starts, 1 for the account and 2 for the relay. */
-  onOpenLanding?: (expectedSessionId?: number, step?: 1 | 2) => void;
+  /** `step`: where the setup starts. Left out: where it was left. */
+  onOpenLanding?: (expectedSessionId?: number, step?: 1 | 2 | 3) => void;
   onStatus: (text: string) => void;
   /** How many pairing requests and operations wait for the user. */
   onBadgeCount?: (count: number) => void;
@@ -724,7 +724,7 @@ export function HomeRelayPanel({
     others: (shown, paired, withSelf) =>
       directoryRows
         .filter((row) => {
-          if (row.device.device_id === thisDeviceId) return withSelf;
+          if (row.device.device_id === thisDeviceId) return withSelf && signedIn;
           if (shown.has(row.device.device_id) && row.sources.includes("home")) return false;
           const badge = classifyDeviceRevocationBadge(
             row.device,
@@ -1030,17 +1030,17 @@ export function HomeRelayPanel({
         onBadgeCount={onBadgeCount}
       >
         {pairing}
-        {canManageLocal && homeStatus && (homeStatus.relay || onOpenLanding) && (
+        {canManageLocal && homeStatus?.relay && (
           <Row
             label="不在同一网络时也能连接"
             note={
-              homeStatus.relay?.enabled && homeStatus.connection_state === "relay_error"
+              homeStatus.relay.enabled && homeStatus.connection_state === "relay_error"
                 ? "暂时连接不上，正在重试"
                 : undefined
             }
             tone="warn"
             below={
-              homeStatus.relay?.enabled &&
+              homeStatus.relay.enabled &&
               homeStatus.connection_state === "relay_error" &&
               homeStatus.error && (
                 <details>
@@ -1050,25 +1050,13 @@ export function HomeRelayPanel({
               )
             }
           >
-            {onOpenLanding && (
-              <button
-                type="button"
-                className="set-btn"
-                data-action="home-setup-relay"
-                onClick={() => onOpenLanding(modalSessionId, 2)}
-              >
-                {homeStatus.relay ? "更改" : "设置"}
-              </button>
-            )}
-            {homeStatus.relay && (
-              <Switch
-                label="不在同一网络时也能连接"
-                checked={homeStatus.relay.enabled}
-                disabled={busy}
-                data-action={homeStatus.relay.enabled ? "home-disable-relay" : "home-enable-relay"}
-                onChange={(on) => void handleRelayEnabled(on)}
-              />
-            )}
+            <Switch
+              label="不在同一网络时也能连接"
+              checked={homeStatus.relay.enabled}
+              disabled={busy}
+              data-action={homeStatus.relay.enabled ? "home-disable-relay" : "home-enable-relay"}
+              onChange={(on) => void handleRelayEnabled(on)}
+            />
           </Row>
         )}
       </DevicesPairingPanel>

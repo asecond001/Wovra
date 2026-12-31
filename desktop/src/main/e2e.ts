@@ -5051,7 +5051,7 @@ async function checkDaemonRoles(): Promise<number> {
         [
           (await page.text("[data-home-activation]")).startsWith("对话保存在"),
           await page.count("[data-home-activation] button"),
-          await page.count('[data-home-not-switched], [data-action="home-use-this-computer"], [data-action="home-setup-relay"], [data-action="open-landing-from-settings"]'),
+          await page.count('[data-home-not-switched], [data-action="home-use-this-computer"], [data-action="open-landing-from-settings"]'),
         ],
         [true, 0, 0]
       );
@@ -7514,9 +7514,11 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
       (await page.text('[data-panel="home-relay"]')).includes("对话保存在"),
       await page.count('[data-home-not-switched]'),
       await page.count('[data-action="m2-home-start"], [data-action="m2-home-stop"]'),
-      await page.count('[data-action="home-setup-relay"]'),
+      (await page.text('[data-panel="home-relay"]')).includes("不在同一网络"),
+      await page.text('[data-action="open-landing-from-settings"]'),
+      (await page.text('[data-panel="home-relay"]')).includes("账号中的"),
     ],
-    [false, 0, 1, 1]
+    [false, 0, 1, false, "登录", false]
   );
 
   // 2a. Verify P1 #2: main-process OAuth authorize opener refuses arbitrary URLs and unbound attemptIds

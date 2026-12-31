@@ -445,7 +445,7 @@ export function DevicesPairingPanel({
   const localOperators = (home?.devices ?? []).filter((d) => d.is_local_operator);
   const paired = (home?.devices ?? []).filter((d) => !d.is_local_operator && !d.revoked);
   const shown = new Set((home?.devices ?? []).map((d) => d.device_id));
-  const others = directory?.others(shown, new Set(paired.map((d) => d.device_id)), localOperators.length === 0) ?? [];
+  const others = directory?.others(shown, new Set(paired.map((d) => d.device_id)), !manageable) ?? [];
   const loopbackOnly =
     home?.running === true &&
     (isLoopbackAddr(home.pairing_addr) || isLoopbackAddr(home.sync_addr));
