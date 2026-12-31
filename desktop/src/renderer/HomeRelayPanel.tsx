@@ -8,7 +8,8 @@ import type {
   V2OnboardingStatus,
   V2RevokeTargetSource,
 } from "../shared/types";
-import { useIme } from "./ime";
+import { DevicesPairingPanel, type DeviceDirectory } from "./DevicesPairingPanel";
+import { errorText } from "./errors";
 import {
   buildDirectoryRows,
   canManageLocalHomeControls,
@@ -16,7 +17,6 @@ import {
   classifyDeviceRevocationBadge,
   deriveAccountScopeKey,
   describeLegacyPendingItem,
-  describeOnboardingError,
   type DirectoryDeviceRow,
   formatRevocationBreakdown,
   isPairingPayloadUsable,
@@ -24,6 +24,7 @@ import {
   shouldUpdateRevocationReport,
 } from "./onboardingState";
 import { encodeQr } from "./qr";
+import { Notice, Row, Section, Switch } from "./settingsUi";
 
 export interface HomeRelayPanelProps {
   modalSessionId?: number;
@@ -37,23 +38,9 @@ export interface HomeRelayPanelProps {
   onRefreshOnboardingAndHome?: () => Promise<void>;
   onOpenLanding?: (expectedSessionId?: number) => void;
   onStatus: (text: string) => void;
+  /** How many pairing requests and operations wait for the user. */
+  onBadgeCount?: (count: number) => void;
 }
-
-const CONNECTION_META: Record<
-  string,
-  { label: string; chipClass: string }
-> = {
-  relay_connected: { label: "盲中继已连接", chipClass: "host-ok" },
-  lan_ready: { label: "局域网就绪", chipClass: "host-ok" },
-  relay_unconfigured: { label: "未配置盲中继", chipClass: "host-pending" },
-  relay_error: { label: "中继连接异常", chipClass: "host-error" },
-};
-
-const SOURCE_BADGES: Record<string, string> = {
-  this_device: "本机",
-  home: "Home 已配对",
-  account: "账号目录",
-};
 
 interface PendingRevokeConfirm {
   deviceId: string;
@@ -62,6 +49,26 @@ interface PendingRevokeConfirm {
   deviceKey: string | null;
   targetSource: V2RevokeTargetSource;
   fromLegacy?: boolean;
+  /** What the user was shown. */
+  name: string;
+}
+
+/** Why the chosen place is not in use yet. Silent while it is. */
+const ACTIVATION_NOTE: Partial<Record<V2HomeStatus["home_activation"]["state"], string>> = {
+  needs_relaunch: "还没有切换过去，这台电脑仍在单独保存对话",
+  needs_pairing: "还没有与它配对",
+  connecting: "正在连接",
+  revoked: "这台电脑已被移除，请重新配对",
+  unavailable: "暂时无法使用",
+};
+
+/** What the user can do about a failure; the original text is shown next to it. */
+function describeError(raw: string): string {
+  if (raw.includes("ERR_ACCOUNT_CHANGED")) return "账号刚刚变过，请核对后重新操作";
+  if (raw.includes("ERR_DEVICE_KEY_CONFLICT")) return "设备信息刚刚变过，请核对后重新移除";
+  if (raw.includes("ERR_ACTIVE_TASKS_RUNNING")) return "还有任务在运行，请等它结束后再试";
+  if (raw.includes("ERR_RELAY_")) return "连接不上中转服务，请检查网络";
+  return "操作没有完成，请重试";
 }
 
 export function HomeRelayPanel({
@@ -75,20 +82,10 @@ export function HomeRelayPanel({
   onRefreshOnboardingAndHome,
   onOpenLanding,
   onStatus,
+  onBadgeCount,
 }: HomeRelayPanelProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  // Relay editor state (protected by dirty flag against background refresh clobbering)
-  const [relayUrl, setRelayUrl] = useState(homeStatus?.relay?.url ?? "");
-  const [relayEnabled, setRelayEnabled] = useState(homeStatus?.relay?.enabled ?? true);
-  const [relayStartHome, setRelayStartHome] = useState(homeStatus?.autostart ?? true);
-  const [relayLoopback, setRelayLoopback] = useState(
-    homeStatus?.relay?.allow_insecure_loopback ?? false
-  );
-  const [relayCaPem, setRelayCaPem] = useState("");
-  const [showCaInput, setShowCaInput] = useState(false);
-  const relayDirtyRef = useRef(false);
 
   // Pairing payload with endpoint/cert binding & 120s live countdown
   const [pairingPayload, setPairingPayload] = useState<V2HomePairingPayload | null>(null);
@@ -107,10 +104,8 @@ export function HomeRelayPanel({
   const [directoryLoginEpoch, setDirectoryLoginEpoch] = useState<string | null | undefined>(undefined);
   const [directoryRows, setDirectoryRows] = useState<DirectoryDeviceRow[]>([]);
   const [thisDeviceId, setThisDeviceId] = useState("");
-  const [totalDevices, setTotalDevices] = useState(0);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [legacyPendingRows, setLegacyPendingRows] = useState<V2LegacyPendingRevocation[]>([]);
-  const [legacyTotal, setLegacyTotal] = useState(0);
   const [legacyNextOffset, setLegacyNextOffset] = useState<number | null>(null);
   const [loadingLegacyMore, setLoadingLegacyMore] = useState(false);
   const [devicesAccountErr, setDevicesAccountErr] = useState<string | null>(null);
@@ -122,7 +117,9 @@ export function HomeRelayPanel({
   // Onboarding reset confirm
   const [confirmReset, setConfirmReset] = useState(false);
 
-  const ime = useIme();
+  // Names of removed devices, for the report that outlives their row
+  const removedNamesRef = useRef(new Map<string, string>());
+
   const mountedRef = useRef(true);
   const devicesGenRef = useRef(0);
   // Ignore cached `lastDeviceEvent` emitted BEFORE this panel mounted so reopening Settings never replays old reports!
@@ -153,14 +150,6 @@ export function HomeRelayPanel({
       legacyGenRef.current += 1;
     };
   }, []);
-
-  useEffect(() => {
-    if (!homeStatus || relayDirtyRef.current) return;
-    setRelayUrl(homeStatus.relay?.url ?? "");
-    setRelayEnabled(homeStatus.relay?.enabled ?? true);
-    setRelayLoopback(homeStatus.relay?.allow_insecure_loopback ?? false);
-    setRelayStartHome(homeStatus.autostart);
-  }, [homeStatus]);
 
   // 1s ticker while an active pairing payload is displayed
   useEffect(() => {
@@ -195,7 +184,7 @@ export function HomeRelayPanel({
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(describeOnboardingError(err));
+      setError(errorText(err));
     }
   }, []);
 
@@ -224,10 +213,8 @@ export function HomeRelayPanel({
       ) {
         // Login epoch mismatch on ANY page (page 0, refresh, or append) -> wipe directory/confirm/report & resync onboarding!
         setDirectoryRows([]);
-        setTotalDevices(0);
         setNextOffset(null);
         setLegacyPendingRows([]);
-        setLegacyTotal(0);
         setLegacyNextOffset(null);
         setConfirmRevoke(null);
         setRevocationReport(null);
@@ -261,7 +248,6 @@ export function HomeRelayPanel({
           : [];
       if (!append) {
         setLegacyPendingRows(nextLegacyRows);
-        setLegacyTotal(page.reconfirmation_total ?? nextLegacyRows.length);
         setLegacyNextOffset(page.reconfirmation_next_offset ?? null);
       }
       // Cancel any pending confirmation whose device disappeared, changed pubkey, OR changed source!
@@ -287,18 +273,15 @@ export function HomeRelayPanel({
         return stillMatches ? prev : null;
       });
       setThisDeviceId(page.this_device_id);
-      setTotalDevices(page.total);
       setNextOffset(page.next_offset);
       setDevicesAccountErr(page.account_error);
     } catch (err) {
       if (!mountedRef.current || gen !== devicesGenRef.current) return;
-      const msg = describeOnboardingError(err);
+      const msg = errorText(err);
       if (msg.includes("ERR_ACCOUNT_CHANGED")) {
         setDirectoryRows([]);
-        setTotalDevices(0);
         setNextOffset(null);
         setLegacyPendingRows([]);
-        setLegacyTotal(0);
         setLegacyNextOffset(null);
         setConfirmRevoke(null);
         setRevocationReport(null);
@@ -338,10 +321,8 @@ export function HomeRelayPanel({
         (page.account_error && page.account_error.includes("ERR_ACCOUNT_CHANGED"))
       ) {
         setDirectoryRows([]);
-        setTotalDevices(0);
         setNextOffset(null);
         setLegacyPendingRows([]);
-        setLegacyTotal(0);
         setLegacyNextOffset(null);
         setConfirmRevoke(null);
         setRevocationReport(null);
@@ -353,11 +334,10 @@ export function HomeRelayPanel({
       }
       const incoming = Array.isArray(page.reconfirmation_pending) ? page.reconfirmation_pending : [];
       setLegacyPendingRows((prev) => mergeLegacyPendingRows(prev, incoming));
-      setLegacyTotal(page.reconfirmation_total ?? legacyPendingRowsRef.current.length + incoming.length);
       setLegacyNextOffset(page.reconfirmation_next_offset ?? null);
     } catch (err) {
       if (!mountedRef.current || gen !== legacyGenRef.current) return;
-      setError(describeOnboardingError(err));
+      setError(errorText(err));
     } finally {
       if (mountedRef.current && gen === legacyGenRef.current) {
         setLoadingLegacyMore(false);
@@ -370,10 +350,8 @@ export function HomeRelayPanel({
     devicesGenRef.current += 1;
     legacyGenRef.current += 1;
     setDirectoryRows([]);
-    setTotalDevices(0);
     setNextOffset(null);
     setLegacyPendingRows([]);
-    setLegacyTotal(0);
     setLegacyNextOffset(null);
     setConfirmRevoke(null);
     setRevocationReport(null);
@@ -404,40 +382,16 @@ export function HomeRelayPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastDeviceEvent]);
 
-  const handleConfigureRelay = async (mode: "save" | "disable" | "remove") => {
+  /** The relay itself is chosen during setup; here it is only switched on and off. */
+  const handleRelayEnabled = async (enabled: boolean) => {
     setBusy(true);
     setError(null);
     try {
-      let next: V2HomeStatus;
-      if (mode === "remove") {
-        next = await window.wovra.v2HomeConfigureRelay({ relay_url: null });
-        if (!mountedRef.current) return;
-        relayDirtyRef.current = false;
-        setRelayUrl("");
-        setRelayCaPem("");
-        onStatus("已移除盲中继配置");
-      } else if (mode === "disable") {
-        next = await window.wovra.v2HomeConfigureRelay({ enabled: false });
-        if (!mountedRef.current) return;
-        relayDirtyRef.current = false;
-        onStatus("已停用盲中继（配置保留）");
-      } else {
-        const trimmedUrl = relayUrl.trim();
-        next = await window.wovra.v2HomeConfigureRelay({
-          ...(trimmedUrl ? { relay_url: trimmedUrl } : {}),
-          ...(relayCaPem.trim() ? { relay_ca_pem: relayCaPem.trim() } : {}),
-          allow_insecure_loopback: relayLoopback,
-          enabled: relayEnabled,
-          start_home: relayStartHome,
-        });
-        if (!mountedRef.current) return;
-        relayDirtyRef.current = false;
-        onStatus("盲中继配置已保存");
-      }
+      const next = await window.wovra.v2HomeConfigureRelay({ enabled });
+      if (!mountedRef.current) return;
       onHomeStatusChange?.(next);
     } catch (err) {
-      if (!mountedRef.current) return;
-      setError(describeOnboardingError(err));
+      if (mountedRef.current) setError(errorText(err));
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -459,10 +413,9 @@ export function HomeRelayPanel({
       setPairingInvalidReason(null);
       setNowMs(Date.now());
       setCopiedPayload(false);
-      onStatus(`已生成配对载荷（证书核验码 ${payload.security_code}，120 秒有效）`);
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(describeOnboardingError(err));
+      setError(errorText(err));
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -476,7 +429,7 @@ export function HomeRelayPanel({
       setPairingPayload(null);
       setCopiedPayload(false);
       setPairingInvalidReason(liveCheck.reason === "none" ? "expired" : liveCheck.reason);
-      onStatus("配对载荷已过期或路由已变更，已取消复制，请重新生成");
+      onStatus("配对码已失效，请重新生成");
       return;
     }
     const text = pairingPayload.payload;
@@ -489,7 +442,7 @@ export function HomeRelayPanel({
             if (mountedRef.current) setCopiedPayload(false);
           }, 1800);
         },
-        () => onStatus("剪贴板不可用，请手动选中复制配对载荷")
+        () => onStatus("无法访问剪贴板")
       );
     }
   };
@@ -502,7 +455,7 @@ export function HomeRelayPanel({
       directoryStale
     ) {
       setConfirmRevoke(null);
-      setError("账号状态已变更，旧设备确认已自动取消，请重新核对最新设备列表。");
+      setError("ERR_ACCOUNT_CHANGED");
       void onRefreshOnboardingAndHomeRef.current?.();
       return;
     }
@@ -517,13 +470,14 @@ export function HomeRelayPanel({
         target_source: confirm.targetSource,
       });
       if (!mountedRef.current || confirm.scopeKey !== scopeKeyRef.current) return;
+      removedNamesRef.current.set(confirm.deviceId, confirm.name);
       setRevocationReport(res);
       setConfirmRevoke(null);
       await loadDevicesPage(0, false);
-      onStatus(formatRevocationBreakdown(res).statusBarText);
+      if (res.revoked) onStatus(`已移除 ${confirm.name}`);
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = describeOnboardingError(err);
+      const msg = errorText(err);
       if (msg.includes("ERR_ACCOUNT_CHANGED")) {
         setConfirmRevoke(null);
         setDirectoryStale(true);
@@ -550,13 +504,13 @@ export function HomeRelayPanel({
       setConfirmReset(false);
       await refreshHome();
       if (!mountedRef.current) return;
-      onStatus("已重置引导与登录状态");
+      onStatus("已退出 Wovra 账号");
       // Guarded by original `modalSessionId`: if Settings was closed/replaced while awaiting, does NOT reopen Landing!
       onOpenLanding?.(modalSessionId);
     } catch (err) {
       if (!mountedRef.current) return;
       // Even when secret-store cleanup fails, DB state may already be reset -> always re-read via epoch-checked reader!
-      setError(describeOnboardingError(err));
+      setError(errorText(err));
       await onRefreshOnboardingAndHomeRef.current?.();
     } finally {
       if (mountedRef.current) {
@@ -573,10 +527,7 @@ export function HomeRelayPanel({
     try {
       return { svg: encodeQr(pairingPayload.qr_payload), error: null };
     } catch (err) {
-      return {
-        svg: null,
-        error: `二维码编码失败（${err instanceof Error ? err.message : "载荷过长或格式异常"}），请复制下方 JSON 文本完成配对`,
-      };
+      return { svg: null, error: errorText(err) };
     }
   }, [pairingPayload?.qr_payload, payloadState.usable]);
 
@@ -585,751 +536,509 @@ export function HomeRelayPanel({
     [revocationReport]
   );
 
-  const conn = CONNECTION_META[homeStatus?.connection_state ?? "relay_unconfigured"] ?? {
-    label: homeStatus?.connection_state ?? "未知",
-    chipClass: "host-pending",
-  };
   const canManageLocal = canManageLocalHomeControls(homeStatus);
+  const activation = homeStatus?.home_activation ?? null;
+  const signedIn = onboarding?.auth_mode === "signed_in";
+
+  const isConfirming = (source: V2RevokeTargetSource, deviceId: string, key: string | null, fromLegacy = false) =>
+    confirmRevoke !== null &&
+    (confirmRevoke.fromLegacy === true) === fromLegacy &&
+    confirmRevoke.deviceId === deviceId &&
+    confirmRevoke.scopeKey === accountScopeKey &&
+    confirmRevoke.loginEpoch === currentLoginEpoch &&
+    confirmRevoke.deviceKey === key &&
+    confirmRevoke.targetSource === source;
+
+  const nameOf = (deviceId: string) =>
+    directoryRows.find((r) => r.device.device_id === deviceId)?.device.display_name ||
+    removedNamesRef.current.get(deviceId) ||
+    deviceId;
+
+  const confirmBox = (confirm: PendingRevokeConfirm, action: string) => (
+    <div className="set-confirm" role="alert">
+      <span>
+        {confirm.targetSource === "account"
+          ? `从 Wovra 账号中移除 ${confirm.name}？`
+          : `移除 ${confirm.name}？它会立即断开，再次使用需要重新配对。`}
+      </span>
+      <div className="set-actions">
+        <button type="button" className="set-btn" onClick={() => setConfirmRevoke(null)}>
+          取消
+        </button>
+        <button
+          type="button"
+          className="set-btn"
+          data-kind="danger"
+          data-action={action}
+          disabled={busy || directoryStale}
+          onClick={() => void handleRevokeDevice(confirm)}
+        >
+          移除
+        </button>
+      </div>
+    </div>
+  );
+
+  const hasKeyConflict = (row: DirectoryDeviceRow) =>
+    row.sources.includes("key_conflict") ||
+    directoryRows.some(
+      (other) => other.rowKey !== row.rowKey && other.device.device_id === row.device.device_id
+    );
+
+  /** The button, the confirmation and the warning for one row, bound to its key and its source. */
+  const removalFor = (row: DirectoryDeviceRow) => {
+    const d = row.device;
+    const key = d.ed25519_pubkey ?? null;
+    const confirming = isConfirming(row.targetSource, d.device_id, key);
+    return {
+      button: confirming ? null : (
+        <button
+          type="button"
+          className="set-btn"
+          data-action={`revoke-device-${d.device_id}`}
+          disabled={busy || directoryStale}
+          onClick={() =>
+            setConfirmRevoke({
+              deviceId: d.device_id,
+              scopeKey: accountScopeKey,
+              loginEpoch: directoryLoginEpoch,
+              deviceKey: key,
+              targetSource: row.targetSource,
+              name: d.display_name || d.device_id,
+            })
+          }
+        >
+          移除
+        </button>
+      ),
+      confirm:
+        confirming && confirmRevoke
+          ? confirmBox(confirmRevoke, `confirm-revoke-${d.device_id}`)
+          : null,
+      warning: hasKeyConflict(row) ? (
+        <div className="set-note" data-tone="warn" data-device-key-conflict="true">
+          有两台设备使用同一个标识，请分别核对。这一台
+          {row.sources.includes("home") ? "在这里配对" : "来自账号"}
+          {key ? `，密钥开头 ${key.slice(0, 8)}` : ""}
+        </div>
+      ) : null,
+    };
+  };
+
+  const directoryRow = (row: DirectoryDeviceRow) => {
+    const d = row.device;
+    const removal = removalFor(row);
+    const isSelf = d.device_id === thisDeviceId;
+    return (
+      <Row
+        key={row.rowKey}
+        label={
+          <>
+            {isSelf ? "这台电脑" : d.display_name || d.device_id}
+            {!isSelf && <span className="set-tag">{d.online ? "在线" : "离线"}</span>}
+          </>
+        }
+        note={
+          d.revoked ? "已从账号移除，保存对话的设备可能仍允许它访问" : undefined
+        }
+        tone="warn"
+        data-home-device-id={d.device_id}
+        data-home-device-key={d.ed25519_pubkey ?? ""}
+        data-home-device-source={row.targetSource}
+        below={
+          <>
+            {removal.warning}
+            {removal.confirm}
+          </>
+        }
+      >
+        {isSelf ? null : removal.button}
+      </Row>
+    );
+  };
+
+  const legacyConfirmations = legacyPendingRows.flatMap((item) => {
+    const desc = describeLegacyPendingItem(item);
+    const sources: ("home" | "account")[] = [];
+    if (desc.needsHomeConfirm) sources.push("home");
+    if (desc.needsAccountConfirm) sources.push("account");
+    return sources.map((source) => ({ item, source, key: `${desc.key}:${source}` }));
+  });
+
+  const directory: DeviceDirectory = {
+    removal: (deviceId) => {
+      const row = directoryRows.find(
+        (r) => r.device.device_id === deviceId && r.sources.includes("home") && !r.device.revoked
+      );
+      return row ? removalFor(row) : null;
+    },
+    others: (shown, withSelf) =>
+      directoryRows
+        .filter((row) => {
+          if (row.device.device_id === thisDeviceId) return withSelf;
+          if (shown.has(row.device.device_id) && row.sources.includes("home")) return false;
+          const badge = classifyDeviceRevocationBadge(
+            row.device,
+            row.sources,
+            revocationReport,
+            currentLoginEpoch
+          );
+          if (badge === "home_revoked") return false;
+          // Removed from the account. Where the conversations are kept here, the paired list says
+          // who still gets in; anywhere else the user has to know that it might.
+          return badge === "active" || homeStatus?.daemon_role_mode === "paired-remote";
+        })
+        .map(directoryRow),
+    after: nextOffset !== null && !directoryStale && (
+      <button
+        type="button"
+        className="set-btn"
+        data-kind="plain"
+        data-action="home-devices-next"
+        disabled={loadingDevices}
+        onClick={() => void loadDevicesPage(nextOffset, true)}
+      >
+        加载更多
+      </button>
+    ),
+  };
+
+  const homeName =
+    homeStatus?.home_mode === "local_embedded_home"
+      ? "这台电脑"
+      : homeStatus?.home_mode === "remote_self_hosted_home"
+        ? homeStatus.remote?.target.display_name || "另一台设备"
+        : homeStatus?.home_mode === "cloud_managed_home"
+          ? "云端"
+          : "尚未选择";
+  const activationNote = activation ? ACTIVATION_NOTE[activation.state] : undefined;
+  const remoteError = homeStatus?.remote?.link.error ?? null;
+
+  const pairing = canManageLocal && (
+    <Row
+      label="配对新设备"
+      note={
+        pairingInvalidReason && !pairingPayload ? (
+          <span data-pairing-invalidated={pairingInvalidReason}>
+            {pairingInvalidReason === "expired"
+              ? "二维码已过期，请重新生成"
+              : "网络已变化，请重新生成二维码"}
+          </span>
+        ) : undefined
+      }
+      tone="warn"
+      below={
+        pairingPayload &&
+        payloadState.usable && (
+          <div className="set-pairing" data-home-pairing-payload="true">
+            {qrEncodeResult.svg && (
+              <div className="set-qr">
+                <svg
+                  viewBox={`0 0 ${qrEncodeResult.svg.viewBoxSize} ${qrEncodeResult.svg.viewBoxSize}`}
+                  role="img"
+                  aria-label="配对二维码"
+                >
+                  {/* A code is read by a camera: dark on white in every theme. */}
+                  <rect
+                    width={qrEncodeResult.svg.viewBoxSize}
+                    height={qrEncodeResult.svg.viewBoxSize}
+                    fill="#ffffff"
+                  />
+                  <path d={qrEncodeResult.svg.svgPath} fill="#111827" />
+                </svg>
+              </div>
+            )}
+            <div className="set-pairing-side">
+              <span>用手机上的 Wovra 扫码</span>
+              <div className="set-field">
+                <span>核对码，应与手机上一致</span>
+                <strong
+                  className="set-code"
+                  data-long="true"
+                  data-pairing-security-code={pairingPayload.security_code}
+                >
+                  {pairingPayload.security_code}
+                </strong>
+              </div>
+              <span className="set-note" data-pairing-remaining-secs={payloadState.remainingSecs}>
+                剩余 {payloadState.remainingSecs} 秒
+              </span>
+              {pairingPayload.reach.loopback_only && (
+                <span className="set-note" data-tone="warn">
+                  这台电脑没有连上网络，其他设备无法连接
+                </span>
+              )}
+              {!pairingPayload.reach.loopback_only && pairingPayload.relay_error && (
+                <span className="set-note" data-tone="warn">
+                  手机需要与这台电脑在同一网络
+                </span>
+              )}
+              {qrEncodeResult.error && (
+                <span className="set-note" data-tone="warn" data-qr-encode-error="true">
+                  无法显示二维码，请复制配对码
+                </span>
+              )}
+              <button
+                type="button"
+                className="set-btn"
+                data-action="home-copy-pairing-payload"
+                onClick={handleCopyPayload}
+              >
+                {copiedPayload ? "已复制" : "复制配对码"}
+              </button>
+            </div>
+          </div>
+        )
+      }
+    >
+      <button
+        type="button"
+        className="set-btn"
+        data-action="home-generate-pairing-payload"
+        disabled={busy}
+        onClick={() => void handleGeneratePayload()}
+      >
+        {pairingPayload || pairingInvalidReason ? "重新生成" : "显示二维码"}
+      </button>
+    </Row>
+  );
 
   return (
-    <div className="home-relay-panel" data-panel="home-relay">
-      <div className="home-relay-header">
-        <div>
-          <strong>Home 与零信任盲中继</strong>
-          <div className="v2-muted-note">
-            中继仅盲转发端到端 TLS 密文，不持有密钥且不可读取对话与代码（零知识盲转发）。
-          </div>
-        </div>
-        <div className="home-relay-head-actions">
-          <span
-            className={`host-chip ${conn.chipClass}`}
-            data-home-connection={homeStatus?.connection_state ?? "unknown"}
-          >
-            {conn.label}
-          </span>
-          <button type="button" className="ghost v2-xs-btn" onClick={() => void refreshHome()}>
-            刷新
-          </button>
-          <button
-            type="button"
-            className="ghost v2-xs-btn"
-            data-action="open-landing-from-settings"
-            onClick={() => onOpenLanding?.(modalSessionId)}
-          >
-            打开引导页
-          </button>
-        </div>
-      </div>
-
-      {onboarding?.session_cleanup_pending && (
-        <div className="landing-banner warn" role="status" data-home-cleanup-pending="true">
-          安全存储仍有旧登录凭据等待清理（session_cleanup_pending），系统会在下次安全存储可用时自动重试；也可点击「重置引导」再次尝试清理。
-        </div>
-      )}
-
+    <div
+      className="set"
+      data-panel="home-relay"
+      data-home-connection={homeStatus?.connection_state ?? "unknown"}
+    >
       {error && (
-        <div className="host-note" role="alert" data-home-relay-error="true">
-          {error}
-        </div>
+        <Notice tone="error" data-home-relay-error="true" detail={error}>
+          {describeError(error)}
+        </Notice>
       )}
-
-      {/* 1. Live Home & Route Identity */}
-      <div className="sub-card info-card home-relay-status-card">
-        <div className="kv-row">
-          <span>Home 模式 / 运行角色</span>
-          <span className="kv-value">
-            {homeStatus?.home_mode ?? "未选择"} · {homeStatus?.daemon_role_mode ?? "—"}
-          </span>
-        </div>
-        {homeStatus?.home.home_id && (
-          <div className="kv-row">
-            <span>Home ID</span>
-            <code className="kv-value" data-home-id={homeStatus.home.home_id}>
-              {homeStatus.home.home_id}
-            </code>
-          </div>
-        )}
-        {homeStatus?.home.security_code && (
-          <div className="kv-row">
-            <span>证书核验码（5 组 20 位十六进制）</span>
-            <code className="kv-value" data-home-security-code={homeStatus.home.security_code}>
-              {homeStatus.home.security_code}
-            </code>
-          </div>
-        )}
-        {homeStatus?.home.home_cert_fp && (
-          <div className="kv-row">
-            <span>证书指纹</span>
-            <code className="kv-value" title={homeStatus.home.home_cert_fp}>
-              {homeStatus.home.home_cert_fp.slice(0, 16)}…{homeStatus.home.home_cert_fp.slice(-8)}
-            </code>
-          </div>
-        )}
-        <div className="kv-row">
-          <span>局域网 / 自动启动</span>
-          <span className="kv-value">
-            LAN {homeStatus?.lan_access ? "开启" : "关闭"} · 自启{" "}
-            {homeStatus?.autostart ? "开启" : "关闭"}
-          </span>
-        </div>
-        {homeStatus?.relay && (
-          <div className="kv-row">
-            <span>当前盲中继</span>
-            <span className="kv-value">
-              <code>{homeStatus.relay.url}</code> ·{" "}
-              {homeStatus.relay.enabled ? "已启用" : "已停用"} · 零知识盲转发
-            </span>
-          </div>
-        )}
-        {homeStatus?.error && (
-          <div className="kv-row">
-            <span>诊断状态</span>
-            <span className="kv-value">{describeOnboardingError(homeStatus.error)}</span>
-          </div>
-        )}
-      </div>
-
-      {!canManageLocal && homeStatus && (
-        <div className="sub-card info-card" data-home-nonlocal-notice="true">
-          <strong>当前非本机 Home 模式</strong>
-          <div className="v2-muted-note">
-            {homeStatus.daemon_role_mode === "paired-remote"
-              ? "当前进程以 paired-remote 副本角色运行，盲中继与配对载荷需在权威 Home 设备上配置。"
-              : `当前已选择 ${homeStatus.home_mode} 模式；本机 Home 盲中继与配对载荷已禁用。如需连接远端 Home，请使用 paired-remote 角色及独立状态目录重启。`}
-          </div>
-        </div>
-      )}
-
-      {/* 2. Blind Relay Configurator (only when daemon actually runs local Home) */}
-      {canManageLocal && (
-        <div className="sub-card info-card home-relay-form-card">
-          <div className="landing-card-head">
-            <strong>配置盲中继</strong>
+      {directoryStale && (
+        <Notice
+          data-devices-stale="true"
+          actions={
             <button
               type="button"
-              className="ghost v2-xs-btn"
-              onClick={() => setShowCaInput((v) => !v)}
+              className="set-btn"
+              disabled={loadingDevices}
+              onClick={() => void loadDevicesPage(0, false)}
             >
-              {showCaInput ? "收起 CA 证书" : "可选：自建 CA 公钥"}
+              重新加载
+            </button>
+          }
+        >
+          账号已变更，请重新加载设备
+        </Notice>
+      )}
+      {signedIn && devicesAccountErr && !directoryStale && (
+        <Notice data-devices-account-error="true" detail={devicesAccountErr}>
+          连接不上 Wovra 账号，设备列表可能不是最新的
+        </Notice>
+      )}
+      {onboarding?.session_cleanup_pending && (
+        <Notice
+          data-home-cleanup-pending="true"
+          actions={
+            !confirmReset && (
+              <button
+                type="button"
+                className="set-btn"
+                data-action="home-retry-cleanup"
+                disabled={busy}
+                onClick={() => setConfirmReset(true)}
+              >
+                立即清除
+              </button>
+            )
+          }
+        >
+          这台电脑上还留有旧的登录凭据
+        </Notice>
+      )}
+      {confirmReset && (
+        <div className="set-confirm" role="alert">
+          <span>退出 Wovra 账号？这台电脑上的登录凭据会被清除，对话会保留。</span>
+          <div className="set-actions">
+            <button type="button" className="set-btn" onClick={() => setConfirmReset(false)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="set-btn"
+              data-kind="danger"
+              data-action="confirm-reset-onboarding"
+              disabled={busy}
+              onClick={() => void handleResetOnboarding()}
+            >
+              退出登录
             </button>
           </div>
-          <div className="landing-inline-form">
-            <input
-              type="url"
-              data-input="home-relay-url"
-              value={relayUrl}
-              onChange={(e) => {
-                relayDirtyRef.current = true;
-                setRelayUrl(e.target.value);
-              }}
-              placeholder="wss://relay.example.com"
-              aria-label="盲中继地址"
-              {...ime.handlers}
+        </div>
+      )}
+      {breakdown &&
+        revocationReport &&
+        !revocationReport.complete &&
+        !revocationReport.reconfirmation_required && (
+          <Notice
+            data-revocation-device={revocationReport.device_id}
+            data-revocation-revoked={revocationReport.revoked}
+            data-revocation-complete={revocationReport.complete}
+            detail={
+              [
+                revocationReport.home_error,
+                revocationReport.relay_error,
+                revocationReport.account_error,
+              ]
+                .filter(Boolean)
+                .join("\n") || null
+            }
+          >
+            {breakdown.confirmedRevoked
+              ? `${nameOf(revocationReport.device_id)} 已断开，其余清理会自动完成`
+              : `${nameOf(revocationReport.device_id)} 还没有完全移除，会自动重试`}
+          </Notice>
+        )}
+
+      {legacyConfirmations.length > 0 && !directoryStale && (
+        <Section title="未完成的移除">
+          {legacyConfirmations.map(({ item, source, key }) => (
+            <Row
+              key={key}
+              label={nameOf(item.device_id)}
+              data-legacy-device-id={item.device_id}
+              data-legacy-source={source}
+              below={
+                confirmRevoke &&
+                isConfirming(source, item.device_id, null, true) &&
+                confirmBox(confirmRevoke, `confirm-reconfirm-${source}-${item.device_id}`)
+              }
+            >
+              <button
+                type="button"
+                className="set-btn"
+                data-action={`reconfirm-legacy-${source}-${item.device_id}`}
+                disabled={busy || directoryStale}
+                onClick={() =>
+                  setConfirmRevoke({
+                    deviceId: item.device_id,
+                    scopeKey: accountScopeKey,
+                    loginEpoch: directoryLoginEpoch,
+                    deviceKey: null,
+                    targetSource: source,
+                    fromLegacy: true,
+                    name: nameOf(item.device_id),
+                  })
+                }
+              >
+                {source === "home" ? "断开访问" : "从账号移除"}
+              </button>
+            </Row>
+          ))}
+        </Section>
+      )}
+      {legacyNextOffset !== null && !directoryStale && (
+        <button
+          type="button"
+          className="set-btn"
+          data-kind="plain"
+          data-action="home-legacy-pending-next"
+          disabled={loadingLegacyMore}
+          onClick={() => void loadMoreLegacyPending(legacyNextOffset)}
+        >
+          加载更多未完成的移除
+        </button>
+      )}
+
+      <DevicesPairingPanel
+        manageable={homeStatus?.daemon_role_mode !== "paired-remote"}
+        directory={directory}
+        onStatus={onStatus}
+        onBadgeCount={onBadgeCount}
+      >
+        {pairing}
+        {canManageLocal && homeStatus?.relay && (
+          <Row
+            label="不在同一网络时也能连接"
+            note={
+              homeStatus.relay.enabled && homeStatus.connection_state === "relay_error"
+                ? "暂时连接不上，正在重试"
+                : undefined
+            }
+            tone="warn"
+            below={
+              homeStatus.relay.enabled &&
+              homeStatus.connection_state === "relay_error" &&
+              homeStatus.error && (
+                <details>
+                  <summary>详情</summary>
+                  <pre>{homeStatus.error}</pre>
+                </details>
+              )
+            }
+          >
+            <Switch
+              label="不在同一网络时也能连接"
+              checked={homeStatus.relay.enabled}
+              disabled={busy}
+              data-action={homeStatus.relay.enabled ? "home-disable-relay" : "home-enable-relay"}
+              onChange={(on) => void handleRelayEnabled(on)}
             />
+          </Row>
+        )}
+      </DevicesPairingPanel>
+
+      <Section>
+        <Row
+          label="对话保存在"
+          note={activationNote}
+          tone="warn"
+          data-home-activation={activation?.state}
+          below={
+            activationNote &&
+            (remoteError || activation?.message) && (
+              <details>
+                <summary>详情</summary>
+                <pre>{remoteError || activation?.message}</pre>
+              </details>
+            )
+          }
+        >
+          <span className="set-value">{homeStatus ? homeName : ""}</span>
+          {onOpenLanding && (
             <button
               type="button"
-              className="primary v2-mini-btn"
-              data-action="home-save-relay"
-              disabled={busy}
-              onClick={() => void handleConfigureRelay("save")}
+              className="set-btn"
+              data-action="open-landing-from-settings"
+              onClick={() => onOpenLanding(modalSessionId)}
             >
-              保存应用
+              更改
             </button>
-          </div>
-          <div className="landing-checks-row">
-            <label className="landing-check">
-              <input
-                type="checkbox"
-                checked={relayEnabled}
-                onChange={(e) => {
-                  relayDirtyRef.current = true;
-                  setRelayEnabled(e.target.checked);
-                }}
-              />
-              <span>启用盲中继</span>
-            </label>
-            <label className="landing-check">
-              <input
-                type="checkbox"
-                checked={relayStartHome}
-                onChange={(e) => {
-                  relayDirtyRef.current = true;
-                  setRelayStartHome(e.target.checked);
-                }}
-              />
-              <span>随守护进程自动启动</span>
-            </label>
-            <label className="landing-check">
-              <input
-                type="checkbox"
-                data-input="home-relay-loopback"
-                checked={relayLoopback}
-                onChange={(e) => {
-                  relayDirtyRef.current = true;
-                  setRelayLoopback(e.target.checked);
-                }}
-              />
-              <span>允许回环 ws:// 调试</span>
-            </label>
-          </div>
-          {showCaInput && (
-            <label className="landing-advanced-box">
-              <span>自建中继 CA 公钥（X.509 PEM）</span>
-              <textarea
-                rows={3}
-                value={relayCaPem}
-                onChange={(e) => {
-                  relayDirtyRef.current = true;
-                  setRelayCaPem(e.target.value);
-                }}
-                placeholder="-----BEGIN CERTIFICATE-----"
-                {...ime.handlers}
-              />
-            </label>
           )}
-          {homeStatus?.relay && (
-            <div className="home-relay-btn-row">
-              {homeStatus.relay.enabled && (
-                <button
-                  type="button"
-                  className="ghost v2-xs-btn"
-                  data-action="home-disable-relay"
-                  disabled={busy}
-                  onClick={() => void handleConfigureRelay("disable")}
-                >
-                  仅停用中继
-                </button>
-              )}
+        </Row>
+        {signedIn && (
+          <Row
+            label="Wovra 账号"
+            note={onboarding?.account?.session === "expired" ? "登录已过期，请退出后重新登录" : undefined}
+            tone="warn"
+          >
+            <span className="set-value">
+              {onboarding?.account?.email ?? onboarding?.account?.display_name ?? "已登录"}
+            </span>
+            {!confirmReset && (
               <button
                 type="button"
-                className="ghost v2-xs-btn"
-                data-action="home-remove-relay"
+                className="set-btn"
+                data-action="home-reset-onboarding"
                 disabled={busy}
-                onClick={() => void handleConfigureRelay("remove")}
+                onClick={() => setConfirmReset(true)}
               >
-                移除中继配置
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 3. Cross-network Pairing Payload */}
-      {canManageLocal && (
-        <div className="sub-card info-card home-relay-pairing-card">
-          <div className="landing-card-head">
-            <strong>跨设备配对载荷</strong>
-            <button
-              type="button"
-              className="primary v2-mini-btn"
-              data-action="home-generate-pairing-payload"
-              disabled={busy}
-              onClick={() => void handleGeneratePayload()}
-            >
-              生成配对载荷
-            </button>
-          </div>
-
-          {pairingInvalidReason && !pairingPayload && (
-            <div className="v2-muted-note" data-pairing-invalidated={pairingInvalidReason}>
-              {pairingInvalidReason === "expired"
-                ? "上一份配对载荷已超过 120 秒有效期，已自动失效，请重新生成。"
-                : "网络或盲中继路由已发生变更，上一份配对载荷已失效，请重新生成。"}
-            </div>
-          )}
-
-          {pairingPayload && payloadState.usable && (
-            <div className="home-pairing-result" data-home-pairing-payload="true">
-              {qrEncodeResult.svg ? (
-                <div className="wv-qr home-qr-box" aria-label="Home 配对二维码">
-                  <svg
-                    viewBox={`0 0 ${qrEncodeResult.svg.viewBoxSize} ${qrEncodeResult.svg.viewBoxSize}`}
-                    role="img"
-                    aria-label="Home 配对二维码"
-                  >
-                    <rect
-                      width={qrEncodeResult.svg.viewBoxSize}
-                      height={qrEncodeResult.svg.viewBoxSize}
-                      fill="#ffffff"
-                    />
-                    <path d={qrEncodeResult.svg.svgPath} fill="#111827" />
-                  </svg>
-                </div>
-              ) : (
-                qrEncodeResult.error && (
-                  <div className="landing-banner warn" role="status" data-qr-encode-error="true">
-                    {qrEncodeResult.error}
-                  </div>
-                )
-              )}
-              <div className="home-pairing-meta">
-                <div className="kv-row">
-                  <span>证书核验码（5 组 20 位十六进制）</span>
-                  <code className="kv-value" data-pairing-security-code={pairingPayload.security_code}>
-                    {pairingPayload.security_code}
-                  </code>
-                </div>
-                <div className="kv-row">
-                  <span>剩余有效期</span>
-                  <span className="kv-value" data-pairing-remaining-secs={payloadState.remainingSecs}>
-                    剩余 {payloadState.remainingSecs} 秒（配对时另需核对 6 位数字确认码）
-                  </span>
-                </div>
-                <div className="kv-row">
-                  <span>可达路径</span>
-                  <span className="kv-value">
-                    {pairingPayload.reach.lan ? "LAN " : ""}
-                    {pairingPayload.reach.relay ? "盲中继 " : ""}
-                    {pairingPayload.reach.loopback_only ? "仅本机回环" : ""}
-                  </span>
-                </div>
-                {pairingPayload.relay_error && (
-                  <div className="v2-muted-note">
-                    中继提示：{describeOnboardingError(pairingPayload.relay_error)}
-                  </div>
-                )}
-                <textarea
-                  readOnly
-                  rows={3}
-                  className="home-payload-text"
-                  aria-label="配对载荷文本"
-                  value={pairingPayload.payload}
-                />
-                <button
-                  type="button"
-                  className="ghost v2-xs-btn"
-                  data-action="home-copy-pairing-payload"
-                  disabled={!payloadState.usable}
-                  onClick={handleCopyPayload}
-                >
-                  {copiedPayload ? "已复制载荷" : "复制配对载荷"}
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 4. Paginated Device Directory & 3-Party Revocation */}
-      <div className="sub-card info-card home-devices-card" data-home-devices="true">
-        <div className="landing-card-head">
-          <strong>
-            设备目录（已加载 {directoryRows.length} / 共 {totalDevices} 台）
-          </strong>
-          <button
-            type="button"
-            className="ghost v2-xs-btn"
-            disabled={loadingDevices}
-            onClick={() => void loadDevicesPage(0, false)}
-          >
-            {loadingDevices ? "加载中…" : "刷新列表"}
-          </button>
-        </div>
-
-        {directoryStale && (
-          <div className="landing-banner warn" role="status" data-devices-stale="true">
-            账号登录状态已变更，旧设备目录与待确认操作已清空，请点击「刷新列表」加载当前账号设备。
-          </div>
-        )}
-
-        {devicesAccountErr && !directoryStale && (
-          <div className="v2-muted-note" data-devices-account-error="true">
-            账号目录离线提示：{describeOnboardingError(devicesAccountErr)}（当前展示本地缓存）
-          </div>
-        )}
-
-        <div className="home-device-list">
-          {directoryRows.map((row, idx) => {
-            const d = row.device;
-            const sources = row.sources;
-            const isSelf = d.device_id === thisDeviceId;
-            const hasKeyConflict =
-              sources.includes("key_conflict") ||
-              directoryRows.some(
-                (other) =>
-                  other.rowKey !== row.rowKey &&
-                  other.device.device_id === d.device_id
-              );
-            const confirming =
-              confirmRevoke !== null &&
-              confirmRevoke.deviceId === d.device_id &&
-              confirmRevoke.scopeKey === accountScopeKey &&
-              confirmRevoke.loginEpoch === currentLoginEpoch &&
-              confirmRevoke.deviceKey === (d.ed25519_pubkey ?? null) &&
-              confirmRevoke.targetSource === row.targetSource;
-            const badgeKind = classifyDeviceRevocationBadge(
-              d,
-              sources,
-              revocationReport,
-              currentLoginEpoch
-            );
-            return (
-              <div
-                key={`${row.rowKey}:${idx}`}
-                className="home-device-row"
-                data-home-device-id={d.device_id}
-                data-home-device-key={d.ed25519_pubkey ?? ""}
-                data-home-device-source={row.targetSource}
-              >
-                <div className="home-device-info">
-                  <div className="home-device-title">
-                    <span
-                      className={`sidebar-status-dot ${
-                        badgeKind === "home_revoked"
-                          ? "danger"
-                          : badgeKind === "account_only_revoked" || hasKeyConflict
-                            ? "warn"
-                            : d.online
-                              ? "ok"
-                              : "idle"
-                      }`}
-                      aria-hidden="true"
-                    />
-                    <strong>{d.display_name || d.device_id}</strong>
-                    {isSelf && <span className="v2-tag ok">当前设备</span>}
-                    {hasKeyConflict && (
-                      <span className="host-chip host-warn" data-device-key-conflict="true">
-                        公钥冲突（按端/公钥独立核对）
-                      </span>
-                    )}
-                    {badgeKind === "home_revoked" && (
-                      <span className="host-chip host-error" data-device-revocation-badge="home">
-                        访问已吊销
-                      </span>
-                    )}
-                    {badgeKind === "account_only_revoked" && (
-                      <span className="host-chip host-warn" data-device-revocation-badge="account_only">
-                        账号目录已标吊销（非 Home 裁决）
-                      </span>
-                    )}
-                  </div>
-                  <div className="v2-muted-note">
-                    <code>{d.device_id}</code> · {d.platform} · {d.role}
-                    {d.ed25519_pubkey
-                      ? ` · 公钥 ${d.ed25519_pubkey.slice(0, 8)}…`
-                      : " · 无公钥（按该端独立核对）"}
-                    {sources.length > 0 &&
-                      ` · 来源：${sources
-                        .filter((s) => s !== "key_conflict")
-                        .map((s) => SOURCE_BADGES[s] ?? s)
-                        .join(" / ")}`}
-                  </div>
-                </div>
-                <div className="home-device-actions">
-                  {confirming ? (
-                    <>
-                      <button
-                        type="button"
-                        className="v2-mini-btn danger"
-                        data-action={`confirm-revoke-${d.device_id}`}
-                        disabled={busy || directoryStale}
-                        onClick={() => void handleRevokeDevice(confirmRevoke)}
-                      >
-                        确认吊销
-                      </button>
-                      <button
-                        type="button"
-                        className="ghost v2-xs-btn"
-                        onClick={() => setConfirmRevoke(null)}
-                      >
-                        取消
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      className="ghost v2-xs-btn"
-                      data-action={`revoke-device-${d.device_id}`}
-                      disabled={busy || isSelf || directoryStale}
-                      title={isSelf ? "不能吊销当前设备，请使用重置引导/登出" : "吊销该设备访问权限"}
-                      onClick={() =>
-                        setConfirmRevoke({
-                          deviceId: d.device_id,
-                          scopeKey: accountScopeKey,
-                          loginEpoch: directoryLoginEpoch,
-                          deviceKey: d.ed25519_pubkey ?? null,
-                          targetSource: row.targetSource,
-                        })
-                      }
-                    >
-                      吊销访问
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {nextOffset !== null && !directoryStale && (
-          <button
-            type="button"
-            className="ghost block"
-            data-action="home-devices-next"
-            disabled={loadingDevices}
-            onClick={() => void loadDevicesPage(nextOffset, true)}
-          >
-            加载更多设备（从第 {nextOffset + 1} 台起）
-          </button>
-        )}
-
-        {legacyPendingRows.length > 0 && !directoryStale && (
-          <div className="home-revocation-card" data-legacy-pending-list="true">
-            <div className="landing-card-head">
-              <strong>
-                历史遗留待办与按来源重确认（{legacyPendingRows.length} / {legacyTotal}）
-              </strong>
-              <span className="host-chip host-warn">与当前设备列表分开追踪</span>
-            </div>
-            <p className="v2-muted-note">
-              旧版无公钥待办绝不会仅凭设备名自动跨端合并或吊销；请按来源分别核对确认，已确认但仍有未结历史中继票据的记录会在此持续显示直到中继确认。
-            </p>
-            <div className="home-device-list">
-              {legacyPendingRows.map((item) => {
-                const desc = describeLegacyPendingItem(item);
-                const confirmingHome =
-                  confirmRevoke?.fromLegacy === true &&
-                  confirmRevoke.deviceId === item.device_id &&
-                  confirmRevoke.targetSource === "home" &&
-                  confirmRevoke.scopeKey === accountScopeKey &&
-                  confirmRevoke.loginEpoch === currentLoginEpoch;
-                const confirmingAccount =
-                  confirmRevoke?.fromLegacy === true &&
-                  confirmRevoke.deviceId === item.device_id &&
-                  confirmRevoke.targetSource === "account" &&
-                  confirmRevoke.scopeKey === accountScopeKey &&
-                  confirmRevoke.loginEpoch === currentLoginEpoch;
-                return (
-                  <div
-                    key={desc.key}
-                    className="home-device-row"
-                    data-legacy-device-id={item.device_id}
-                    data-legacy-reconfirmation-required={String(item.reconfirmation_required)}
-                    data-legacy-relay-pending={String(desc.hasPendingRelay)}
-                  >
-                    <div className="home-device-info">
-                      <div className="home-device-title">
-                        <span className="sidebar-status-dot warn" aria-hidden="true" />
-                        <code>{item.device_id}</code>
-                        <span className="host-chip host-warn">{desc.badgeText}</span>
-                      </div>
-                      <div className="v2-muted-note">{desc.detailText}</div>
-                      <div className="v2-muted-note">
-                        Home: {item.home} · 账号: {item.account} · 中继: {item.relay}
-                        {desc.relayTicketLabels.length > 0 &&
-                          ` · 待确认票据：${desc.relayTicketLabels.join("；")}`}
-                        {item.pending_relays_truncated &&
-                          `（共 ${item.pending_relays_total ?? desc.unconfirmedRelayCount} 条）`}
-                      </div>
-                    </div>
-                    <div className="home-device-actions">
-                      {desc.needsHomeConfirm &&
-                        (confirmingHome ? (
-                          <>
-                            <button
-                              type="button"
-                              className="v2-mini-btn danger"
-                              data-action={`confirm-reconfirm-home-${item.device_id}`}
-                              disabled={busy || directoryStale}
-                              onClick={() => void handleRevokeDevice(confirmRevoke)}
-                            >
-                              确认仅吊销 Home 端
-                            </button>
-                            <button
-                              type="button"
-                              className="ghost v2-xs-btn"
-                              onClick={() => setConfirmRevoke(null)}
-                            >
-                              取消
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            className="ghost v2-xs-btn"
-                            data-action={`reconfirm-legacy-home-${item.device_id}`}
-                            disabled={busy || directoryStale}
-                            onClick={() =>
-                              setConfirmRevoke({
-                                deviceId: item.device_id,
-                                scopeKey: accountScopeKey,
-                                loginEpoch: directoryLoginEpoch,
-                                deviceKey: null,
-                                targetSource: "home",
-                                fromLegacy: true,
-                              })
-                            }
-                          >
-                            按 Home 端重确认
-                          </button>
-                        ))}
-                      {desc.needsAccountConfirm &&
-                        (confirmingAccount ? (
-                          <>
-                            <button
-                              type="button"
-                              className="v2-mini-btn danger"
-                              data-action={`confirm-reconfirm-account-${item.device_id}`}
-                              disabled={busy || directoryStale}
-                              onClick={() => void handleRevokeDevice(confirmRevoke)}
-                            >
-                              确认仅吊销账号目录
-                            </button>
-                            <button
-                              type="button"
-                              className="ghost v2-xs-btn"
-                              onClick={() => setConfirmRevoke(null)}
-                            >
-                              取消
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            className="ghost v2-xs-btn"
-                            data-action={`reconfirm-legacy-account-${item.device_id}`}
-                            disabled={busy || directoryStale}
-                            onClick={() =>
-                              setConfirmRevoke({
-                                deviceId: item.device_id,
-                                scopeKey: accountScopeKey,
-                                loginEpoch: directoryLoginEpoch,
-                                deviceKey: null,
-                                targetSource: "account",
-                                fromLegacy: true,
-                              })
-                            }
-                          >
-                            按账号目录重确认
-                          </button>
-                        ))}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-            {legacyNextOffset !== null && (
-              <button
-                type="button"
-                className="ghost block"
-                data-action="home-legacy-pending-next"
-                disabled={loadingLegacyMore}
-                onClick={() => void loadMoreLegacyPending(legacyNextOffset)}
-              >
-                {loadingLegacyMore
-                  ? "加载历史待办中…"
-                  : `加载更多历史待办（从第 ${legacyNextOffset + 1} 条起，共 ${legacyTotal} 条）`}
+                退出登录
               </button>
             )}
-          </div>
+          </Row>
         )}
-
-        {revocationReport && breakdown && (
-          <div className="home-revocation-card" data-revocation-report="true">
-            <div className="landing-card-head">
-              <strong>
-                设备吊销回执 · <code>{revocationReport.device_id}</code>
-                {revocationReport.ed25519_pubkey
-                  ? ` · 公钥 ${revocationReport.ed25519_pubkey.slice(0, 8)}…`
-                  : revocationReport.ed25519_pubkey === null
-                    ? " · 无公钥记录"
-                    : ""}
-              </strong>
-              <span
-                className={`host-chip ${
-                  breakdown.confirmedRevoked && !breakdown.hasLegacyPending ? "host-ok" : "host-warn"
-                }`}
-                data-revocation-confirmed={String(breakdown.confirmedRevoked)}
-                data-revocation-complete={String(breakdown.complete)}
-                data-revocation-has-legacy-pending={String(breakdown.hasLegacyPending)}
-                data-revocation-status-kind={breakdown.statusKind}
-              >
-                {breakdown.badgeText}
-              </span>
-            </div>
-            <p className="v2-muted-note">{breakdown.summaryText}</p>
-            <div className="home-revocation-grid">
-              {breakdown.rows.map((row) => (
-                <div
-                  key={row.key}
-                  className="home-revocation-row"
-                  data-revocation-party={row.key}
-                  data-revocation-step={row.step}
-                >
-                  <span>{row.label}</span>
-                  <span className={`v2-tag ${row.tone === "ok" ? "ok" : ""}`}>
-                    {row.statusText}
-                  </span>
-                  {row.error && (
-                    <span className="home-revocation-err">
-                      {describeOnboardingError(row.error)}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-            {breakdown.hasLegacyPending && (
-              <div className="landing-banner warn" data-revocation-legacy-pending="true">
-                <strong>历史遗留未结义务（与本次单端结果分开记录）</strong>
-                {breakdown.legacyPending.map((item) => {
-                  const desc = describeLegacyPendingItem(item);
-                  return (
-                    <div key={desc.key} className="v2-muted-note">
-                      <code>{item.device_id}</code>（{desc.badgeText}）：Home={item.home} / 账号=
-                      {item.account} / 中继={item.relay}
-                      {desc.relayTicketLabels.length > 0 &&
-                        ` · 票据 ${desc.relayTicketLabels.join("；")}`}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* 5. Onboarding Reset */}
-      <div className="sub-card info-card home-reset-card">
-        <div className="kv-row">
-          <div>
-            <strong>重置引导与登录状态</strong>
-            <div className="v2-muted-note">
-              当前状态：{onboarding?.completed ? "已完成引导" : "未完成引导"}（
-              {onboarding?.auth_mode ?? "uninitialized"}）。重置将登出账号并重新进入 3 步引导，已配对设备与中继设置会保留。
-            </div>
-          </div>
-          {confirmReset ? (
-            <div className="home-relay-btn-row">
-              <button
-                type="button"
-                className="v2-mini-btn danger"
-                data-action="confirm-reset-onboarding"
-                disabled={busy}
-                onClick={() => void handleResetOnboarding()}
-              >
-                确认重置并重跑引导
-              </button>
-              <button
-                type="button"
-                className="ghost v2-xs-btn"
-                onClick={() => setConfirmReset(false)}
-              >
-                取消
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="ghost v2-xs-btn"
-              data-action="home-reset-onboarding"
-              disabled={busy}
-              onClick={() => setConfirmReset(true)}
-            >
-              重置并重新运行引导
-            </button>
-          )}
-        </div>
-      </div>
+      </Section>
     </div>
   );
 }
