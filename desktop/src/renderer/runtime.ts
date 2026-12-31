@@ -166,7 +166,7 @@ const REFUSALS: Record<string, string> = {
   ERR_STRICT_MODEL_UNPRICED: "高敏感项目无法使用无计费标准的模型",
   ERR_STRICT_APPROVAL_REQUIRED: "高敏感项目需先在顶部批准后再执行",
   ERR_APPROVAL_OUTDATED: "该审批已失效或策略已变更",
-  ERR_PROJECT_ARCHIVED: "项目已归档",
+  ERR_PROJECT_ARCHIVED: "这个项目已归档",
   ERR_SESSION_DELETED: "对话已删除",
   ERR_SESSION_BUSY: "对话仍有任务在停止中，请稍后重试",
   ERR_TUNNEL_STILL_OPEN: "仍有连接未断开，项目保持原安全级别，请稍后重试",

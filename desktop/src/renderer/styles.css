@@ -2257,29 +2257,6 @@ summary {
   color: var(--fg-primary);
 }
 
-.cindy-canvas[data-empty-session="true"] .session-col {
-  overflow-y: auto;
-}
-
-.cindy-canvas[data-empty-session="true"] .timeline {
-  flex: 0 1 auto;
-  margin-top: auto;
-  overflow: visible;
-  padding-bottom: 12px;
-}
-
-.cindy-canvas[data-empty-session="true"] .timeline-welcome {
-  padding: 0 20px 14px;
-}
-
-.cindy-canvas[data-empty-session="true"] .composer {
-  margin-bottom: auto;
-}
-
-.cindy-canvas[data-empty-session="true"] .composer::before {
-  display: none;
-}
-
 .paired-side-pane {
   width: clamp(300px, 34%, 420px);
   flex-shrink: 0;

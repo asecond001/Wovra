@@ -3464,6 +3464,11 @@ export function App() {
     : Math.max(300, windowWidth - effectiveSidebarPx - MIN_CANVAS_PX);
   const activeWorkMode: WorkMode = workModes[activeSessionId] ?? "auto_code";
 
+  // Prefer the live branch from `projectGit` (resolved for the active session's worktree_path)
+  // over the static `branch_name` stored at session creation (P1 #4).
+  const gitBranch =
+    projectGit?.branch ?? activeSessionMeta?.branch_name ?? activeProjectMeta?.default_branch ?? null;
+
   const renderSessionContent = () => {
     if (activeSessionId === NO_SESSION) {
       return (
@@ -3510,6 +3515,8 @@ export function App() {
         }}
         pairedRemote={pairedRemote}
         projectId={activeProjectId}
+        projectName={activeProjectMeta?.name ?? null}
+        branchName={gitBranch}
         sessionTeams={sessionTeams}
         teamWorkers={allLoadedTeamWorkers}
         teamTemplates={teamTemplates}
@@ -3723,10 +3730,6 @@ export function App() {
     }
   };
 
-  // Prefer the live branch from `projectGit` (resolved for the active session's worktree_path)
-  // over the static `branch_name` stored at session creation (P1 #4).
-  const gitBranch =
-    projectGit?.branch ?? activeSessionMeta?.branch_name ?? activeProjectMeta?.default_branch ?? null;
   const activeWorkerCount = (overview?.pending_graph_total ?? 0) + (anyActive ? 1 : 0);
   const hasTeamActivity =
     teams.length > 0 ||
