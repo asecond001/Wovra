@@ -1786,6 +1786,21 @@ async function checkTaskChain(page: Page): Promise<void> {
   );
   await page.click('[data-host="approval-details"] summary');
   equal("own workspace needs no extra confirmation", await page.count('[data-host="foreign-repo"]'), 0);
+  // Looking at another task neither closes the open card nor is undone by it.
+  await page.click(`[data-graph="${missing.id}"]`);
+  await page.until(`document.querySelector('[data-active-graph="${missing.id}"]')`, "another task selected");
+  await sleep(1_200);
+  await page.until(`document.querySelector('[data-host="approve"]:not(:disabled)')`, "card still usable");
+  equal(
+    "approval card: another task can be looked at while it stays on its own",
+    await page.js(
+      `[document.querySelector("[data-active-graph]").dataset.activeGraph, [...document.querySelectorAll("[data-merge-approval]")].map((e) => e.dataset.mergeApproval)]`
+    ),
+    [missing.id, [passing.id]]
+  );
+  await page.click(`[data-graph="${passing.id}"]`);
+  await page.until(`document.querySelector('[data-active-graph="${passing.id}"]')`, "task selected again");
+  await page.until(`document.querySelector('[data-host="approve"]:not(:disabled)')`, "approval offered again");
   await page.click('[data-host="approve"]');
   await page.until(`document.querySelector('.host-ok [data-outcome="merged"]')`, "published", 60_000);
   equal(

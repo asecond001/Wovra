@@ -3003,23 +3003,7 @@ export function App() {
       }
     }
   };
-  const candidate = detail?.integration ?? null;
-  const candidateDiffText =
-    fullDiff && fullDiff.candidateId === candidate?.candidate_id
-      ? fullDiff.text
-      : (candidate?.diff ?? "");
-  const review: DiffReview =
-    fullDiff && fullDiff.candidateId === candidate?.candidate_id
-      ? fullDiff.complete && (!candidate || candidate.diff_total_bytes === 0 || fullDiff.text.trim().length > 0)
-        ? "complete"
-        : "incomplete"
-      : !candidate
-        ? "incomplete"
-        : candidate.diff_truncated
-          ? "preview"
-          : candidate.diff_total_bytes > 0 && !candidate.diff.trim()
-            ? "incomplete"
-            : "complete";
+  const { review, diffText: candidateDiffText } = reviewOf(detail?.integration ?? null, fullDiff);
   const diffOutdated = outdatedReason(diff, detail);
   const diffSurfaceAvailable = !pairedRemote;
   const diffPanelActiveInUi = drawerOpen && drawerTab === "diff";
@@ -3644,16 +3628,6 @@ export function App() {
     }
   }, [activeHostApproval?.key, activeApprovalKey]);
 
-  useEffect(() => {
-    if (
-      activeHostApproval?.kind === "merge" &&
-      activeHostApproval.graphId &&
-      selectedGraphId !== activeHostApproval.graphId
-    ) {
-      setSelectedGraphId(activeHostApproval.graphId);
-    }
-  }, [activeHostApproval, selectedGraphId]);
-
   const activeStrictApproval = useMemo(
     () =>
       activeHostApproval?.kind === "strict"
@@ -3675,6 +3649,19 @@ export function App() {
     if (standaloneSummary?.id === activeHostApproval.graphId) return standaloneSummary;
     return standaloneGraphs.find((g) => g.id === activeHostApproval.graphId) ?? null;
   }, [activeHostApproval, standaloneSummary, standaloneGraphs]);
+
+  // The card keeps its own task: the one selected in the task list may be another and stays so.
+  const otherMergeId =
+    activeMergeSummary && activeMergeSummary.id !== selectedGraphId ? activeMergeSummary.id : null;
+  const otherMergeDetail = useGraphDetail(
+    otherMergeId,
+    otherMergeId ? live.get(otherMergeId) : undefined,
+    overview,
+    setStatus
+  );
+  const mergeDetail = otherMergeId ? otherMergeDetail : detail;
+  const mergeCandidate = mergeDetail?.integration ?? null;
+  const mergeReview = reviewOf(mergeCandidate, fullDiff);
 
   type ApprovalTargetQuery =
     | { kind: "strict"; teamId: string }
@@ -3714,8 +3701,6 @@ export function App() {
 
     if (match.kind === "integration" && match.teamId) {
       dispatchTeamStore({ type: "SELECT_TEAM", teamId: match.teamId });
-    } else if (match.kind === "merge" && match.graphId) {
-      setSelectedGraphId(match.graphId);
     }
 
     if (match.key !== activeApprovalKeyRef.current) {
@@ -4564,7 +4549,7 @@ export function App() {
         {overview && activeHostApproval?.kind === "merge" && activeMergeSummary && (
           <HostApprovalBar
             summary={activeMergeSummary}
-            detail={detail}
+            detail={mergeDetail}
             target={{
               account: overview.account_id,
               repoIdentity:
@@ -4573,24 +4558,24 @@ export function App() {
                   : overview.repo_identity,
               repoPath: activeProjectMeta?.repo_path ?? overview.workspace_dir,
             }}
-            review={review}
-            diffText={candidateDiffText}
+            review={mergeReview.review}
+            diffText={mergeReview.diffText}
             busy={graphBusy}
             activationKey={approvalActivationSeq}
             mode="approval"
             onApprove={(binding) => void integrate(activeMergeSummary.id, binding)}
             onRecheck={() => void integrate(activeMergeSummary.id, null)}
             onInspect={() => {
-              if (!candidate?.candidate_id) return;
+              if (!mergeCandidate?.candidate_id) return;
               const source: DiffSource = {
                 title: `待合并变更 · ${activeMergeSummary.title || "当前任务"}`,
-                text: candidate.diff,
-                state: candidate.diff_truncated ? "preview" : "complete",
-                totalBytes: candidate.diff_total_bytes,
-                target: { graphId: activeMergeSummary.id, candidateId: candidate.candidate_id },
+                text: mergeCandidate.diff,
+                state: mergeCandidate.diff_truncated ? "preview" : "complete",
+                totalBytes: mergeCandidate.diff_total_bytes,
+                target: { graphId: activeMergeSummary.id, candidateId: mergeCandidate.candidate_id },
               };
               openDiff(source);
-              if (candidate.diff_truncated) void loadFullDiff(source);
+              if (mergeCandidate.diff_truncated) void loadFullDiff(source);
             }}
           />
         )}
@@ -5026,6 +5011,23 @@ async function readWholeDiff(
     };
   }
   throw new Error("候选在加载期间持续变化，已丢弃读到的内容，请稍后重试");
+}
+
+/** The change of a candidate as far as it was loaded, and whether that is all of it. */
+function reviewOf(
+  candidate: GraphDetail["integration"],
+  full: { candidateId: string; complete: boolean; text: string } | null
+): { review: DiffReview; diffText: string } {
+  if (!candidate) return { review: "incomplete", diffText: "" };
+  if (full && full.candidateId === candidate.candidate_id) {
+    const whole = full.complete && (candidate.diff_total_bytes === 0 || full.text.trim().length > 0);
+    return { review: whole ? "complete" : "incomplete", diffText: full.text };
+  }
+  const missing = candidate.diff_total_bytes > 0 && !candidate.diff.trim();
+  return {
+    review: candidate.diff_truncated ? "preview" : missing ? "incomplete" : "complete",
+    diffText: candidate.diff,
+  };
 }
 
 function useGraphDetail(
