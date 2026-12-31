@@ -106,6 +106,7 @@ function graphSummary(g: Obj): GraphSummary {
     id: required(g.id, "graph id"),
     version: num(g.version),
     title: str(g.title),
+    team_id: strOrNull(g.team_id),
     status: snake(g.status),
     target_branch: str(g.target_branch),
     base_commit: str(g.base_commit),

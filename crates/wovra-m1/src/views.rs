@@ -105,6 +105,8 @@ fn summary(g: &TaskGraph, bound: bool, instance: &str) -> Value {
         "title": g.title,
         "status": g.status,
         "buddy_id": g.buddy_id,
+        // The team that runs this graph. It is steered there and is no task of its own.
+        "team_id": g.owner.as_ref().and_then(|o| o.team_id.as_deref()),
         // Spelled as the projects are, which it is compared with.
         "repo_path": normalize_windows_drive_path(Path::new(&g.repo_path)),
         "repo_identity": g.repo.id(),
