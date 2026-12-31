@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import type { V2RuntimeCatalog } from "../shared/types";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import type { V2MissingProviderDetail, V2RuntimeCatalog, V2UnresolvedRoleSlot } from "../shared/types";
 import { describeFailure, type FailureAction } from "./failures";
 
 const ICONS = {
@@ -103,6 +103,82 @@ export function FailureNotice({
   );
 }
 
+/** Text of any length in two lines, with a way to all of it when that is not enough. */
+export function ClampedText({ text }: { text: string }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [open, setOpen] = useState(false);
+  const [isCut, setIsCut] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || open) return;
+    const measure = () => setIsCut(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text, open]);
+  return (
+    <div className="cv-clamped">
+      <div ref={ref} className="cv-clamped-text" data-open={open ? "true" : "false"}>
+        {text}
+      </div>
+      {(isCut || open) && (
+        <button
+          type="button"
+          className="cv-more"
+          data-action="toggle-full-text"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          {open ? "收起" : "展开全文"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Roles that have no model they can use, and why. */
+export interface BlockedRoles {
+  roles: string[];
+  text: string;
+}
+
+interface Blockable {
+  unresolved_roles?: V2UnresolvedRoleSlot[];
+  missing_providers?: V2MissingProviderDetail[];
+}
+
+/** Which roles cannot work, told once each, and the accounts to sign in to for them. */
+export function blockedRoles(
+  catalog: V2RuntimeCatalog | null | undefined,
+  { unresolved_roles, missing_providers }: Blockable
+): { blocked: BlockedRoles[]; accounts: string[]; canSignIn: boolean } {
+  const unresolved = unresolved_roles ?? [];
+  // A role nobody could be found for is listed in both.
+  const missing = (missing_providers ?? []).filter((m) => !unresolved.some((u) => u.role === m.role));
+  const accounts = new Set<string>();
+  const blocked: BlockedRoles[] = [];
+  const add = (role: string, text: string) => {
+    const same = blocked.find((b) => b.text === text);
+    if (same) same.roles.push(role);
+    else blocked.push({ roles: [role], text });
+  };
+  for (const u of unresolved)
+    add(u.role, u.token ? `没有找到「${u.token}」` : describeFailure(u.reason, "不能使用").text);
+  for (const m of missing) {
+    const failure = describeFailure(m.reason, "不能使用");
+    const needsLogin = failure.action === "login" || m.required_action === "login";
+    if (needsLogin) accounts.add(engineName(catalog, m.harness));
+    const name = runtimeLabel(catalog, m);
+    add(m.role, needsLogin ? name : `${name}，${failure.text}`);
+  }
+  return { blocked, accounts: [...accounts], canSignIn: missing.length > 0 };
+}
+
+/** The one sentence above them. */
+export const blockedSentence = (accounts: string[]): string =>
+  `${accounts.length > 0 ? `${accounts.join("、")} 需要登录` : "有模型不能使用"}，不会换成别的模型`;
+
 const EFFORTS: Record<string, string> = {
   none: "不思考",
   low: "低",
@@ -142,7 +218,10 @@ export function runtimeLabel(
   catalog: V2RuntimeCatalog | null | undefined,
   runtime: { harness: string; model: string | null | undefined; effort?: string | null }
 ): string {
-  const name = modelName(catalog, runtime.harness, runtime.model);
+  let name = modelName(catalog, runtime.harness, runtime.model);
+  // Some engines put the effort into the model's name: "Neon (High)".
+  const own = / \((\w+)\)$/.exec(name);
+  if (own && own[1]!.toLowerCase() === runtime.effort?.toLowerCase()) name = name.slice(0, own.index);
   return runtime.effort ? `${name} · ${effortLabel(runtime.effort)}` : name;
 }
 

@@ -22,3 +22,8 @@ test("no code or foreign output is put in front of the user", () => {
 test("a sentence written for the user is shown as it is", () => {
   assert.equal(describeFailure("没有找到模型「abc」").text, "没有找到模型「abc」");
 });
+
+test("the cause is found inside an error that wraps it", () => {
+  const raw = "ERR_PREFLIGHT_BLOCKED: ERR_PROVIDER_NOT_AUTHENTICATED: claude-code is not signed in";
+  assert.equal(describeFailure(raw).action, "login");
+});

@@ -53,22 +53,23 @@ const KNOWN: [codes: string[], text: string, action: FailureAction][] = [
   [["ERR_ROLE_MODE_FORBIDDEN"], "这台设备不能发起或操作协同", null],
 ];
 
-const CODE = /ERR_[A-Z0-9_]+/;
+const CODES = /ERR_[A-Z0-9_]+/g;
 
 /**
  * An error in the user's words. Codes and texts nobody translated stay in `detail`, so nothing
  * is lost and nothing internal is put in front of the user.
  */
 export function describeFailure(raw: string, fallback = "没有完成"): Failure {
-  const code = CODE.exec(raw)?.[0];
-  if (code) {
-    const known = KNOWN.find(([codes]) => codes.includes(code));
+  const found: string[] = raw.match(CODES) ?? [];
+  if (found.length > 0) {
+    // One error often wraps another: the first that is known tells what to do.
+    const known = found.map((code) => KNOWN.find(([codes]) => codes.includes(code))).find((k) => k !== undefined);
     if (known) return { text: known[1], action: known[2], detail: raw };
     const text = refusalText(raw);
     if (text !== raw) return { text: text.replace(/（ERR_[A-Z0-9_]+）$/, ""), action: null, detail: raw };
     return { text: fallback, action: null, detail: raw };
   }
-  if (/not signed in|未登录/.test(raw)) return { text: "需要先登录账号", action: "login", detail: raw };
+  if (/not signed in|未登录|还没有登录/.test(raw)) return { text: "需要先登录账号", action: "login", detail: raw };
   // Written by Wovra for the user already, as opposed to what a program printed.
   const plain = raw.trim();
   const readable = plain.length > 0 && plain.length <= 120 && !plain.includes("\n") && /[\u4e00-\u9fff]/.test(plain);

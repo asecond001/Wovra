@@ -1,6 +1,7 @@
 import {
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -22,7 +23,7 @@ import {
   type MentionCandidate,
   type MentionTrigger,
 } from "./composerMentions";
-import { ComposerMenu } from "./ComposerMenu";
+import { ComposerMenu, placeBeside, type Placement } from "./ComposerMenu";
 import { FailureNotice, Icon, Notice, runtimeLabel } from "./conversationParts";
 import type { DraftStore } from "./draft";
 import { useIme } from "./ime";
@@ -30,6 +31,7 @@ import { ModelPicker, type ModelPickerHandle } from "./ModelPicker";
 import { canUse } from "./runtime";
 import type { RuntimeChoice, WorkMode } from "./SessionPanel";
 import { TeamPlanCard } from "./TeamPlanCard";
+import { isPlanFor } from "./teamFeatures";
 import { canUseTeamMode } from "./teamState";
 
 export interface ComposerHandle {
@@ -121,6 +123,7 @@ export function Composer({
   const ime = useIme(() => draft.setComposing(false));
   const beforeEdit = useRef<{ value: string; start: number; end: number } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
   const mentionListRef = useRef<HTMLDivElement | null>(null);
   const pickerRef = useRef<ModelPickerHandle | null>(null);
   const addRef = useRef<HTMLButtonElement | null>(null);
@@ -183,7 +186,9 @@ export function Composer({
   );
   const locked = switching || sending || (isTeamMode && teamBusy);
 
-  const planShown = teamPlanPreview !== null && !teamPlanLoading && !teamPlanError;
+  // The text can be ahead of the plan for a moment before the new one is even asked for.
+  const planOutdated = teamPlanPreview !== null && !isPlanFor(teamPlanPreview.goal, text);
+  const planShown = teamPlanPreview !== null && !planOutdated && !teamPlanLoading && !teamPlanError;
 
   // Notify parent when draft text changes in Team mode for debounced `v2.team.plan.parse` preflight
   useEffect(() => {
@@ -238,12 +243,33 @@ export function Composer({
     setExplicitSelection(false);
   }, [mentionTrigger?.query, mentionTrigger?.kind]);
 
-  // Keep active mention candidate scrolled into view on keyboard navigation (P2 #17).
-  useEffect(() => {
-    if (!mentionTrigger || mentionCandidates.length === 0) return;
-    const activeEl = mentionListRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
-    activeEl?.scrollIntoView({ block: "nearest", behavior: "auto" });
-  }, [safeMentionIdx, mentionTrigger, mentionCandidates.length]);
+  // The input grows with its text, so where the list fits is measured again as it does.
+  const [mentionPlace, setMentionPlace] = useState<Placement>({ side: "above", room: 264 });
+  const mentionOpen = mentionTrigger !== null && mentionCandidates.length > 0;
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    if (!mentionOpen || !box) return;
+    const fit = () => setMentionPlace(placeBeside(box, 264));
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(box);
+    const column = box.closest(".session-col");
+    if (column) observer.observe(column);
+    return () => observer.disconnect();
+  }, [mentionOpen]);
+
+  // Keep the active candidate in view, also when the list changes its size (P2 #17). Only the
+  // list itself is scrolled, never what is around it.
+  useLayoutEffect(() => {
+    const list = mentionListRef.current;
+    const active = list?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!list || !active) return;
+    const top = active.offsetTop;
+    const bottom = top + active.offsetHeight;
+    if (safeMentionIdx === 0) list.scrollTop = 0;
+    else if (top < list.scrollTop) list.scrollTop = top;
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+  }, [safeMentionIdx, mentionTrigger, mentionCandidates, mentionPlace]);
 
   const acceptMention = async (cand: MentionCandidate | undefined) => {
     if (!mentionTrigger || !cand) return;
@@ -348,52 +374,12 @@ export function Composer({
   return (
     <footer className="cv-composer" data-team-composer-bar={isTeamMode ? "true" : undefined}>
       <div className="cv-composer-inner">
-        {mentionTrigger && mentionCandidates.length > 0 && (
-          <div
-            ref={mentionListRef}
-            className="cv-mentions motion-popover"
-            role="listbox"
-            aria-label={mentionTrigger.kind === "slash-model" ? "模型" : filesOnly ? "文件" : "文件和模型"}
-            data-mention-popover="true"
-          >
-            {mentionCandidates.map((cand, idx) => (
-              <button
-                type="button"
-                key={cand.id}
-                role="option"
-                tabIndex={-1}
-                aria-selected={idx === safeMentionIdx}
-                className="cv-menu-item"
-                data-mention-kind={cand.kind}
-                // P2 #7: Mouse hover uses CSS `:hover` visual highlight only and NEVER mutates
-                // keyboard-selected `mentionIdx`, so ArrowDown -> hover other -> Enter executes
-                // the keyboard-selected item deterministically.
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  void acceptMention(cand);
-                }}
-              >
-                <span className="cv-ellipsis">{cand.label}</span>
-                {cand.alias && (
-                  <span className="cv-menu-detail">
-                    {runtimeLabel(catalog, {
-                      harness: cand.alias.harness,
-                      model: cand.alias.model_id,
-                      effort: cand.alias.effort,
-                    })}
-                  </span>
-                )}
-              </button>
-            ))}
-          </div>
-        )}
-
         {isTeamMode && (
           <TeamPlanCard
             unavailable={!teamCapability.allowed}
             onTurnOff={onWorkModeChange && (() => onWorkModeChange("auto_code"))}
             plan={hasText ? teamPlanPreview : null}
-            loading={teamPlanLoading}
+            loading={teamPlanLoading || planOutdated}
             error={teamPlanError}
             createError={teamCreateError}
             catalog={catalog ?? null}
@@ -477,7 +463,48 @@ export function Composer({
           )
         )}
 
-        <div className="cv-box">
+        <div ref={boxRef} className="cv-box">
+          {mentionTrigger && mentionCandidates.length > 0 && (
+            <div
+              ref={mentionListRef}
+              className="cv-mentions motion-popover"
+              role="listbox"
+              aria-label={mentionTrigger.kind === "slash-model" ? "模型" : filesOnly ? "文件" : "文件和模型"}
+              data-mention-popover="true"
+              data-side={mentionPlace.side}
+              style={{ maxHeight: Math.min(264, mentionPlace.room) }}
+            >
+              {mentionCandidates.map((cand, idx) => (
+                <button
+                  type="button"
+                  key={cand.id}
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={idx === safeMentionIdx}
+                  className="cv-menu-item"
+                  data-mention-kind={cand.kind}
+                  // P2 #7: Mouse hover uses CSS `:hover` visual highlight only and NEVER mutates
+                  // keyboard-selected `mentionIdx`, so ArrowDown -> hover other -> Enter executes
+                  // the keyboard-selected item deterministically.
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    void acceptMention(cand);
+                  }}
+                >
+                  <span className="cv-ellipsis">{cand.label}</span>
+                  {cand.alias && (
+                    <span className="cv-menu-detail">
+                      {runtimeLabel(catalog, {
+                        harness: cand.alias.harness,
+                        model: cand.alias.model_id,
+                        effort: cand.alias.effort,
+                      })}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
           {followUpText !== null && (
             <div className="cv-follow-up">
               <span className="cv-ellipsis">追问：{followUpText}</span>

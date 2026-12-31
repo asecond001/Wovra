@@ -130,7 +130,7 @@ test("mention popover keeps keyboard selection isolated from mouse hover (P2 #7)
     "utf8"
   );
   const start = src.indexOf('data-mention-popover="true"');
-  const end = src.indexOf("pendingRetryPrompt", start);
+  const end = src.indexOf("<textarea", start);
   assert.ok(start > 0 && end > start);
   const popoverBlock = src.slice(start, end);
   // Mouse hover must NEVER mutate keyboard `mentionIdx` or `explicitSelection`
