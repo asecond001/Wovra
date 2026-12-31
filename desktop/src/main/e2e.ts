@@ -8,7 +8,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { app, clipboard, dialog, powerMonitor, type BrowserWindow } from "electron";
 import protobuf from "protobufjs";
-import type { DaemonRoleMode, GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest } from "../shared/types";
+import type { M3FleetStatus, M3TaskSubmitResult, DaemonRoleMode, GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest, V2HomeStatus } from "../shared/types";
 import { SAFE_LAYOUT } from "../shared/layout";
 import { testHooks } from "./ipc";
 import {
@@ -356,6 +356,12 @@ async function checkSecurity(page: Page): Promise<void> {
     ["forged workspace", `m1ProposeMemory({scope:{kind:"project",workspace_id:"x"},title:"t",content:"c"})`],
     ["project of another scope", `m1ProposeMemory({scope:{kind:"user",project_id:"x"},title:"t",content:"c"})`],
     ["forged source", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",source:"user_direct"})`],
+    ["models that are no list", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{allowed_models:"codex",source:"user_direct",confidence:0.9}})`],
+    ["a model that is no text", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{allowed_models:[1],source:"user_direct",confidence:0.9}})`],
+    ["too many models", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{allowed_models:Array(65).fill("m"),source:"user_direct",confidence:0.9}})`],
+    ["overlong model", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{allowed_models:["m".repeat(201)],source:"user_direct",confidence:0.9}})`],
+    ["policy without models", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{source:"user_direct",confidence:0.9}})`],
+    ["unknown memory source", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{allowed_models:[],source:"root",confidence:0.9}})`],
     [
       "task path traversal",
       `m1CreateTask({title:"t",prompt:"p",allowed_paths:["../x"],engine:"codex"})`,
@@ -1183,17 +1189,349 @@ async function checkThemeAndLayout(page: Page): Promise<void> {
   })()`);
   equal("low-contrast theme falls back", fellBack, true);
 
-  await openSettings(page, "appearance");
-  await page.click('[data-preset="code-review"]');
+  await setLayoutPreset(page, "code-review");
+  await openSettings(page, "general");
   await page.click('[data-action="toggle-reduce-motion"]');
   await page.until(`document.querySelector(".workbench")?.dataset.reduceMotion === "true"`, "reduce motion on");
   check("motion: reduce_motion toggle binds to workbench token state", true);
   await page.click('[data-action="toggle-reduce-motion"]');
   await closeSettings(page);
-  await page.until(`document.querySelector('[data-panel="diff"]')`, "code-review shows the diff panel");
   const stored = await withDaemon((s) => s.m1.m1Call("m1.overview"));
   const saved = (stored as M1Overview).layout;
   equal("layout preset persisted", saved.preset_id, "code-review");
+}
+
+/** An edit must never lose text: neither the end of a long one nor the old one when saving fails. */
+async function checkMemoryEdits(page: Page): Promise<void> {
+  type Stored = { id: string; title: string; content: string };
+  const stored = async (title: string) =>
+    ((await withDaemon((s) => s.m1.m1Call("m1.memory.list", { limit: 100 }))) as { memories: Stored[] }).memories.filter(
+      (m) => m.title === title
+    );
+  const pendingOf = async (title: string) =>
+    ((await withDaemon((s) => s.m1.m1Call("m1.overview"))) as M1Overview).proposals.filter(
+      (p) => p.title === title && String(p.status).toLowerCase() === "pending"
+    ).length;
+  const add = async (title: string, content: string): Promise<string> => {
+    await page.js(`window.wovra.m1ProposeMemory({ scope: { kind: "user" }, title: ${JSON.stringify(title)}, content: ${JSON.stringify(content)} })
+      .then((p) => window.wovra.m1ApproveProposal(p.id, p.version, p.content_digest))`);
+    const [m] = await stored(title);
+    await page.until(`document.querySelector('[data-memory="${m.id}"] [data-action="edit-memory"]:not(:disabled)')`, `${title} listed`);
+    return m.id;
+  };
+  const edit = async (id: string, content: string, tail: string) => {
+    await page.click(`[data-memory="${id}"] [data-action="edit-memory"]`);
+    await page.until(`document.querySelector('[data-memory="${id}"] [data-memory-input="edit"]')`, "editor open");
+    const shown = await page.js<string>(`document.querySelector('[data-memory-input="edit"]').value`);
+    await page.js(`(() => { const e = document.querySelector('[data-memory-input="edit"]'); e.focus(); e.setSelectionRange(e.value.length, e.value.length); })()`);
+    await page.type(tail);
+    await page.until(`document.querySelector('[data-memory-input="edit"]').value.endsWith(${JSON.stringify(tail)})`, "typed");
+    return shown === content;
+  };
+  const save = () => page.click('[data-action="save-memory-edit"]');
+  const problem = (id: string) =>
+    page.until(`document.querySelector('[data-memory="${id}"] [data-memory-problem]')`, "the problem is shown with the memory");
+
+  await openSettings(page, "memory");
+  for (const [title, content] of [
+    ["长中文", `${"每次修改分页逻辑，都要检查断网重试。\n".repeat(60)}  末尾标记中文`],
+    ["长英文", `${"Always run the whole suite before merging. ".repeat(60)}end-marker-english `],
+  ]) {
+    const id = await add(title, content);
+    const row = `document.querySelector('[data-memory="${id}"]')`;
+    await page.click(`[data-memory="${id}"] [data-action="toggle-memory"]`);
+    await page.until(`${row}.querySelector("[data-memory-text]").dataset.clamp === "false"`, "expanded");
+    equal(
+      `memory: ${title} is expanded and edited as a whole`,
+      [
+        Buffer.byteLength(content) > 1000,
+        await page.js<boolean>(`${row}.querySelector("[data-memory-text]").textContent === ${JSON.stringify(content)}`),
+        await edit(id, content, "+改"),
+      ],
+      [true, true, true]
+    );
+    await save();
+    await page.until(`!${row}`, "old text replaced");
+    const now = await stored(title);
+    check(
+      `memory: ${title} is stored byte for byte after an edit`,
+      now.length === 1 && Buffer.from(now[0].content).equals(Buffer.from(`${content}+改`)),
+      { count: now.length, bytes: now.map((m) => Buffer.byteLength(m.content)), wanted: Buffer.byteLength(content) + 4 }
+    );
+  }
+
+  // Whatever fails, the old text stays, and nobody is left with two unawares.
+  const text = `${"失败时必须保留的内容。".repeat(50)}尾`;
+  const title = "写入失败";
+  const id = await add(title, text);
+  try {
+    for (const step of ["propose", "approve"] as const) {
+      testHooks.memoryWrite = (method) => {
+        if (method === step) throw new Error("ERR_STORAGE: disk full");
+      };
+      await edit(id, text, step);
+      await save();
+      await problem(id);
+      const now = await stored(title);
+      equal(
+        `memory: a failed ${step} keeps the old text, the draft and no second one`,
+        [
+          now.map((m) => [m.id, m.content === text]),
+          await pendingOf(title),
+          await page.js<boolean>(`document.querySelector('[data-memory-input="edit"]').value.endsWith("${step}")`),
+        ],
+        [[[id, true]], 0, true]
+      );
+      testHooks.memoryWrite = undefined;
+      await page.click(`[data-memory="${id}"] .set-form .set-actions button`);
+    }
+
+    // The new text cannot be read back: the old one is not deleted, and the user is told of both.
+    testHooks.memoryWrite = (method) => {
+      if (method === "approve") {
+        testHooks.afterList = async () => {
+          throw new Error("ERR_STORAGE: read failed");
+        };
+      }
+      check("memory: nothing is deleted before the new text was read back", method !== "delete");
+    };
+    await edit(id, text, "未核对");
+    await save();
+    await problem(id);
+    testHooks.afterList = undefined;
+    testHooks.memoryWrite = undefined;
+    const unread = await stored(title);
+    equal("memory: without reading it back the old text stays", [unread.length, unread.some((m) => m.id === id && m.content === text)], [2, true]);
+    await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: unread.find((m) => m.id !== id)!.id }));
+
+    testHooks.memoryWrite = (method) => {
+      if (method === "delete") throw new Error("ERR_STORAGE: busy");
+    };
+    await edit(id, text, "删不掉");
+    await save();
+    await problem(id);
+    testHooks.memoryWrite = undefined;
+    const two = await stored(title);
+    equal(
+      "memory: if the old text cannot be deleted both are there and the user is told",
+      [
+        two.length,
+        (await page.text(`[data-memory="${id}"] [data-memory-problem]`)).includes("没有删除"),
+        await page.js<boolean>(`(() => {
+          const r = document.querySelector("[data-memory-problem]").getBoundingClientRect();
+          const v = document.querySelector(".settings-content-body").getBoundingClientRect();
+          return r.top >= v.top && r.bottom <= v.bottom;
+        })()`),
+      ],
+      [2, true, true]
+    );
+    for (const m of two) await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: m.id }));
+  } finally {
+    testHooks.memoryWrite = undefined;
+    testHooks.afterList = undefined;
+  }
+
+  // A long, expanded memory in a small window: what went wrong is seen, also after the list was read again.
+  const longText = `${"小窗里编辑很长的记忆，提示也要看得到。\n".repeat(40)}尾`;
+  const longId = await add("小窗提示", longText);
+  const longRow = `[data-memory="${longId}"]`;
+  const settled = async () => {
+    await page.until(
+      `!document.querySelector('${longRow} [data-memory-text]') || document.querySelector('${longRow} [data-memory-text]').textContent === ${JSON.stringify(longText)}`,
+      "read again in full"
+    );
+    await sleep(2_500); // at least one more poll of the overview
+    return page.js<boolean>(`(() => {
+      const r = document.querySelector('${longRow} [data-memory-problem]').getBoundingClientRect();
+      const v = document.querySelector(".settings-content-body").getBoundingClientRect();
+      return r.height > 0 && r.top >= v.top && r.bottom <= v.bottom;
+    })()`);
+  };
+  const size = page.win.getContentSize();
+  page.win.setContentSize(900, 560);
+  await page.until(`window.innerHeight <= 580`, "small window");
+  try {
+    await page.click(`${longRow} [data-action="toggle-memory"]`);
+    await page.until(`document.querySelector('${longRow} [data-memory-text]').dataset.clamp === "false"`, "expanded");
+    const seen: Record<string, boolean> = {};
+    testHooks.memoryWrite = () => {
+      throw new Error("ERR_STORAGE: disk full");
+    };
+    await edit(longId, longText, "一");
+    await save();
+    await problem(longId);
+    seen.unsaved = await settled();
+    testHooks.memoryWrite = (method) => {
+      if (method !== "approve") return;
+      testHooks.afterList = async () => {
+        throw new Error("ERR_STORAGE: read failed");
+      };
+    };
+    await save();
+    await problem(longId);
+    testHooks.afterList = undefined;
+    testHooks.memoryWrite = undefined;
+    await add("小窗提示", "又多了一条，列表会重新读取"); // moves everything below it
+    await page.until(`document.querySelector('${longRow} [data-memory-text]')`, "both listed");
+    seen.both = await settled();
+    testHooks.memoryWrite = undefined;
+    await edit(longId, longText, "二");
+    testHooks.memoryList = (raw) => {
+      for (const m of (raw as { memories: Stored[] }).memories) if (m.id === longId) m.content = "别处改过";
+      return raw;
+    };
+    await save();
+    await problem(longId);
+    seen.conflict = await settled();
+    testHooks.memoryList = undefined;
+    await page.click(`${longRow} .set-form .set-actions button`);
+    equal("memory: in a small window every problem of an edit stays in view", seen, { unsaved: true, both: true, conflict: true });
+  } finally {
+    testHooks.memoryWrite = undefined;
+    testHooks.memoryList = undefined;
+    testHooks.afterList = undefined;
+  }
+  for (const m of await stored("小窗提示")) await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: m.id }));
+  page.win.setContentSize(size[0], size[1]);
+  await page.until(`window.innerWidth === ${size[0]}`, "size restored");
+
+  // An edit changes the text only: not who may read it, nor what else is known of it.
+  type Whole = Stored & { allowed_models: string[]; source: string; confidence: number; scope: unknown; expires_at_ms: number | null };
+  const all = async () =>
+    ((await withDaemon((s) => s.m1.m1Call("m1.memory.list", { limit: 100 }))) as { memories: Whole[] }).memories;
+  const besides = (m: Whole) => [m.title, m.scope, m.allowed_models, m.source, m.confidence, m.expires_at_ms];
+  const fresh = await add("新建的范围", "新建的记忆仍用默认范围");
+  equal("memory: a new one gets the same models as before", (await all()).find((m) => m.id === fresh)?.allowed_models, ["codex"]);
+  await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: fresh }));
+
+  const project = { kind: "project", project_id: resolveConfig().workspace };
+  const made = async (key: string, fields: Record<string, unknown>): Promise<Whole> => {
+    const p = (await withDaemon((s) =>
+      s.m1.m1Call("m1.memory.propose", { id: `e2e-${key}`, scope: { kind: "user" }, title: key, content: `范围 ${key}`, source: "user_direct", ...fields })
+    )) as { id: string; version: number; content_digest: string };
+    await withDaemon((s) =>
+      s.m1.m1Call("m1.memory.approve", { proposal_id: p.id, expected_version: p.version, expected_digest: p.content_digest })
+    );
+    const m = (await all()).find((x) => x.content === `范围 ${key}`)!;
+    await page.until(`document.querySelector('[data-memory="${m.id}"] [data-action="edit-memory"]:not(:disabled)')`, `${key} listed`);
+    return m;
+  };
+  for (const [what, key, fields] of [
+    ["several models", "several", { allowed_models: ["gpt-5.4", "codex", "claude-opus-4-6"], source: "lead_proposal", confidence: 0.3 }],
+    ["any model", "any", { allowed_models: [], scope: project, title: "" }],
+    ["one model other than codex", "one", { allowed_models: ["claude-opus-4-6"], scope: project, source: "worker_proposal", confidence: 0.55 }],
+    ["text of a website", "web", { allowed_models: [], scope: project, source: "web_content" }],
+  ] as [string, string, Record<string, unknown>][]) {
+    const before = await made(key, fields);
+    equal(`memory: ${what} is what was stored`, before.allowed_models, fields.allowed_models);
+    await edit(before.id, before.content, " 已改");
+    await save();
+    await page.until(`!document.querySelector('[data-memory="${before.id}"]')`, "old text replaced");
+    const after = (await all()).filter((m) => m.content.startsWith(before.content));
+    equal(`memory: an edit leaves everything but the text (${what})`, after.map((m) => [m.content, besides(m)]), [
+      [`${before.content} 已改`, besides(before)],
+    ]);
+    for (const m of after) await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: m.id }));
+  }
+
+  const guarded = await made("guarded", { content: `范围 guarded`, allowed_models: ["codex", "gpt-5.4"] });
+  const listed = (change: (m: Record<string, unknown>) => void) => {
+    testHooks.memoryList = (raw) => {
+      for (const m of (raw as { memories: Record<string, unknown>[] }).memories) if (m.id === guarded.id) change(m);
+      return raw;
+    };
+  };
+  const writes: string[] = [];
+  testHooks.memoryWrite = (method) => void writes.push(method);
+  try {
+    const refusal = async (): Promise<boolean> => {
+      await page.click(`[data-memory="${guarded.id}"] [data-action="edit-memory"]`);
+      await page.until(
+        `document.querySelector('[data-memory="${guarded.id}"] [data-memory-problem]') && document.querySelector('[data-memory="${guarded.id}"] [data-action="edit-memory"]:not(:disabled)')`,
+        "the refusal is shown"
+      );
+      return page.js<boolean>(`!document.querySelector('[data-memory-input="edit"]')`);
+    };
+    // Between two refusals an edit that opens removes the message of the first.
+    const reset = async () => {
+      testHooks.memoryList = undefined;
+      testHooks.afterList = undefined;
+      await page.click(`[data-memory="${guarded.id}"] [data-action="edit-memory"]`);
+      await page.until(`document.querySelector('[data-memory-input="edit"]')`, "editor open");
+      await page.click(`[data-memory="${guarded.id}"] .set-form .set-actions button`);
+    };
+    testHooks.afterList = async () => {
+      throw new Error("ERR_STORAGE: read failed");
+    };
+    check("memory: no editor without the full text (read fails)", await refusal());
+    await reset();
+    listed((m) => {
+      m.content = String(m.content).slice(0, 4);
+      m.content_truncated = true;
+    });
+    check("memory: no editor without the full text (shortened)", await refusal());
+    await reset();
+    listed((m) => delete m.allowed_models);
+    check("memory: no editor without the models", await refusal());
+    await reset();
+    listed((m) => (m.allowed_models = ["codex", 7]));
+    check("memory: no editor if the models cannot be written back", await refusal());
+    await reset();
+
+    await edit(guarded.id, guarded.content, "改");
+    listed((m) => (m.allowed_models = ["codex"]));
+    await save();
+    await problem(guarded.id);
+    check(
+      "memory: models changed elsewhere during the edit stop it",
+      await page.js<boolean>(`document.querySelector('[data-action="save-memory-edit"]').disabled`)
+    );
+    equal("memory: none of this wrote anything", writes, []);
+    testHooks.memoryList = undefined;
+    await page.click(`[data-memory="${guarded.id}"] .set-form .set-actions button`);
+
+    // What was saved differs in its models: the old one is not deleted.
+    testHooks.memoryWrite = (method) => {
+      if (method === "approve") {
+        testHooks.memoryList = (raw) => {
+          for (const m of (raw as { memories: Whole[] }).memories) if (m.id !== guarded.id) m.allowed_models = ["codex"];
+          return raw;
+        };
+      }
+      check("memory: nothing is deleted while the models differ", method !== "delete");
+    };
+    await edit(guarded.id, guarded.content, "再改");
+    await save();
+    await problem(guarded.id);
+    check("memory: the old one stays if the models were not kept", (await all()).some((m) => m.id === guarded.id));
+  } finally {
+    testHooks.memoryList = undefined;
+    testHooks.memoryWrite = undefined;
+    testHooks.afterList = undefined;
+  }
+  for (const m of await stored("guarded")) await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: m.id }));
+
+  // Deleted in another window while it is being edited: the draft stays, nothing is brought back.
+  const other = await add("别处删除", text);
+  await edit(other, text, "我的修改");
+  await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: other }));
+  await save();
+  await problem(other);
+  equal(
+    "memory: an edit does not bring back what was deleted elsewhere, and keeps the user's words",
+    [
+      (await stored("别处删除")).length,
+      await page.js<boolean>(`document.querySelector('[data-memory-input="edit"]').value.endsWith("我的修改")`),
+      await page.js<boolean>(`document.querySelector('[data-action="save-memory-edit"]').disabled`),
+    ],
+    [0, true, true]
+  );
+  await page.click(`[data-memory="${other}"] .set-form .set-actions button`);
+  await page.until(`!document.querySelector('[data-memory="${other}"]')`, "deleted memory leaves with its draft");
+  for (const name of ["长中文", "长英文"]) {
+    for (const m of await stored(name)) await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: m.id }));
+  }
+  await closeSettings(page);
 }
 
 async function checkMemory(page: Page): Promise<void> {
@@ -1214,15 +1552,37 @@ async function checkMemory(page: Page): Promise<void> {
     "ERR_PROPOSAL_VERSION_CONFLICT"
   );
   await page.click(`[data-proposal="${p.id}"] [data-action="approve-proposal"]`);
-  await page.click('[data-memory] [data-action="delete-memory"]');
-  await page.until(`document.querySelector("[data-memory] .host-chip")`, "deletion state");
-  const chips = await page.js<string[]>(
-    `[...document.querySelectorAll("[data-memory] .host-chip")].map((e) => e.innerText)`
+  await page.until(`document.querySelector("[data-memory]")?.innerText.includes("合入前必须跑组合测试")`, "memory listed");
+  await page.click('[data-memory] [data-action="edit-memory"]');
+  await page.until(`document.querySelector('[data-memory-input="edit"]')`, "editor open");
+  await page.js(`document.querySelector('[data-memory-input="edit"]').select()`);
+  await page.type("合入前必须跑全部测试");
+  await page.click('[data-action="save-memory-edit"]');
+  await page.until(
+    `[...document.querySelectorAll("[data-memory]")].some((e) => e.innerText.includes("合入前必须跑全部测试"))`,
+    "edited memory listed"
   );
+  equal(
+    "memory: editing replaces the old text",
+    await page.js(`window.wovra.m1QueryMemory({ scope: { kind: "project" } }).then((r) => r.memories.map((m) => [m.title, m.content]))`),
+    [["合入规则", "合入前必须跑全部测试"]]
+  );
+  const id = await page.js<string>(`document.querySelector("[data-memory]").dataset.memory`);
+  await page.click(`[data-memory="${id}"] [data-action="delete-memory"]`);
+  await page.until(`document.querySelector('[data-action="confirm-delete-memory"]')`, "deletion asks first");
+  equal("memory: nothing is deleted before it is confirmed", await page.count(`[data-memory="${id}"]`), 1);
+  await page.click('[data-action="confirm-delete-memory"]');
+  await page.until(`!document.querySelector('[data-memory="${id}"]')`, "deleted memory leaves the list");
+  const other = await page.js<{ logical_deleted: boolean; wal_scrubbed: unknown }>(`(async () => {
+    const p = await window.wovra.m1ProposeMemory({ scope: { kind: "user" }, title: "待删", content: "删除结果分两步" });
+    await window.wovra.m1ApproveProposal(p.id, p.version, p.content_digest);
+    const { memories } = await window.wovra.m1QueryMemory({ scope: { kind: "user" }, keyword: "删除结果" });
+    return window.wovra.m1DeleteMemory(memories[0].id);
+  })()`);
   check(
-    "memory: logical deletion and WAL scrub are shown separately",
-    chips.length === 2 && chips[0] === "逻辑已删" && chips[1].startsWith("WAL 物理擦除"),
-    chips
+    "memory: logical deletion and WAL scrub are reported separately",
+    other.logical_deleted === true && typeof other.wal_scrubbed === "boolean",
+    other
   );
   await closeSettings(page);
 }
@@ -1724,13 +2084,28 @@ async function closeSettings(page: Page): Promise<void> {
 
 async function openSettings(
   page: Page,
-  tab: "accounts" | "devices" | "fleet" | "memory" | "appearance"
+  tab: "general" | "accounts" | "devices" | "memory"
 ): Promise<void> {
   if ((await page.count('[data-modal="settings"]')) === 0) {
     await page.click('[data-action="topbar-settings"]');
     await page.until(`document.querySelector('[data-modal="settings"]')`, "settings modal open");
   }
   await page.click(`[data-settings-tab="${tab}"]`);
+}
+
+/** Choosing a theme or a layout has no form of its own in settings; both are stored by wovrad. */
+async function setThemeMode(page: Page, mode: "dark" | "light"): Promise<void> {
+  await page.js(`window.wovra.m1Overview().then((o) =>
+    window.wovra.m1SetTheme(JSON.stringify(o.theme_presets.find((p) => p.mode === "${mode}"))))`);
+  await page.until(
+    `getComputedStyle(document.querySelector(".workbench")).colorScheme === "${mode}"`,
+    `${mode} theme`
+  );
+}
+
+async function setLayoutPreset(page: Page, id: string): Promise<void> {
+  await page.js(`window.wovra.m1Overview().then((o) =>
+    window.wovra.m1SetLayout(o.layout_presets.find((p) => p.preset_id === ${JSON.stringify(id)}) ?? o.layout_presets[0]))`);
 }
 
 async function openDrawer(
@@ -2432,56 +2807,51 @@ async function checkMemoryPrivacy(): Promise<void> {
       await window.wovra.m1DeleteMemory(m.id);
       return m.id;
     })`);
-  const search = () => reader.js(`[...document.querySelectorAll("button")].find((b) => b.innerText === "检索").click()`);
-  const results = "[data-memory-results]";
+  const found = (keyword: string) =>
+    other.js<number>(`window.wovra.m1QueryMemory({ scope: { kind: "project" }, keyword: ${JSON.stringify(keyword)} }).then((r) => r.memories.length)`);
+  const readFull = (id: string) => reader.click(`[data-proposal="${id}"] .bubble-actions button`);
 
   await openSettings(reader, "memory");
   await approve(await add("检索后删除", secret));
   await reader.until(`document.querySelector(".status-strip") && document.body.innerText.includes("检索后删除")`, "memory listed");
-  await search();
-  await reader.until(`document.querySelector("${results}")?.innerText.includes("${secret}")`, "search result");
-  await reader.js(`(() => {
-    const s = document.querySelector('[aria-label="记忆域"]');
-    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(s, "user");
-    s.dispatchEvent(new Event("change", { bubbles: true }));
-  })()`);
-  await reader.until(`!document.querySelector("${results}")`, "results of the other scope dropped");
-  check("memory: switching the scope drops the old results", true);
-  await reader.js(`(() => {
-    const s = document.querySelector('[aria-label="记忆域"]');
-    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(s, "project");
-    s.dispatchEvent(new Event("change", { bubbles: true }));
-  })()`);
-  await search();
-  await reader.until(`document.querySelector("${results}")?.innerText.includes("${secret}")`, "search result again");
+  equal("memory: a search finds it in its own scope only", [
+    await found(secret),
+    await other.js<number>(`window.wovra.m1QueryMemory({ scope: { kind: "user" }, keyword: "${secret}" }).then((r) => r.memories.length)`),
+  ], [1, 0]);
+  const id = await erase("检索后删除");
+  await reader.until(`!document.querySelector('[data-memory="${id}"]')`, "deletion seen in the first window");
+  check("memory: deleting in another window removes the text here", !(await visible(secret)));
+  equal("memory: a search does not find deleted text", await found(secret), 0);
 
-  // A second search has already read the text when the other window deletes it.
+  // The full text of a proposal has already been read when the other window deletes its memory.
   let release = () => {};
   let read = false;
-  testHooks.afterQuery = () => {
+  const lateTail = "迟到全文末尾-2208";
+  const late = await add("迟到的长提案", "迟".repeat(600) + lateTail);
+  await reader.until(`document.querySelector('[data-proposal="${late.id}"]')`, "long proposal listed");
+  testHooks.afterProposal = () => {
     read = true;
     return new Promise<void>((r) => (release = r));
   };
-  await reader.until(`![...document.querySelectorAll("button")].find((b) => b.innerText === "检索").disabled`, "idle");
-  await search();
-  await eventually("second search", async () => read);
-  const id = await erase("检索后删除");
-  await reader.until(`document.querySelector('[data-memory="${id}"] .host-chip')`, "deletion seen in the first window");
-  check("memory: deleting in another window removes cached results", !(await visible(secret)));
+  await readFull(late.id);
+  await eventually("a read under way", async () => read);
+  await approve(late);
+  await erase("迟到的长提案");
+  await reader.until(`!document.querySelector('[data-proposal="${late.id}"]')`, "proposal gone");
   await reader.js(`(() => {
     window.__leaked = false;
     new MutationObserver(() => {
-      if (document.body.innerText.includes(${JSON.stringify(secret)})) window.__leaked = true;
+      if (document.body.innerText.includes(${JSON.stringify(lateTail)})) window.__leaked = true;
     }).observe(document.body, { subtree: true, childList: true, characterData: true });
   })()`);
-  testHooks.afterQuery = undefined;
+  testHooks.afterProposal = undefined;
   release();
-  await reader.until(`document.querySelector(".status-strip").innerText.includes("结果已丢弃")`, "late reply refused");
-  equal("memory: a late reply never brings the text back", [await visible(secret), await reader.js("window.__leaked")], [false, false]);
+  await reader.until(`document.querySelector(".status-strip").innerText.includes("内容刚刚变过")`, "late reply refused");
+  equal("memory: a late reply never brings the text back", [await visible(lateTail), await reader.js("window.__leaked")], [false, false]);
 
   // Full text of a long proposal, read on request.
   const long = await add("长提案", "长".repeat(600) + tail);
-  await reader.click(`[data-proposal="${long.id}"] .bubble-actions button`);
+  await readFull(long.id);
   await reader.until(`document.body.innerText.includes("${tail}")`, "full proposal");
   await approve(long);
   await erase("长提案");
@@ -2492,8 +2862,7 @@ async function checkMemoryPrivacy(): Promise<void> {
   // The list itself reaches past the overview.
   await approve(await add("仍然有效", "旧记忆正文"));
   testHooks.overview = (o) => ({ ...o, memories: [], proposals: [] });
-  await reader.until(`!document.querySelector("[data-memory]")`, "short memory list");
-  await reader.click('[data-action="more-memories"]');
+  await reader.until(`!document.querySelector("[data-proposal]")`, "short lists");
   await reader.until(
     `document.querySelector('[data-memory] [data-action="delete-memory"]') && document.body.innerText.includes("旧记忆正文")`,
     "older memories"
@@ -2509,24 +2878,7 @@ async function checkMemoryPrivacy(): Promise<void> {
   let frozen: M1Overview | null = null;
   let last: M1Overview | null = null;
   testHooks.overview = (o) => (last = frozen ?? { ...o, memories: [], proposals: [] });
-  await reader.until(`![...document.querySelectorAll("button")].find((b) => b.innerText === "检索").disabled`, "idle");
-  await reader.until(`!document.querySelector("[data-memory-results]") && !document.querySelector("[data-proposal]")`, "short lists");
-  const openOlder = async () => {
-    await reader.until(`document.querySelector("[data-memory]") || document.querySelector('[data-action="more-memories"]')`, "older memories");
-    if ((await reader.count("[data-memory]")) === 0) await reader.click('[data-action="more-memories"]');
-    await reader.until(`[...document.querySelectorAll("[data-memory]")].some((e) => e.innerText.includes("${old}"))`, "old memory listed");
-  };
-  await openOlder();
-  await search();
-  await reader.until(`document.querySelector("${results}")?.innerText.includes("${old}")`, "old memory found");
-  read = false;
-  testHooks.afterQuery = () => {
-    read = true;
-    return new Promise<void>((r) => (release = r));
-  };
-  await reader.until(`![...document.querySelectorAll("button")].find((b) => b.innerText === "检索").disabled`, "idle");
-  await search();
-  await eventually("a search under way", async () => read);
+  await reader.until(`[...document.querySelectorAll("[data-memory]")].some((e) => e.innerText.includes("${old}"))`, "old memory listed");
 
   frozen = last;
   const before = await withDaemon((s) => s.m1.m1Call("m1.overview"));
@@ -2545,12 +2897,9 @@ async function checkMemoryPrivacy(): Promise<void> {
   check("memory: until the next poll the old text is still cached", await visible(old));
   frozen = null;
   await reader.until(`!document.body.innerText.includes("${old}")`, "old text dropped");
-  check("memory: a changed revision alone drops search results and older pages", true);
-  testHooks.afterQuery = undefined;
-  release();
-  await reader.until(`document.querySelector(".status-strip").innerText.includes("结果已丢弃")`, "late reply refused");
+  check("memory: a changed revision alone drops older pages", true);
   await sleep(300);
-  check("memory: a search that read the old revision is refused", !(await visible(old)));
+  equal("memory: the old text stays away and is not found", [await visible(old), await found(old)], [false, 0]);
   testHooks.overview = undefined;
   await reader.close();
   await other.close();
@@ -2563,8 +2912,6 @@ async function checkMemoryExpiry(): Promise<void> {
   const reader = await Page.open();
   await openSettings(reader, "memory");
   const visible = (text: string) => reader.js<boolean>(`document.body.innerText.includes("${text}")`);
-  const searching = `[...document.querySelectorAll("button")].find((b) => b.innerText === "检索")`;
-  const search = () => reader.js(`${searching}.click()`);
   const overview = async () => (await withDaemon((s) => s.m1.m1Call("m1.overview"))) as M1Overview;
 
   const expires = Date.now() + 14_000;
@@ -2583,6 +2930,8 @@ async function checkMemoryExpiry(): Promise<void> {
     ) as Promise<{ version: number; content_digest: string; status: string; linked_memory_id: string | null }>;
   const short = await propose("e2e-expiring", "短期记忆", secret, expires);
   await propose("e2e-expiring-long", "短期长提案", "长".repeat(600) + tail, expires);
+  const lateTail = "到期迟到末尾-3316";
+  await propose("e2e-expiring-late", "短期迟到提案", "迟".repeat(600) + lateTail, expires);
   await withDaemon((s) =>
     s.m1.m1Call("m1.memory.approve", {
       proposal_id: "e2e-expiring",
@@ -2602,66 +2951,47 @@ async function checkMemoryExpiry(): Promise<void> {
 
   const isListed = `[...document.querySelectorAll("[data-memory]")].some((e) => e.innerText.includes("${secret}"))`;
   await reader.until(isListed, "expiring memory listed");
-  await reader.until(`document.querySelector('[data-proposal="e2e-expiring-dedup"]')`, "deduplicated proposal listed");
   await reader.click('[data-proposal="e2e-expiring-long"] .bubble-actions button');
   await reader.until(`document.body.innerText.includes("${tail}")`, "full text of the expiring proposal");
-  await reader.until(`!${searching}.disabled`, "idle");
-  await search();
-  await reader.until(`document.querySelector("[data-memory-results]")?.innerText.includes("${secret}")`, "search hit");
-  if ((await reader.count('[data-action="more-memories"]')) > 0) await reader.click('[data-action="more-memories"]');
-
   // Verify wovrad itself propagated the linked memory's expiry onto the deduplicated proposal,
-  // then freeze the overview AND blank out the proposal's own expires_at_ms to also verify
-  // desktop's local linked_memory_id expiry merge.
+  // then freeze the overview, so that only the clock can take the text off the page.
   const before = await overview();
   const dedupRow = before.proposals.find((p) => p.id === "e2e-expiring-dedup");
   equal("memory: wovrad propagates linked memory expiry to deduplicated proposal", dedupRow?.expires_at_ms, expires);
   let last: M1Overview | null = null;
-  testHooks.overview = (o) =>
-    (last ??= {
-      ...o,
-      proposals: o.proposals.map((p) =>
-        p.id === "e2e-expiring-dedup" ? { ...p, expires_at_ms: null } : p
-      ),
-    });
+  testHooks.overview = (o) => (last ??= o);
   let release = () => {};
   let read = false;
-  testHooks.afterQuery = () => {
+  testHooks.afterProposal = () => {
     read = true;
     return new Promise<void>((r) => (release = r));
   };
-  await reader.until(`!${searching}.disabled`, "idle");
-  await search();
-  await eventually("a search under way", async () => read);
+  await reader.click('[data-proposal="e2e-expiring-late"] .bubble-actions button');
+  await eventually("a read under way", async () => read);
   equal(
     "memory: shown until it expires",
-    [Date.now() < expires, await visible(secret), await visible(tail), await visible(dedupTitle)],
-    [true, true, true, true]
+    [Date.now() < expires, await visible(secret), await visible(tail)],
+    [true, true, true]
   );
   await sleep(expires - Date.now() + 250);
   equal(
-    "memory: expired text and deduplicated proposal are gone without any write",
-    [
-      await visible(secret),
-      await visible(tail),
-      await visible(dedupTitle),
-      await reader.count('[data-proposal="e2e-expiring-dedup"]'),
-    ],
-    [false, false, false, 0]
+    "memory: expired text is gone without any write",
+    [await visible(secret), await visible(tail), await visible(dedupTitle)],
+    [false, false, false]
   );
   await reader.js(`(() => {
     window.__leaked = false;
     new MutationObserver(() => {
-      if (document.body.innerText.includes("${secret}")) window.__leaked = true;
+      if (document.body.innerText.includes("${lateTail}")) window.__leaked = true;
     }).observe(document.body, { subtree: true, childList: true, characterData: true });
   })()`);
-  testHooks.afterQuery = undefined;
+  testHooks.afterProposal = undefined;
   release();
-  await reader.until(`!${searching}.disabled`, "late reply");
+  await reader.until(`!document.querySelector('[data-proposal="e2e-expiring-late"] [data-action="reject-proposal"]').disabled`, "late reply");
   await sleep(300);
   equal(
     "memory: a late reply does not bring expired text back",
-    [await visible(secret), await reader.js("window.__leaked")],
+    [await visible(lateTail), await reader.js("window.__leaked")],
     [false, false]
   );
   check(
@@ -2744,13 +3074,23 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
   check("m2 live: wovrad implements m2.home.status", daemonSupportsM2);
 
   const page = await Page.open();
+  // Asking for an operation to be approved is a test call of wovrad, not something the page offers.
+  const createApproval = () =>
+    page.js(`window.wovra.m2CreateTestApproval({
+      task_id: "e2e-task-" + Date.now(), action_id: "e2e-action-" + Date.now(),
+      title: "测试操作", summary: "运行测试命令", diff_preview: "+ line" })`);
+  const decided = (id: string) =>
+    page.js<{ status: string; decided_by: string | null } | null>(`window.wovra.m2HomeStatus().then((h) => {
+      const a = h.decided_approvals.find((x) => x.approval_id === ${JSON.stringify(id)});
+      return a ? { status: a.status, decided_by: a.decided_by } : null;
+    })`);
   await openSettings(page, "devices");
   await page.until(`document.querySelector('[data-panel="devices-pairing"]')`, "M2 panel open");
 
   if (daemonSupportsM2) {
     await page.click('[data-action="m2-home-start"]');
     await page.until(
-      `document.querySelector('[data-m2="home-running"]')?.innerText.includes("运行中")`,
+      `document.querySelector('[data-m2="home-running"]')?.dataset.running === "true"`,
       "M2 live home started"
     );
     await page.until(
@@ -2763,49 +3103,32 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
       0
     );
 
-    await page.click('[data-action="m2-create-invite"]');
-    await page.until(`document.querySelector('[data-m2="qr-svg"] path')`, "M2 live QR rendered");
-    const liveQr = await page.js<{ payload: string; pathLen: number; countdown: string }>(`({
-      payload: document.querySelector('[data-m2="qr-payload"]')?.innerText ?? "",
-      pathLen: (document.querySelector('[data-m2="qr-svg"] path')?.getAttribute("d") ?? "").length,
-      countdown: document.querySelector('[data-m2="invite-countdown"]')?.innerText ?? ""
-    })`);
+    const invite = await page.js<{ qr_payload: string; expires_at_ms: number }>(`window.wovra.m2CreateInvite({ ttl_secs: 120 })`);
+    const inviteLeft = invite.expires_at_ms - Date.now();
     check(
-      "m2 live: invite generates SVG QR, JSON payload, and <=120s countdown",
-      liveQr.payload.length > 10 && liveQr.pathLen > 50 && /\d+s/.test(liveQr.countdown),
-      liveQr
+      "m2 live: an invite carries a payload and expires within 120s",
+      invite.qr_payload.length > 10 && inviteLeft > 0 && inviteLeft <= 121_000,
+      { length: invite.qr_payload.length, inviteLeft }
     );
 
     // P1-1(a): Real UI approval on a real slash-scoped Home approval ID (e.g. `ap/1.1`) MUST SUCCEED.
-    await page.click('[data-action="m2-create-test-approval"]');
+    await createApproval();
     await page.until(`document.querySelector('[data-m2-approval]')`, "M2 live approval #1 listed");
     const firstId = await page.js<string>(
       `document.querySelector('[data-m2-approval]').dataset.m2Approval`
     );
     check("m2 live: Home created a valid approval ID (allows slash like ap/1.1)", firstId.length > 0, firstId);
     await page.click(`[data-m2-approval="${firstId}"] [data-action="m2-approval-approve"]`);
-    await page.until(
-      `document.querySelector('[data-m2-decided-approval="${firstId}"]')`,
-      "M2 live approval #1 succeeded and moved to decided list"
-    );
+    await page.until(`!document.querySelector('[data-m2-approval="${firstId}"]')`, "M2 live approval #1 gone from the page");
     equal(
       "m2 live: genuine UI approval of ap/... succeeds with zero error",
-      [
-        await page.count('[data-m2="approval-error"]'),
-        await page.count(`[data-m2-approval="${firstId}"]`),
-        await page.js<string>(
-          `document.querySelector('[data-m2-decided-approval="${firstId}"]').dataset.m2ApprovalStatus`
-        ),
-        (await page.text(`[data-m2-decided-approval="${firstId}"] [data-m2="decided-by"]`)).includes(
-          "home-local"
-        ),
-      ],
-      [0, 0, "approved", true]
+      [await page.count('[data-m2="approval-error"]'), await decided(firstId)],
+      [0, { status: "approved", decided_by: "home-local" }]
     );
 
     // P1-1(b): Second real approval — first client approves directly, then UI clicks approve and
     // must receive the genuine Home conflict code (NEVER ERR_IPC_INVALID_ARG) and display winner.
-    await page.click('[data-action="m2-create-test-approval"]');
+    await createApproval();
     await page.until(`document.querySelector('[data-m2-approval]')`, "M2 live approval #2 listed");
     const secondId = await page.js<string>(
       `document.querySelector('[data-m2-approval]').dataset.m2Approval`
@@ -2836,23 +3159,17 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
         ["approved", true]
       );
       await page.click(`[data-m2-approval="${secondId}"] [data-action="m2-approval-approve"]`);
-      await page.until(`document.querySelector('[data-m2="approval-error"].host-error')`, "M2 live conflict shown");
-      const errText = await page.text('[data-m2="approval-error"]');
+      await page.until(`document.querySelector('[data-m2="approval-error"]')`, "M2 live conflict shown");
+      const errText = await page.js<string>(`document.querySelector('[data-m2="approval-error"]').textContent`);
       check(
         "m2 live: second decider gets real Home conflict code (not ERR_IPC_INVALID_ARG)",
         /ERR_(VERSION|APPROVAL)_CONFLICT/.test(errText) && !errText.includes("ERR_IPC_INVALID_ARG"),
         errText
       );
-      await page.until(
-        `document.querySelector('[data-m2-decided-approval="${secondId}"]')`,
-        "M2 live approval #2 moved to decided list"
-      );
-      const decidedMeta = await page.text(`[data-m2-decided-approval="${secondId}"] [data-m2="decided-by"]`);
-      check(
-        "m2 live: decided list shows winner identity and terminal state",
-        decidedMeta.includes(String(winnerRes.decided_by)) && decidedMeta.includes("approved"),
-        decidedMeta
-      );
+      equal("m2 live: the first decision stands", await decided(secondId), {
+        status: "approved",
+        decided_by: winnerRes.decided_by,
+      });
     }
 
     // P1-2: Desktop timeline ↔ Home sync pump verification: send via normal Desktop composer,
@@ -2900,7 +3217,7 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
     await openSettings(page, "devices");
     await page.click('[data-action="m2-home-stop"]');
     await page.until(
-      `document.querySelector('[data-m2="home-running"]')?.innerText.includes("已停止")`,
+      `document.querySelector('[data-m2="home-running"]')?.dataset.running === "false"`,
       "M2 live home stopped"
     );
   }
@@ -3120,14 +3437,13 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
   };
 
   try {
-    await page.click('[data-action="m2-home-refresh"]');
     await page.until(
-      `document.querySelector('[data-m2="home-id"]')?.innerText === "home-e2e-m2"`,
+      `document.querySelector('[data-action="m2-home-start"]:not(:disabled)')`,
       "M2 simulated state loaded"
     );
     await page.click('[data-action="m2-home-start"]');
     await page.until(
-      `document.querySelector('[data-m2="pairing-addr"]')?.innerText === "192.168.1.50:9443"`,
+      `document.querySelector('[data-m2="home-running"]')?.dataset.running === "true"`,
       "M2 LAN home started"
     );
     equal(
@@ -3144,9 +3460,8 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
       [1, 0]
     );
 
-    // 1. Invite + pure-SVG QR + countdown
-    await page.click('[data-action="m2-create-invite"]');
-    await page.until(`document.querySelector('[data-m2="qr-svg"] path')`, "M2 QR rendered");
+    // 1. A device asks to be paired
+    await page.js(`window.wovra.m2CreateInvite({ ttl_secs: 120 })`);
 
     // 2. P0-2: Clear sessions in `only` mode -> must issue `{ mode: "only", sessions: [] }`, NEVER `all`!
     await page.until(`document.querySelector('[data-m2-pairing="pair-iphone-1"]')`, "pending pairing visible");
@@ -3157,10 +3472,56 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
     );
     await page.click('[data-m2-pairing="pair-iphone-1"] [data-m2-input="short-code"]');
     await page.type("482913");
-    await page.click('[data-m2-pairing="pair-iphone-1"] [data-m2-input="allowed-sessions"]');
-    await page.js(`document.querySelector('[data-m2-pairing="pair-iphone-1"] [data-m2-input="allowed-sessions"]').select()`);
-    await page.cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
-    await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+    equal(
+      "m2 ui: a new device gets one conversation unless more is chosen, and only what it asked for",
+      await page.js(`(() => {
+        const row = document.querySelector('[data-m2-pairing="pair-iphone-1"]');
+        const on = (key) => [...row.querySelectorAll("[data-" + key + "]")].filter((e) => e.checked).map((e) => e.getAttribute("data-" + key));
+        return [on("m2-session"), on("m2-role"), on("m2-access-mode")];
+      })()`),
+      [["main"], ["read", "submit"], ["only"]]
+    );
+    const deciding = () =>
+      page.js<string[]>(`["device", "roles", "access"].map((k) =>
+        document.querySelector('[data-m2-pairing="pair-iphone-1"] [data-m2="decision-' + k + '"]').textContent)`);
+    equal("m2 ui: the decision says which device gets what", (await deciding()).slice(1), ["可以查看对话、发送消息", "workspace「主对话」"]);
+    check(
+      "m2 ui: conversations are listed under their project",
+      await page.js<boolean>(`[...document.querySelectorAll('[data-m2-pairing="pair-iphone-1"] [data-m2-session]')].every((e) => e.closest("[data-m2-project]"))`)
+    );
+    // The longest name wovrad takes has to be read to its end next to the button.
+    const longest = `${"Wovra-Editorial-MacBook-".repeat(5).slice(0, 118)}-7`;
+    const decision = (row: string) =>
+      page.js<{ name: string; whole: boolean; inView: boolean }>(`(() => {
+        const body = document.querySelector(".settings-content-body");
+        const box = document.querySelector('${row} [data-m2="decision"]');
+        const item = box.closest(".set-item");
+        const v = body.getBoundingClientRect();
+        const name = box.querySelector('[data-m2="decision-device"]');
+        const seen = (e) => {
+          const r = e.getBoundingClientRect();
+          return r.height > 0 && r.top >= v.top && r.bottom <= v.bottom && r.left >= v.left && r.right <= v.right;
+        };
+        return {
+          name: name.textContent,
+          whole: name.scrollHeight <= name.clientHeight && name.scrollWidth <= name.clientWidth && getComputedStyle(name).webkitLineClamp === "none",
+          // At its top and at its end.
+          inView: ["start", "end"].every((block) => {
+            item.scrollIntoView({ block });
+            return [name, ...box.querySelectorAll('[data-m2="decision-roles"], [data-m2="decision-access"], button')].every(seen);
+          }),
+        };
+      })()`);
+    page.win.setContentSize(900, 560);
+    await page.until(`window.innerHeight <= 580`, "small window");
+    sim.pending_pairings[0].device_name = longest;
+    await page.until(`document.querySelector('[data-m2="decision-device"]')?.textContent === ${JSON.stringify(longest)}`, "long name shown");
+    equal("m2 ui: a name of 120 bytes is whole next to the approval in a small window", [Buffer.byteLength(longest), await decision('[data-m2-pairing="pair-iphone-1"]')], [
+      120,
+      { name: longest, whole: true, inView: true },
+    ]);
+    sim.pending_pairings[0].device_name = "Alice 的 iPhone";
+    await page.click('[data-m2-pairing="pair-iphone-1"] [data-m2-session="main"]');
     await page.until(
       `document.querySelector('[data-m2-pairing="pair-iphone-1"] [data-m2="empty-sessions-note"]')`,
       "empty sessions warning shown"
@@ -3174,20 +3535,28 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
       [
         await page.text('[data-m2-device="dev-iphone-1"] [data-m2="device-scope"]'),
         await page.text('[data-m2-device="dev-iphone-1"] [data-m2="device-state"]'),
+        sim.devices.find((d) => d.device_id === "dev-iphone-1")?.session_access,
       ],
-      ["会话范围: 无会话权限 (only: 空)", "离线"]
+      ["查看对话、发送消息 · 没有可访问的对话", "离线", { mode: "only", sessions: [] }]
     );
 
     // Simulate device establishing live mTLS connection -> flips to `在线`.
     sim.devices.find((d) => d.device_id === "dev-iphone-1")!.connected = true;
-    await page.click('[data-action="m2-home-refresh"]');
     await page.until(
       `document.querySelector('[data-m2-device="dev-iphone-1"] [data-m2="device-state"]')?.innerText === "在线"`,
       "connected device shows 在线"
     );
 
     // P0-2: Switching device to `all` requires secondary confirmation checkbox before save enables!
-    await page.click('[data-m2-device="dev-iphone-1"] [data-m2-device-access-mode="all"]');
+    await page.click('[data-m2-device="dev-iphone-1"] [data-action="m2-edit-access"]');
+    const paired = sim.devices.find((d) => d.device_id === "dev-iphone-1")!;
+    paired.name = longest;
+    await page.until(`document.querySelector('[data-m2="decision-device"]')?.textContent === ${JSON.stringify(longest)}`, "long name shown");
+    equal("m2 ui: and next to a change of what it may see", await decision('[data-m2-device="dev-iphone-1"]'), { name: longest, whole: true, inView: true });
+    paired.name = "Alice 的 iPhone";
+    page.win.setContentSize(1440, 900);
+    await page.until(`window.innerWidth >= 1400`, "size restored");
+    await page.click('[data-m2-device="dev-iphone-1"] [data-m2-access-mode="all"]');
     equal(
       "m2 ui: mode=all requires explicit secondary confirmation before save",
       await page.js<boolean>(`document.querySelector('[data-m2-device="dev-iphone-1"] [data-action="m2-save-sessions"]').disabled`),
@@ -3200,49 +3569,56 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
     );
     await page.click('[data-m2-device="dev-iphone-1"] [data-action="m2-save-sessions"]');
     await page.until(
-      `document.querySelector('[data-m2-device="dev-iphone-1"] [data-m2="device-scope"]')?.innerText.includes("全部会话")`,
+      `document.querySelector('[data-m2-device="dev-iphone-1"] [data-m2="device-scope"]')?.innerText.includes("全部对话")`,
       "scope echoed as all"
     );
 
     // Revoke remote device with host-fixed confirm bar.
     await page.click('[data-m2-device="dev-iphone-1"] [data-action="m2-revoke-device"]');
-    await page.until(`document.querySelector('[data-host="m2-revoke-confirm"].host-error')`, "host revoke confirm");
+    await page.until(`document.querySelector('[data-host="m2-revoke-confirm"]')`, "host revoke confirm");
     await page.click('[data-action="m2-confirm-revoke"]');
     await page.until(
-      `document.querySelector('[data-m2-device="dev-iphone-1"] [data-m2="device-state"]')?.innerText === "已撤销"`,
-      "device revoked"
+      `!document.querySelector('[data-m2-device="dev-iphone-1"]')`,
+      "revoked device leaves the list"
     );
-    equal("m2 ui: device revocation bumps policy_generation", await page.text('[data-m2="policy-generation"]'), "4");
+    equal(
+      "m2 ui: device revocation bumps policy_generation",
+      [sim.devices.find((d) => d.device_id === "dev-iphone-1")?.revoked, sim.policy_generation],
+      [true, 4]
+    );
 
     // Online approval #1 (ap/1.1) succeeds cleanly; #2 (ap/1.2) hits conflict and shows winner.
-    await page.click('[data-action="m2-create-test-approval"]');
-    await page.until(`document.querySelector('[data-m2-approval="ap/1.1"].host-pending')`, "sim ap/1.1 visible");
+    await createApproval();
+    await page.until(`document.querySelector('[data-m2-approval="ap/1.1"]')`, "sim ap/1.1 visible");
     await page.click('[data-m2-approval="ap/1.1"] [data-action="m2-approval-approve"]');
-    await page.until(`document.querySelector('[data-m2-decided-approval="ap/1.1"]')`, "sim ap/1.1 approved");
-    equal("m2 ui: ap/1.1 approved with zero error", await page.count('[data-m2="approval-error"]'), 0);
+    await page.until(`!document.querySelector('[data-m2-approval="ap/1.1"]')`, "sim ap/1.1 approved");
+    equal(
+      "m2 ui: ap/1.1 approved with zero error",
+      [await page.count('[data-m2="approval-error"]'), (await decided("ap/1.1"))?.status],
+      [0, "approved"]
+    );
 
-    await page.click('[data-action="m2-create-test-approval"]');
-    await page.until(`document.querySelector('[data-m2-approval="ap/1.2"].host-pending')`, "sim ap/1.2 visible");
+    await createApproval();
+    await page.until(`document.querySelector('[data-m2-approval="ap/1.2"]')`, "sim ap/1.2 visible");
     const [stolen] = sim.pending_approvals.splice(0, 1);
     sim.decided_approvals.unshift({ ...stolen, status: "denied", decided_by: "dev-iphone-1" });
     await page.click('[data-m2-approval="ap/1.2"] [data-action="m2-approval-approve"]');
-    await page.until(`document.querySelector('[data-m2="approval-error"].host-error')`, "sim conflict alert");
-    const simErr = await page.text('[data-m2="approval-error"]');
+    await page.until(`document.querySelector('[data-m2="approval-error"]')`, "sim conflict alert");
+    const simErr = await page.js<string>(`document.querySelector('[data-m2="approval-error"]').textContent`);
     check(
       "m2 ui: approval conflict shows exact Home conflict code and winner",
       simErr.includes("ERR_VERSION_CONFLICT") && simErr.includes("dev-iphone-1"),
       simErr
     );
-    await page.until(`document.querySelector('[data-m2-decided-approval="ap/1.2"]')`, "sim ap/1.2 decided card");
-    equal(
-      "m2 ui: decided section shows terminal status and winning device",
-      await page.text('[data-m2-decided-approval="ap/1.2"] [data-m2="decided-by"]'),
-      "裁决者: dev-iphone-1 · 终态: denied"
-    );
+    await page.until(`!document.querySelector('[data-m2-approval="ap/1.2"]')`, "decided elsewhere, so not offered here");
+    equal("m2 ui: the decision of the other device stands", await decided("ap/1.2"), {
+      status: "denied",
+      decided_by: "dev-iphone-1",
+    });
 
     await page.click('[data-action="m2-home-stop"]');
     await page.until(
-      `document.querySelector('[data-m2="home-running"]')?.innerText === "已停止"`,
+      `document.querySelector('[data-m2="home-running"]')?.dataset.running === "false"`,
       "M2 home stopped"
     );
   } finally {
@@ -3258,7 +3634,7 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
  * 2) Full deterministic UI workflow: Runner fleet (online/stale>30s/offline), multi-engine
  *    adapter capabilities & degradations, offline pinned_runner warning, multi-machine dispatch
  *    showing `routing_reason`, `restored_read_only` host safety banner + ConfirmIsolation,
- *    password-only backup/restore with immediate clear & zero leak, and 6-drill summary.
+ *    backup calls that never return or echo a passphrase, and 6-drill summary.
  */
 async function checkM3FleetAndBackup(): Promise<void> {
   const daemonSupportsM3 = await withDaemon((s) => s.m1.m1Call("m3.fleet.status")).then(
@@ -3268,11 +3644,18 @@ async function checkM3FleetAndBackup(): Promise<void> {
   check("m3 live: wovrad implements m3.fleet.status", daemonSupportsM3);
 
   const page = await Page.open();
-  await openSettings(page, "fleet");
-  await page.until(`document.querySelector('[data-panel="fleet"]')`, "M3 fleet panel open");
+  await openSettings(page, "devices");
+  await page.until(`document.querySelector('[data-panel="devices-pairing"]')`, "devices page open");
 
   if (daemonSupportsM3) {
-    await page.until(`document.querySelector('[data-m3="home-mode"]')`, "M3 live home mode rendered");
+    equal(
+      "m3 ui: settings offer neither backups nor shared conversations while nothing is wrong",
+      [
+        await page.count('[data-settings-tab="fleet"]'),
+        (await page.text('[data-modal="settings"]')).includes("备份"),
+      ],
+      [0, false]
+    );
     const liveAdapters = await page.js<{ adapters: { id: string }[] }>(`window.wovra.m3ListAdapters()`);
     check("m3 live: m3.adapters.list returns adapters", liveAdapters.adapters.length >= 1, liveAdapters);
 
@@ -3284,6 +3667,22 @@ async function checkM3FleetAndBackup(): Promise<void> {
       `window.wovra.m3VerifyRestore(${JSON.stringify(liveBackup.path)}, "LiveBackupPass#2026")`
     );
     equal("m3 live: m3.backup.verify_restore passes cleanly", [liveVerify.ok, liveVerify.tampered_objects], [true, 0]);
+
+    const wrongPass = "WrongLivePass#7731";
+    const refused = await page.js<string>(
+      `window.wovra.m3VerifyRestore(${JSON.stringify(liveBackup.path)}, "${wrongPass}").then((r) => "RESOLVED:" + JSON.stringify(r), (e) => String(e && e.message || e))`
+    );
+    check(
+      "m3 live: a wrong passphrase opens no backup and is not echoed",
+      !refused.startsWith("RESOLVED") && refused.length > 0 && !refused.includes(wrongPass),
+      refused
+    );
+    const liveListed = await page.js<string>(`window.wovra.m3FleetStatus().then((f) => JSON.stringify(f.backups))`);
+    check(
+      "m3 live: the backup is listed without its passphrase",
+      liveListed.includes(liveBackup.backup_id) && !liveListed.includes("LiveBackupPass#2026"),
+      liveListed
+    );
 
     const liveDrills = await page.js<{ ok: boolean; total_iterations: number; drills: { name: string }[] }>(
       `window.wovra.m3RunDrills(2)`
@@ -3314,6 +3713,8 @@ async function checkM3FleetAndBackup(): Promise<void> {
   const bundleSha2 = "6".repeat(64);
   const mergeCalls: Record<string, unknown>[] = [];
   const isolationCalls: Record<string, unknown>[] = [];
+  const backupCalls: Record<string, unknown>[] = [];
+  let failBackup = "";
   const sim = {
     home_mode: "restored_read_only" as "active" | "restored_read_only" | "sealed",
     home_scope: "remote" as "local" | "remote",
@@ -3493,6 +3894,7 @@ async function checkM3FleetAndBackup(): Promise<void> {
       case "m3.task.list":
         return { tasks: sim.tasks };
       case "m3.backup.create": {
+        backupCalls.push({ ...params });
         const b = {
           backup_id: "bak-e2e-01",
           path: "/tmp/wovra-e2e-backup.wvbak",
@@ -3505,6 +3907,8 @@ async function checkM3FleetAndBackup(): Promise<void> {
         return b;
       }
       case "m3.backup.verify_restore":
+        if (failBackup) throw new Error(failBackup);
+        backupCalls.push({ ...params });
         return {
           ok: true,
           home_mode: "restored_read_only",
@@ -3565,6 +3969,11 @@ async function checkM3FleetAndBackup(): Promise<void> {
     );
     await globalRo.click('[data-action="m3-open-fleet"]');
     await globalRo.until(`document.querySelector('[data-panel="fleet"]')`, "open-fleet button switches to fleet");
+    equal(
+      "m3 ui: shared conversations are listed under their own name while read-only",
+      await globalRo.text('[data-settings-tab="fleet"] > span:first-child'),
+      "共用对话"
+    );
     await globalRo.close();
 
     sim.home_mode = "sealed";
@@ -3581,76 +3990,66 @@ async function checkM3FleetAndBackup(): Promise<void> {
       ],
       [0, 1]
     );
+    await globalSealed.click('[data-action="m3-open-fleet"]');
+    await globalSealed.until(
+      `document.querySelector('[data-host="m3-home-mode-alert"][data-m3-home-mode="sealed"]')`,
+      "sealed page"
+    );
+    const sealedText = await globalSealed.text('[data-host="m3-home-mode-alert"]');
+    check(
+      "m3 ui: a sealed copy says another device took over and that it is read-only",
+      ["另一台设备接管", "只能查看"].every((t) => sealedText.includes(t)),
+      sealedText
+    );
+    equal("m3 ui: a sealed copy offers nothing that leads nowhere", await globalSealed.count('[data-panel="fleet"] button'), 0);
     await globalSealed.close();
     sim.home_mode = "restored_read_only";
 
-    await page.click('[data-action="m3-refresh"]');
+    await page.until(`document.querySelector('[data-settings-tab="fleet"]')`, "shared conversations listed");
+    await page.click('[data-settings-tab="fleet"]');
     await page.until(
       `document.querySelector('[data-host="m3-home-mode-alert"][data-m3-home-mode="restored_read_only"]')`,
       "M3 restored_read_only host alert"
     );
 
-    // 1. P0-8: ConfirmIsolation displays server restore origin and refuses empty or mismatched input!
+    // 1. The page says where to go on, without internal names, and offers no step that would not work.
+    const restoredText = await page.text('[data-host="m3-home-mode-alert"]');
     equal(
-      "m3 ui: displays real server restore origin old_home_id & old_home_epoch and starts inputs empty",
+      "m3 ui: a restored copy says it is read-only and where to go on, without IDs or commands",
       [
-        await page.text('[data-m3="origin-home-id"]'),
-        await page.text('[data-m3="origin-home-epoch"]'),
-        await page.value('[data-m3-input="old-home-id"]'),
-        await page.value('[data-m3-input="old-home-epoch"]'),
-        await page.js<boolean>(`document.querySelector('[data-action="m3-submit-task"]').disabled`),
-        await page.js<boolean>(`document.querySelector('[data-action="m3-confirm-isolation"]').disabled`),
+        ["只能查看", "原来的设备"].every((t) => restoredText.includes(t)),
+        ["home-", "备份"].some((t) => restoredText.includes(t)),
+        await page.count('[data-panel="fleet"] pre, [data-panel="fleet"] button, [data-panel="fleet"] input'),
       ],
-      ["home-old-mac", "7", "", "", true, true]
+      [true, false, 0]
     );
-    await page.click('[data-m3-confirm-isolation-check]');
+    // P0-8: the call itself takes no other device, and nothing without a proof.
+    const confirm = (id: string, epoch: number, proof: object) =>
+      page.js<string>(
+        `window.wovra.m3ConfirmIsolation(${JSON.stringify(id)}, ${epoch}, ${JSON.stringify(proof)}).then((r) => "confirmed:" + r.confirmed, (e) => String(e && e.message || e))`
+      );
+    check(
+      "m3 ipc: a mismatched old Home is refused",
+      (await confirm("wrong-home", 99, { external_attestation: "powered down" })).includes("ERR_ISOLATION_MISMATCH")
+    );
+    isolationCalls.length = 0;
+    const unproven = await confirm("home-old-mac", 7, {});
+    equal("m3 ipc: no isolation without a proof, and wovrad is not even asked", [unproven.startsWith("confirmed"), isolationCalls.length], [false, 0]);
     equal(
-      "m3 ui: checkbox alone with empty origin inputs cannot enable ConfirmIsolation",
-      await page.js<boolean>(`document.querySelector('[data-action="m3-confirm-isolation"]').disabled`),
-      true
+      "m3 ipc: an exact origin with a proof is forwarded",
+      [await confirm("home-old-mac", 7, { external_attestation: "ops-ticket-2026-09: old Mac Studio powered down & disconnected" }), isolationCalls[0]],
+      [
+        "confirmed:true",
+        {
+          old_home_id: "home-old-mac",
+          old_home_epoch: 7,
+          external_attestation: "ops-ticket-2026-09: old Mac Studio powered down & disconnected",
+        },
+      ]
     );
-    await page.click('[data-m3-input="old-home-id"]');
-    await page.type("wrong-home");
-    await page.click('[data-m3-input="old-home-epoch"]');
-    await page.type("99");
-    await page.until(`document.querySelector('[data-m3="isolation-mismatch"]')`, "mismatch hint shown");
-    equal(
-      "m3 ui: mismatched old_home_id/old_home_epoch keeps ConfirmIsolation disabled",
-      await page.js<boolean>(`document.querySelector('[data-action="m3-confirm-isolation"]').disabled`),
-      true
-    );
-    // Enter exact server restore origin -> STILL disabled until isolation proof is entered (P0-7)!
-    await page.click('[data-m3-input="old-home-id"]');
-    await page.js(`document.querySelector('[data-m3-input="old-home-id"]').select()`);
-    await page.type("home-old-mac");
-    await page.click('[data-m3-input="old-home-epoch"]');
-    await page.js(`document.querySelector('[data-m3-input="old-home-epoch"]').select()`);
-    await page.type("7");
-    await page.until(`document.querySelector('[data-m3="isolation-proof-missing"]')`, "isolation proof missing hint");
-    equal(
-      "m3 ui: exact origin without isolation proof keeps ConfirmIsolation disabled",
-      await page.js<boolean>(`document.querySelector('[data-action="m3-confirm-isolation"]').disabled`),
-      true
-    );
-    await page.click('[data-m3-input="isolation-proof"]');
-    await page.type("ops-ticket-2026-09: old Mac Studio powered down & disconnected");
-    await page.until(
-      `!document.querySelector('[data-action="m3-confirm-isolation"]').disabled`,
-      "ConfirmIsolation unlocked with exact origin + isolation proof"
-    );
-    await page.click('[data-action="m3-confirm-isolation"]');
     await page.until(
       `!document.querySelector('[data-host="m3-home-mode-alert"]') && !document.querySelector('[data-host="m3-global-home-mode"]')`,
       "Home active and global alert cleared after ConfirmIsolation"
-    );
-    equal(
-      "m3 ui: ConfirmIsolation sends external_attestation proof and clears global banner",
-      isolationCalls[0],
-      {
-        old_home_id: "home-old-mac",
-        old_home_epoch: 7,
-        external_attestation: "ops-ticket-2026-09: old Mac Studio powered down & disconnected",
-      }
     );
     // Also verify SignedSealedReceipt JSON passes strict IPC validation and forwards as structured object
     const receiptObj = {
@@ -3670,192 +4069,116 @@ async function checkM3FleetAndBackup(): Promise<void> {
       [true, receiptObj]
     );
 
-    // 2. P0-2: Pure Home coordinator mode (`home_mode="active"` & `execute_enabled=false`) MUST allow remote dispatch!
+    // 2. Devices that run tasks, engines, dispatch and merging have no page; the calls behind them stay.
+    const fleet = await page.js<M3FleetStatus>(`window.wovra.m3FleetStatus()`);
     equal(
-      "m3 ui: execute_enabled=false shows pure-Home coordinator badge and allows remote dispatch",
+      "m3 ipc: runners arrive as online, stale and offline",
+      fleet.runners.map((r) => [r.device_id, r.online, r.healthy]),
       [
-        await page.count('[data-m3="coordinator-only-badge"]'),
-        await page.text('[data-m3="dispatch-enabled"]'),
-      ],
-      [1, "允许派发"]
-    );
-
-    // 3. Runner fleet states (online / stale >30s / offline) & multi-engine adapter degradations
-    equal(
-      "m3 ui: runner fleet distinguishes online, >30s stale heartbeat, and offline",
-      [
-        await page.text('[data-m3-runner="runner-mac-studio"] [data-m3="runner-state"]'),
-        await page.text('[data-m3-runner="runner-linux-stale"] [data-m3="runner-state"]'),
-        await page.text('[data-m3-runner="runner-gpu-offline"] [data-m3="runner-state"]'),
-      ],
-      ["在线健康", "心跳超时 (>30s)", "离线"]
-    );
-    check(
-      "m3 ui: displays Codex, Claude Code, ACP adapters with degradation notice",
-      (await page.count('[data-m3-adapter="codex"]')) === 1 &&
-        (await page.count('[data-m3-adapter="claude"]')) === 1 &&
-        (await page.count('[data-m3-adapter="acp"]')) === 1 &&
-        (await page.count('[data-m3-adapter="claude"] [data-m3="adapter-degradation"]')) === 1
-    );
-
-    // 4. Offline pinned runner explicit wait warning + multi-machine task dispatch with execute_enabled=false
-    await page.js(`(() => {
-      const s = document.querySelector('[data-m3-input="pinned-runner"]');
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(s, "runner-gpu-offline");
-      s.dispatchEvent(new Event("change", { bubbles: true }));
-    })()`);
-    await page.until(`document.querySelector('[data-m3="pinned-offline-warn"]')`, "offline pinned runner warning");
-    check("m3 ui: offline pinned runner shows explicit wait warning (never silent reroute)", true);
-
-    await page.js(`(() => {
-      const setSel = (sel, val) => {
-        const el = document.querySelector(sel);
-        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, val);
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-      };
-      setSel('[data-m3-input="pinned-runner"]', "");
-      setSel('[data-m3-input="task-engine"]', "claude");
-      setSel('[data-m3-input="verifier-runner"]', "runner-linux-stale");
-    })()`);
-    await page.click('[data-m3-input="task-needs"]');
-    await page.type("mac, rust");
-    await page.click('[data-m3-input="task-prompt"]');
-    await page.type("在 Mac Studio 上运行多机验证任务");
-    equal(
-      "m3 ui: submit button is ENABLED when execute_enabled=false in active home mode",
-      await page.js<boolean>(`document.querySelector('[data-action="m3-submit-task"]').disabled`),
-      false
-    );
-    await page.click('[data-action="m3-submit-task"]');
-    await page.until(`document.querySelector('[data-m3-task="task-m3-1"]')`, "M3 task listed");
-    const routing = await page.text('[data-m3-task="task-m3-1"] [data-m3="routing-reason"]');
-    check(
-      "m3 ui: multi-machine dispatch renders routing_reason and assigned runner",
-      routing.includes("runner-mac-studio") && routing.includes("claude"),
-      routing
-    );
-
-    // 5. P0-1: Verified artifact review & safe CAS merge (`m3.task.merge`) with exact binding!
-    await page.until(
-      `document.querySelector('[data-host="m3-merge-review"][data-m3-merge-task="task-m3-1"]')`,
-      "M3 verified merge review box visible"
-    );
-    equal(
-      "m3 ui: verified task renders exact candidate/target/bundle binding",
-      [
-        await page.text('[data-m3-merge-task="task-m3-1"] [data-m3-binding="candidate_sha"]'),
-        await page.text('[data-m3-merge-task="task-m3-1"] [data-m3-binding="expected_target_sha"]'),
-        await page.text('[data-m3-merge-task="task-m3-1"] [data-m3-binding="bundle_sha256"]'),
-      ],
-      [candSha1, targetSha1, bundleSha1]
-    );
-    await page.click('[data-m3-merge-task="task-m3-1"] [data-action="m3-merge-task"]');
-    await page.until(
-      `document.querySelector('[data-m3-merge-task="task-m3-1"] [data-m3="merge-result"].host-ok')`,
-      "M3 CAS merge succeeded"
-    );
-    equal(
-      "m3 ui: m3.task.merge sends exact verified binding and shows published_ref",
-      [
-        mergeCalls[0],
-        (await page.text('[data-m3-merge-task="task-m3-1"] [data-m3="merge-result"]')).includes(
-          "refs/heads/wovra/m3-task-m3-1"
-        ),
-      ],
-      [
-        {
-          task_id: "task-m3-1",
-          candidate_sha: candSha1,
-          expected_target_sha: targetSha1,
-          bundle_sha256: bundleSha1,
-        },
-        true,
+        ["runner-mac-studio", true, true],
+        ["runner-linux-stale", true, false],
+        ["runner-gpu-offline", false, false],
       ]
     );
-
-    // Second verified task hits CAS conflict -> host-error shown cleanly
-    await page.click('[data-m3-input="task-prompt"]');
-    await page.type("验证 CAS 冲突拒绝路径");
-    await page.click('[data-action="m3-submit-task"]');
-    await page.until(`document.querySelector('[data-m3-merge-task="task-m3-2"]')`, "M3 task #2 listed");
-    await page.click('[data-m3-merge-task="task-m3-2"] [data-action="m3-merge-task"]');
-    await page.until(
-      `document.querySelector('[data-m3-merge-task="task-m3-2"] [data-m3="merge-error"].host-error')`,
-      "M3 CAS conflict error rendered"
-    );
-    check(
-      "m3 ui: CAS merge conflict renders host-error with conflict code",
-      (await page.text('[data-m3-merge-task="task-m3-2"] [data-m3="merge-error"]')).includes(
-        "ERR_CAS_CONFLICT"
-      )
-    );
-
-    // 6. P1-8: Remote Home (`backup_supported: false`) disables desktop backup & shows CLI/VPS guidance
-    await page.until(`document.querySelector('[data-m3="backup-unsupported"]')`, "remote backup unsupported notice");
     equal(
-      "m3 ui: remote Home disables desktop backup button and displays VPS/CLI guidance",
+      "m3 ipc: adapters keep what they can and cannot do",
+      await page.js(`window.wovra.m3ListAdapters().then((r) => r.adapters.map((a) => [a.id, a.capabilities.resume, a.capabilities.steer]))`),
+      [["codex", true, true], ["claude", true, false], ["acp", false, false]]
+    );
+    // P0-2: a Home that runs nothing itself (`execute_enabled=false`) still hands tasks to others.
+    const submit = (prompt: string) =>
+      page.js<M3TaskSubmitResult>(`window.wovra.m3SubmitTask(${JSON.stringify({
+        session: "main",
+        prompt,
+        needs: ["mac", "rust"],
+        verifier_runner: "runner-linux-stale",
+        engine: "claude",
+        budget_units: 10,
+        retry_safe: true,
+      })})`);
+    const first = await submit("在 Mac Studio 上运行多机验证任务");
+    check(
+      "m3 ipc: a task is dispatched while execute_enabled=false, and says where to and why",
+      fleet.execute_enabled === false &&
+        first.assigned_runner === "runner-mac-studio" &&
+        first.routing_reason.includes("claude"),
+      first
+    );
+    // P0-1: merging takes the exact verified binding, and a moved target is refused.
+    const merge = (task_id: string, candidate_sha: string, expected_target_sha: string, bundle_sha256: string) =>
+      page.js<string>(
+        `window.wovra.m3MergeTask(${JSON.stringify({ task_id, candidate_sha, expected_target_sha, bundle_sha256 })}).then((r) => r.published_ref, (e) => String(e && e.message || e))`
+      );
+    equal(
+      "m3 ipc: m3.task.merge sends exactly the verified binding",
+      [await merge("task-m3-1", candSha1, targetSha1, bundleSha1), mergeCalls[0]],
       [
-        await page.js<boolean>(`document.querySelector('[data-action="m3-create-backup"]').disabled`),
-        await page.js<boolean>(`document.querySelector('[data-m3-input="backup-passphrase"]').disabled`),
-        (await page.text('[data-m3="backup-unsupported"]')).includes("wovra"),
-      ],
-      [true, true, true]
+        "refs/heads/wovra/m3-task-m3-1",
+        { task_id: "task-m3-1", candidate_sha: candSha1, expected_target_sha: targetSha1, bundle_sha256: bundleSha1 },
+      ]
+    );
+    await submit("验证 CAS 冲突拒绝路径");
+    check(
+      "m3 ipc: a merge whose target moved is refused with its code",
+      (await merge("task-m3-2", candSha2, targetSha2, bundleSha2)).includes("ERR_CAS_CONFLICT")
     );
 
-    // Switch to local Home (`backup_supported: true`) -> encrypted backup & restore works cleanly
+    // 6. With the copy usable again, the open page gives way to the devices and stays away.
+    await page.until(
+      `document.querySelector('[data-panel="devices-pairing"]') && !document.querySelector('[data-settings-tab="fleet"]')`,
+      "devices instead of shared conversations"
+    );
+    equal(
+      "m3 ui: shared conversations open the devices page once nothing is read-only, and keep the focus in settings",
+      [
+        await page.count('[data-panel="fleet"]'),
+        await page.js<boolean>(`document.querySelector('[data-settings-tab="devices"]')?.getAttribute("aria-selected") === "true"`),
+        await page.js<boolean>(`Boolean(document.activeElement?.closest('[data-modal="settings"]'))`),
+      ],
+      [0, true, true]
+    );
+
+    // Backups have no page; the calls behind them stay as careful with passphrases as before.
     sim.home_scope = "local";
     sim.backup_supported = true;
-    await page.click('[data-action="m3-refresh"]');
-    await page.until(
-      `!document.querySelector('[data-m3="backup-unsupported"]') && !document.querySelector('[data-m3-input="backup-passphrase"]').disabled`,
-      "local backup enabled"
+    const secret = "IpcBackupPass#8842";
+    backupCalls.length = 0;
+    const made = await page.js<string>(`window.wovra.m3CreateBackup(${JSON.stringify(secret)}).then((r) => JSON.stringify(r))`);
+    const tested = await page.js<string>(
+      `window.wovra.m3VerifyRestore("/tmp/wovra-e2e-backup.wvbak", ${JSON.stringify(secret)}).then((r) => JSON.stringify(r))`
     );
-
-    // Encrypted backup & restore verification (password fields, immediate clear, zero leak)
     equal(
-      "m3 ui: backup and restore passphrase inputs are type=password",
-      await page.js<string[]>(`[
-        document.querySelector('[data-m3-input="backup-passphrase"]').type,
-        document.querySelector('[data-m3-input="restore-passphrase"]').type
-      ]`),
-      ["password", "password"]
-    );
-    const uiSecret = "UiBackupPass#8842";
-    await page.click('[data-m3-input="backup-passphrase"]');
-    await page.type(uiSecret);
-    await page.click('[data-action="m3-create-backup"]');
-    await page.until(`document.querySelector('[data-m3-backup="bak-e2e-01"]')`, "backup listed");
-    equal(
-      "m3 ui: backup passphrase is cleared immediately and never leaked to DOM",
+      "m3 ipc: backup and check hand the passphrase to wovrad only and never return it",
       [
-        await page.value('[data-m3-input="backup-passphrase"]'),
-        await page.js<boolean>(`document.body.innerText.includes(${JSON.stringify(uiSecret)})`),
+        backupCalls,
+        made.includes("bak-e2e-01"),
+        JSON.parse(tested).ok,
+        (made + tested).includes(secret),
+        await page.js<boolean>(`document.documentElement.outerHTML.includes(${JSON.stringify(secret)})`),
       ],
-      ["", false]
-    );
-
-    await page.click('[data-m3-backup="bak-e2e-01"] [data-action="m3-use-backup-path"]');
-    await page.click('[data-m3-input="restore-passphrase"]');
-    await page.type(uiSecret);
-    await page.click('[data-action="m3-verify-restore"]');
-    await page.until(`document.querySelector('[data-m3="restore-verify-result"].host-ok')`, "restore verify result");
-    equal(
-      "m3 ui: restore passphrase cleared and integrity closure shown",
       [
-        await page.value('[data-m3-input="restore-passphrase"]'),
-        (await page.text('[data-m3="restore-verify-result"]')).includes("已校验对象: 42"),
-        await page.js<boolean>(`document.body.innerText.includes(${JSON.stringify(uiSecret)})`),
-      ],
-      ["", true, false]
+        [{ passphrase: secret }, { backup_path: "/tmp/wovra-e2e-backup.wvbak", passphrase: secret }],
+        true,
+        true,
+        false,
+        false,
+      ]
+    );
+    failBackup = `ERR_BACKUP_FAILED: cannot open with ${secret}`;
+    const scrubbed = await page.js<string>(
+      `window.wovra.m3VerifyRestore("/tmp/wovra-e2e-backup.wvbak", ${JSON.stringify(secret)}).then(() => "RESOLVED", (e) => String(e && e.message || e))`
+    );
+    check(
+      "m3 ipc: a failed check does not echo the passphrase",
+      scrubbed.includes("[REDACTED]") && !scrubbed.includes(secret),
+      scrubbed
     );
 
     // 5. 6 failure drills summary
-    await page.click('[data-action="m3-run-drills"]');
-    await page.until(`document.querySelector('[data-m3="drills-summary"]')`, "drills summary shown");
     equal(
-      "m3 ui: renders all 6 failure drills summary",
-      await page.count('[data-m3-drill]'),
-      6
+      "m3 ipc: drills report all 6 failure cases",
+      await page.js(`window.wovra.m3RunDrills(20).then((r) => [r.ok, r.drills.length, r.total_iterations])`),
+      [true, 6, 120]
     );
   } finally {
     testHooks.m3Call = undefined;
@@ -4651,6 +4974,10 @@ async function checkDaemonRoles(): Promise<number> {
     "paired-remote"
   );
 
+  const elsewhere = {
+    home_mode: "remote_self_hosted_home",
+    remote: { device_id: "home-elsewhere", display_name: "书房电脑", lan_addr: "127.0.0.1:9", home_cert_fp: "a".repeat(64) },
+  };
   const cfg = resolveConfig();
   const embedded = await withDaemon(async (s) => s.identity());
   disconnect();
@@ -4701,6 +5028,7 @@ async function checkDaemonRoles(): Promise<number> {
     check("test Home is offline before paired startup", await origin.waitForLaunchedExit());
   }
 
+  const { home_cert_fp: pairedWith } = JSON.parse(fs.readFileSync(identityFile, "utf8")) as { home_cert_fp: string };
   try {
     process.env.WOVRA_REMOTE_HOME_IDENTITY = identityFile;
     process.env.WOVRA_SOCKET_PATH = `${cfg.socketPath}.paired`;
@@ -4735,11 +5063,81 @@ async function checkDaemonRoles(): Promise<number> {
       });
       await page.until(`document.querySelector('[data-bubble="e2e-paired-offline"]')`, "paired replica refresh");
       equal("paired polling keeps the replica online without local overview", await page.count('[data-host="connection"]'), 0);
+
+      await page.js(`window.wovra.v2OnboardingSkipLocal({ continue_setup: true })
+        .then(() => window.wovra.v2OnboardingSetHomeMode(${JSON.stringify({ ...elsewhere, remote: { ...elsewhere.remote, home_cert_fp: pairedWith } })}))`);
+      // There is no top bar in this mode, only the shortcut.
+      await page.js(`window.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true }))`);
+      await page.until(`document.querySelector('[data-modal="settings"]')`, "settings open by shortcut");
+      await openSettings(page, "devices");
+      await page.until(`document.querySelector("[data-home-activation]")?.innerText.includes("书房电脑")`, "the device conversations are kept on");
+      equal(
+        "home: started for another device, settings name it and offer no change",
+        [
+          (await page.text("[data-home-activation]")).startsWith("对话保存在"),
+          await page.count("[data-home-activation] button"),
+          await page.count('[data-home-not-switched], [data-action="home-use-this-computer"], [data-action="open-landing-from-settings"]'),
+        ],
+        [true, 0, 0]
+      );
     } finally {
       await page.close();
       const pid = paired.launchedPid();
       if (pid !== null) process.kill(pid);
       check("paired test daemon exited", await paired.waitForLaunchedExit());
+    }
+  } finally {
+    disconnect();
+    restoreEnv();
+  }
+
+  // Another device was chosen, yet Wovra runs for this computer: the choice has no effect.
+  try {
+    process.env.WOVRA_SOCKET_PATH = `${cfg.socketPath}.chosen`;
+    process.env.WOVRA_DB = path.join(dir, "chosen", "replica.db");
+    const local = await withDaemon(async (s) => s);
+    const v2 = <T>(method: string, params: Record<string, unknown> = {}) =>
+      withDaemon((s) => s.m1.m1Call(method, params)) as Promise<T>;
+    await v2("v2.onboarding.skip_local", { continue_setup: true });
+    await v2("v2.onboarding.set_home_mode", { home_mode: "local_embedded_home" });
+    await v2("v2.onboarding.complete");
+    await v2("v2.home.configure_relay", {
+      relay_url: "ws://127.0.0.1:9",
+      allow_insecure_loopback: true,
+      enabled: true,
+      start_home: false,
+    });
+    const page = await Page.open("embedded-home");
+    try {
+      const relayBefore = (await v2<V2HomeStatus>("v2.home.status")).relay;
+      await page.js(`window.wovra.v2OnboardingSetHomeMode(${JSON.stringify(elsewhere)})`);
+      await openSettings(page, "devices");
+      await page.until(`document.querySelector("[data-home-not-switched]")`, "the choice without effect");
+      equal(
+        "home: a device that was only chosen is said not to be connected",
+        [
+          (await page.text("[data-home-not-switched] .set-row-text")).trim(),
+          await page.count("[data-home-activation]"),
+          (await v2<{ sessions: unknown[] }>("v2.session.list", {})).sessions.length > 0,
+        ],
+        ["没有连接到「书房电脑」，对话仍保存在这台电脑上", 0, true]
+      );
+      await page.click('[data-action="home-use-this-computer"]');
+      await page.until(`!document.querySelector("[data-home-not-switched]")`, "back to this computer");
+      const after = await v2<V2HomeStatus>("v2.home.status");
+      check("home: the relay was there to be lost", relayBefore?.url.includes("127.0.0.1:9") === true && relayBefore.enabled, relayBefore);
+      equal(
+        "home: using this computer again keeps the relay as it was",
+        [after.home_mode, after.home_activation.state, after.relay?.url, after.relay?.enabled, after.relay?.allow_insecure_loopback, after.lan_access, after.autostart],
+        ["local_embedded_home", "active", relayBefore?.url, true, true, false, false]
+      );
+      await page.until(`document.querySelector('[data-action="home-generate-pairing-payload"]') && document.querySelector('[data-action="home-disable-relay"]')`, "devices can be paired again");
+      equal("home: nothing is said once it is this computer", (await page.text('[data-panel="home-relay"]')).includes("保存在"), false);
+    } finally {
+      await page.close();
+      const pid = local.launchedPid();
+      if (pid !== null) process.kill(pid);
+      check("daemon with the choice exited", await local.waitForLaunchedExit());
     }
   } finally {
     disconnect();
@@ -4806,13 +5204,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   git("commit", "-q", "-m", "second");
 
   let page = await Page.open();
-  await openSettings(page, "appearance");
-  const reset = `window.wovra.m1Overview().then((o) => {
-    const p = o.layout_presets.find((x) => x.preset_id === "default") ?? o.layout_presets[0];
-    document.querySelector('[data-preset="' + p.preset_id + '"]').click();
-  })`;
-  await page.js(reset);
-  await closeSettings(page);
+  await setLayoutPreset(page, "default");
   equal(
     "phase3: default workbench runs in Cindy 3-pane mode",
     await page.js<string>(`document.querySelector(".workbench")?.dataset.workbenchMode`),
@@ -4825,7 +5217,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   await page.until(`document.querySelector('[data-sidebar="true"]')`, "sidebar restored");
 
   // Single top-level modal stack: opening Settings sets inert on workspace background while keeping .host-stack outside inert.
-  await openSettings(page, "appearance");
+  await openSettings(page, "general");
   const modalInert = await page.js<{ bgInert: boolean; hostInert: boolean; onlySettings: boolean }>(`({
     bgInert: !!document.querySelector(".workbench-stage-bg")?.inert,
     hostInert: !!document.querySelector(".host-stack")?.closest("[inert]"),
@@ -5271,6 +5663,11 @@ async function checkWorkbenchSessions(): Promise<void> {
   // ---- signing in: cancel, open the page, finish
   const claude = '[data-provider="claude"]';
   await openSettings(page, "accounts");
+  equal("accounts: one row each, in a fixed order", await page.js(`[...document.querySelectorAll("[data-provider]")].map((e) => e.dataset.provider)`), [
+    "claude",
+    "codex",
+    "antigravity",
+  ]);
   await page.click(`${claude} [data-action="login-start"]`);
   await page.click(`${claude} [data-action="login-cancel"]`);
   await page.until(`document.querySelector('${claude}').dataset.loginState === "cancelled"`, "cancelled sign-in");
@@ -5304,40 +5701,9 @@ async function checkWorkbenchSessions(): Promise<void> {
   equal("quota: the unknown ones say why", await page.count("[data-quota-reason='cli_does_not_expose_quota']"), 2);
   await shot(page, "accounts");
 
-  // ---- aliases: long targets can be read in full, buttons keep to one line
-  const target = (alias: string) => `button.v2-alias-target[aria-label^="${alias} "]`;
-  await page.js(`document.querySelector('${target("neon-xhigh")}').scrollIntoView({ block: "center" })`);
-  await page.js(`document.querySelector('${target("neon-xhigh")}').focus()`);
-  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
-  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-  await page.until(`document.querySelector('${target("neon-xhigh")}').ariaExpanded === "true"`, "alias opened by keyboard");
-  equal(
-    "aliases: the opened one is shown in full, its name in one line",
-    await page.js(`(() => {
-      const el = document.querySelector('${target("neon-xhigh")}');
-      const name = el.parentElement.querySelector("code");
-      return [el.scrollWidth <= el.clientWidth, name.getClientRects().length, getComputedStyle(name).whiteSpace];
-    })()`),
-    [true, 1, "nowrap"]
-  );
-  await page.js(`document.querySelector('[aria-label="校验别名解析"]').select()`);
-  await page.click('[aria-label="校验别名解析"]');
-  await page.js(`document.querySelector('[aria-label="校验别名解析"]').select()`);
-  await page.type("opus");
-  await page.click('[data-action="resolve-alias"]');
-  await page.until(`document.querySelector("[data-resolve-result]")`, "resolved alias");
-  check(
-    "aliases: a model nobody can list is called unverified, not available",
-    (await page.text("[data-resolve-result]")).startsWith("未核实（按原样请求）"),
-    await page.text("[data-resolve-result]")
-  );
-  await page.until(`(() => {
-    const el = document.querySelector("[data-resolve-result]").getBoundingClientRect();
-    const pane = document.querySelector('[data-panel="v2-accounts"]').getBoundingClientRect();
-    return el.height > 0 && el.top >= pane.top && el.bottom <= pane.bottom + 1;
-  })()`, "the whole result in view");
-  check("aliases: the result is scrolled into view", true);
-  await shot(page, "aliases");
+  // ---- aliases
+  const alias = await page.js<{ available: boolean; verification: string }>(`window.wovra.v2AliasesResolve("opus")`);
+  check("aliases: a model nobody can list is called unverified", alias.verification === "unverified", alias);
 
   await open(sid);
   await page.until(`JSON.stringify(${chosenModel}) === JSON.stringify(["GPT Listed · 中等", "cached"])`, "the list of this account");
@@ -5433,7 +5799,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   );
   equal("approval: a short message is shown whole", await page.count(`${bar} [data-approval-abridged]`), 0);
   // P2 #8: Keyboard reachability from an open Settings modal directly to HostBar strict-approve button and back!
-  await openSettings(page, "appearance");
+  await openSettings(page, "general");
   await page.until(`document.querySelector('[data-modal="settings"] [data-action="jump-to-hostbar"]')`, "hostbar jump button visible");
   await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
   await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
@@ -5936,15 +6302,7 @@ async function checkHistoryImport(): Promise<void> {
   page.win.setContentSize(1440, 900);
   await page.until("window.innerWidth === 1440", "wide window");
   const MODAL = '[data-modal="import"]';
-  const theme = async (mode: "dark" | "light") => {
-    await openSettings(page, "appearance");
-    await page.js(`(() => {
-      const card = [...document.querySelectorAll("[data-theme-preset]")].find((c) => c.innerText.includes("\\n${mode}"));
-      if (card.getAttribute("aria-pressed") !== "true") card.click();
-    })()`);
-    await page.until(`getComputedStyle(document.querySelector(".workbench")).colorScheme === "${mode}"`, `${mode} theme`);
-    await closeSettings(page);
-  };
+  const theme = (mode: "dark" | "light") => setThemeMode(page, mode);
   await theme("dark");
 
   const row = (key: string) => `${MODAL} [data-import-key="${key}"]`;
@@ -5978,7 +6336,7 @@ async function checkHistoryImport(): Promise<void> {
   const settle = () => sleep(400);
 
   // ---- the ways in
-  await openSettings(page, "accounts");
+  await openSettings(page, "general");
   await page.click('[data-action="open-import-settings"]');
   await page.until(`document.querySelector('${MODAL}') && !document.querySelector('[data-modal="settings"]')`, "wizard from settings");
   await scanned();
@@ -7256,8 +7614,9 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
     // 8. Test Landing Step 3 -> ImportWizardModal linkage (Requirement #6)
     await openSettings(page, "devices");
     await page.until(`document.querySelector('[data-panel="home-relay"]')`, "home-relay opened");
-    await page.click('[data-action="home-reset-onboarding"]');
-    await page.click('[data-action="confirm-reset-onboarding"]');
+    equal("phase6: without an account there is nothing to sign out of", await page.count('[data-action="home-reset-onboarding"]'), 0);
+    await page.js(`window.wovra.v2OnboardingReset()`);
+    await page.click('[data-action="open-landing-from-settings"]');
     await page.until(
       `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`,
       "Landing Step 1 opened after reset"
@@ -7323,6 +7682,20 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   await page.click('[data-action="open-settings-devices"]');
   await page.until(`document.querySelector('[data-panel="home-relay"]')`, "home-relay panel mounted");
 
+  await page.until(`document.querySelector('[data-action="home-generate-pairing-payload"]')`, "this computer's own settings shown");
+  equal(
+    "phase4: where conversations are kept is no matter while it is this computer",
+    [
+      (await page.text('[data-panel="home-relay"]')).includes("对话保存在"),
+      await page.count('[data-home-not-switched]'),
+      await page.count('[data-action="m2-home-start"], [data-action="m2-home-stop"]'),
+      (await page.text('[data-panel="home-relay"]')).includes("不在同一网络"),
+      await page.text('[data-action="open-landing-from-settings"]'),
+      (await page.text('[data-panel="home-relay"]')).includes("账号中的"),
+    ],
+    [false, 0, 1, false, "登录", false]
+  );
+
   // 2a. Verify P1 #2: main-process OAuth authorize opener refuses arbitrary URLs and unbound attemptIds
   const oauthUrlRefused = await page.js<string>(
     `window.wovra.v2OnboardingOpenAuthorizeUrl("https://evil.example.com/v1/auth/authorize").then(() => "OK", (e) => String(e && e.message || e))`
@@ -7348,27 +7721,21 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   );
 
   // 2. Blind relay error path: non-loopback plain ws:// MUST be refused with ERR_ENDPOINT_NOT_ALLOWED
-  await page.click('[data-input="home-relay-url"]');
-  await page.type("ws://evil.example.com:8080");
-  await page.click('[data-action="home-save-relay"]');
-  await page.until(
-    `document.querySelector('[data-home-relay-error="true"]')?.innerText.includes("ERR_ENDPOINT_NOT_ALLOWED")`,
-    "invalid relay URL refused with ERR_ENDPOINT_NOT_ALLOWED"
+  const configureRelay = (input: object) =>
+    page.js<string>(`window.wovra.v2HomeConfigureRelay(${JSON.stringify(input)}).then(() => "OK", (e) => String(e && e.message || e))`);
+  const evilRelay = await configureRelay({ relay_url: "ws://evil.example.com:8080", enabled: true });
+  check(
+    "phase4: blind relay refuses plain non-loopback ws:// with ERR_ENDPOINT_NOT_ALLOWED",
+    evilRelay.includes("ERR_ENDPOINT_NOT_ALLOWED"),
+    evilRelay
   );
-  check("phase4: blind relay refuses plain non-loopback ws:// with ERR_ENDPOINT_NOT_ALLOWED", true);
+  equal("phase4: without a relay nothing about one is shown", await page.count('[data-action="home-disable-relay"], [data-action="home-enable-relay"]'), 0);
 
-  // 3. Blind relay valid path (explicit loopback debug): configure, verify zero-knowledge flag, then remove
-  await page.js(`(() => {
-    const inp = document.querySelector('[data-input="home-relay-url"]');
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-    setter.call(inp, "ws://127.0.0.1:18443");
-    inp.dispatchEvent(new Event("input", { bubbles: true }));
-  })()`);
-  await page.click('[data-input="home-relay-loopback"]');
-  await page.click('[data-action="home-save-relay"]');
-  await page.until(
-    `document.querySelector('[data-panel="home-relay"]')?.innerText.includes("ws://127.0.0.1:18443")`,
-    "loopback relay saved in Home status"
+  // 3. Blind relay valid path (explicit loopback debug): configure, verify zero-knowledge flag, switch, then remove
+  equal(
+    "phase4: a loopback relay is accepted when explicitly allowed",
+    await configureRelay({ relay_url: "ws://127.0.0.1:18443", allow_insecure_loopback: true, enabled: true }),
+    "OK"
   );
   const relayStatus = await page.js<{
     relay: { url: string; enabled: boolean; can_read_content: boolean } | null;
@@ -7379,11 +7746,18 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     relayStatus.relay?.can_read_content,
   ], ["ws://127.0.0.1:18443", true, false]);
 
-  await page.click('[data-action="home-remove-relay"]');
-  await page.until(
-    `!document.querySelector('[data-action="home-remove-relay"]')`,
-    "relay removed cleanly"
+  await page.click('[data-action="home-disable-relay"]');
+  await page.until(`document.querySelector('[data-action="home-enable-relay"]')`, "relay switched off");
+  equal(
+    "phase4: switching the relay off keeps its address and shows no address",
+    [
+      await page.js(`window.wovra.v2HomeStatus().then((h) => [h.relay?.url, h.relay?.enabled])`),
+      (await page.text('[data-panel="home-relay"]')).includes("18443"),
+    ],
+    [["ws://127.0.0.1:18443", false], false]
   );
+  await configureRelay({ relay_url: null });
+  await page.until(`!document.querySelector('[data-action="home-enable-relay"]')`, "relay removed cleanly");
   equal("phase4: removing relay clears relay config", (await page.js<{ relay: unknown }>(`window.wovra.v2HomeStatus()`)).relay, null);
 
   // 4. Generate cross-network pairing payload (QR + security_code + payload JSON)
@@ -7393,11 +7767,24 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
      document.querySelector('[data-pairing-security-code]')?.dataset.pairingSecurityCode?.length === 24`,
     "pairing payload QR & 20-hex security_code rendered"
   );
-  const generatedOffer = await page.js<{ securityCode: string; payload: string }>(`({
-    securityCode: document.querySelector('[data-pairing-security-code]')?.dataset.pairingSecurityCode ?? "",
-    payload: document.querySelector('.home-payload-text')?.value ?? ""
-  })`);
-  check("phase4: v2.home.pairing_payload renders QR SVG, security_code and payload JSON", generatedOffer.payload.includes("wovra.pairing_offer"), generatedOffer.securityCode);
+  // The page copies the text instead of printing it.
+  const copied = await page.js<{ payload: string; printed: boolean }>(`(async () => {
+    const real = navigator.clipboard.writeText;
+    let payload = "";
+    navigator.clipboard.writeText = async (text) => void (payload = text);
+    document.querySelector('[data-action="home-copy-pairing-payload"]').click();
+    navigator.clipboard.writeText = real;
+    return { payload, printed: document.body.innerText.includes("wovra.pairing_offer") };
+  })()`);
+  const generatedOffer = {
+    payload: copied.payload,
+    securityCode: await page.js<string>(`document.querySelector("[data-pairing-security-code]").dataset.pairingSecurityCode`),
+  };
+  check(
+    "phase4: pairing shows QR and security_code, and copies the payload without printing it",
+    generatedOffer.payload.includes("wovra.pairing_offer") && !copied.printed,
+    generatedOffer.securityCode
+  );
 
   // 5. Paginated device directory & self-revoke refusal
   const devPage = await page.js<{ devices: { device_id: string }[]; total: number; this_device_id: string; next_offset: number | null }>(
@@ -7416,12 +7803,12 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   );
 
   // Capture screenshot 04: Settings Home & Blind Relay panel with QR + devices
-  await page.js(`const s = document.querySelector(".settings-devices-stack"); if (s) s.scrollTop = 0;`);
+  await page.js(`document.querySelector(".settings-content-body").scrollTop = 0`);
   await phase4Shot(page, "04-settings-home-relay.png");
 
   // 6. Reset onboarding -> opens 3-step Landing at Step 1 (with background inert & HostBar outside inert)
-  await page.click('[data-action="home-reset-onboarding"]');
-  await page.click('[data-action="confirm-reset-onboarding"]');
+  await page.js(`window.wovra.v2OnboardingReset()`);
+  await page.click('[data-action="open-landing-from-settings"]');
   await page.until(
     `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`,
     "Landing opened at Step 1 after onboarding reset"
@@ -7680,7 +8067,21 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
         return;
       }
       if (req.url?.startsWith("/v1/devices")) {
-        res.end(JSON.stringify({ v: 1, devices: [] }));
+        if (req.url === "/v1/devices/revoke_conditional") {
+          res.end(JSON.stringify({ found: true, key_matched: true }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            v: 1,
+            devices: Array.from({ length: 8 }, (_, i) => ({
+              device_id: `acct-${i}`,
+              display_name: `账号设备 ${i}`,
+              platform: "ios",
+              role: "ios_companion",
+            })),
+          })
+        );
         return;
       }
       if (req.url === "/v1/auth/signout") {
@@ -7761,8 +8162,55 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
       signedInStatus.completed && signedInStatus.auth_mode === "signed_in" && typeof signedInStatus.login_epoch === "string" && signedInStatus.login_epoch.length === 24,
       signedInStatus
     );
+    // Signing out asks first, then opens the setup again.
+    await openSettings(page, "devices");
+    await page.until(`document.querySelector('[data-panel="home-relay"]').innerText.includes("e2e@example.com")`, "account shown");
+    // Many devices push the account far down; what is asked has to appear where it was asked for.
+    const inView = (selector: string) =>
+      page.js<[boolean, boolean, string]>(`(() => {
+        const box = document.querySelector(${JSON.stringify(selector)}).closest(".set-confirm");
+        const r = box.getBoundingClientRect();
+        const v = document.querySelector(".settings-content-body").getBoundingClientRect();
+        return [r.top >= v.top && r.bottom <= v.bottom, box.contains(document.activeElement), box.querySelector("span").textContent];
+      })()`);
+    page.win.setContentSize(900, 560);
+    await page.until(`window.innerHeight <= 580 && document.querySelector('[data-action="revoke-device-acct-7"]')`, "devices of the account listed");
+    await page.click('[data-action="revoke-device-acct-7"]');
+    const removing = await inView('[data-action="confirm-revoke-acct-7"]');
+    check(
+      "phase4: removing a device from the account says that its pairings stay and how to end them",
+      removing[0] && removing[1] && ["账号设备 7", "只会删除账号中的记录", "仍能访问", "要彻底断开"].every((t) => removing[2].includes(t)),
+      removing
+    );
+    await page.click('[data-action="home-reset-onboarding"]');
+    await page.until(`document.querySelector('[data-action="confirm-reset-onboarding"]')`, "sign-out asks first");
+    const leaving = await inView('[data-action="confirm-reset-onboarding"]');
+    check(
+      "phase4: signing out asks in view, with the focus, naming the account and what follows",
+      leaving[0] && leaving[1] && ["e2e@example.com", "登录凭据会被清除", "已有配对会保留"].every((t) => leaving[2].includes(t)),
+      leaving
+    );
+    page.win.setContentSize(1440, 900);
+    await page.until(`window.innerWidth >= 1400`, "size restored");
+    equal(
+      "phase4: nothing is signed out before it is confirmed",
+      await page.js(`window.wovra.v2OnboardingStatus({ include_probes: false }).then((o) => o.auth_mode)`),
+      "signed_in"
+    );
+    await page.click('[data-action="confirm-reset-onboarding"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1"`, "Landing opened after sign-out");
+    equal(
+      "phase4: confirming signs out",
+      await page.js(`window.wovra.v2OnboardingStatus({ include_probes: false }).then((o) => o.auth_mode)`),
+      "uninitialized"
+    );
+    await page.click('[data-action="landing-skip-local"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`, "Step 2 after sign-out");
+    await page.click('[data-action="landing-save-home-mode"]');
+    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`, "Step 3 after sign-out");
+    await page.click('[data-action="landing-complete"]');
+    await page.until(`!document.querySelector('[data-modal="landing"]')`, "setup finished again");
     // Reset back to offline_local for clean subsequent checks
-    await page.js(`window.wovra.v2OnboardingReset()`);
     await page.js(`window.wovra.v2OnboardingSkipLocal({ continue_setup: false })`);
   } finally {
     testHooks.openLoginPage = prevOpenLoginPage;
@@ -7771,14 +8219,8 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
 
   // 8. Narrow 900x560 Light theme Landing verification + screenshot 05 (using real Settings UI theme switch & reopen)
   if (lightPreset) {
-    await openSettings(page, "appearance");
-    await page.click(`[data-theme-preset="${lightPreset.id}"]`);
-    await page.until(`(() => {
-      const bg = getComputedStyle(document.querySelector(".workbench")).backgroundColor;
-      const m = bg.match(/\\d+/g);
-      return Boolean(m && Number(m[0]) > 200 && Number(m[1]) > 200 && Number(m[2]) > 200);
-    })()`, "light theme preset applied in UI");
-    await page.click('[data-settings-tab="devices"]');
+    await setThemeMode(page, "light");
+    await openSettings(page, "devices");
     await page.until(`document.querySelector('[data-action="open-landing-from-settings"]')`, "devices tab ready");
     await page.click('[data-action="open-landing-from-settings"]');
   } else {
@@ -7818,9 +8260,7 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   page.win.setContentSize(1360, 860);
   await page.until(`window.innerWidth >= 1300`, "restored window size");
   if (darkPreset) {
-    await openSettings(page, "appearance");
-    await page.click(`[data-theme-preset="${darkPreset.id}"]`);
-    await closeSettings(page);
+    await setThemeMode(page, "dark");
   }
   equal("phase4: zero CSP violations across Landing, Home/Relay, QR SVG & Settings", await page.getCspViolations(), []);
 
@@ -7988,6 +8428,7 @@ async function scenario(): Promise<number> {
   await checkDiff(first);
   await checkThemeAndLayout(first);
   await checkMemory(first);
+  await checkMemoryEdits(first);
 
   const { graph_id } = await first.js<{ graph_id: string }>(
     `window.wovra.m1SetupDemoGraph("semantic_conflict").then(async (g) => {

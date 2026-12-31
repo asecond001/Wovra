@@ -15,6 +15,7 @@ import type {
   M3SignedSealedReceipt,
   M3TaskMergeInput,
   M3TaskSubmitInput,
+  MemoryPolicy,
   MemoryScopeInput,
   SendInput,
   V2AddProjectInput,
@@ -199,16 +200,45 @@ export function memoryScope(v: unknown): MemoryScopeInput {
   throw new InvalidArgError("scope.kind is unknown");
 }
 
+const MEMORY_SOURCES: readonly unknown[] = [
+  "user_direct",
+  "lead_proposal",
+  "worker_proposal",
+  "web_content",
+  "repo_file",
+] satisfies MemoryPolicy["source"][];
+
+/** Nothing is trimmed, sorted or left out: what passes is written exactly as it is. */
+export function memoryPolicy(v: unknown): MemoryPolicy {
+  const o = record(v, "policy", ["allowed_models", "source", "confidence"]);
+  if (!Array.isArray(o.allowed_models) || o.allowed_models.length > 64) {
+    throw new InvalidArgError("policy.allowed_models must be a list of at most 64 models");
+  }
+  if (!MEMORY_SOURCES.includes(o.source)) throw new InvalidArgError("policy.source is unknown");
+  if (typeof o.confidence !== "number" || !(o.confidence >= 0 && o.confidence <= 1)) {
+    throw new InvalidArgError("policy.confidence must be a number in 0..1");
+  }
+  return {
+    allowed_models: Array.from(o.allowed_models, (m) => text(m, "policy.allowed_models", 200)),
+    source: o.source as MemoryPolicy["source"],
+    confidence: o.confidence,
+  };
+}
+
 export function memoryProposal(v: unknown): {
   scope: MemoryScopeInput;
   title: string;
   content: string;
+  policy: MemoryPolicy | null;
 } {
-  const o = record(v, "proposal", ["scope", "title", "content"]);
+  const o = record(v, "proposal", ["scope", "title", "content"], ["policy"]);
+  const policy = o.policy === undefined ? null : memoryPolicy(o.policy);
   return {
     scope: memoryScope(o.scope),
-    title: text(o.title, "title", 200),
+    // A memory that is replaced may have no title, and then keeps none.
+    title: text(o.title, "title", 200, policy !== null),
     content: text(o.content, "content", 8 * 1024),
+    policy,
   };
 }
 

@@ -37,12 +37,14 @@ import type {
   M3TaskSubmitResult,
   MemoryDeleteResult,
   MemoryEntry,
+  MemoryPolicy,
   MemoryPage,
   MemoryProposal,
   MemoryResults,
   ProposalStatus,
   TextChunk,
 } from "../shared/types";
+import { memoryPolicy } from "./validate";
 
 /**
  * Decodes `m1.*` replies into the shared types. Missing security-relevant fields never
@@ -188,12 +190,33 @@ function expiry(v: unknown): number | null {
   return v === null || v === undefined ? null : requiredCount(v, "a valid expires_at_ms");
 }
 
+/** Strict, unlike the rest: a default here would be written back as if it had been read. */
+function policy(m: Obj): MemoryPolicy | null {
+  let p: MemoryPolicy;
+  try {
+    p = memoryPolicy({
+      allowed_models: m.allowed_models,
+      source: m.source,
+      confidence: m.confidence,
+    });
+  } catch {
+    return null;
+  }
+  // wovrad takes text of third parties only for projects and without restrictions.
+  const refused =
+    (p.source === "web_content" || p.source === "repo_file") &&
+    (p.allowed_models.length > 0 || obj(m.scope).kind !== "project");
+  return refused ? null : p;
+}
+
 function memory(m: Obj): MemoryEntry {
   return {
     id: required(m.id, "memory id"),
     scope: obj(m.scope) as MemoryEntry["scope"],
     title: str(m.title),
     content: str(m.content),
+    content_truncated: m.content_truncated === true,
+    policy: policy(m),
     version: num(m.version),
     expires_at_ms: expiry(m.expires_at_ms),
     deleted: m.deleted === true,
@@ -231,6 +254,7 @@ export function proposal(v: unknown): MemoryProposal {
     version: num(p.version),
     content_digest: str(p.content_digest),
     status: (PROPOSAL_STATUSES.includes(status) ? status : "unknown") as ProposalStatus,
+    policy: policy(p),
     source: str(p.source),
     proposed_by: str(p.proposed_by),
     linked_memory_id: strOrNull(p.linked_memory_id),
