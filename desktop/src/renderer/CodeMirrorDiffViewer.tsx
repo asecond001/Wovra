@@ -245,41 +245,6 @@ const diffHighlightPlugin = ViewPlugin.fromClass(
   { decorations: (v) => v.decorations }
 );
 
-function normalizeDiffTitle(raw: string, stripStatusSuffix = false): string {
-  let cleaned = raw
-    .trim()
-    .replace(/[（(]\s*读取不完整\s*[）)]/g, "")
-    .replace(/[（(]\s*跟踪变更未在\s*unified\s*diff\s*展示\s*[）)]/gi, stripStatusSuffix ? "" : "（部分变更未显示）")
-    .replace(/跟踪变更未在\s*unified\s*diff\s*展示/gi, stripStatusSuffix ? "" : "部分变更未显示")
-    .replace(/^变更\s*Diff\s*查看器$/i, "变更")
-    .replace(/变更\s*Diff\s*查看器/gi, "变更")
-    .replace(/工作区\s*Diff/gi, "项目变更")
-    .replace(/工作区变更/g, "项目变更")
-    .replace(/工作区/g, "项目")
-    .replace(/变更\s*Diff/gi, "变更")
-    .replace(/\s*Diff$/i, "变更")
-    .trim();
-  if (stripStatusSuffix) {
-    cleaned = cleaned.replace(/[（(]\s*部分变更未显示\s*[）)]/g, "").trim();
-  }
-  if (!cleaned || cleaned === "Diff") {
-    return "变更";
-  }
-  return cleaned;
-}
-
-function normalizeOutdatedText(raw: string): string {
-  return raw
-    .replace(/当前尝试尚未产出\s*Diff。?/g, "尚无变更。")
-    .replace(/这个\s*Worker\s*还没有运行，没有\s*Diff。?/g, "尚未运行，暂无变更。")
-    .replace(/最近一次尝试没有留下\s*Diff。?/g, "最近一次尝试未产生变更。")
-    .replace(/这个\s*Worker\s*已有新的尝试，旧\s*Diff\s*已丢弃。请从任务图重新打开。?/g, "已有新的尝试，旧变更已丢弃，请从任务重新打开。")
-    .replace(/候选已变化，旧\s*Diff\s*已丢弃。请从任务图重新打开当前候选。?/g, "候选已变化，旧变更已丢弃，请从任务重新打开。")
-    .replace(/上一次尝试的\s*Diff\s*已丢弃。?/g, "上一次尝试的变更已丢弃。")
-    .replace(/Diff/g, "变更")
-    .replace(/Worker/g, "任务");
-}
-
 /**
  * CodeMirror 6 Large Diff Viewer backed by Flat-String Index Search.
  *
@@ -600,13 +565,12 @@ export function CodeMirrorDiffViewer({
     else if (c.right > s.right) strip.scrollLeft += c.right - s.right + 14;
   }, [currentFileLine]);
 
-  const displayOutdated = outdated ? normalizeOutdatedText(outdated) : null;
-  const showIncompleteBanner = !displayOutdated && (Boolean(warning) || state !== "complete");
+  const showIncompleteBanner = !outdated && (Boolean(warning) || state !== "complete");
   const bannerHasRetry =
     showIncompleteBanner &&
     ((Boolean(onLoadFull) && state !== "complete") ||
       (!onLoadFull && Boolean(onRefreshWorkspaceDiff)));
-  const displayTitle = normalizeDiffTitle(title, showIncompleteBanner);
+  const displayTitle = title.trim() || "变更";
   const hasBothSections = useMemo(() => {
     let staged = false;
     let unstaged = false;
@@ -785,12 +749,12 @@ export function CodeMirrorDiffViewer({
         </div>
       )}
 
-      {displayOutdated && (
+      {outdated && (
         <div className="host-note" role="alert">
-          {displayOutdated}
+          {outdated}
         </div>
       )}
-      {!displayOutdated && (warning || state !== "complete") && (
+      {!outdated && (warning || state !== "complete") && (
         <div
           className="host-note"
           role="alert"

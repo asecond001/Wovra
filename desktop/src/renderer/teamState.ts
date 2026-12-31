@@ -1,6 +1,5 @@
 import type {
   GraphSummary,
-  V2Approval,
   V2MissingProviderDetail,
   V2ParsedTeamPlan,
   V2PendingInputAction,
@@ -2072,58 +2071,14 @@ export function describeTeamError(err: unknown): string {
   return raw;
 }
 
-export type TeamOwnedGraphCandidate = Pick<GraphSummary, "id"> & {
-  owner?: { team_id?: string | null } | null;
-  team_id?: string | null;
-};
-
-/**
- * Collects graph IDs owned by multi-agent teams from backend worker & approval records.
- * Passing `previous` preserves observed IDs across completion/cancellation when `wovrad`
- * clears `worker.active_graph_id` to `null`.
- */
-export function collectTeamGraphIds(opts: {
-  workers?: readonly Pick<V2TeamWorker, "active_graph_id">[];
-  approvals?: readonly Pick<V2Approval, "graph_id" | "team_id">[];
-  previous?: ReadonlySet<string>;
-}): Set<string> {
-  const ids = new Set<string>(opts.previous ?? []);
-  for (const w of opts.workers ?? []) {
-    if (typeof w.active_graph_id === "string" && w.active_graph_id.trim().length > 0) {
-      ids.add(w.active_graph_id.trim());
-    }
-  }
-  for (const a of opts.approvals ?? []) {
-    if (
-      typeof a.team_id === "string" &&
-      a.team_id.trim().length > 0 &&
-      typeof a.graph_id === "string" &&
-      a.graph_id.trim().length > 0
-    ) {
-      ids.add(a.graph_id.trim());
-    }
-  }
-  return ids;
-}
-
 /**
  * Returns true when a task graph is owned/managed by a multi-agent team rather than
- * a standalone user task. Checks backend ownership fields first (`owner.team_id` / `team_id`)
- * and falls back to `teamGraphIds` collected from team worker & approval records.
- * Never guesses by title prefix.
+ * a standalone user task (sourced directly from backend `GraphSummary.team_id`).
  */
 export function isTeamManagedGraph(
-  graph: TeamOwnedGraphCandidate | null | undefined,
-  teamGraphIds?: ReadonlySet<string>
+  graph: Pick<GraphSummary, "team_id"> | null | undefined
 ): boolean {
-  if (!graph) return false;
-  if (typeof graph.team_id === "string" && graph.team_id.trim().length > 0) {
-    return true;
-  }
-  if (typeof graph.owner?.team_id === "string" && graph.owner.team_id.trim().length > 0) {
-    return true;
-  }
-  return Boolean(teamGraphIds?.has(graph.id));
+  return Boolean(graph) && graph!.team_id !== null;
 }
 
 /**

@@ -7907,39 +7907,78 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
     );
     equal("phase6: explicit role rebind via v2.team.resume passes preflight", resumed.preflight_ok, true);
 
-    // P1 #3: Team-managed graph (identified via worker.active_graph_id) must NOT appear in Tasks panel.
+    // P1 #3: Team-managed graph (identified via backend `GraphSummary.team_id`) must NOT appear
+    // in Tasks panel while running, after cancellation, or after reloading the window.
     let activeTeamGraphId = "";
     await eventually(
-      "resumed team worker active_graph_id",
+      "resumed team graph reported by m1.overview with team_id",
       async () => {
-        const res = await page.js<{ workers: { active_graph_id: string | null }[] }>(
-          `window.wovra.v2TeamGet(${JSON.stringify(authTeamRes.team.team_id)})`
+        const res = await page.js<{
+          graphs: { id: string; team_id: string | null }[];
+          pending_graphs: { id: string; team_id: string | null }[];
+        }>(`window.wovra.m1Overview()`);
+        const hit = [...res.graphs, ...res.pending_graphs].find(
+          (g) => g.team_id === authTeamRes.team.team_id
         );
-        activeTeamGraphId = res.workers.find((w) => w.active_graph_id)?.active_graph_id ?? "";
+        activeTeamGraphId = hit?.id ?? "";
         return activeTeamGraphId !== "";
       },
-      10_000
-    ).catch(() => undefined);
-    if (activeTeamGraphId) {
-      await openDrawer(page, "workers");
-      await page.until(
-        `!document.querySelector('[data-graph="${activeTeamGraphId}"]') && !document.querySelector('[data-pending-graph="${activeTeamGraphId}"]')`,
-        "team-managed graph hidden from Tasks panel"
-      );
+      15_000
+    );
+    const assertTeamGraphHidden = async (stage: string) => {
+      const ov = await page.js<{
+        graphs: { id: string; team_id: string | null }[];
+        pending_graphs: { id: string; team_id: string | null }[];
+      }>(`window.wovra.m1Overview()`);
+      const reportedTeamId =
+        [...ov.graphs, ...ov.pending_graphs].find((g) => g.id === activeTeamGraphId)?.team_id ??
+        null;
       equal(
-        "phase6 (P1 #3): team-managed graph is excluded from Tasks list and pending tasks",
+        `phase6 (P1 #3, ${stage}): backend still reports team_id on team graph`,
+        reportedTeamId,
+        authTeamRes.team.team_id
+      );
+      await openDrawer(page, "workers");
+      equal(
+        `phase6 (P1 #3, ${stage}): team-managed graph is excluded from Tasks list, pending, and detail`,
         [
           await page.count(`[data-graph="${activeTeamGraphId}"]`),
           await page.count(`[data-pending-graph="${activeTeamGraphId}"]`),
+          await page.count(`[data-active-graph="${activeTeamGraphId}"]`),
         ],
-        [0, 0]
+        [0, 0, 0]
       );
-    }
+    };
+
+    await assertTeamGraphHidden("running");
 
     const cancelled = await page.js<{ team: { status: string } }>(
       `window.wovra.v2TeamCancel(${JSON.stringify(authTeamRes.team.team_id)}, "e2e cancel verification")`
     );
     equal("phase6: v2.team.cancel cleanly cancels active team", cancelled.team.status, "cancelled");
+    await assertTeamGraphHidden("cancelled");
+
+    // Reload window and verify cancelled team graph STILL stays hidden from Tasks!
+    const reloaded = new Promise<void>((r) =>
+      page.win.webContents.once("did-finish-load", () => r())
+    );
+    page.win.webContents.reload();
+    await reloaded;
+    await page.js(`(() => {
+      window.__cspViolations = window.__cspViolations || [];
+      if (!window.__cspBound) {
+        window.__cspBound = true;
+        window.addEventListener("securitypolicyviolation", (e) => {
+          window.__cspViolations.push(String(e.violatedDirective) + ":" + String(e.effectiveDirective));
+        });
+      }
+    })()`);
+    await page.until(
+      `document.querySelector('[data-action="toggle-drawer-workers"], [data-action="toggle-drawer-diff"]')`,
+      "workbench ready after reload",
+      20_000
+    );
+    await assertTeamGraphHidden("reloaded");
 
     // 8. Test Landing Step 3 -> ImportWizardModal linkage (Requirement #6)
     await openSettings(page, "devices");

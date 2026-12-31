@@ -22,9 +22,9 @@ import {
   taskRuntime,
   VERIFICATIONS,
 } from "./runtime";
-import { collectTeamGraphIds, isTeamManagedGraph } from "./teamState";
+import { isTeamManagedGraph } from "./teamState";
 
-export { collectTeamGraphIds, isTeamManagedGraph };
+export { isTeamManagedGraph };
 
 const EFFORT_LABELS: Record<string, string> = {
   none: "无",
@@ -137,7 +137,6 @@ export function WorkersPanel({
   project,
   catalog,
   form,
-  teamGraphIds,
   onForm,
   onSelect,
   onCreate,
@@ -160,8 +159,6 @@ export function WorkersPanel({
   project: V2Project | null;
   catalog: V2RuntimeCatalog | null;
   form: TaskForm;
-  /** Graph IDs owned by multi-agent teams, excluded from standalone tasks. */
-  teamGraphIds?: ReadonlySet<string>;
   onForm: (form: TaskForm) => void;
   onSelect: (graphId: string) => void;
   onCreate: (input: CreateTaskInput) => Promise<boolean>;
@@ -173,63 +170,21 @@ export function WorkersPanel({
   onInspectDiff: (diff: DiffSource) => void;
 }) {
   const [showCreateForm, setShowCreateForm] = useState(false);
-  const [discoveredTeamGraphIds, setDiscoveredTeamGraphIds] = useState<Set<string>>(() => new Set());
-  const projectId = project?.project_id ?? null;
-  const graphSignature = useMemo(
-    () => `${graphs.map((g) => g.id).join(",")}|${pending.map((g) => g.id).join(",")}`,
-    [graphs, pending]
-  );
 
-  // When host does not supply `teamGraphIds`, discover team-owned graph IDs from team workers
-  // and pending team approvals for the current project (never guessing by title prefix).
-  useEffect(() => {
-    if (teamGraphIds !== undefined || !projectId) return;
-    let cancelled = false;
-    const discover = async () => {
-      try {
-        const [teamsRes, approvalsRes] = await Promise.all([
-          window.wovra.v2TeamList({ project_id: projectId, limit: 20 }).catch(() => null),
-          window.wovra.v2ListApprovals(false).catch(() => null),
-        ]);
-        if (cancelled) return;
-        const activeTeams = (teamsRes?.teams ?? []).slice(0, 12);
-        const detailResults = await Promise.all(
-          activeTeams.map((t) => window.wovra.v2TeamGet(t.team_id).catch(() => null))
-        );
-        if (cancelled) return;
-        const workers = detailResults.flatMap((r) => r?.workers ?? []);
-        const approvals = approvalsRes?.approvals ?? [];
-        setDiscoveredTeamGraphIds((prev) => {
-          const next = collectTeamGraphIds({ workers, approvals, previous: prev });
-          if (next.size === prev.size) return prev;
-          return next;
-        });
-      } catch {
-        // Ignore unavailable team endpoints (e.g. paired-remote mode).
-      }
-    };
-    void discover();
-    return () => {
-      cancelled = true;
-    };
-  }, [teamGraphIds, projectId, graphSignature]);
-
-  const effectiveTeamGraphIds = teamGraphIds ?? discoveredTeamGraphIds;
   const visibleGraphs = useMemo(
-    () => graphs.filter((g) => !isTeamManagedGraph(g, effectiveTeamGraphIds)),
-    [graphs, effectiveTeamGraphIds]
+    () => graphs.filter((g) => !isTeamManagedGraph(g)),
+    [graphs]
   );
   const visiblePending = useMemo(
-    () => pending.filter((g) => !isTeamManagedGraph(g, effectiveTeamGraphIds)),
-    [pending, effectiveTeamGraphIds]
+    () => pending.filter((g) => !isTeamManagedGraph(g)),
+    [pending]
   );
   const hiddenPendingCount = pending.length - visiblePending.length;
   const visiblePendingTotal = Math.max(
     visiblePending.length,
     overview.pending_graph_total - hiddenPendingCount
   );
-  const visibleSummary =
-    summary && !isTeamManagedGraph(summary, effectiveTeamGraphIds) ? summary : null;
+  const visibleSummary = summary && !isTeamManagedGraph(summary) ? summary : null;
   const shown = visibleSummary && detail?.id === visibleSummary.id ? detail : null;
   const notStarted = !!shown && !shown.started && visibleSummary?.status === "running";
   const graphTitle = visibleSummary?.title || "未命名任务";

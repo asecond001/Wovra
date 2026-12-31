@@ -38,7 +38,7 @@ export interface DiffDrawerState {
 }
 
 export const EMPTY_DIFF: DiffSource = {
-  title: "变更 Diff 查看器",
+  title: "变更",
   text: "",
   state: "complete",
   totalBytes: 0,
@@ -280,8 +280,8 @@ export function resolveWorkspaceDiffState(
     return { text: res.stdout, truncated };
   };
 
-  const u = checkOut("未暂存 Diff", params.unstaged);
-  const s = checkOut("已暂存 Diff", params.staged);
+  const u = checkOut("未暂存变更", params.unstaged);
+  const s = checkOut("已暂存变更", params.staged);
   const diffTruncated = u.truncated || s.truncated;
 
   const before = params.beforeStatus ?? null;
@@ -320,10 +320,10 @@ export function resolveWorkspaceDiffState(
       if (headMoved || (beforeDigest && afterDigest && beforeDigest !== afterDigest)) {
         snapshotDrifted = true;
       } else if (!beforeDigest || !afterDigest) {
-        errors.push("缺少工作区状态指纹，无法确认 Diff 快照一致性");
+        errors.push("缺少项目状态摘要，无法确认变更快照一致性");
       }
     } else {
-      errors.push("当前目录不是已确认的 Git 仓库，无法验证工作区是否干净");
+      errors.push("当前目录不是已确认的 Git 仓库，无法确认项目是否有未提交变更");
     }
   }
 
@@ -391,13 +391,13 @@ export function resolveWorkspaceDiffState(
 
   const warnings: string[] = [...errors];
   if (parsedDiffPaths.uncertain) {
-    warnings.push("工作区 Diff 包含无法确认文件路径的头部片段，无法保证完整性。");
+    warnings.push("项目变更包含无法确认文件路径的片段，无法保证完整性");
   }
   if (diffTruncated) {
-    warnings.push("工作区 Diff 接近或超过只读终端 1 MiB 输出上限，内容可能不完整，请谨慎审阅。");
+    warnings.push("项目变更接近或超过 1 MiB 输出上限，内容可能不完整");
   }
   if (snapshotDrifted) {
-    warnings.push("读取期间工作区 HEAD 或暂存/改动快照已变化，请刷新获取一致的工作区 Diff。");
+    warnings.push("读取期间项目 HEAD 或变更快照已变化，请重试获取一致的变更");
   }
   if (statusTruncated) {
     const totalChanged = Math.max(
@@ -409,15 +409,15 @@ export function resolveWorkspaceDiffState(
     const remaining = Math.max(0, totalChanged - shownCount);
     warnings.push(
       untrackedTotalCount > untrackedFiles.length
-        ? `工作区变更清单已截断：未跟踪文件共 ${untrackedTotalCount} 个，仅返回前 ${untrackedFiles.length} 个（剩余 ${untrackedTotalCount - untrackedFiles.length} 个未展示）。`
+        ? `项目变更清单已截断：新文件共 ${untrackedTotalCount} 个，仅返回前 ${untrackedFiles.length} 个（剩余 ${untrackedTotalCount - untrackedFiles.length} 个未展示）`
         : beforeTruncated && !afterTruncated
-          ? "前置工作区变更快照已截断，无法保证工作区 Diff 完整性。"
-          : `工作区变更清单已截断：共 ${totalChanged} 项变更，仅返回前 ${shownCount} 项${remaining > 0 ? `（剩余 ${remaining} 项未展示）` : ""}。`
+          ? "前置项目变更快照已截断，无法保证变更完整性"
+          : `项目变更清单已截断：共 ${totalChanged} 项变更，仅返回前 ${shownCount} 项${remaining > 0 ? `（剩余 ${remaining} 项未展示）` : ""}`
     );
   }
   if (omittedTrackedStatusShort.length > 0) {
     warnings.push(
-      `另有 ${omittedTrackedStatusShort.length} 项已跟踪变更未在 unified diff 中完整展示（如子模块或受限项），请核对下方跟踪变更摘要。`
+      `另有 ${omittedTrackedStatusShort.length} 项变更未完整展示差异（如子模块或受限项），请核对下方文件清单`
     );
   }
 
@@ -445,7 +445,7 @@ export function resolveWorkspaceDiffState(
       cleanVerified: false,
       warning: warnings.length > 0 ? warnings.join("；") : null,
       source: {
-        title: `工作区变更 · ${params.projectName}${scopeLabel ? ` (${scopeLabel})` : ""}`,
+        title: `项目变更 · ${params.projectName}${scopeLabel ? `（${scopeLabel}）` : ""}`,
         text: combined,
         state: incomplete ? "incomplete" : "complete",
         totalBytes,
@@ -469,7 +469,9 @@ export function resolveWorkspaceDiffState(
       cleanVerified: false,
       warning: warnings.length > 0 ? warnings.join("；") : null,
       source: {
-        title: `工作区变更 · ${params.projectName}（跟踪变更未在 unified diff 展示）`,
+        title: incomplete
+          ? `项目变更 · ${params.projectName}`
+          : `项目变更 · ${params.projectName}（部分变更未显示）`,
         text: "",
         state: incomplete ? "incomplete" : "complete",
         totalBytes: 0,
@@ -492,7 +494,7 @@ export function resolveWorkspaceDiffState(
       cleanVerified: false,
       warning: warnings.join("；"),
       source: {
-        title: `工作区变更 · ${params.projectName}（读取不完整）`,
+        title: `项目变更 · ${params.projectName}`,
         text: "",
         state: "incomplete",
         totalBytes: 0,
@@ -515,7 +517,7 @@ export function resolveWorkspaceDiffState(
       cleanVerified: false,
       warning: warnings.length > 0 ? warnings.join("；") : null,
       source: {
-        title: `工作区变更 · ${params.projectName}（仅未跟踪文件）`,
+        title: `项目变更 · ${params.projectName}（新文件）`,
         text: "",
         state: incomplete ? "incomplete" : "complete",
         totalBytes: 0,

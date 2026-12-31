@@ -266,7 +266,12 @@ export function TeamWorkersDrawer({
 
   const [teamInCurrentConversation, setTeamInCurrentConversation] = useState(false);
 
+  // Only inspect the DOM for in-conversation focus when the host did not provide `onOpenTeamConversation`.
   useEffect(() => {
+    if (onOpenTeamConversation) {
+      setTeamInCurrentConversation(false);
+      return;
+    }
     const teamId = activeTeam?.team_id ?? null;
     if (!teamId) {
       setTeamInCurrentConversation(false);
@@ -285,20 +290,22 @@ export function TeamWorkersDrawer({
       attributeFilter: ["data-active-session", "data-team-overview"],
     });
     return () => observer.disconnect();
-  }, [activeTeam?.team_id]);
+  }, [activeTeam?.team_id, onOpenTeamConversation]);
 
   const handleOpenTeamConversation = (teamId: string) => {
+    if (onOpenTeamConversation) {
+      onOpenTeamConversation(teamId);
+      return;
+    }
     const card = findTeamOverviewCard(teamId);
     if (card) {
       card.scrollIntoView({ block: "center", behavior: "auto" });
       const btn = card.querySelector<HTMLElement>("button:not(:disabled)");
       (btn ?? card).focus();
-      return;
     }
-    onOpenTeamConversation?.(teamId);
   };
 
-  const canOpenTeamConversation = teamInCurrentConversation || Boolean(onOpenTeamConversation);
+  const canOpenTeamConversation = Boolean(onOpenTeamConversation) || teamInCurrentConversation;
 
   const canSteer = Boolean(
     activeWorker &&
