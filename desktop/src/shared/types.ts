@@ -353,6 +353,8 @@ export interface GraphSummary {
   id: string;
   version: number;
   title: string;
+  /** The team that runs this graph, or null for a task of its own. */
+  team_id: string | null;
   status: string;
   target_branch: string;
   base_commit: string;
