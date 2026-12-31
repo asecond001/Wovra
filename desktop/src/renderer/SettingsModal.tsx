@@ -100,6 +100,8 @@ export function SettingsModal({
   onOpenLanding?: (expectedSessionId?: number) => void;
   updaterState: UpdaterState | null;
   theme: ThemeConfig | undefined;
+  appearance?: "light" | "dark" | "system";
+  onAppearance?: (next: "light" | "dark" | "system") => void;
   layout: LayoutConfig;
   layoutError: string | null;
   reduceMotion: boolean;

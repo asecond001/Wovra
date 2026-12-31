@@ -6,6 +6,7 @@ import {
   BrowserWindow,
   dialog,
   ipcMain,
+  nativeTheme,
   protocol,
   type IpcMainInvokeEvent,
   type WebContents,
@@ -207,6 +208,24 @@ export function assertTrustedSender(event: IpcMainInvokeEvent): void {
 }
 
 function windowOptions(show: boolean): Electron.BrowserWindowConstructorOptions {
+  const dark = nativeTheme.shouldUseDarkColors;
+  const bg = dark ? "#1f1f1f" : "#ffffff";
+  const frameOptions: Partial<Electron.BrowserWindowConstructorOptions> =
+    process.platform === "darwin"
+      ? {
+          titleBarStyle: "hiddenInset",
+          trafficLightPosition: { x: 14, y: 13 },
+        }
+      : process.platform === "win32"
+        ? {
+            titleBarStyle: "hidden",
+            titleBarOverlay: {
+              color: bg,
+              symbolColor: dark ? "#ececec" : "#1a1a1a",
+              height: 40,
+            },
+          }
+        : {};
   return {
     width: 1360,
     height: 860,
@@ -214,8 +233,9 @@ function windowOptions(show: boolean): Electron.BrowserWindowConstructorOptions 
     minHeight: 560,
     show,
     title: "Wovra",
-    // Shown until the page paints; the page itself starts with the same dark color.
-    backgroundColor: "#0e121a",
+    // Matches the neutral system appearance until the page paints.
+    backgroundColor: bg,
+    ...frameOptions,
     webPreferences: {
       preload: PRELOAD,
       sandbox: true,
@@ -313,9 +333,9 @@ function coordinateClose(win: BrowserWindow): void {
       }
       const { response } = await dialog.showMessageBox(win, {
         type: "warning",
-        message: "草稿尚未保存到 wovrad",
-        detail: "守护进程没有确认保存。现在关闭会丢失最近输入的内容。",
-        buttons: ["返回编辑", "放弃草稿并关闭"],
+        message: "草稿尚未保存",
+        detail: "未收到保存确认。现在关闭会丢失最近输入的内容。",
+        buttons: ["返回编辑", "放弃并关闭"],
         defaultId: 0,
         cancelId: 0,
       });
@@ -364,3 +384,16 @@ export async function openUnregisteredWindow(): Promise<BrowserWindow> {
 app.on("before-quit", () => {
   quitting = true;
 });
+
+if (process.platform === "win32") {
+  nativeTheme.on("updated", () => {
+    const dark = nativeTheme.shouldUseDarkColors;
+    const color = dark ? "#1f1f1f" : "#ffffff";
+    const symbolColor = dark ? "#ececec" : "#1a1a1a";
+    for (const win of trustedWindows.values()) {
+      if (!win.isDestroyed()) {
+        win.setTitleBarOverlay({ color, symbolColor, height: 40 });
+      }
+    }
+  });
+}

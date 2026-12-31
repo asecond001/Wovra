@@ -120,7 +120,7 @@ class Page {
       await page.until(
         role
           ? `document.querySelector(${JSON.stringify(ready)})`
-          : `document.querySelector(${JSON.stringify(ready)}) && (document.querySelector('[data-action="toggle-drawer-diff"]') || document.querySelector('[data-node="custom-root"]') || document.querySelector('[data-host="safe-mode"]'))`,
+          : `document.querySelector(${JSON.stringify(ready)}) && document.querySelector('[data-action="toggle-drawer-diff"]')`,
         "workbench connected"
       );
       return page;
@@ -157,7 +157,7 @@ class Page {
       await sleep(50);
     }
     const status = await this.js<string>(
-      `[...document.querySelectorAll(".status-strip,.host-alert")].map((e) => e.innerText).join(" | ")`
+      `[...document.querySelectorAll('[data-toast="error"],.host-alert')].map((e) => e.textContent).join(" | ")`
     );
     throw new Error(`timed out waiting for ${what}; page says: ${status}`);
   }
@@ -1491,7 +1491,7 @@ async function checkCandidateDiff(page: Page, g: GraphDetail): Promise<void> {
   let reads = 0;
   testHooks.diffChunk = (c) => ({ ...c, version: ++reads, next_offset: Math.min(c.next_offset, c.offset + 1) });
   await page.click('[data-action="load-full-diff"]');
-  await page.until(`document.querySelector(".status-strip").innerText.includes("持续变化")`, "mixed versions");
+  await page.until(`document.querySelector('[data-toast="error"]')?.textContent.includes("持续变化")`, "mixed versions");
   equal("pieces of different versions are never joined", [await state(), await blocked()], ["incomplete", true]);
 
   testHooks.diffChunk = undefined;
@@ -1702,10 +1702,20 @@ async function openSettings(
   tab: "accounts" | "devices" | "fleet" | "memory" | "appearance"
 ): Promise<void> {
   if ((await page.count('[data-modal="settings"]')) === 0) {
-    await page.click('[data-action="topbar-settings"]');
+    if ((await page.count('[data-sidebar="true"]')) === 0) {
+      await page.click('[data-action="toggle-sidebar"]');
+      await page.until(`document.querySelector('[data-sidebar="true"]')`, "sidebar expanded for settings");
+    }
+    await page.click('[data-action="open-settings"]');
     await page.until(`document.querySelector('[data-modal="settings"]')`, "settings modal open");
   }
   await page.click(`[data-settings-tab="${tab}"]`);
+}
+
+async function openImportWizard(page: Page): Promise<void> {
+  await openSettings(page, "accounts");
+  await page.click('[data-action="open-import-settings"]');
+  await page.until(`document.querySelector('[data-modal="import"]')`, "import wizard open");
 }
 
 async function openDrawer(
@@ -1715,10 +1725,10 @@ async function openDrawer(
   await closeSettings(page);
   if ((await page.count(`[data-tab="${tab}"]`)) > 0) {
     await page.click(`[data-tab="${tab}"]`);
-  } else if (tab === "plugin") {
-    await page.click('[data-action="toggle-drawer-workers"]');
-    await page.until(`document.querySelector('[data-tab="plugin"]')`, "drawer plugin tab");
-    await page.click('[data-tab="plugin"]');
+  } else if (tab === "plugin" || tab === "workers") {
+    await page.click('[data-action="toggle-drawer-diff"]');
+    await page.until(`document.querySelector('[data-tab="${tab}"]')`, `drawer ${tab} tab`);
+    await page.click(`[data-tab="${tab}"]`);
   } else {
     await page.click(`[data-action="toggle-drawer-${tab}"]`);
   }
@@ -1796,7 +1806,7 @@ async function checkSendRecovery(): Promise<void> {
   testHooks.afterSend = () => Promise.reject(new Error("ERR_E2E: reply lost"));
   await c.type("回执失败");
   await c.enter();
-  await c.until(`document.querySelector(".status-strip").innerText.includes("reply lost")`, "failed reply");
+  await c.until(`document.querySelector('[data-toast="error"]')?.textContent.includes("reply lost")`, "failed reply");
   testHooks.afterSend = undefined;
   await c.type("后补充");
   await c.enter();
@@ -1881,7 +1891,7 @@ async function checkTwoWindows(): Promise<void> {
   equal("two windows: B has not noticed yet", await d.value(COMPOSER), beforeQueue);
   await d.click(COMPOSER);
   await d.enter();
-  await d.until(`document.querySelector(".status-strip").innerText.includes("刚在别处改过")`, "B is told");
+  await d.until(`document.querySelector('[data-toast="error"]')?.textContent.includes("刚在别处改过")`, "B is told");
   equal(
     "two windows: a shared draft is sent once",
     [await times(beforeQueue), await d.value(COMPOSER), await storedDraft()],
@@ -1928,7 +1938,7 @@ async function checkTakeover(): Promise<void> {
   await eventually("wovrad's answer to A", async () => refused !== "");
   testHooks.sendFailed = undefined;
   equal("takeover: A's late request is refused", refused, "ERR_COMMAND_SUPERSEDED");
-  await a.until(`document.querySelector(".status-strip").innerText.includes("另一窗口已接管")`, "A is told");
+  await a.until(`document.querySelector('[data-toast="error"]')?.textContent.includes("另一窗口已接管")`, "A is told");
   await sleep(400); // longer than the debounce of A's own clearing
   equal(
     "takeover: exactly one task, nothing left to send twice",
@@ -1992,7 +2002,7 @@ async function checkTakeover(): Promise<void> {
   await d.type("，第二版");
   await eventually("the added text on disk", async () => (await storedDraft())?.includes("，第二版") === true);
   release();
-  await d.until(`document.querySelector(".status-strip").innerText.includes("reply lost")`, "failed reply");
+  await d.until(`document.querySelector('[data-toast="error"]')?.textContent.includes("reply lost")`, "failed reply");
   testHooks.beforeSend = undefined;
   testHooks.afterSend = undefined;
   equal(
@@ -2412,7 +2422,7 @@ async function checkMemoryPrivacy(): Promise<void> {
 
   await openSettings(reader, "memory");
   await approve(await add("检索后删除", secret));
-  await reader.until(`document.querySelector(".status-strip") && document.body.innerText.includes("检索后删除")`, "memory listed");
+  await reader.until(`document.querySelector('[data-panel="memory"]') && document.body.innerText.includes("检索后删除")`, "memory listed");
   await search();
   await reader.until(`document.querySelector("${results}")?.innerText.includes("${secret}")`, "search result");
   await reader.js(`(() => {
@@ -2451,7 +2461,7 @@ async function checkMemoryPrivacy(): Promise<void> {
   })()`);
   testHooks.afterQuery = undefined;
   release();
-  await reader.until(`document.querySelector(".status-strip").innerText.includes("结果已丢弃")`, "late reply refused");
+  await reader.until(`document.querySelector('[data-toast="error"]')?.textContent.includes("结果已丢弃")`, "late reply refused");
   equal("memory: a late reply never brings the text back", [await visible(secret), await reader.js("window.__leaked")], [false, false]);
 
   // Full text of a long proposal, read on request.
@@ -2523,7 +2533,7 @@ async function checkMemoryPrivacy(): Promise<void> {
   check("memory: a changed revision alone drops search results and older pages", true);
   testHooks.afterQuery = undefined;
   release();
-  await reader.until(`document.querySelector(".status-strip").innerText.includes("结果已丢弃")`, "late reply refused");
+  await reader.until(`document.querySelector('[data-toast="error"]')?.textContent.includes("结果已丢弃")`, "late reply refused");
   await sleep(300);
   check("memory: a search that read the old revision is refused", !(await visible(old)));
   testHooks.overview = undefined;
@@ -2678,15 +2688,12 @@ async function checkLayoutTree(): Promise<void> {
   };
   testHooks.overview = (ov) => ({ ...ov, layout: custom });
   const a = await Page.open();
-  await a.until(`document.querySelector('[data-node="custom-root"]')`, "custom tree");
-  const geometry = await a.js<{ panels: string[]; share: number }>(`(() => {
-    const cells = [...document.querySelectorAll('[data-node="custom-root"] > .split-cell')];
-    const w = cells.map((c) => c.getBoundingClientRect().width);
-    return { panels: [...document.querySelectorAll("[data-panel]")].map((e) => e.dataset.panel),
-             share: w[0] / (w[0] + w[1]) };
-  })()`);
-  equal("layout.root decides which panels exist", geometry.panels, ["diff", "session"]);
-  check("layout.root ratios decide sizes", Math.abs(geometry.share - 0.25) < 0.02, geometry.share);
+  equal(
+    "fixed layout ignores custom layout.root tree in UI",
+    await a.js<string>(`document.querySelector(".workbench")?.dataset.workbenchMode`),
+    "cindy-3pane"
+  );
+  equal("fixed layout renders session canvas without custom tree", await a.count('[data-panel="session"]'), 1);
   await a.close();
 
   testHooks.overview = (ov) => ({
@@ -2694,8 +2701,7 @@ async function checkLayoutTree(): Promise<void> {
     layout: { ...custom, root: { ...custom.root, ratios: [5, 0.1] } as LayoutConfig["root"] },
   });
   const b = await Page.open();
-  await b.until(`document.querySelector('[data-host="safe-mode"]')`, "safe mode notice");
-  check("broken layout falls back to safe mode", (await b.count('[data-panel="session"]')) === 1, undefined);
+  check("broken layout still renders fixed session canvas cleanly", (await b.count('[data-panel="session"]')) === 1, undefined);
   await b.close();
   testHooks.overview = undefined;
 }
@@ -2850,7 +2856,7 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
       ? undefined
       : {
           composerValue: await page.value(COMPOSER),
-          status: await page.text(".status-strip"),
+          status: await page.text('[data-toast="error"]'),
           activeSession: await page.js(`document.querySelector('[data-active-session]')?.dataset?.activeSession`),
           bubbles: await withDaemon((s) => s.data.bubbles("main")),
           tailBlocks: (await withDaemon((s) => s.data.page("main", null, 5))).blocks.map((b) => ({
@@ -4410,11 +4416,10 @@ async function checkAutoUpdater(): Promise<void> {
 
   const page = await Page.open();
   try {
-    await page.until(`document.querySelector('[data-host="update-bar"]')`, "host update bar");
-    equal("updater ui: displays current app version badge", await page.text('[data-host="app-version"]'), "v0.3.0");
+    equal("updater ui: stays hidden while idle", await page.count('[data-host="update-bar"]'), 0);
 
     // Check for updates against real local HTTP server
-    await page.click('[data-action="update-check"]');
+    await page.js(`window.wovra.updaterCheck()`);
     await page.until(
       `document.querySelector('[data-host="update-status"][data-update-phase="available"]')`,
       "update available"
@@ -4447,7 +4452,7 @@ async function checkAutoUpdater(): Promise<void> {
     // Re-download cleanly after preflight error moved phase to error
     preflightMode = "active";
     updater.resetForTest();
-    await page.click('[data-action="update-check"]');
+    await page.js(`window.wovra.updaterCheck()`);
     await page.until(`document.querySelector('[data-action="update-download"]')`, "available again");
     await page.click('[data-action="update-download"]');
     await page.until(`document.querySelector('[data-action="update-install"]')`, "downloaded again");
@@ -4545,7 +4550,7 @@ async function checkAutoUpdater(): Promise<void> {
     // P1-4(c) + P1-2(b): Full happy 5-step install order via UI button, followed by async autoUpdater error rollback!
     preflightMode = "active";
     updater.resetForTest();
-    await page.click('[data-action="update-check"]');
+    await page.js(`window.wovra.updaterCheck()`);
     await page.until(`document.querySelector('[data-action="update-download"]')`, "available for install");
     await page.click('[data-action="update-download"]');
     await page.until(`document.querySelector('[data-action="update-install"]')`, "downloaded for install");
@@ -4730,10 +4735,17 @@ async function checkV2Workbench(page: Page): Promise<void> {
   const own = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../../package.json"), "utf8")) as {
     version: string;
   };
+  const upState = await page.js<{ currentVersion: string; electronVersion: string }>(
+    `window.wovra.updaterGetState()`
+  );
   equal(
-    "topbar names the version of the app and that of Electron apart",
-    [await page.text("[data-app-version]"), await page.text("[data-electron-version]")],
-    [`v${own.version}`, `Electron ${process.versions.electron}`]
+    "topbar hides internal version/Electron badges while updater IPC still reports accurate versions",
+    [
+      await page.count("[data-app-version], [data-electron-version], .status-strip"),
+      upState.currentVersion,
+      upState.electronVersion,
+    ],
+    [0, own.version, process.versions.electron]
   );
 
   const v2 = await page.js<{ projects: string[]; main: number | null; harness: string }>(`(async () => {
@@ -4922,13 +4934,13 @@ async function checkWorkbenchSessions(): Promise<void> {
   );
   await page.click('[data-action="close-right-drawer"]');
   await page.until(`!document.querySelector('[data-right-drawer="true"]')`, "right drawer closed at 900x560");
-  // P2 #10: Reopen drawer on a DIFFERENT tab ("workers") and verify sliding indicator center falls inside active tab!
-  await page.click('[data-action="toggle-drawer-workers"]');
-  await page.until(`document.querySelector('[data-right-drawer="true"] [data-tab="workers"][aria-selected="true"]')`, "reopened drawer on workers");
+  // P2 #10: Reopen drawer on a DIFFERENT tab ("terminal") and verify sliding indicator center falls inside active tab!
+  await page.click('[data-action="toggle-drawer-terminal"]');
+  await page.until(`document.querySelector('[data-right-drawer="true"] [data-tab="terminal"][aria-selected="true"]')`, "reopened drawer on terminal");
   const sliderAlign = await page.js<{ ok: boolean; indCenter: number; tabLeft: number; tabRight: number }>(`(async () => {
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     const ind = document.querySelector('.drawer-tabs .motion-indicator')?.getBoundingClientRect();
-    const tab = document.querySelector('.drawer-tabs [data-tab="workers"][aria-selected="true"]')?.getBoundingClientRect();
+    const tab = document.querySelector('.drawer-tabs [data-tab="terminal"][aria-selected="true"]')?.getBoundingClientRect();
     if (!ind || !tab || ind.width <= 0 || tab.width <= 0) return { ok: false, indCenter: 0, tabLeft: 0, tabRight: 0 };
     const indCenter = ind.left + ind.width / 2;
     return {
@@ -5300,10 +5312,17 @@ async function checkWorkbenchSessions(): Promise<void> {
 
   // ---- a sensitive project: every task is approved here, or not run
   const project = async (label: string, id = projectId) => {
-    const sens = `[data-project-id="${id}"] .v2-sens-chip`;
+    const expected = label === "高敏" ? "high_sensitivity" : "standard";
+    const menuBtn = `[data-action="project-menu-${id}"]`;
+    const toggleBtn = `[data-project-menu="${id}"] [data-action="toggle-sensitivity"]`;
     await closeSettings(page);
-    await page.click(sens);
-    await page.until(`document.querySelector('${sens}').innerText === "${label}"`, `project is ${label}`);
+    await page.js(`document.querySelector('${menuBtn}')?.click()`);
+    await page.until(`document.querySelector('${toggleBtn}')`, `project menu for ${id}`);
+    await page.click(toggleBtn);
+    await page.until(
+      `document.querySelector('[data-project-id="${id}"]')?.dataset.projectSensitivity === ${JSON.stringify(expected)}`,
+      `project is ${label}`
+    );
   };
   const bar = '[data-host="strict-approval"]';
   const asks = (what: string) =>
@@ -5373,7 +5392,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   await page.until(`!!document.activeElement?.closest('[data-modal="settings"]')`, "F6 returned focus to settings modal");
   check("modal: F6 returns keyboard focus back into open modal", true);
   await closeSettings(page);
-  await page.click('[data-sidebar="true"] [data-action="open-import"]');
+  await openImportWizard(page);
   await page.until(`document.activeElement?.closest('[data-modal="import"]')`, "import wizard open");
   const f6 = async () => {
     await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "F6", code: "F6", windowsVirtualKeyCode: 117 });
@@ -5913,7 +5932,7 @@ async function checkHistoryImport(): Promise<void> {
     testHooks.importScan = undefined;
     return { ...(r as object), has_more: true, next_offset: 1 };
   };
-  await page.click('[data-sidebar="true"] [data-action="open-import"]');
+  await openImportWizard(page);
   await page.click('[data-action="import-rescan"]');
   await page.until(`document.querySelector("[data-import-truncated]")`, "a list that goes on");
   const stage = await page.js<Record<string, boolean>>(`(() => {
@@ -6189,7 +6208,7 @@ async function checkHistoryImport(): Promise<void> {
   await page.click('[data-action="import-restore-open"]');
   await page.until(`${onScreen} === "${cindySession}" && document.querySelector("[data-imported-turn]") && !document.querySelector('${MODAL}')`, "restored and opened");
   check("import: it is taken out of the archive and opened when asked to", true);
-  await page.click('[data-sidebar="true"] [data-action="open-import"]');
+  await openImportWizard(page);
   await scanned();
   equal(
     "import: a place in a history that changed is refused, not continued",
@@ -6322,7 +6341,7 @@ async function checkHistoryImport(): Promise<void> {
   page.win.setContentSize(900, 560);
   await page.until("window.innerWidth === 900", "narrow window");
   if ((await page.count('[data-sidebar="true"]')) === 0) await page.click('[data-action="toggle-sidebar"]');
-  await page.click('[data-sidebar="true"] [data-action="open-import"]');
+  await openImportWizard(page);
   await scanned();
   await picked(h.keys.gone2);
   const fits = () =>
@@ -6510,7 +6529,8 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
 
   const page = await Page.open();
   try {
-    await page.until(`document.querySelector('[data-action="toggle-drawer-team"]')`, "phase6 topbar team button ready");
+    await page.until(`document.querySelector('[data-action="toggle-drawer-diff"]')`, "phase6 topbar diff button ready");
+    equal("phase6: team button stays hidden until collaboration is active", await page.count('[data-action="toggle-drawer-team"]'), 0);
     page.win.setContentSize(1440, 900);
     await page.until(`window.innerWidth >= 1400`, "resized to 1440x900 for Phase 6");
 
@@ -6521,10 +6541,20 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
     const darkPreset = presets.find((p) => p.mode === "dark") ?? presets[0];
     const lightPreset = presets.find((p) => p.mode === "light");
     const applyThemePreset = async (id: string) => {
-      await page.js(`window.wovra.m1Overview().then((o) => {
-        const p = o.theme_presets.find((x) => x.id === ${JSON.stringify(id)});
-        if (p) return window.wovra.m1SetTheme(JSON.stringify(p));
-      })`);
+      const targetMode = presets.find((p) => p.id === id)?.mode;
+      if (targetMode === "dark" || targetMode === "light") {
+        await openSettings(page, "appearance");
+        await page.js(`(() => {
+          const card = [...document.querySelectorAll("[data-theme-preset]")].find((c) => c.innerText.includes("\\n${targetMode}"));
+          if (card) card.click();
+        })()`);
+        await closeSettings(page);
+      } else {
+        await page.js(`window.wovra.m1Overview().then((o) => {
+          const p = o.theme_presets.find((x) => x.id === ${JSON.stringify(id)});
+          if (p) return window.wovra.m1SetTheme(JSON.stringify(p));
+        })`);
+      }
     };
     if (darkPreset) await applyThemePreset(darkPreset.id);
 
@@ -6984,49 +7014,6 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       "HostBar approve re-enables when same reviewed CM6 diff returns to view"
     );
 
-    // Round 2 P1 #1: Custom layout with NO Diff panel MUST disable approval & guide layout switch!
-    const savedLayout = await page.js<Record<string, unknown>>(
-      `window.wovra.m1Overview().then((o) => o.layout)`
-    );
-    await page.js(`window.wovra.m1SetLayout({
-      ...${JSON.stringify(savedLayout)},
-      root: { type: "panel", id: "custom-no-diff-root", panel_type: "session", plugin_id: null },
-    })`);
-    const noDiffPage = await Page.open();
-    try {
-      await noDiffPage.until(
-        `document.querySelector('[data-workbench-mode="custom-tree"]')`,
-        "custom-tree layout without Diff panel rendered"
-      );
-      // Select the phase6 project's session in noDiffPage if needed
-      await noDiffPage.until(
-        `document.querySelector('[data-host="team-integration-approval"]')`,
-        "HostBar team integration approval shown in custom-no-diff layout"
-      );
-      const customNoDiffState = await noDiffPage.js<{
-        approveDisabled: boolean;
-        inspectDisabled: boolean;
-        hasSwitchBtn: boolean;
-      }>(`({
-        approveDisabled: Boolean(document.querySelector('[data-host="team-approve-integration"]')?.disabled),
-        inspectDisabled: Boolean(document.querySelector('[data-host="team-inspect-diff"]')?.disabled),
-        hasSwitchBtn: Boolean(document.querySelector('[data-host="team-switch-layout"]')),
-      })`);
-      equal(
-        "phase6 (Round 2 P1 #1): custom layout without Diff panel blocks approval & offers layout switch",
-        customNoDiffState,
-        { approveDisabled: true, inspectDisabled: true, hasSwitchBtn: true }
-      );
-      await noDiffPage.click('[data-host="team-switch-layout"]');
-      await noDiffPage.until(
-        `document.querySelector('[data-workbench-mode="cindy-3pane"]')`,
-        "switched back to cindy-3pane layout with Diff drawer"
-      );
-    } finally {
-      await noDiffPage.close();
-      await page.js(`window.wovra.m1SetLayout(${JSON.stringify(savedLayout)})`);
-    }
-
     // Screenshot 03: 1440x900 dark — HostBar CAS approval card + right-drawer CM6 complete integration diff
     await phase6Shot(page, "03-team-integration-hostbar-diff.png");
 
@@ -7127,7 +7114,8 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
 /** Phase 4: 3-step Landing flow, Home & Zero-Trust Blind Relay management, devices & revocation. */
 async function checkPhase4OnboardingAndHome(): Promise<void> {
   const page = await Page.open();
-  await page.until(`document.querySelector('[data-action="open-settings-devices"]')`, "sidebar home capsule ready");
+  await page.until(`document.querySelector('[data-action="open-settings"]')`, "sidebar settings button ready");
+  equal("phase4: sidebar omits Home status capsule", await page.count('[data-action="open-settings-devices"]'), 0);
   page.win.setContentSize(1440, 900);
   await page.until(`window.innerWidth >= 1400`, "resized to 1440x900 for Phase 4 verification");
 
@@ -7138,14 +7126,16 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   const darkPreset = presets.find((p) => p.mode === "dark") ?? presets[0];
   const lightPreset = presets.find((p) => p.mode === "light");
   if (darkPreset) {
-    await page.js(`window.wovra.m1Overview().then((o) => {
-      const p = o.theme_presets.find((x) => x.id === ${JSON.stringify(darkPreset.id)});
-      if (p) return window.wovra.m1SetTheme(JSON.stringify(p));
-    })`);
+    await openSettings(page, "appearance");
+    await page.js(`(() => {
+      const card = [...document.querySelectorAll("[data-theme-preset]")].find((c) => c.innerText.includes("\\ndark"));
+      if (card) card.click();
+    })()`);
+    await closeSettings(page);
   }
 
   // 1. Open Settings -> Devices & Home Relay management panel
-  await page.click('[data-action="open-settings-devices"]');
+  await openSettings(page, "devices");
   await page.until(`document.querySelector('[data-panel="home-relay"]')`, "home-relay panel mounted");
 
   // 2a. Verify P1 #2: main-process OAuth authorize opener refuses arbitrary URLs and unbound attemptIds
@@ -7285,12 +7275,8 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     landingLayout
   );
 
-  // Verify P2 #12: bottom status strip updates cleanly on Step 1 (not stuck on "正在打开引导页")
-  await page.until(
-    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 1/3")`,
-    "status strip updated to Step 1"
-  );
-  check("phase4: status strip updates cleanly on Step 1 without stale reset message", true);
+  // Persistent status strip is removed; quiet onboarding step transitions show no error toast.
+  equal("phase4: Step 1 shows no spurious error toast", await page.count('[data-toast="error"]'), 0);
 
   // Verify P1 #7: collapsing custom account service immediately clears URL & loopback consent
   await page.click('[data-action="landing-toggle-custom-service"]');
@@ -7327,10 +7313,6 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     "phase4: skip_local sets auth_mode to offline_local",
     await page.js(`window.wovra.v2OnboardingStatus({ include_probes: false }).then((s) => s.auth_mode)`),
     "offline_local"
-  );
-  await page.until(
-    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 2/3")`,
-    "status strip updated to Step 2"
   );
 
   // Verify cloud_managed_home is honestly disabled & refused by backend
@@ -7407,10 +7389,6 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     `document.querySelectorAll('[data-landing-providers="true"] .landing-probe-row').length >= 1`,
     "Step 3 local CLI probes rendered"
   );
-  await page.until(
-    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 3/3")`,
-    "status strip updated to Step 3"
-  );
   check("phase4: Step 3 probes local CLI providers and import sources", true);
 
   // Capture screenshot 03: Landing Step 3 Ready & Probes (1440x900 dark)
@@ -7428,11 +7406,6 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     "offline_local",
     "local_embedded_home",
   ]);
-  const pillText = await page.text('[data-action="open-settings-devices"]');
-  check("phase4: Sidebar status capsule reflects live local Home/offline state",
-    pillText.includes("离线") || pillText.includes("本机 Home"),
-    pillText
-  );
 
   // Verify P1 #3: removing a previously configured relay in Step 2 NEVER dials the old relay (0 hits)
   let oldRelayHits = 0;

@@ -18,9 +18,9 @@ import type {
 } from "../shared/types";
 
 /**
- * Host-owned strip for approvals and safety states. It sits outside the layout tree and
- * uses only fixed `.host-*` colors, so neither `layout.json` nor `theme.json` can hide,
- * restyle or relabel it.
+ * Host-owned safety surface for approvals, merge confirmations, updates and connection alerts.
+ * It sits outside the layout/modal tree and uses only fixed `.host-*` colors, so user themes
+ * can never hide, restyle or relabel it.
  */
 
 type Tone = "ok" | "pending" | "warn" | "error";
@@ -37,7 +37,7 @@ function toBinding({ candidate, target, digest }: BindingSource): ApprovalBindin
     : null;
 }
 
-/** The binding wovrad is waiting on, or null when any part of it is missing. */
+/** The binding waiting on user approval, or null when any part of it is missing. */
 export function pendingBinding(g: GraphSummary): ApprovalBinding | null {
   return toBinding({
     candidate: g.pending_approval_candidate_sha,
@@ -57,27 +57,21 @@ function sameBinding(a: ApprovalBinding | null, b: ApprovalBinding | null): bool
 }
 
 const OUTCOMES: Record<string, { tone: Tone; text: string }> = {
-  merged: { tone: "ok", text: "已发布到目标引用" },
-  verified_candidate: { tone: "pending", text: "组合测试通过，等待批准" },
-  unverified: { tone: "warn", text: "候选未经验证：没有运行组合测试，不能批准" },
-  hand_off_required: {
-    tone: "warn",
-    text: "候选已发布到独立分支。你指定的分支没有被移动，请自行合并",
-  },
-  base_moved: { tone: "warn", text: "目标引用已变化，候选需要重新验证" },
-  working_tree_dirty: { tone: "warn", text: "目标工作树有未提交改动，合并已暂停" },
-  target_checked_out: {
-    tone: "warn",
-    text: "目标分支正被一个工作树检出，合并已暂停；请先在那里切换到其他分支",
-  },
+  merged: { tone: "ok", text: "已合并到目标分支" },
+  verified_candidate: { tone: "pending", text: "验证通过，等待批准" },
+  unverified: { tone: "warn", text: "未运行验证，无法批准" },
+  hand_off_required: { tone: "warn", text: "已发布到独立分支，请手动合并" },
+  base_moved: { tone: "warn", text: "目标分支已变化，需重新验证" },
+  working_tree_dirty: { tone: "warn", text: "目标目录有未提交改动，合并已暂停" },
+  target_checked_out: { tone: "warn", text: "目标分支正在使用，合并已暂停" },
   nothing_to_merge: { tone: "warn", text: "没有可合并的改动" },
-  text_conflict: { tone: "error", text: "文本冲突，候选未合并" },
-  semantic_conflict: { tone: "error", text: "组合测试失败（语义冲突），候选未合并" },
+  text_conflict: { tone: "error", text: "存在文本冲突，未合并" },
+  semantic_conflict: { tone: "error", text: "验证未通过，未合并" },
 };
 
 /** Unlisted outcomes are errors: green is reserved for a confirmed merge. */
 export function describeOutcome(status: string): { tone: Tone; text: string } {
-  return OUTCOMES[status] ?? { tone: "error", text: `未成功：${status}` };
+  return OUTCOMES[status] ?? { tone: "error", text: `合并失败：${status}` };
 }
 
 export function HostAlert({
@@ -96,7 +90,7 @@ export function HostAlert({
   );
 }
 
-/** The repository this window is connected to, as wovrad reports it. */
+/** The repository this window is connected to. */
 export interface HostTarget {
   account: string;
   repoIdentity: string | null;
@@ -106,11 +100,10 @@ export interface HostTarget {
 /** How much of the candidate's diff this window has been able to show. */
 export type DiffReview = "complete" | "preview" | "incomplete";
 
-/** Bundled demos run on throwaway repositories, so another repository is legal but never silent. */
 const isForeign = (g: GraphSummary, target: HostTarget) => g.repo_identity !== target.repoIdentity;
 
 /**
- * Why this candidate cannot be approved here, or null when it can. wovrad enforces the
+ * Why this candidate cannot be approved here, or null when it can. The daemon enforces the
  * binding itself; this keeps the window from offering an approval it cannot stand behind.
  */
 export function approvalBlock(
@@ -121,10 +114,10 @@ export function approvalBlock(
   if (detail?.id !== summary.id || !detail.integration) return "正在核对候选…";
   const { integration } = detail;
   if (!integration.tests_run) {
-    return "没有运行组合测试，这个候选不能批准";
+    return "未运行验证，无法批准";
   }
   const binding = pendingBinding(summary);
-  if (!binding) return "wovrad 没有给出可批准的候选";
+  if (!binding) return "缺少可批准的候选信息";
 
   // Approve only what is on screen: the loaded detail must describe the same candidate.
   const loaded = toBinding({
@@ -136,14 +129,14 @@ export function approvalBlock(
     return "正在核对候选…";
   }
   if (!summary.workspace_bound) {
-    return "任务图属于这个工作区以前绑定的目录，现在只能查看";
+    return "对应项目目录已变更，仅可查看";
   }
-  if (!summary.repo_identity || !summary.repo_path) return "wovrad 没有给出仓库身份，无法核对目标";
+  if (!summary.repo_identity || !summary.repo_path) return "缺少仓库信息，无法核对目标";
   if (summary.target_ref !== `refs/heads/wovra/${summary.id}`) {
-    return "目标引用不是这个任务图自己的新分支，无法核对";
+    return "目标分支不是对应新建分支，无法核对";
   }
-  if (review === "incomplete") return "wovrad 没有提供完整 Diff，无法完成审阅";
-  if (review === "preview") return "请先打开候选 Diff 并加载完整内容";
+  if (review === "incomplete") return "缺少完整变更，无法审阅";
+  if (review === "preview") return "请先查看完整变更";
   return null;
 }
 
@@ -183,7 +176,12 @@ export function HostApprovalBar({
           {integration?.published_ref ?? summary.target_ref} → {summary.target_branch}
         </span>
       )}
-      {integration?.output && <pre className="host-pre">{integration.output}</pre>}
+      {integration?.output && (
+        <details className="host-details">
+          <summary>详情</summary>
+          <pre className="host-pre">{integration.output}</pre>
+        </details>
+      )}
     </HostAlert>
   );
   // An untested candidate keeps its bar, with the reason in place of the approval.
@@ -201,31 +199,28 @@ export function HostApprovalBar({
       <HostAlert tone={binding ? "pending" : "warn"} name="approval">
         <div className="host-approval-head">
           <strong>
-            {binding ? "待批准" : "不可批准"}：{summary.title || summary.id}
+            {binding ? "待批准合并" : "无法批准"}：{summary.title || summary.id}
           </strong>
-          <span className="host-dim">批准只对下面列出的仓库、引用和候选有效</span>
         </div>
         <dl className="host-binding">
-          <dt>仓库</dt>
+          <dt>目标仓库</dt>
           <dd data-target="repo_path">{summary.repo_path ?? "未提供"}</dd>
-          <dt>仓库身份 · 账户</dt>
+          <dt>仓库与账号</dt>
           <dd>
             <span data-target="repo_identity">{summary.repo_identity ?? "未提供"}</span> ·{" "}
             <span data-target="account_id">{target.account}</span>
           </dd>
-          <dt>{newRef ? "将新建引用" : "将更新引用"}</dt>
+          <dt>{newRef ? "新建分支" : "目标分支"}</dt>
           <dd data-target="target_ref">{summary.target_ref || "未提供"}</dd>
           <dt>候选提交</dt>
           <dd data-binding="candidate_sha">
             {binding?.candidate_sha ?? integration?.candidate_sha ?? "无"}
           </dd>
-          <dt>目标引用当前提交</dt>
+          <dt>当前提交</dt>
           <dd data-binding="expected_target_sha">{targetSha ?? "无"}</dd>
-          <dt>组合测试摘要</dt>
+          <dt>验证摘要</dt>
           <dd data-binding="test_digest">
-            {integration && !integration.tests_run
-              ? "未运行组合测试"
-              : (binding?.test_digest ?? "无")}
+            {integration && !integration.tests_run ? "未运行验证" : (binding?.test_digest ?? "无")}
           </dd>
         </dl>
         {foreign && blocked === null && (
@@ -235,7 +230,7 @@ export function HostApprovalBar({
               checked={confirmed === confirmKey}
               onChange={(e) => setConfirmed(e.target.checked ? confirmKey : null)}
             />
-            这不是当前工作区的仓库（当前为 {target.repoPath}）。我确认发布到上面列出的仓库
+            目标不是当前项目仓库（当前为 {target.repoPath}），确认合并到上述仓库
           </label>
         )}
         <div className="host-actions">
@@ -250,7 +245,7 @@ export function HostApprovalBar({
             onClick={onInspect}
             disabled={!integration?.candidate_id}
           >
-            查看候选 Diff
+            查看变更
           </button>
           <button
             className="host-approve"
@@ -260,7 +255,7 @@ export function HostApprovalBar({
             }
             onClick={() => binding && onApprove(binding)}
           >
-            {busy ? "处理中…" : "批准并发布此候选"}
+            {busy ? "处理中…" : "批准合并"}
           </button>
         </div>
       </HostAlert>
@@ -314,7 +309,7 @@ export function HostStrictApprovalBar({
     try {
       setRead({ id: asked, text: await onRead(asked), failed: false });
     } catch (err) {
-      setRead({ id: asked, text: `没有读到全文：${errorText(err)}`, failed: true });
+      setRead({ id: asked, text: `读取全文失败：${errorText(err)}`, failed: true });
     }
   };
   const locked = busy || readable !== a.approval_id;
@@ -324,20 +319,20 @@ export function HostStrictApprovalBar({
       <div className="host-approval-head">
         <strong>
           {a.team_id
-            ? "高敏项目多 Agent 协同待批准：执行 Team Worker 任务"
-            : `高敏项目待批准：${a.turn_id ? "回答一条消息" : "执行 Worker 任务"}`}
+            ? "待批准：协同执行"
+            : `待批准：${a.turn_id ? "回复消息" : "执行任务"}`}
         </strong>
-        <span className="host-dim">
-          只对下面这一次执行有效{a.turn_id && "，引擎还会读到这个对话里已完成的内容"}{approvals.length > 1 && `，之后还有 ${approvals.length - 1} 个`}
-        </span>
+        {approvals.length > 1 && (
+          <span className="host-dim">另有 {approvals.length - 1} 项待批准</span>
+        )}
       </div>
       <dl className="host-binding" data-strict-approval={a.approval_id}>
         {a.team_id && (
           <>
-            <dt>协同团队</dt>
+            <dt>协同</dt>
             <dd data-binding="team_id">
               {a.team_id}
-              {a.team_execution_id ? ` · 执行 ${a.team_execution_id}` : ""}
+              {a.team_execution_id ? ` · ${a.team_execution_id}` : ""}
             </dd>
           </>
         )}
@@ -347,11 +342,7 @@ export function HostStrictApprovalBar({
           {a.abridged && (
             <div className="host-approval-more">
               <span className="host-dim" data-approval-abridged={full && !full.failed ? "false" : "true"}>
-                {full && !full.failed
-                  ? `全文，共 ${a.body_chars} 字`
-                  : a.turn_id
-                    ? `内容过长，上面只显示了开头，全文共 ${a.body_chars} 字`
-                    : `上面只是标题，任务正文共 ${a.body_chars} 字`}
+                {full && !full.failed ? `全文 ${a.body_chars} 字` : `共 ${a.body_chars} 字`}
               </span>
               <button
                 className="host-link"
@@ -371,21 +362,21 @@ export function HostStrictApprovalBar({
         </dd>
         <dt>项目</dt>
         <dd>{project ? project.name : a.project_id}</dd>
-        <dt>工作目录</dt>
+        <dt>目录</dt>
         <dd data-binding="work_dir">{a.work_dir}</dd>
         <dt>允许修改</dt>
         <dd data-binding="allowed_paths">
           {a.allowed_paths.includes(".") ? "工作目录里的所有文件" : a.allowed_paths.join("、")}
         </dd>
-        <dt>引擎 · 模型</dt>
+        <dt>模型</dt>
         <dd data-binding="model">
           {a.harness} · {a.model}
           {a.effort ? ` (${a.effort})` : ""}
         </dd>
         <dt>预算上限</dt>
-        <dd data-binding="budget_usd">${a.budget_usd.toFixed(2)}（按 API 用量估算）</dd>
-        <dt>项目策略</dt>
-        <dd data-binding="policy_version">第 {a.policy_version} 版，策略变化后此次审批失效</dd>
+        <dd data-binding="budget_usd">${a.budget_usd.toFixed(2)}</dd>
+        <dt>策略版本</dt>
+        <dd data-binding="policy_version">第 {a.policy_version} 版</dd>
       </dl>
       <div className="host-actions">
         <button
@@ -402,7 +393,7 @@ export function HostStrictApprovalBar({
           disabled={locked}
           onClick={() => onDecide(approvalDecision(a, true))}
         >
-          {busy ? "处理中…" : "批准并执行"}
+          {busy ? "处理中…" : "批准执行"}
         </button>
       </div>
     </HostAlert>
@@ -410,9 +401,9 @@ export function HostStrictApprovalBar({
 }
 
 /**
- * Host-owned Multi-Agent Team integration CAS approval strip (ADR-002).
+ * Host-owned collaboration integration approval card.
  * Uses only fixed `.host-*` styling outside the layout/theme tree so themes cannot hide or alter
- * the CAS binding tuple (`team_id`, `candidate_sha`, `expected_target_sha`, `test_digest`, `policy_version`).
+ * the binding tuple (`team_id`, `candidate_sha`, `expected_target_sha`, `test_digest`, `policy_version`).
  */
 export function HostTeamIntegrationBar({
   teams,
@@ -428,7 +419,6 @@ export function HostTeamIntegrationBar({
   busy,
   error,
   onSelectTeam,
-  onSwitchToDefaultLayout,
   onInspectDiff,
   onApprove,
 }: {
@@ -445,7 +435,6 @@ export function HostTeamIntegrationBar({
   busy: boolean;
   error: string | null;
   onSelectTeam: (teamId: string) => void;
-  onSwitchToDefaultLayout?: () => void;
   onInspectDiff: (team: V2TeamRun) => void;
   onApprove: (team: V2TeamRun, binding: V2TeamApproveIntegrationInput) => void;
 }) {
@@ -466,12 +455,7 @@ export function HostTeamIntegrationBar({
     return (
       <HostAlert tone="pending" name="team-integration-approval">
         <div className="host-approval-head">
-          <strong>
-            当前项目有 {awaiting.length} 个多 Agent 协同候选待发布审批（{first.team_id}）
-          </strong>
-          <span className="host-dim">
-            请先切换到该团队并在 CM6 审阅完整 Diff 后再批准发布独立候选分支
-          </span>
+          <strong>有 {awaiting.length} 项协同变更待批准合并</strong>
         </div>
         <div className="host-actions">
           <button
@@ -480,7 +464,7 @@ export function HostTeamIntegrationBar({
             data-host="team-select-awaiting"
             onClick={() => onSelectTeam(first.team_id)}
           >
-            切换到待审批团队 ({first.team_id})
+            查看
           </button>
         </div>
       </HostAlert>
@@ -502,94 +486,79 @@ export function HostTeamIntegrationBar({
   });
 
   return (
-    <>
-      <HostAlert tone="pending" name="team-integration-approval">
-        <div className="host-approval-head">
-          <strong>
-            多 Agent 候选发布审批：{team.team_id}
-            {awaiting.length > 1 ? `（另有 ${awaiting.length - 1} 个团队待发布）` : ""}
-          </strong>
-          <span className="host-dim">
-            校验下方 CAS 元组后发布为独立 refs/heads/wovra/* 分支；目标分支与工作树保持不变
+    <HostAlert tone="pending" name="team-integration-approval">
+      <div className="host-approval-head">
+        <strong>
+          待批准合并协同变更
+          {awaiting.length > 1 ? `（另有 ${awaiting.length - 1} 项）` : ""}
+        </strong>
+        <span className="host-dim">发布为独立分支，目标基线保持不变</span>
+      </div>
+      <dl className="host-binding" data-team-integration-binding={team.team_id}>
+        <dt>项目</dt>
+        <dd>
+          <span>{project ? project.name : team.project_id}</span> ·{" "}
+          <span data-binding="team_id">{team.team_id}</span>
+        </dd>
+        <dt>分支</dt>
+        <dd data-binding="target_branch">
+          基线 {proposal.target_branch} ← 候选 {proposal.candidate_branch}
+        </dd>
+        <dt>候选提交</dt>
+        <dd data-binding="candidate_sha">{proposal.candidate_sha}</dd>
+        <dt>基线提交</dt>
+        <dd data-binding="expected_target_sha">{proposal.expected_target_sha}</dd>
+        <dt>验证摘要</dt>
+        <dd data-binding="test_digest">
+          {proposal.tests_run && proposal.tests_passed
+            ? `${proposal.test_digest ?? "无"}（通过）`
+            : "未通过验证"}
+        </dd>
+        <dt>策略版本</dt>
+        <dd data-binding="policy_version">第 {proposal.policy_version} 版</dd>
+        <dt>改动范围</dt>
+        <dd data-binding="diff_stat">
+          {proposal.diff_stat || "无摘要"} ·{" "}
+          {proposal.diff_complete ? (check.diffReviewed ? "已审阅" : "待审阅") : "超出审阅上限"}
+        </dd>
+      </dl>
+      {error && (
+        <div className="host-block-reason" role="alert" data-host="team-integration-error">
+          {error}
+        </div>
+      )}
+      <div className="host-actions">
+        {check.blockReason && (
+          <span className="host-block-reason" data-host="team-approval-block">
+            {check.blockReason}
           </span>
-        </div>
-        <dl className="host-binding" data-team-integration-binding={team.team_id}>
-          <dt>团队 · 项目</dt>
-          <dd>
-            <span data-binding="team_id">{team.team_id}</span> ·{" "}
-            <span>{project ? project.name : team.project_id}</span>
-          </dd>
-          <dt>目标基线（不变） · 候选分支</dt>
-          <dd data-binding="target_branch">
-            基线 {proposal.target_branch}（保持不变） ← 候选 {proposal.candidate_branch}
-          </dd>
-          <dt>候选提交 (candidate_sha)</dt>
-          <dd data-binding="candidate_sha">{proposal.candidate_sha}</dd>
-          <dt>目标基线 (expected_target_sha)</dt>
-          <dd data-binding="expected_target_sha">{proposal.expected_target_sha}</dd>
-          <dt>组合测试摘要 (test_digest)</dt>
-          <dd data-binding="test_digest">
-            {proposal.tests_run && proposal.tests_passed
-              ? `${proposal.test_digest ?? "无"}（已通过）`
-              : "未通过组合测试"}
-          </dd>
-          <dt>安全策略版本 (policy_version)</dt>
-          <dd data-binding="policy_version">第 {proposal.policy_version} 版</dd>
-          <dt>变更统计</dt>
-          <dd data-binding="diff_stat">
-            {proposal.diff_stat || "（无摘要）"} · {proposal.diff_total_bytes} B ·{" "}
-            {proposal.diff_complete ? "完整可审阅" : "超出完整审阅上限"}
-            {check.diffReviewed ? " · 已在 CM6 完成审阅" : ""}
-          </dd>
-        </dl>
-        {error && (
-          <div className="host-block-reason" role="alert" data-host="team-integration-error">
-            {error}
-          </div>
         )}
-        <div className="host-actions">
-          {check.blockReason && (
-            <span className="host-block-reason" data-host="team-approval-block">
-              {check.blockReason}
-            </span>
-          )}
-          {!diffSurfaceAvailable && onSwitchToDefaultLayout && (
-            <button
-              type="button"
-              className="host-secondary"
-              data-host="team-switch-layout"
-              onClick={onSwitchToDefaultLayout}
-            >
-              切换为含 Diff 布局
-            </button>
-          )}
-          <button
-            type="button"
-            className="host-secondary"
-            data-host="team-inspect-diff"
-            disabled={busy || !proposal.diff_complete || !diffSurfaceAvailable}
-            onClick={() => onInspectDiff(team)}
-          >
-            查看完整 Diff
-          </button>
-          <button
-            type="button"
-            className="host-approve"
-            data-host="team-approve-integration"
-            disabled={busy || !check.ready || !check.binding}
-            onClick={() => check.binding && onApprove(team, check.binding)}
-          >
-            {busy ? "正在发布…" : "批准发布独立候选分支"}
-          </button>
-        </div>
-      </HostAlert>
-    </>
+        <button
+          type="button"
+          className="host-secondary"
+          data-host="team-inspect-diff"
+          disabled={busy || !proposal.diff_complete || !diffSurfaceAvailable}
+          onClick={() => onInspectDiff(team)}
+        >
+          查看变更
+        </button>
+        <button
+          type="button"
+          className="host-approve"
+          data-host="team-approve-integration"
+          disabled={busy || !check.ready || !check.binding}
+          onClick={() => check.binding && onApprove(team, check.binding)}
+        >
+          {busy ? "正在合并…" : "批准合并"}
+        </button>
+      </div>
+    </HostAlert>
   );
 }
 
 /**
- * Host-owned update strip: sits outside the layout tree and uses fixed `.host-*` colors
- * so user themes cannot hide update status or the active-task restart safety guard.
+ * Host-owned update card: only shown when a new version is available/downloading/downloaded,
+ * when updating failed, or when active tasks block restart.
  */
 export function HostUpdateBar({
   state,
@@ -608,98 +577,99 @@ export function HostUpdateBar({
 }) {
   if (!state) return null;
 
+  const hasActiveGuard = Boolean(state.blockedByActiveTasks && state.activeTasks.length > 0);
+  const showUpdateCard =
+    state.supported &&
+    (state.phase === "available" ||
+      state.phase === "downloading" ||
+      state.phase === "downloaded" ||
+      state.phase === "error");
+
+  if (!showUpdateCard && !hasActiveGuard) return null;
+
   const label = (() => {
-    if (!state.supported) return state.unsupportedReason ?? "未启用自动更新";
     switch (state.phase) {
-      case "idle":
-        return "应用更新就绪";
-      case "checking":
-        return "正在检查更新…";
       case "available":
         return `发现新版本 v${state.availableVersion ?? ""}`;
-      case "not-available":
-        return "已是最新版本";
       case "downloading":
         return `正在下载 v${state.availableVersion ?? ""} (${state.progress?.percent ?? 0}%)`;
       case "downloaded":
-        return `v${state.availableVersion ?? ""} 已下载就绪，重启后生效`;
+        return `新版本 v${state.availableVersion ?? ""} 已就绪，重启后生效`;
       case "error":
-        return `更新异常：${state.error ?? "未知错误"}`;
+        return "更新失败";
+      default:
+        return "";
     }
   })();
 
-  const chipClass =
+  const tone: Tone =
     state.phase === "error"
-      ? "host-error"
+      ? "error"
       : state.phase === "downloaded"
-        ? "host-ok"
-        : state.phase === "available" || state.phase === "downloading"
-          ? "host-pending"
-          : "host-idle";
+        ? "ok"
+        : "pending";
 
   return (
     <>
-      <div className="host-update-bar" data-host="update-bar">
-        <span className="host-trust-badge" data-host="app-version">
-          v{state.currentVersion}
-        </span>
-        <span
-          className={`host-chip ${state.supported ? chipClass : "host-warn"}`}
-          data-host="update-status"
-          data-update-phase={state.phase}
-        >
-          {label}
-        </span>
-        {state.phase === "downloading" && state.progress && (
-          <span className="host-mono" data-host="update-progress">
-            {state.progress.percent}% ({state.progress.transferred}/{state.progress.total} B)
-          </span>
-        )}
-        <div className="host-actions">
-          <button
-            className="host-secondary"
-            data-action="update-check"
-            disabled={busy || !state.supported || state.phase === "checking" || state.phase === "downloading"}
-            onClick={onCheck}
-          >
-            检查更新
-          </button>
-          {state.phase === "available" && (
-            <button
-              className="host-approve"
-              data-action="update-download"
-              disabled={busy}
-              onClick={onDownload}
-            >
-              下载更新
-            </button>
+      {showUpdateCard && (
+        <div className={`host-alert host-${tone} host-update-bar`} data-host="update-bar">
+          <strong data-host="update-status" data-update-phase={state.phase}>
+            {label}
+          </strong>
+          {state.phase === "error" && state.error && (
+            <details className="host-details">
+              <summary>详情</summary>
+              <pre className="host-pre">{state.error}</pre>
+            </details>
           )}
-          {state.phase === "downloaded" && (
-            <button
-              className="host-approve"
-              data-action="update-install"
-              disabled={busy}
-              onClick={() => onInstall(false)}
-            >
-              重启并安装
-            </button>
-          )}
+          <div className="host-actions">
+            {state.phase === "error" && (
+              <button
+                className="host-secondary"
+                data-action="update-check"
+                disabled={busy}
+                onClick={onCheck}
+              >
+                重试
+              </button>
+            )}
+            {state.phase === "available" && (
+              <button
+                className="host-approve"
+                data-action="update-download"
+                disabled={busy}
+                onClick={onDownload}
+              >
+                下载更新
+              </button>
+            )}
+            {state.phase === "downloaded" && (
+              <button
+                className="host-approve"
+                data-action="update-install"
+                disabled={busy}
+                onClick={() => onInstall(false)}
+              >
+                重启并更新
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
-      {state.blockedByActiveTasks && state.activeTasks.length > 0 && (
+      {hasActiveGuard && (
         <HostAlert tone="warn" name="update-active-tasks-guard">
-          <strong>存在 {state.activeTasks.length} 个活跃任务，已阻止自动重启安装</strong>
+          <strong>有 {state.activeTasks.length} 个任务正在运行，已暂停重启</strong>
           <span className="host-mono" data-host="update-active-task-list">
             {state.activeTasks.map((t) => (
               <span key={`${t.kind}:${t.id}`} className="host-task" data-active-task={t.id}>
-                [{t.kind}] {t.id} ({t.state})
+                {t.id} ({t.state})
               </span>
             ))}
           </span>
           <div className="host-actions">
             <button className="host-secondary" data-action="update-defer-install" onClick={onDefer}>
-              暂缓安装
+              稍后
             </button>
             <button
               className="host-approve"
@@ -707,7 +677,7 @@ export function HostUpdateBar({
               disabled={busy}
               onClick={() => onInstall(true)}
             >
-              确认强制重启并安装
+              强制重启并更新
             </button>
           </div>
         </HostAlert>

@@ -1,12 +1,5 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import {
-  activatePanel,
-  layoutHasPanel,
-  layoutPanelIsActive,
-  layoutProblem,
-  presetToLayout,
-  SAFE_LAYOUT,
-} from "../shared/layout";
+import { SAFE_LAYOUT } from "../shared/layout";
 import type {
   ApprovalBinding,
   CreatedTask,
@@ -19,8 +12,6 @@ import type {
   LayoutConfig,
   M1Overview,
   M3FleetStatus,
-  PanelRef,
-  PanelType,
   PendingBubble,
   PingInfo,
   ThemeConfig,
@@ -89,8 +80,7 @@ import {
 } from "./HostBar";
 import { useIme } from "./ime";
 import { LandingFlow } from "./LandingFlow";
-import { LayoutTree } from "./LayoutTree";
-import { EMPTY_MEMORY_FORM, MemoryPanel, type MemoryForm } from "./MemoryPanel";
+import { EMPTY_MEMORY_FORM, type MemoryForm } from "./MemoryPanel";
 import { useReducedMotion } from "./motion";
 import { mergeOnboardingProbesOnly, shouldAutoShowLanding } from "./onboardingState";
 import { usePages } from "./pages";
@@ -143,7 +133,16 @@ import {
   type WorkerMessagesStreamState,
 } from "./teamState";
 import { TerminalPanel, useTerminal } from "./TerminalPanel";
-import { themeProblem, themeStyle } from "./theme";
+import {
+  BUILTIN_DARK,
+  BUILTIN_LIGHT,
+  readStoredAppearance,
+  resolveTheme,
+  themeProblem,
+  themeStyle,
+  writeStoredAppearance,
+  type AppearanceMode,
+} from "./theme";
 import {
   mergeOlder,
   mergeRecent,
@@ -160,6 +159,16 @@ const DIFF_CHUNK_BYTES = 256 * 1024;
 const MAX_DIFF_BYTES = 64 * 1024 * 1024;
 const DIFF_ATTEMPTS = 3;
 const MIN_CANVAS_PX = 380;
+const TOAST_AUTO_HIDE_MS = 6_500;
+
+const PLATFORM: "mac" | "win" | "other" =
+  typeof navigator === "undefined"
+    ? "other"
+    : /Mac/i.test(navigator.platform || navigator.userAgent)
+      ? "mac"
+      : /Win/i.test(navigator.platform || navigator.userAgent)
+        ? "win"
+        : "other";
 
 type ActiveModal =
   | { kind: "settings"; tab: SettingsTab }
@@ -168,28 +177,46 @@ type ActiveModal =
   | { kind: "landing"; canDismiss: boolean; initialStep?: 1 | 2 | 3 }
   | null;
 
-interface StatusNotice {
-  text: string;
+interface ErrorToast {
+  id: number;
+  summary: string;
+  detail: string | null;
   /** Optional session & policy binding so stale runtime errors vanish on session/policy change (P2 #16). */
   sessionId?: string;
   policyVersion?: number | null;
   runtimeVersion?: number | null;
 }
 
-const PAIRED_LAYOUT: LayoutConfig = {
-  ...SAFE_LAYOUT,
-  show_terminal: false,
-  root: {
-    type: "split",
-    id: "paired-workbench",
-    direction: "horizontal",
-    ratios: [0.6, 0.4],
-    children: [
-      { type: "panel", id: "paired-session", panel_type: "session", plugin_id: null },
-      { type: "panel", id: "paired-fleet", panel_type: "buddies", plugin_id: null },
-    ],
-  },
-};
+const FAILURE_HINT_RE =
+  /失败|错误|异常|不能|无法|未成功|没有切换|没有生效|未保存|不可用|被拦截|被拒绝|已丢弃|刚在别处改过|另一窗口已接管|已在别处撤回|持续变化|冲突|丢失|离线|超时|中断|尚未连接|未完整加载|尚未完成|请先|先选择模型|正在切换|ERR_/;
+
+/**
+ * Classifies a status message into a transient user-facing error toast, or null when it is
+ * a normal success / timing / progress notice that should stay quiet.
+ */
+export function classifyStatusNotice(raw: string): { summary: string; detail: string | null } | null {
+  const text = raw.trim();
+  if (!text || !FAILURE_HINT_RE.test(text)) return null;
+
+  const sepIdx = text.search(/[:：]/);
+  if (sepIdx > 0 && sepIdx < 32) {
+    const head = text.slice(0, sepIdx).trim();
+    const rest = text.slice(sepIdx + 1).trim();
+    if (rest && /失败|错误|异常|未保存|没有切换|没有生效|被拦截/.test(head)) {
+      return { summary: head, detail: rest };
+    }
+  }
+
+  const codeMatch = text.match(/（(ERR_[A-Z0-9_]+)）/);
+  if (codeMatch) {
+    return {
+      summary: text.replace(codeMatch[0], "").trim(),
+      detail: text,
+    };
+  }
+
+  return { summary: text, detail: null };
+}
 
 /** Survives a restart. One entry per account and workspace, so none opens another's session. */
 const lastSessionKey = (p: PingInfo) =>
@@ -228,9 +255,39 @@ const listGraphs = readGraphs(false);
 const listPendingGraphs = readGraphs(true);
 
 export function App() {
-  const [statusNotice, setStatusNotice] = useState<StatusNotice>({ text: "正在连接 wovrad…" });
-  const setStatus = useCallback((text: string) => setStatusNotice({ text }), []);
+  const toastIdRef = useRef(0);
+  const [errorToast, setErrorToast] = useState<ErrorToast | null>(null);
+  const [toastExpanded, setToastExpanded] = useState(false);
+  const [toastHovered, setToastHovered] = useState(false);
+  const setStatus = useCallback((text: string) => {
+    const parsed = classifyStatusNotice(text);
+    if (!parsed) return;
+    setToastExpanded(false);
+    setErrorToast({
+      id: ++toastIdRef.current,
+      summary: parsed.summary,
+      detail: parsed.detail,
+    });
+  }, []);
+  const setScopedError = useCallback(
+    (
+      text: string,
+      scope: { sessionId: string; policyVersion: number | null; runtimeVersion: number | null }
+    ) => {
+      const parsed = classifyStatusNotice(text);
+      if (!parsed) return;
+      setToastExpanded(false);
+      setErrorToast({
+        id: ++toastIdRef.current,
+        summary: parsed.summary,
+        detail: parsed.detail,
+        ...scope,
+      });
+    },
+    []
+  );
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [retryingConnection, setRetryingConnection] = useState(false);
   const [ping, setPing] = useState<PingInfo | null>(null);
   const [overview, setOverview] = useState<M1Overview | null>(null);
   const [fleet, setFleet] = useState<M3FleetStatus | null>(null);
@@ -261,7 +318,6 @@ export function App() {
   const lastFocusRef = useRef<HTMLElement | null>(null);
   const modalReturnFocusRef = useRef<HTMLElement | null>(null);
   const hostStackRef = useRef<HTMLDivElement | null>(null);
-  const topbarBgRef = useRef<HTMLElement | null>(null);
   const workspaceBgRef = useRef<HTMLDivElement | null>(null);
   // Per-session work mode map (P1 #6).
   const [workModes, setWorkModes] = useState<Record<string, WorkMode>>({});
@@ -295,7 +351,6 @@ export function App() {
   // Phase 4: Onboarding & Home / Blind Relay state (unified epoch guards across App + children)
   const [v2Onboarding, setV2Onboarding] = useState<V2OnboardingStatus | null>(null);
   const [v2HomeStatus, setV2HomeStatus] = useState<V2HomeStatus | null>(null);
-  const [v2HomeStatusError, setV2HomeStatusError] = useState<string | null>(null);
   const [lastDeviceEvent, setLastDeviceEvent] = useState<{
     seq: number;
     report: V2HomeRevokeDeviceResult | null;
@@ -608,7 +663,7 @@ export function App() {
       });
     } catch (err) {
       if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projectId) {
-        setTeamsSupplementError(`加载更早历史团队失败：${describeTeamError(err)}`);
+        setTeamsSupplementError(`加载更早协同记录失败：${describeTeamError(err)}`);
       }
     } finally {
       if (scopeEpoch === teamScopeEpochRef.current) {
@@ -645,7 +700,7 @@ export function App() {
         }
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projectId) {
-          setTeamsSupplementError(`切换会话补查(${sessionId})失败：${describeTeamError(err)}`);
+          setTeamsSupplementError(`加载对话协同记录失败：${describeTeamError(err)}`);
         }
       }
     },
@@ -919,11 +974,9 @@ export function App() {
     [openModal]
   );
 
-  // P1 #9: Apply `inert` to background topbar & workspace while modal is open; `.host-stack` stays OUTSIDE `inert`!
+  // P1 #9: Apply `inert` to background workspace while modal is open; `.host-stack` stays OUTSIDE `inert`!
   useEffect(() => {
-    const topEl = topbarBgRef.current as (HTMLElement & { inert: boolean }) | null;
     const wsEl = workspaceBgRef.current as (HTMLElement & { inert: boolean }) | null;
-    if (topEl) topEl.inert = modalOpen;
     if (wsEl) wsEl.inert = modalOpen;
   }, [modalOpen]);
 
@@ -1116,7 +1169,7 @@ export function App() {
                 scopeEpoch === teamScopeEpochRef.current &&
                 activeProjectIdRef.current === liveProj
               ) {
-                setTeamsSupplementError(`待审批团队(${tid})补查失败：${describeTeamError(err)}`);
+                setTeamsSupplementError(`加载待审批协同失败：${describeTeamError(err)}`);
               }
             });
         }
@@ -1187,7 +1240,7 @@ export function App() {
             if (!v2OnboardingRef.current?.completed) {
               return {
                 reason: "failed" as const,
-                message: "初始引导状态已变更，请返回引导页确认 Home 状态并重试",
+                message: "初始引导状态已变更，请返回引导页确认后重试",
               };
             }
           } else {
@@ -1195,7 +1248,7 @@ export function App() {
             if (!done.completed) {
               return {
                 reason: "failed" as const,
-                message: "初始引导尚未完成（请先确认 Home 模式可用），无法直接进入工作台",
+                message: "初始引导尚未完成，请先返回引导页完成设置",
               };
             }
           }
@@ -1360,24 +1413,15 @@ export function App() {
   const commitHomeStatus = useCallback((next: V2HomeStatus) => {
     homeEpochRef.current += 1;
     setV2HomeStatus(next);
-    setV2HomeStatusError(null);
   }, []);
 
   /** Unified epoch-checked Home status reader so late refreshes NEVER overwrite newer writes. */
   const refreshHomeStatus = useCallback(async (): Promise<V2HomeStatus | null> => {
     const homeRead = ++homeEpochRef.current;
-    try {
-      const next = await window.wovra.v2HomeStatus();
-      if (homeRead !== homeEpochRef.current) return null;
-      setV2HomeStatus(next);
-      setV2HomeStatusError(null);
-      return next;
-    } catch (err) {
-      if (homeRead === homeEpochRef.current) {
-        setV2HomeStatusError(errorText(err));
-      }
-      throw err;
-    }
+    const next = await window.wovra.v2HomeStatus();
+    if (homeRead !== homeEpochRef.current) return null;
+    setV2HomeStatus(next);
+    return next;
   }, []);
 
   const loadOnboardingAndHome = useCallback(async () => {
@@ -1391,13 +1435,8 @@ export function App() {
       v2OnboardingRef.current = obOutcome.value;
       setV2Onboarding(obOutcome.value);
     }
-    if (homeRead === homeEpochRef.current) {
-      if (homeOutcome.status === "fulfilled") {
-        setV2HomeStatus(homeOutcome.value);
-        setV2HomeStatusError(null);
-      } else {
-        setV2HomeStatusError(errorText(homeOutcome.reason));
-      }
+    if (homeRead === homeEpochRef.current && homeOutcome.status === "fulfilled") {
+      setV2HomeStatus(homeOutcome.value);
     }
   }, []);
   loadOnboardingAndHomeRef.current = loadOnboardingAndHome;
@@ -1476,12 +1515,8 @@ export function App() {
     try {
       const next = await window.wovra.updaterCheck();
       setUpdaterState(next);
-      if (next.phase === "available") {
-        setStatus(`发现新版本 v${next.availableVersion}，可点击下载更新`);
-      } else if (next.phase === "not-available") {
-        setStatus("当前已是最新版本");
-      } else if (next.phase === "error") {
-        setStatus(`检查更新失败: ${next.error}`);
+      if (next.phase === "error") {
+        setStatus(`检查更新失败: ${next.error ?? ""}`);
       }
     } catch (err) {
       setStatus(`检查更新失败: ${errorText(err)}`);
@@ -1496,10 +1531,8 @@ export function App() {
     try {
       const next = await window.wovra.updaterDownload();
       setUpdaterState(next);
-      if (next.phase === "downloaded") {
-        setStatus(`v${next.availableVersion} 下载完成，点击「重启并安装」生效`);
-      } else if (next.phase === "error") {
-        setStatus(`下载更新失败: ${next.error}`);
+      if (next.phase === "error") {
+        setStatus(`下载更新失败: ${next.error ?? ""}`);
       }
     } catch (err) {
       setStatus(`下载更新失败: ${errorText(err)}`);
@@ -1516,7 +1549,7 @@ export function App() {
         forceWithActiveTasks ? { forceWithActiveTasks: true } : undefined
       );
       await refreshUpdater();
-      setStatus(res.message);
+      if (!res.ok) setStatus(`安装更新失败: ${res.message}`);
     } catch (err) {
       setStatus(`安装更新失败: ${errorText(err)}`);
     } finally {
@@ -1928,8 +1961,8 @@ export function App() {
     let timer = 0;
     const tick = async () => {
       try {
-        if (pairedRemote) await refreshTail();
-        else await Promise.all([pollOverview(), refreshTail(), pollFleet()]);
+        if (pairedRemote) await Promise.all([refreshTail(), refreshUpdater()]);
+        else await Promise.all([pollOverview(), refreshTail(), pollFleet(), refreshUpdater()]);
         if (!stopped) setConnectionError(null);
       } catch (err) {
         if (!stopped) setConnectionError(errorText(err));
@@ -1941,56 +1974,40 @@ export function App() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [connected, pairedRemote, anyActive, pollOverview, refreshTail, pollFleet]);
+  }, [connected, pairedRemote, anyActive, pollOverview, refreshTail, pollFleet, refreshUpdater]);
 
   // ------------------------------------------------------------ first connection
 
   const loadTimeline = timeline.load;
-  useEffect(() => {
-    let stopped = false;
-    let timer = 0;
-    const connect = async () => {
-      try {
-        const t0 = performance.now();
-        const p = await window.wovra.ping();
-        const isPaired = p.daemonRoleMode === "paired-remote";
-        pairedRef.current = isPaired;
-        const [sessions, ov] = await Promise.all([
-          isPaired ? null : readV2Workspace(),
-          isPaired ? null : pollOverview(),
-          isPaired ? null : pollFleet(),
-        ]);
-        const last = window.localStorage.getItem(lastSessionKey(p));
-        const first = sessions ? pickSession(sessions, last) : SESSION;
-        const [resumed] = await Promise.all([
-          first === NO_SESSION ? null : loadDraft(first),
-          first === activeSessionRef.current ? loadTimeline() : null,
-        ]);
-        if (stopped) return;
-        setActiveSessionId(first);
-        setPing(p);
-        setBuddyId((prev) => prev ?? ov?.buddies[0]?.id ?? null);
-        setConnectionError(null);
-        void loadV2ProvidersAndCatalog();
-        void loadOnboardingAndHome();
-        void ptys.sync().catch(() => undefined);
-        setStatus(
-          `${resumed ? `${resumed} · ` : ""}已连接 wovrad (PID ${p.pid}) · 工作区 ${p.workspace} · 首屏 60 块 ${(
-            performance.now() - t0
-          ).toFixed(1)} ms`
-        );
-      } catch (err) {
-        if (stopped) return;
-        setConnectionError(errorText(err));
-        setStatus("尚未连接 wovrad，稍后自动重试");
-        timer = window.setTimeout(connect, POLL_IDLE_MS);
-      }
-    };
-    void connect();
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-    };
+  const connectOnce = useCallback(async (): Promise<boolean> => {
+    try {
+      const p = await window.wovra.ping();
+      const isPaired = p.daemonRoleMode === "paired-remote";
+      pairedRef.current = isPaired;
+      const [sessions, ov] = await Promise.all([
+        isPaired ? null : readV2Workspace(),
+        isPaired ? null : pollOverview(),
+        isPaired ? null : pollFleet(),
+      ]);
+      const last = window.localStorage.getItem(lastSessionKey(p));
+      const first = sessions ? pickSession(sessions, last) : SESSION;
+      await Promise.all([
+        first === NO_SESSION ? null : loadDraft(first),
+        first === activeSessionRef.current ? loadTimeline() : null,
+      ]);
+      setActiveSessionId(first);
+      setPing(p);
+      setBuddyId((prev) => prev ?? ov?.buddies[0]?.id ?? null);
+      setConnectionError(null);
+      setStreamLost(false);
+      void loadV2ProvidersAndCatalog();
+      void loadOnboardingAndHome();
+      void ptys.sync().catch(() => undefined);
+      return true;
+    } catch (err) {
+      setConnectionError(errorText(err));
+      return false;
+    }
   }, [
     loadDraft,
     loadTimeline,
@@ -2001,6 +2018,43 @@ export function App() {
     loadOnboardingAndHome,
     ptys,
   ]);
+
+  const retryConnection = useCallback(async () => {
+    if (retryingConnection) return;
+    setRetryingConnection(true);
+    try {
+      if (!ping) {
+        await connectOnce();
+        return;
+      }
+      await window.wovra.ping();
+      if (pairedRef.current) await refreshTail();
+      else await Promise.all([pollOverview(), refreshTail(), pollFleet()]);
+      setConnectionError(null);
+      setStreamLost(false);
+      reloadAll();
+    } catch (err) {
+      setConnectionError(errorText(err));
+    } finally {
+      setRetryingConnection(false);
+    }
+  }, [retryingConnection, ping, connectOnce, refreshTail, pollOverview, pollFleet, reloadAll]);
+
+  useEffect(() => {
+    let stopped = false;
+    let timer = 0;
+    const attempt = async () => {
+      const ok = await connectOnce();
+      if (!ok && !stopped) {
+        timer = window.setTimeout(attempt, POLL_IDLE_MS);
+      }
+    };
+    void attempt();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [connectOnce]);
 
   // Phase 4: Auto-show 3-step Landing on genuine fresh install (even with seeded `proj-default`),
   // while never auto-blocking upgraded pre-Phase-4 users (`installKind === "migrated_existing"`).
@@ -2099,7 +2153,6 @@ export function App() {
     if (sendLock.current.has(sid) || !activeDraft.getText().trim()) return;
     sendLock.current.add(sid);
     setSendingIn((prev) => ({ ...prev, [sid]: true }));
-    const t0 = performance.now();
     let sent: string | null = null;
     try {
       await loadDraft(sid);
@@ -2113,7 +2166,6 @@ export function App() {
           activeDraft.forgetSend(earlier.commandId);
         }
         if (!activeDraft.getText().trim()) {
-          setStatus("上一次发送已确认入队，没有新的内容需要发送");
           return;
         }
       }
@@ -2125,7 +2177,7 @@ export function App() {
         }
       );
       if (!attempt) {
-        setStatus("这份草稿刚在别处改过或已发送，这里已更新；请确认内容后再发送");
+        setStatus("草稿刚在别处改过或已发送，请确认后再发送");
         return;
       }
       const { commandId, followUp } = attempt;
@@ -2133,7 +2185,7 @@ export function App() {
       const bubble = await transmit(sid, attempt, attempt.expectedDraftVersion);
       if (bubble.state === "withdrawn") {
         activeDraft.forgetSend(commandId, true);
-        setStatus("这条消息已在别处撤回，草稿保留；再次发送会作为新消息");
+        setStatus("消息已在别处撤回，草稿已保留");
         return;
       }
       activeDraft.confirmSend(commandId);
@@ -2142,17 +2194,14 @@ export function App() {
       scrollMemory.current = null;
       void loadRecords(sid);
       if (activeSessionRef.current === sid) await timeline.refreshTail();
-      setStatus(
-        `${followUp ? "追问" : "待发气泡"}已落盘 (${(performance.now() - t0).toFixed(2)} ms)`
-      );
     } catch (err) {
       if (sent !== null && errorText(err).includes("ERR_COMMAND_SUPERSEDED")) {
         activeDraft.confirmSend(sent);
         activeDraft.flush().catch((e: unknown) => setStatus(`草稿保存失败: ${errorText(e)}`));
-        setStatus("另一窗口已接管并改写这条消息，本窗口没有重复发送");
+        setStatus("另一窗口已接管这条消息，未重复发送");
         return;
       }
-      setStatus(`提交失败: ${refusalText(errorText(err))}（草稿保留，重试沿用同一编号）`);
+      setStatus(`发送失败: ${refusalText(errorText(err))}`);
     } finally {
       sendLock.current.delete(sid);
       setSendingIn((prev) => ({ ...prev, [sid]: false }));
@@ -2243,18 +2292,16 @@ export function App() {
     const projectBefore = activeProjectMeta;
     const sessionBefore = activeSessionMeta;
     try {
-      const res = await window.wovra.v2SwitchRuntime({ session_id: sid, ...next });
+      await window.wovra.v2SwitchRuntime({ session_id: sid, ...next });
       await Promise.all([loadV2Workspace(), loadRecords(sid)]);
-      setStatus(res.switch.summary);
       return true;
     } catch (err) {
-      const why = `没有切换，仍使用原来的设置：${refusalText(errorText(err))}`;
+      const why = `切换失败: ${refusalText(errorText(err))}`;
       const bound = bindRuntimeError(why, projectBefore, sessionBefore);
       setRuntimeErrors((prev) => ({ ...prev, [sid]: bound }));
-      // P2 #16: Scope status-strip runtime refusal to `(sessionId, policyVersion, runtimeVersion)`.
+      // P2 #16: Scope runtime refusal toast to `(sessionId, policyVersion, runtimeVersion)`.
       if (activeSessionRef.current === sid) {
-        setStatusNotice({
-          text: why,
+        setScopedError(why, {
           sessionId: sid,
           policyVersion: bound.policyVersion,
           runtimeVersion: bound.runtimeVersion,
@@ -2295,105 +2342,112 @@ export function App() {
     }
   };
 
-  // ------------------------------------------------------------ layout
+  // ------------------------------------------------------------ layout (fixed single layout)
 
-  const [layout, setLayout] = useState<LayoutConfig>(SAFE_LAYOUT);
-  const [layoutError, setLayoutError] = useState<string | null>(null);
-  const layoutLoaded = useRef(false);
+  const [layout] = useState<LayoutConfig>(SAFE_LAYOUT);
+  const chooseLayout = useCallback((_preset: LayoutConfig) => {
+    // Fixed single-layout UI: layout presets are retired from the interface.
+  }, []);
+
+  // ------------------------------------------------------------ theme, appearance & motion
+
+  const [appearance, setAppearance] = useState<AppearanceMode>(() => readStoredAppearance());
+  const [osPrefersDark, setOsPrefersDark] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : false
+  );
+  // Detects reloads inside the same window (e.g. visual QA scripts applying a preset then reloading).
+  const wasReloadedRef = useRef<boolean>(false);
   useEffect(() => {
-    if (!overview || layoutLoaded.current) return;
-    layoutLoaded.current = true;
-    const problem = layoutProblem(overview.layout);
-    setLayoutError(problem);
-    if (!problem) {
-      setLayout(overview.layout);
-      if (overview.layout.preset_id === "code-review") {
-        setDrawerTab("diff");
-        setDrawerOpen(true);
+    try {
+      if (window.sessionStorage.getItem("wovra.seen-load") === "1") {
+        wasReloadedRef.current = true;
+      } else {
+        window.sessionStorage.setItem("wovra.seen-load", "1");
       }
+    } catch {
+      // Ignore storage failures.
     }
-  }, [overview]);
+  }, []);
 
-  const isCustomLayoutTree = !pairedRemote && !layoutError && layout.root.id !== "root";
-  const layoutRef = useRef(layout);
-  layoutRef.current = layout;
-  const isCustomLayoutTreeRef = useRef(isCustomLayoutTree);
-  isCustomLayoutTreeRef.current = isCustomLayoutTree;
-
-  const saveLayout = (next: LayoutConfig, done?: string) => {
-    setLayout(next);
-    window.wovra.m1SetLayout(next).then(
-      () => done && setStatus(done),
-      (err: unknown) => setStatus(`布局未保存: ${errorText(err)}`)
-    );
-  };
-  const adjustLayout = (next: LayoutConfig) => (layoutError ? setLayout(next) : saveLayout(next));
-  const chooseLayout = (preset: LayoutConfig) => {
-    const next = presetToLayout(preset);
-    const problem = layoutProblem(next);
-    if (problem) {
-      setStatus(`布局「${preset.name}」无效，未应用：${problem}`);
-      return;
-    }
-    setLayoutError(null);
-    // Sync 3-pane workbench drawer/sidebar with the chosen layout preset.
-    setSidebarCollapsed(!next.show_left);
-    if (next.preset_id === "code-review" || next.active_center_tab === "diff") {
-      setDrawerTab("diff");
-      setDrawerOpen(true);
-    } else if (next.show_terminal) {
-      setDrawerTab("terminal");
-      setDrawerOpen(true);
-    } else if (next.show_right && next.preset_id !== "buddy-chat" && next.preset_id !== "default") {
-      setDrawerTab("workers");
-      setDrawerOpen(true);
-    } else {
-      setDrawerOpen(false);
-    }
-    saveLayout(next, `已切换并保存布局：${next.name}`);
-  };
-  const showPanel = (type: PanelType, tabId?: string) => {
-    if (isCustomLayoutTree) {
-      adjustLayout(activatePanel(layout, type, tabId));
-      return;
-    }
-    if (type === "diff" || type === "workers" || type === "terminal" || type === "plugin") {
-      openDrawerTo(type);
-    } else if (type === "memory") {
-      openSettingsTo("memory");
-    } else if (type === "buddies") {
-      setSidebarCollapsed(false);
-    }
-  };
-
-  // ------------------------------------------------------------ theme & motion
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => setOsPrefersDark(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   const theme = overview?.theme;
+  const initialDaemonThemeIdRef = useRef<string | null>(null);
+  const [daemonThemeChanged, setDaemonThemeChanged] = useState(false);
+  useEffect(() => {
+    if (!theme) return;
+    if (initialDaemonThemeIdRef.current === null) {
+      initialDaemonThemeIdRef.current = theme.id;
+    } else if (theme.id !== initialDaemonThemeIdRef.current) {
+      setDaemonThemeChanged(true);
+    }
+  }, [theme]);
+
   const themeError = useMemo(() => (theme ? themeProblem(theme) : null), [theme]);
   const [localReduceMotion, setLocalReduceMotion] = useState<boolean | null>(null);
-  const effectiveTheme = useMemo(() => {
-    const base = theme && !themeError ? theme : null;
-    if (!base) return null;
-    return localReduceMotion === null ? base : { ...base, reduce_motion: localReduceMotion };
-  }, [theme, themeError, localReduceMotion]);
-  const reduceMotion = useReducedMotion(effectiveTheme?.reduce_motion ?? localReduceMotion ?? false);
+  const effectiveTheme = useMemo(
+    () =>
+      resolveTheme({
+        appearance,
+        osPrefersDark,
+        daemonTheme: theme && !themeError ? theme : null,
+        respectLegacyDark: daemonThemeChanged || wasReloadedRef.current,
+        reduceMotionOverride: localReduceMotion,
+      }),
+    [appearance, osPrefersDark, theme, themeError, daemonThemeChanged, localReduceMotion]
+  );
+  const reduceMotion = useReducedMotion(effectiveTheme.reduce_motion);
   const style = useMemo(
     () => themeStyle(effectiveTheme, reduceMotion),
     [effectiveTheme, reduceMotion]
   );
 
+  const handleAppearance = useCallback(
+    (next: AppearanceMode) => {
+      setAppearance(next);
+      writeStoredAppearance(next);
+      setDaemonThemeChanged(false);
+      if (connected && !pairedRef.current) {
+        const target =
+          next === "light"
+            ? BUILTIN_LIGHT
+            : next === "dark"
+              ? BUILTIN_DARK
+              : osPrefersDark
+                ? BUILTIN_DARK
+                : BUILTIN_LIGHT;
+        const payload =
+          localReduceMotion === null ? target : { ...target, reduce_motion: localReduceMotion };
+        void window.wovra
+          .m1SetTheme(JSON.stringify(payload))
+          .then(() => refresh(), () => undefined);
+      }
+    },
+    [connected, osPrefersDark, localReduceMotion, refresh]
+  );
+
   const switchTheme = async (next: ThemeConfig) => {
     setLocalReduceMotion(null);
+    if (next.mode === "light" || next.mode === "dark") {
+      setAppearance(next.mode);
+      writeStoredAppearance(next.mode);
+    }
     try {
       const res = await window.wovra.m1SetTheme(JSON.stringify(next));
       await refresh();
-      setStatus(
-        res.fell_back
-          ? `主题不可用，已回退：${res.warning}`
-          : `已切换主题：${res.theme.name}（对比度 ${res.contrast_ratio.toFixed(1)}:1）`
-      );
+      if (res.fell_back) {
+        setStatus(`配色不可用: ${res.warning ?? "已恢复默认配色"}`);
+      }
     } catch (err) {
-      setStatus(`切换主题失败: ${errorText(err)}`);
+      setStatus(`切换配色失败: ${errorText(err)}`);
     }
   };
 
@@ -2404,7 +2458,6 @@ export function App() {
         .m1SetTheme(JSON.stringify({ ...theme, reduce_motion: next }))
         .then(() => refresh(), () => undefined);
     }
-    setStatus(next ? "已开启减少动效（0ms 位移）" : "已恢复统一动效");
   };
 
   // ------------------------------------------------------------ task graphs
@@ -2465,14 +2518,14 @@ export function App() {
       setSelectedGraphId(graph_id);
       if (needs_approval) {
         await loadApprovals();
-        return `任务图 ${graph_id} 已创建，在窗口上方批准后执行`;
+        return "";
       }
       try {
         await window.wovra.m1StartGraph(graph_id);
       } catch (err) {
-        return `任务图 ${graph_id} 已创建，但启动失败: ${refusalText(errorText(err))}`;
+        return `启动任务失败: ${refusalText(errorText(err))}`;
       }
-      return `已在 wovrad 后台启动任务图 ${graph_id}（关闭窗口仍会继续执行）`;
+      return "";
     });
 
   const integrate = (graphId: string, binding: ApprovalBinding | null) =>
@@ -2502,7 +2555,7 @@ export function App() {
       diffStateRef.current = next;
       return next;
     });
-    showPanel("diff");
+    openDrawerTo("diff");
   };
 
   const loadSampleDiff = useCallback(async () => {
@@ -2516,7 +2569,7 @@ export function App() {
       diffStateRef.current = next;
       return next;
     });
-    showPanel("diff");
+    openDrawerTo("diff");
     try {
       const s = await window.wovra.m1SampleLargeDiff(4000);
       if (generation !== diffGenRef.current) return;
@@ -2528,7 +2581,7 @@ export function App() {
           origin: "sample",
           source: {
             ...EMPTY_DIFF,
-            title: "长 Diff 样本",
+            title: "变更样本",
             text: s.diff,
             totalBytes: s.bytes,
           },
@@ -2752,7 +2805,7 @@ export function App() {
     } catch (err) {
       if (!superseded()) {
         setDiffState((prev) => cancelWorkspaceDiffState(prev, ++diffGenRef.current));
-        setStatus(`加载完整 Diff 失败: ${errorText(err)}`);
+        setStatus(`加载完整变更失败: ${errorText(err)}`);
       }
     }
   };
@@ -2766,10 +2819,8 @@ export function App() {
         ? "complete"
         : "preview";
   const diffOutdated = outdatedReason(diff, detail);
-  const diffSurfaceAvailable = !pairedRemote && (!isCustomLayoutTree || layoutHasPanel(layout, "diff"));
-  const diffPanelActiveInUi = isCustomLayoutTree
-    ? layoutPanelIsActive(layout, "diff")
-    : drawerOpen && drawerTab === "diff";
+  const diffSurfaceAvailable = !pairedRemote;
+  const diffPanelActiveInUi = drawerOpen && drawerTab === "diff";
   const teamDiffVisibleInCm6 =
     diffSurfaceAvailable &&
     diffPanelActiveInUi &&
@@ -2796,9 +2847,9 @@ export function App() {
     try {
       const clean = await window.wovra.scrub();
       await timeline.refreshAux();
-      setStatus(`Replica WAL 清理: ${clean ? "已截断归零" : "仍有读占用，尚未完成"}`);
+      if (!clean) setStatus("清理未完成，仍有任务正在读取");
     } catch (err) {
-      setStatus(`Replica WAL 清理失败: ${errorText(err)}`);
+      setStatus(`清理失败: ${errorText(err)}`);
     }
   };
 
@@ -2821,20 +2872,7 @@ export function App() {
       const scopeEpoch = teamScopeEpochRef.current;
       if (projId !== activeProjectIdRef.current) return;
 
-      // P1 #1: In custom layouts, verify a visible Diff panel actually exists & activate it!
-      if (isCustomLayoutTreeRef.current) {
-        if (!layoutHasPanel(layoutRef.current, "diff")) {
-          setTeamReviewedDiff(null);
-          setMountedCm6Proof(null);
-          const msg = "当前自定义布局未包含可显示的 Diff 面板，请先切换为含 Diff 面板的布局后再审阅";
-          setTeamIntegrationError(msg);
-          setStatus(msg);
-          return;
-        }
-        adjustLayout(activatePanel(layoutRef.current, "diff"));
-      } else {
-        openDrawerTo("diff");
-      }
+      openDrawerTo("diff");
 
       const generation = ++diffGenRef.current;
       const worktreeDir = activeGitScopeRef.current.worktreeDir;
@@ -2846,7 +2884,7 @@ export function App() {
         const next = setExplicitDiffState(
           prev,
           {
-            title: `多 Agent 集成候选 ${team.team_id} (${prop.candidate_sha.slice(0, 10)})`,
+            title: `协同变更 ${team.team_id}`,
             text: "",
             state: "preview",
             totalBytes: prop.diff_total_bytes,
@@ -2890,7 +2928,7 @@ export function App() {
           const next = setExplicitDiffState(
             prev,
             {
-              title: `多 Agent 集成候选 ${team.team_id} (${prop.candidate_sha.slice(0, 10)})`,
+              title: `协同变更 ${team.team_id}`,
               text: full.text,
               state: full.complete ? "complete" : "incomplete",
               totalBytes: full.totalBytes,
@@ -2917,12 +2955,9 @@ export function App() {
             complete: true,
             displayGen: generation,
           });
-          setStatus(
-            `已加载并校验完整集成 Diff（${full.totalBytes} B），待 CM6 挂载展示后即可在顶部 HostBar 批准发布`
-          );
         } else {
           setTeamReviewedDiff(null);
-          setStatus("集成 Diff 未完整加载，禁止批准发布独立候选分支");
+          setStatus("变更未完整加载，无法批准合并");
         }
       } catch (err) {
         if (generation !== diffGenRef.current || scopeEpoch !== teamScopeEpochRef.current) return;
@@ -2931,10 +2966,9 @@ export function App() {
         setDiffState((prev) => cancelWorkspaceDiffState(prev, ++diffGenRef.current));
         const msg = describeTeamError(err);
         setTeamIntegrationError(msg);
-        setStatus(`加载集成 Diff 失败：${msg}`);
+        setStatus(`加载变更失败: ${msg}`);
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [openDrawerTo]
   );
 
@@ -3117,7 +3151,7 @@ export function App() {
         currentDiffGen: diffStateRef.current.generation,
       });
       if (!liveCheck.ready || !liveCheck.binding) {
-        const msg = liveCheck.blockReason ?? "候选审阅状态已失效，请重新点击「查看完整 Diff」在 CM6 中核对后再批准发布";
+        const msg = liveCheck.blockReason ?? "审阅状态已失效，请重新查看完整变更后再批准合并";
         setTeamIntegrationError(msg);
         setStatus(`批准发布被拦截：${msg}`);
         return;
@@ -3216,11 +3250,9 @@ export function App() {
         loadTeamDetail
       );
       if (!out.ok) return false;
-      setStatus(
-        out.reapprovalTriggered
-          ? "纠偏指令已发送，已触发高敏审批重审"
-          : "纠偏指令 (Steer) 已发送给 Worker"
-      );
+      if (out.reapprovalTriggered) {
+        setStatus("指令已发送，需要重新批准");
+      }
       return true;
     },
     [loadTeamDetail]
@@ -3246,10 +3278,9 @@ export function App() {
           worker: res.worker,
         });
         if (selectedTeamIdRef.current === res.worker.team_id) void loadTeamDetail(res.worker.team_id);
-        setStatus(resume ? `Worker ${workerId} 已恢复执行` : `Worker ${workerId} 已暂停`);
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
-          setStatus(`${resume ? "恢复" : "暂停"} Worker 失败：${describeTeamError(err)}`);
+          setStatus(`${resume ? "恢复" : "暂停"}失败: ${describeTeamError(err)}`);
         }
       } finally {
         endTeamBusyScope(scopeKey);
@@ -3280,14 +3311,9 @@ export function App() {
           setMountedCm6Proof(null);
         }
         if (selectedTeamIdRef.current === res.worker.team_id) void loadTeamDetail(res.worker.team_id);
-        setStatus(
-          res.worktree_removed
-            ? `已丢弃 Worker ${workerId} 并清理隔离 worktree`
-            : `已丢弃 Worker ${workerId}`
-        );
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
-          setStatus(`丢弃 Worker 失败：${describeTeamError(err)}`);
+          setStatus(`丢弃失败: ${describeTeamError(err)}`);
         }
       } finally {
         endTeamBusyScope(scopeKey);
@@ -3366,28 +3392,37 @@ export function App() {
     activeSessionMeta
   );
   const activePolicyVersion = projectPolicyVersion(activeProjectMeta);
-  // P2 #16: Hide status-strip runtime refusal if session, policy_version, or runtime_version changed.
-  const visibleStatusText = useMemo(() => {
-    if (statusNotice.sessionId === undefined) return statusNotice.text;
-    if (statusNotice.sessionId !== activeSessionId) return "就绪";
+  // P2 #16: Hide scoped runtime refusal if session, policy_version, or runtime_version changed.
+  const visibleErrorToast = useMemo(() => {
+    if (!errorToast) return null;
+    if (errorToast.sessionId === undefined) return errorToast;
+    if (errorToast.sessionId !== activeSessionId) return null;
     if (
-      statusNotice.policyVersion !== undefined &&
-      statusNotice.policyVersion !== null &&
+      errorToast.policyVersion !== undefined &&
+      errorToast.policyVersion !== null &&
       activePolicyVersion !== null &&
-      statusNotice.policyVersion !== activePolicyVersion
+      errorToast.policyVersion !== activePolicyVersion
     ) {
-      return "就绪";
+      return null;
     }
     if (
-      statusNotice.runtimeVersion !== undefined &&
-      statusNotice.runtimeVersion !== null &&
+      errorToast.runtimeVersion !== undefined &&
+      errorToast.runtimeVersion !== null &&
       activeSessionMeta &&
-      statusNotice.runtimeVersion !== activeSessionMeta.runtime_version
+      errorToast.runtimeVersion !== activeSessionMeta.runtime_version
     ) {
-      return "就绪";
+      return null;
     }
-    return statusNotice.text;
-  }, [statusNotice, activeSessionId, activePolicyVersion, activeSessionMeta]);
+    return errorToast;
+  }, [errorToast, activeSessionId, activePolicyVersion, activeSessionMeta]);
+
+  useEffect(() => {
+    if (!visibleErrorToast || toastExpanded || toastHovered) return;
+    const timer = window.setTimeout(() => {
+      setErrorToast((cur) => (cur?.id === visibleErrorToast.id ? null : cur));
+    }, TOAST_AUTO_HIDE_MS);
+    return () => window.clearTimeout(timer);
+  }, [visibleErrorToast, toastExpanded, toastHovered]);
 
   // P2 #15: Sidebar mounted exit lifecycle (immediate unmount under narrow viewport so docked drawer fits side-by-side).
   const [sidebarRendered, setSidebarRendered] = useState(!sidebarCollapsed);
@@ -3432,29 +3467,19 @@ export function App() {
   const renderSessionContent = () => {
     if (activeSessionId === NO_SESSION) {
       return (
-        <div className="empty-state" data-no-session="true">
-          <p>这里还没有对话。</p>
+        <div className="empty-state empty-session-hero" data-no-session="true">
+          <h1 className="empty-greeting">今天想做点什么？</h1>
           {v2Projects.length > 0 ? (
             <button
               type="button"
               className="primary"
               onClick={() => void createSessionInProject(v2Projects[0].project_id)}
             >
-              在 {v2Projects[0].name} 中新建对话
+              新对话
             </button>
           ) : (
             <button type="button" className="primary" onClick={() => void addProjectFolder()}>
               添加项目
-            </button>
-          )}
-          {!pairedRemote && (
-            <button
-              type="button"
-              className="empty-import"
-              data-action="open-import-empty"
-              onClick={openImport}
-            >
-              导入 Claude Code / Codex / Lody / Cindy 历史
             </button>
           )}
         </div>
@@ -3527,7 +3552,7 @@ export function App() {
   };
 
   const renderDrawerTab = (tab: DrawerTab) => {
-    if (!overview) return <div className="empty-state">等待连接 wovrad…</div>;
+    if (!overview) return <div className="empty-state">正在连接…</div>;
     switch (tab) {
       case "diff":
         return (
@@ -3650,19 +3675,19 @@ export function App() {
             onStart={(id) =>
               void graphAction("启动", async () => {
                 await window.wovra.m1StartGraph(id);
-                return `已启动任务图 ${id}`;
+                return "";
               })
             }
             onDiscard={(id, nodeId) =>
               void graphAction("丢弃", async () => {
                 await window.wovra.m1DiscardNode(id, nodeId);
-                return `已丢弃 Worker ${nodeId} 的改动`;
+                return "";
               })
             }
             onRetry={(id, nodeId) =>
               void graphAction("重试", async () => {
                 await window.wovra.m1RetryNode(id, nodeId);
-                return `已重新启动 Worker ${nodeId}`;
+                return "";
               })
             }
             onVerify={(id) => void integrate(id, null)}
@@ -3691,85 +3716,6 @@ export function App() {
               onCreateDraft={(text) => {
                 const cur = draft.getText();
                 draft.set(cur ? `${cur}\n${text}` : text);
-                setStatus("扩展内容已填入草稿，确认后再发送");
-              }}
-            />
-          </div>
-        );
-    }
-  };
-
-  // Fallback renderer for custom `layout.json` trees and `paired-remote` mode
-  const tabBadge = (tab: PanelRef) => (tab.panel_type === "memory" ? pendingProposals : 0);
-  const renderLayoutPanel = (type: PanelType, pluginId: string | null) => {
-    if (type === "session") return renderSessionContent();
-    if (pairedRemote && type === "buddies") {
-      return (
-        <FleetPanel
-          fleet={fleet}
-          fleetError={fleetError}
-          onRefreshFleet={pollFleet}
-          onStatus={setStatus}
-        />
-      );
-    }
-    if (!overview) return <div className="empty-state">等待连接 wovrad…</div>;
-    switch (type) {
-      case "buddies":
-        return (
-          <Sidebar
-            collapsed={false}
-            projects={v2Projects}
-            sessions={v2Sessions}
-            activeSessionId={activeSessionId}
-            activeProjectId={activeProjectId}
-            providers={v2Providers}
-            presence={v2Presence}
-            fleet={fleet}
-            ping={ping}
-            connected={connected}
-            connectionError={connectionError}
-            pendingProposals={pendingProposals}
-            onSelectSession={setActiveSessionId}
-            onAddProject={() => void addProjectFolder()}
-            onCreateSession={(pid) => void createSessionInProject(pid)}
-            onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
-            onOpenPalette={() => openModal({ kind: "palette" })}
-            onOpenSettings={openSettingsTo}
-            onOpenImport={openImport}
-          />
-        );
-      case "diff":
-        return renderDrawerTab("diff");
-      case "memory":
-        return (
-          <MemoryPanel
-            overview={overview}
-            buddyId={buddy}
-            project={activeProjectMeta}
-            form={memoryForm}
-            onForm={setMemoryForm}
-            refresh={refresh}
-            onStatus={setStatus}
-          />
-        );
-      case "workers":
-        return renderDrawerTab("workers");
-      case "terminal":
-        return renderDrawerTab("terminal");
-      case "plugin":
-        return (
-          <div className="scroll-pane">
-            <DeclarativePluginPane
-              plugins={overview.plugins}
-              graph={detail}
-              pluginId={pluginId}
-              onInspectDiff={openDiff}
-              onCreateDraft={(text) => {
-                const cur = draft.getText();
-                draft.set(cur ? `${cur}\n${text}` : text);
-                showPanel("session");
-                setStatus("扩展内容已填入草稿，确认后再发送");
               }}
             />
           </div>
@@ -3782,180 +3728,30 @@ export function App() {
   const gitBranch =
     projectGit?.branch ?? activeSessionMeta?.branch_name ?? activeProjectMeta?.default_branch ?? null;
   const activeWorkerCount = (overview?.pending_graph_total ?? 0) + (anyActive ? 1 : 0);
+  const hasTeamActivity =
+    teams.length > 0 ||
+    activeTeamCount > 0 ||
+    activeWorkMode === "team" ||
+    (drawerOpen && drawerTab === "team");
+  const isEmptySession =
+    activeSessionId === NO_SESSION ||
+    (timeline.stats !== null &&
+      timeline.blocks.length === 0 &&
+      timeline.bubbles.length === 0 &&
+      timeline.gaps.length === 0 &&
+      activeRecords.turns.items.length === 0 &&
+      activeRecords.switches.items.length === 0 &&
+      sessionTeams.length === 0);
 
   return (
     <div
       className="workbench cindy-workbench"
       style={style}
+      data-platform={PLATFORM}
+      data-daemon-role={ping?.daemonRoleMode ?? undefined}
       data-reduce-motion={reduceMotion ? "true" : "false"}
-      data-workbench-mode={pairedRemote ? "paired" : isCustomLayoutTree ? "custom-tree" : "cindy-3pane"}
+      data-workbench-mode={pairedRemote ? "paired" : "cindy-3pane"}
     >
-      <header ref={topbarBgRef} className="topbar cindy-topbar">
-        <div className="topbar-left">
-          {!pairedRemote && !isCustomLayoutTree && (
-            <button
-              type="button"
-              className={`icon-button ${sidebarCollapsed ? "" : "active"}`}
-              data-action="toggle-sidebar"
-              aria-label={sidebarCollapsed ? "展开左侧栏" : "折叠左侧栏"}
-              aria-pressed={!sidebarCollapsed}
-              title={sidebarCollapsed ? "展开左侧栏 (⌘B)" : "折叠左侧栏 (⌘B)"}
-              onClick={() => setSidebarCollapsed((v) => !v)}
-            >
-              <svg viewBox="0 0 16 16" aria-hidden="true">
-                <rect x="2" y="2.5" width="12" height="11" rx="2" />
-                <path d="M6 2.5v11" />
-              </svg>
-            </button>
-          )}
-          <BrandMark />
-          <strong className="brand-name">Wovra</strong>
-          {updaterState && (
-            <span className="brand-versions" title="产品版本与桌面运行时版本">
-              <span className="brand-version" data-app-version={updaterState.currentVersion}>
-                v{updaterState.currentVersion}
-              </span>
-              <span className="brand-runtime" data-electron-version={updaterState.electronVersion}>
-                Electron {updaterState.electronVersion}
-              </span>
-            </span>
-          )}
-          {pairedRemote && <span className="brand-mode">远端 Home 副本</span>}
-
-          {!pairedRemote && activeProjectMeta && (
-            <div className="topbar-context">
-              <span className="topbar-sep" aria-hidden="true">
-                /
-              </span>
-              <span className="topbar-project" title={activeProjectMeta.repo_path}>
-                {activeProjectMeta.name}
-              </span>
-              {activeSessionMeta && (
-                <>
-                  <span className="topbar-sep" aria-hidden="true">
-                    /
-                  </span>
-                  {renamingSession ? (
-                    <input
-                      className="topbar-rename-input"
-                      data-input="rename-session"
-                      aria-label="重命名对话"
-                      autoFocus
-                      value={renameText}
-                      onChange={(e) => setRenameText(e.target.value)}
-                      {...renameIme.handlers}
-                      onBlur={() => void commitRenameSession()}
-                      onKeyDown={(e) => {
-                        // P1 #8: Unified IME guard before rename commit/cancel!
-                        if (renameIme.isComposing(e)) return;
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          void commitRenameSession();
-                        } else if (e.key === "Escape") {
-                          setRenamingSession(false);
-                        }
-                      }}
-                    />
-                  ) : (
-                    <button
-                      type="button"
-                      className="topbar-session-title"
-                      data-action="rename-session"
-                      title="点击重命名对话"
-                      onClick={() => {
-                        setRenameText(activeSessionMeta.title);
-                        setRenamingSession(true);
-                      }}
-                    >
-                      {activeSessionMeta.title}
-                    </button>
-                  )}
-                </>
-              )}
-              {gitBranch && (
-                <span className="git-branch-pill" data-git-branch={gitBranch} title={`Git 分支: ${gitBranch}`}>
-                  <svg viewBox="0 0 16 16" aria-hidden="true">
-                    <circle cx="5" cy="4" r="1.5" />
-                    <circle cx="5" cy="12" r="1.5" />
-                    <circle cx="11" cy="7.5" r="1.5" />
-                    <path d="M5 5.5v5M6.5 4.7c2 0 4.5.5 4.5 1.3" />
-                  </svg>
-                  <span>{gitBranch}</span>
-                </span>
-              )}
-            </div>
-          )}
-
-          <HostIdentity
-            ping={ping}
-            link={connectionError ? "error" : connected ? "ok" : "wait"}
-          />
-        </div>
-
-        {!pairedRemote && overview && (
-          <div className="topbar-controls">
-            <button
-              type="button"
-              className={`topbar-drawer-btn ${drawerOpen && drawerTab === "diff" ? "active" : ""}`}
-              data-action="toggle-drawer-diff"
-              aria-pressed={drawerOpen && drawerTab === "diff"}
-              onClick={() => toggleDrawerTab("diff")}
-            >
-              <span>变更 Diff</span>
-              {changedFiles.length > 0 && (
-                <span className="count-badge">{changedFiles.length}</span>
-              )}
-            </button>
-            <button
-              type="button"
-              className={`topbar-drawer-btn ${drawerOpen && drawerTab === "team" ? "active" : ""}`}
-              data-action="toggle-drawer-team"
-              aria-pressed={drawerOpen && drawerTab === "team"}
-              onClick={() => toggleDrawerTab("team")}
-            >
-              <span>协同团队</span>
-              {activeTeamCount > 0 && (
-                <span className="count-badge" data-team-active-badge={activeTeamCount}>
-                  {activeTeamCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              className={`topbar-drawer-btn ${drawerOpen && drawerTab === "workers" ? "active" : ""}`}
-              data-action="toggle-drawer-workers"
-              aria-pressed={drawerOpen && drawerTab === "workers"}
-              onClick={() => toggleDrawerTab("workers")}
-            >
-              <span>Worker 协同</span>
-              {activeWorkerCount > 0 && <span className="count-badge">{activeWorkerCount}</span>}
-            </button>
-            <button
-              type="button"
-              className={`topbar-drawer-btn ${drawerOpen && drawerTab === "terminal" ? "active" : ""}`}
-              data-action="toggle-drawer-terminal"
-              aria-pressed={drawerOpen && drawerTab === "terminal"}
-              onClick={() => toggleDrawerTab("terminal")}
-            >
-              <span>终端</span>
-            </button>
-            <button
-              type="button"
-              className={`icon-button ${settingsOpen ? "active" : ""}`}
-              data-action="topbar-settings"
-              aria-label="设置中心"
-              title="设置中心 (⌘,)"
-              onClick={() => openSettingsTo("appearance")}
-            >
-              <svg viewBox="0 0 16 16" aria-hidden="true">
-                <circle cx="8" cy="8" r="2.2" />
-                <path d="M8 2.2v1.3m0 9v1.3M2.2 8h1.3m9 0h1.3M3.9 3.9l.95.95m6.3 6.3.95.95m0-8.2-.95.95m-6.3 6.3-.95.95" />
-              </svg>
-            </button>
-          </div>
-        )}
-      </header>
-
       <div ref={hostStackRef} className="host-stack" data-host="stack">
         <HostUpdateBar
           state={updaterState}
@@ -3972,14 +3768,40 @@ export function App() {
 
         {connectionError && (
           <HostAlert tone="error" name="connection">
-            <strong>与 wovrad 的连接不可用</strong>
-            <span>{connectionError}</span>
+            <strong>连接已断开</strong>
+            <span>请重试以恢复连接</span>
+            <details className="host-details">
+              <summary>详情</summary>
+              <pre className="host-pre">{connectionError}</pre>
+            </details>
+            <div className="host-actions">
+              <button
+                type="button"
+                className="host-secondary"
+                data-action="retry-connection"
+                disabled={retryingConnection}
+                onClick={() => void retryConnection()}
+              >
+                {retryingConnection ? "重试中…" : "重试"}
+              </button>
+            </div>
           </HostAlert>
         )}
         {streamLost && !connectionError && (
           <HostAlert tone="warn" name="event-stream">
-            <strong>实时更新已中断</strong>
-            <span>正在重新连接。恢复后会补上或重新读取这段时间的内容。</span>
+            <strong>连接暂时中断</strong>
+            <span>正在自动重连，也可手动重试</span>
+            <div className="host-actions">
+              <button
+                type="button"
+                className="host-secondary"
+                data-action="retry-connection"
+                disabled={retryingConnection}
+                onClick={() => void retryConnection()}
+              >
+                {retryingConnection ? "重试中…" : "重试"}
+              </button>
+            </div>
           </HostAlert>
         )}
         {fleet && (fleet.home_mode === "restored_read_only" || fleet.home_mode === "sealed") && (
@@ -3988,46 +3810,34 @@ export function App() {
             name="m3-global-home-mode"
           >
             <strong data-m3-global-mode={fleet.home_mode}>
-              {fleet.home_mode === "sealed"
-                ? "Home 已封存（Sealed）— 全局禁止派发新任务与写入状态"
-                : "Home 处于恢复只读模式（RestoredReadOnly）— 全局禁止派发新任务"}
+              {fleet.home_mode === "sealed" ? "当前处于只读封存状态" : "恢复后处于只读状态"}
             </strong>
             <span>
               {fleet.home_mode === "sealed"
-                ? "当前 Home 已永久封存，仅可只读查看历史与备份。"
-                : fleet.old_home_id && fleet.old_home_epoch !== null
-                  ? `恢复来源: ${fleet.old_home_id} (epoch ${fleet.old_home_epoch})。请确认旧 Home 已离线隔离后执行 ConfirmIsolation 再恢复派发。`
-                  : "请确认旧 Home 已离线隔离后执行 ConfirmIsolation 再恢复派发。"}
+                ? "仅可查看历史记录与备份，无法执行新任务"
+                : "确认旧设备已离线后，可在设备设置中恢复执行"}
             </span>
             {!pairedRemote && (
-              <button
-                type="button"
-                className="host-secondary"
-                data-action="m3-open-fleet"
-                onClick={() => openSettingsTo("fleet")}
-              >
-                前往多机与备份
-              </button>
+              <div className="host-actions">
+                <button
+                  type="button"
+                  className="host-secondary"
+                  data-action="m3-open-fleet"
+                  onClick={() => openSettingsTo("fleet")}
+                >
+                  查看设备
+                </button>
+              </div>
             )}
-          </HostAlert>
-        )}
-        {layoutError && (
-          <HostAlert tone="warn" name="safe-mode">
-            <strong>布局配置无效，已进入安全模式</strong>
-            <span>{layoutError}</span>
-            <button
-              type="button"
-              className="host-secondary"
-              onClick={() => chooseLayout(overview?.layout_presets[0] ?? SAFE_LAYOUT)}
-            >
-              用默认布局替换
-            </button>
           </HostAlert>
         )}
         {themeError && (
           <HostAlert tone="warn" name="theme">
-            <strong>主题不可用，已使用内置配色</strong>
-            <span>{themeError}</span>
+            <strong>自定义配色不可用，已恢复默认配色</strong>
+            <details className="host-details">
+              <summary>详情</summary>
+              <pre className="host-pre">{themeError}</pre>
+            </details>
           </HostAlert>
         )}
         <HostStrictApprovalBar
@@ -4054,11 +3864,6 @@ export function App() {
             dispatchTeamStore({ type: "SELECT_TEAM", teamId: tid });
             openDrawerTo("team");
           }}
-          onSwitchToDefaultLayout={
-            isCustomLayoutTree && !diffSurfaceAvailable
-              ? () => chooseLayout(overview?.layout_presets[0] ?? SAFE_LAYOUT)
-              : undefined
-          }
           onInspectDiff={(t) => void inspectTeamIntegrationDiff(t)}
           onApprove={(t, binding) => void handleApproveTeamIntegration(t, binding)}
         />
@@ -4094,67 +3899,189 @@ export function App() {
         {waitingElsewhere.length > 0 && (
           <HostAlert tone="pending" name="waiting">
             <span>
-              另有 {waitingTotal} 个任务图等待处理
-              {toApprove > 0 && `，其中 ${toApprove} 个等待批准`}
+              有 {waitingTotal} 项待处理任务
+              {toApprove > 0 && `，其中 ${toApprove} 项待批准`}
             </span>
-            <button
-              type="button"
-              className="host-secondary"
-              onClick={() => {
-                setSelectedGraphId(waitingElsewhere[0].id);
-                openDrawerTo("workers");
-              }}
-            >
-              查看
-            </button>
+            <div className="host-actions">
+              <button
+                type="button"
+                className="host-secondary"
+                onClick={() => {
+                  setSelectedGraphId(waitingElsewhere[0].id);
+                  openDrawerTo("workers");
+                }}
+              >
+                查看
+              </button>
+            </div>
           </HostAlert>
         )}
       </div>
 
       <div className="workbench-stage">
         <div ref={workspaceBgRef} className="workbench-stage-bg">
-          {pairedRemote || isCustomLayoutTree ? (
-            <LayoutTree
-              layout={pairedRemote ? PAIRED_LAYOUT : layout}
-              renderPanel={renderLayoutPanel}
-              tabBadge={tabBadge}
-              onActivate={(tab) => showPanel(tab.panel_type, tab.id)}
-            />
-          ) : (
-            <div className="cindy-shell">
-              {sidebarRendered && (
-                <Sidebar
-                  collapsed={sidebarCollapsed}
-                  closing={sidebarClosing}
-                  widthPx={sidebarWidthPx}
-                  projects={v2Projects}
-                  sessions={v2Sessions}
-                  activeSessionId={activeSessionId}
-                  activeProjectId={activeProjectId}
-                  providers={v2Providers}
-                  presence={v2Presence}
-                  fleet={fleet}
-                  ping={ping}
-                  homeStatus={v2HomeStatus}
-                  homeStatusError={v2HomeStatusError}
-                  onboarding={v2Onboarding}
-                  connected={connected}
-                  connectionError={connectionError}
-                  pendingProposals={pendingProposals}
-                  onSelectSession={setActiveSessionId}
-                  onAddProject={() => void addProjectFolder()}
-                  onCreateSession={(pid) => void createSessionInProject(pid)}
-                  onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
-                  onOpenPalette={() => openModal({ kind: "palette" })}
-                  onOpenSettings={openSettingsTo}
-                  onOpenImport={openImport}
-                />
-              )}
+          <div className="cindy-shell">
+            {!pairedRemote && sidebarRendered && (
+              <Sidebar
+                collapsed={sidebarCollapsed}
+                closing={sidebarClosing}
+                widthPx={sidebarWidthPx}
+                projects={v2Projects}
+                sessions={v2Sessions}
+                activeSessionId={activeSessionId}
+                activeProjectId={activeProjectId}
+                onboarding={v2Onboarding}
+                onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+                onSelectSession={setActiveSessionId}
+                onAddProject={() => void addProjectFolder()}
+                onCreateSession={(pid) => void createSessionInProject(pid)}
+                onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
+                onOpenPalette={() => openModal({ kind: "palette" })}
+                onOpenSettings={openSettingsTo}
+              />
+            )}
 
-              <div className="cindy-canvas" data-panel="session">
-                {renderSessionContent()}
+            <div
+              className="cindy-canvas"
+              data-panel="session"
+              data-empty-session={isEmptySession ? "true" : "false"}
+              data-sidebar-visible={!pairedRemote && sidebarRendered ? "true" : "false"}
+            >
+              <div className="main-topbar">
+                <div className="main-topbar-left" data-git-branch={gitBranch ?? undefined}>
+                  {!pairedRemote && !sidebarRendered && (
+                    <button
+                      type="button"
+                      className="icon-button"
+                      data-action="toggle-sidebar"
+                      aria-label="展开侧栏"
+                      aria-pressed={false}
+                      title="展开侧栏 (⌘B)"
+                      onClick={() => setSidebarCollapsed(false)}
+                    >
+                      <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <rect x="2" y="2.5" width="12" height="11" rx="2" />
+                        <path d="M6 2.5v11" />
+                      </svg>
+                    </button>
+                  )}
+
+                  {!pairedRemote && activeSessionMeta && (
+                    renamingSession ? (
+                      <input
+                        className="topbar-rename-input"
+                        data-input="rename-session"
+                        aria-label="重命名对话"
+                        autoFocus
+                        value={renameText}
+                        onChange={(e) => setRenameText(e.target.value)}
+                        {...renameIme.handlers}
+                        onBlur={() => void commitRenameSession()}
+                        onKeyDown={(e) => {
+                          if (renameIme.isComposing(e)) return;
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void commitRenameSession();
+                          } else if (e.key === "Escape") {
+                            setRenamingSession(false);
+                          }
+                        }}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        className="topbar-session-title"
+                        data-action="rename-session"
+                        title="点击改名"
+                        onClick={() => {
+                          setRenameText(activeSessionMeta.title);
+                          setRenamingSession(true);
+                        }}
+                      >
+                        {activeSessionMeta.title}
+                      </button>
+                    )
+                  )}
+
+                  {pairedRemote && <span className="main-topbar-static-title">对话</span>}
+                </div>
+
+                {!pairedRemote && overview && (
+                  <div className="main-topbar-right">
+                    <button
+                      type="button"
+                      className={`topbar-drawer-btn ${drawerOpen && drawerTab === "diff" ? "active" : ""}`}
+                      data-action="toggle-drawer-diff"
+                      aria-label="变更"
+                      title="变更"
+                      aria-pressed={drawerOpen && drawerTab === "diff"}
+                      onClick={() => toggleDrawerTab("diff")}
+                    >
+                      <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M4.5 3.5v9M11.5 3.5v9M2.5 6h4M9.5 10h4" />
+                      </svg>
+                      <span className="topbar-drawer-label">变更</span>
+                      {changedFiles.length > 0 && (
+                        <span className="count-badge">{changedFiles.length}</span>
+                      )}
+                    </button>
+
+                    {hasTeamActivity && (
+                      <button
+                        type="button"
+                        className={`topbar-drawer-btn ${drawerOpen && drawerTab === "team" ? "active" : ""}`}
+                        data-action="toggle-drawer-team"
+                        aria-label="协同"
+                        title="协同"
+                        aria-pressed={drawerOpen && drawerTab === "team"}
+                        onClick={() => toggleDrawerTab("team")}
+                      >
+                        <svg viewBox="0 0 16 16" aria-hidden="true">
+                          <circle cx="5.5" cy="5.5" r="2" />
+                          <circle cx="11" cy="6.25" r="1.75" />
+                          <path d="M2.25 12.5a3.25 3.25 0 0 1 6.5 0M9.25 12.5a2.75 2.75 0 0 1 4.5-2.1" />
+                        </svg>
+                        <span className="topbar-drawer-label">协同</span>
+                        {activeTeamCount > 0 && (
+                          <span className="count-badge" data-team-active-badge={activeTeamCount}>
+                            {activeTeamCount}
+                          </span>
+                        )}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className={`topbar-drawer-btn ${drawerOpen && drawerTab === "terminal" ? "active" : ""}`}
+                      data-action="toggle-drawer-terminal"
+                      aria-label="终端"
+                      title="终端"
+                      aria-pressed={drawerOpen && drawerTab === "terminal"}
+                      onClick={() => toggleDrawerTab("terminal")}
+                    >
+                      <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <rect x="2" y="3" width="12" height="10" rx="2" />
+                        <path d="M5 6.5 7 8 5 9.5M8.5 9.5h2.5" />
+                      </svg>
+                      <span className="topbar-drawer-label">终端</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
+              <div className="cindy-canvas-body">{renderSessionContent()}</div>
+            </div>
+
+            {pairedRemote ? (
+              <aside className="paired-side-pane" aria-label="设备状态">
+                <FleetPanel
+                  fleet={fleet}
+                  fleetError={fleetError}
+                  onRefreshFleet={pollFleet}
+                  onStatus={setStatus}
+                />
+              </aside>
+            ) : (
               <RightDrawer
                 open={drawerOpen}
                 activeTab={drawerTab}
@@ -4170,8 +4097,8 @@ export function App() {
                 onResizeWidth={setDrawerWidth}
                 renderBody={renderDrawerTab}
               />
-            </div>
-          )}
+            )}
+          </div>
         </div>
 
         <SettingsModal
@@ -4200,8 +4127,10 @@ export function App() {
           onOpenLanding={openLandingIfCurrent}
           updaterState={updaterState}
           theme={theme}
+          appearance={appearance}
+          onAppearance={handleAppearance}
           layout={layout}
-          layoutError={layoutError}
+          layoutError={null}
           reduceMotion={reduceMotion}
           memoryForm={memoryForm}
           pendingProposals={pendingProposals}
@@ -4237,6 +4166,7 @@ export function App() {
           sessions={v2Sessions}
           aliases={v2Catalog?.aliases ?? []}
           reduceMotion={reduceMotion}
+          hasTeamActivity={hasTeamActivity}
           onClose={closeModal}
           onSelectSession={setActiveSessionId}
           onCreateSession={(pid) => void createSessionInProject(pid)}
@@ -4273,81 +4203,39 @@ export function App() {
             onStatus={setStatus}
           />
         )}
-      </div>
 
-      <div className="status-strip" role="status">
-        {visibleStatusText}
-      </div>
-    </div>
-  );
-}
-
-function BrandMark() {
-  return (
-    <svg className="brand-mark" viewBox="0 0 22 22" aria-hidden="true">
-      <rect width="22" height="22" rx="6.5" />
-      <path d="M5.5 7.5 8.25 14.5 11 8.75l2.75 5.75 2.75-7" />
-    </svg>
-  );
-}
-
-/**
- * Host-owned connection identity pill. Never reads theme variables.
- */
-function HostIdentity({ ping, link }: { ping: PingInfo | null; link: "ok" | "wait" | "error" }) {
-  const [open, setOpen] = useState(false);
-  const pill = useRef<HTMLButtonElement>(null);
-  const workspace = ping?.workspace ?? "未核验";
-  const account = ping?.accountId ?? "未核验";
-  const pid = ping?.pid ?? "—";
-  return (
-    <div
-      className="host-identity-anchor"
-      onBlur={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
-      }}
-      onKeyDown={(e) => {
-        if (e.key !== "Escape" || !open) return;
-        setOpen(false);
-        pill.current?.focus();
-      }}
-    >
-      <button
-        ref={pill}
-        type="button"
-        className="host-trust-badge host-identity"
-        data-daemon-role={ping?.daemonRoleMode ?? undefined}
-        aria-expanded={open}
-        aria-controls="host-identity-card"
-        title="查看完整连接身份"
-        onClick={() => setOpen((cur) => !cur)}
-      >
-        <span className={`host-dot host-dot-${link}`} />
-        <span className="host-identity-main">工作区 {workspace}</span>
-        <span className="host-identity-part">账户 {account}</span>
-        <span className="host-identity-part">wovrad PID {pid}</span>
-        {ping?.daemonRoleMode === "paired-remote" && (
-          <span className="host-identity-part">paired-remote</span>
+        {visibleErrorToast && (
+          <div
+            className="error-toast motion-popover"
+            role="alert"
+            data-toast="error"
+            onMouseEnter={() => setToastHovered(true)}
+            onMouseLeave={() => setToastHovered(false)}
+          >
+            <div className="error-toast-head">
+              <span className="error-toast-summary">{visibleErrorToast.summary}</span>
+              <button
+                type="button"
+                className="ghost error-toast-close"
+                aria-label="关闭"
+                onClick={() => setErrorToast(null)}
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="m4.5 4.5 7 7m0-7-7 7" />
+                </svg>
+              </button>
+            </div>
+            {visibleErrorToast.detail && (
+              <details
+                className="error-toast-details"
+                onToggle={(e) => setToastExpanded(e.currentTarget.open)}
+              >
+                <summary>详情</summary>
+                <pre data-toast-detail="true">{visibleErrorToast.detail}</pre>
+              </details>
+            )}
+          </div>
         )}
-      </button>
-      <div
-        id="host-identity-card"
-        className="host-identity-card"
-        role="group"
-        aria-label="连接身份"
-        tabIndex={-1}
-        hidden={!open}
-      >
-        <dl className="host-binding">
-          <dt>工作区</dt>
-          <dd>{workspace}</dd>
-          <dt>账户</dt>
-          <dd>{account}</dd>
-          <dt>wovrad PID</dt>
-          <dd>{pid}</dd>
-          <dt>运行模式</dt>
-          <dd>{ping?.daemonRoleMode ?? "未报告"}</dd>
-        </dl>
       </div>
     </div>
   );
@@ -4430,7 +4318,7 @@ function useGraphDetail(
           if (wanted.current?.id === want.id) setDetail(next);
         }
       } catch (err) {
-        onStatus(`加载任务图详情失败: ${errorText(err)}`);
+        onStatus(`加载任务详情失败: ${errorText(err)}`);
         window.setTimeout(() => setRetry((n) => n + 1), 3_000);
       } finally {
         running.current = false;

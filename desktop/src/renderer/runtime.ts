@@ -135,7 +135,7 @@ export const needsRuntime = (project: V2Project | null, session: V2Session | nul
   isStrict(project) && session !== null && session.runtime_version === 0;
 
 export const NEEDS_RUNTIME =
-  "高敏项目要先为这个对话选择引擎和模型，才能发送。之后每条消息都会先请你批准，再在本机执行。";
+  "高敏感项目需先选择模型，之后每条消息执行前都需要批准";
 
 /** The conversation to show: the wanted one if it exists, else another one that does. */
 export function pickSession(sessions: V2Session[], wanted: string | null): string {
@@ -145,35 +145,33 @@ export function pickSession(sessions: V2Session[], wanted: string | null): strin
 }
 
 const REFUSALS: Record<string, string> = {
-  ERR_PROVIDER_NOT_INSTALLED: "这个引擎没有安装",
-  ERR_PROVIDER_NOT_AUTHENTICATED: "这个引擎还没有登录，请先在「账号」中登录",
-  ERR_MODEL_NOT_IN_CATALOG: "当前目录里没有这个模型",
-  ERR_MODEL_UNAVAILABLE: "无法确认你的账号可以使用这个模型",
-  ERR_MODEL_REQUIRED: "需要先选择模型",
-  ERR_EFFORT_UNSUPPORTED: "这个模型不支持所选的思考深度",
-  ERR_HARNESS_UNAVAILABLE: "这个引擎不能用于对话",
-  ERR_V2_CONFLICT: "对话设置刚被改过，请再试一次",
-  ERR_SUBSCRIPTION_TOKEN_UNAVAILABLE:
-    "没有读到这个引擎的订阅登录凭据（只有 API Key，或凭据只在系统钥匙串里），标准项目不能使用它",
-  ERR_LOGIN_EXPIRED: "这个引擎的登录已过期，自动续期没有成功，请在「账号」中重新登录",
-  ERR_STRICT_RUNTIME_REQUIRED: "高敏项目要先为这个对话选择引擎和模型，消息没有发送",
-  ERR_LOGIN_EXPIRES_SOON:
-    "这个引擎的登录马上到期，自动续期没有成功，请在「账号」中重新登录",
-  ERR_POLICY_CHANGED: "项目的安全级别已改变，没有执行。仍然需要的话，请确认后重新发送",
-  ERR_PROJECT_AMBIGUOUS: "有几个项目共用这个目录，无法确定按哪个安全级别执行。请只让其中一个使用它",
-  ERR_PROJECT_MISMATCH: "这个目录不属于这个项目，没有执行",
-  ERR_PROJECT_UNKNOWN: "不确定这个任务属于哪个项目，没有执行，请重新启动它",
-  ERR_STRICT_UNSUPPORTED: "高敏项目不能使用这个引擎：它没有严格代理通道",
-  ERR_STRICT_CREDENTIAL_MISSING: "高敏项目需要这个引擎的 API Key，本机还没有配置",
-  ERR_STRICT_MODEL_UNPRICED: "高敏项目不能使用这个模型：没有它的价格，无法控制预算",
-  ERR_STRICT_APPROVAL_REQUIRED: "高敏项目的任务需要先在窗口上方批准",
-  ERR_APPROVAL_OUTDATED: "这次审批已经处理过，或项目策略已改变，没有执行",
-  ERR_PROJECT_ARCHIVED: "这个项目已归档",
-  ERR_SESSION_DELETED: "这个对话已删除",
-  ERR_SESSION_BUSY: "这个对话的任务没有及时停下，没有删除，请稍后再试",
-  ERR_TUNNEL_STILL_OPEN: "还有订阅连接没有断开，项目保持原来的安全级别，请稍后再试",
-  ERR_APPROVAL_REJECTED: "你拒绝了这次执行",
-  ERR_INTERRUPTED: "执行被中断，可以重新发送",
+  ERR_PROVIDER_NOT_INSTALLED: "未安装对应工具",
+  ERR_PROVIDER_NOT_AUTHENTICATED: "尚未登录，请先在账号设置中登录",
+  ERR_MODEL_NOT_IN_CATALOG: "当前列表里没有这个模型",
+  ERR_MODEL_UNAVAILABLE: "当前账号无法使用这个模型",
+  ERR_MODEL_REQUIRED: "请先选择模型",
+  ERR_EFFORT_UNSUPPORTED: "该模型不支持所选思考深度",
+  ERR_HARNESS_UNAVAILABLE: "该模型服务暂不可用于对话",
+  ERR_V2_CONFLICT: "对话设置已被更新，请重试",
+  ERR_SUBSCRIPTION_TOKEN_UNAVAILABLE: "未读取到有效的账号登录凭据，标准项目无法使用",
+  ERR_LOGIN_EXPIRED: "登录已过期，请在账号设置中重新登录",
+  ERR_STRICT_RUNTIME_REQUIRED: "高敏感项目需先选择模型，消息未发送",
+  ERR_LOGIN_EXPIRES_SOON: "登录即将到期，请在账号设置中重新登录",
+  ERR_POLICY_CHANGED: "项目安全级别已变化，请确认后重试",
+  ERR_PROJECT_AMBIGUOUS: "多个项目指向同一目录，无法确定安全级别",
+  ERR_PROJECT_MISMATCH: "该目录不属于当前项目，未执行",
+  ERR_PROJECT_UNKNOWN: "无法确定所属项目，未执行",
+  ERR_STRICT_UNSUPPORTED: "高敏感项目不支持此工具：缺少严格代理通道",
+  ERR_STRICT_CREDENTIAL_MISSING: "高敏感项目缺少所需的 API Key",
+  ERR_STRICT_MODEL_UNPRICED: "高敏感项目无法使用无计费标准的模型",
+  ERR_STRICT_APPROVAL_REQUIRED: "高敏感项目需先在顶部批准后再执行",
+  ERR_APPROVAL_OUTDATED: "该审批已失效或策略已变更",
+  ERR_PROJECT_ARCHIVED: "项目已归档",
+  ERR_SESSION_DELETED: "对话已删除",
+  ERR_SESSION_BUSY: "对话仍有任务在停止中，请稍后重试",
+  ERR_TUNNEL_STILL_OPEN: "仍有连接未断开，项目保持原安全级别，请稍后重试",
+  ERR_APPROVAL_REJECTED: "已拒绝此次执行",
+  ERR_INTERRUPTED: "执行已中断，可重新发送",
 };
 
 /** An error of wovrad in the user's words, with its code. */

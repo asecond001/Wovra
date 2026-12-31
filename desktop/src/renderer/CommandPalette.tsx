@@ -6,9 +6,10 @@ import type { SettingsTab } from "./SettingsModal";
 
 export interface PaletteItem {
   id: string;
-  group: "对话" | "项目" | "模型别名" | "命令";
+  group: "对话" | "项目" | "模型" | "操作";
   title: string;
-  subtitle: string;
+  subtitle?: string;
+  keywords?: string;
   run: () => void;
 }
 
@@ -18,6 +19,7 @@ export function CommandPalette({
   sessions,
   aliases,
   reduceMotion,
+  hasTeamActivity = false,
   onClose,
   onSelectSession,
   onCreateSession,
@@ -34,6 +36,7 @@ export function CommandPalette({
   sessions: V2Session[];
   aliases: V2ModelAlias[];
   reduceMotion: boolean;
+  hasTeamActivity?: boolean;
   onClose: () => void;
   onSelectSession: (sessionId: string) => void;
   onCreateSession: (projectId: string) => void;
@@ -77,14 +80,12 @@ export function CommandPalette({
     }
     requestAnimationFrame(() => inputRef.current?.focus());
     const onKey = (e: KeyboardEvent) => {
-      // P1 #8: Never close palette while IME composition is active!
       if (ime.composing.current || e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         if (document.activeElement?.closest(".host-stack")) return;
         e.preventDefault();
         finishClose();
       } else if (e.key === "Tab" && dialogRef.current && dialogRef.current.contains(document.activeElement)) {
-        // P1 #9 / P2 #8: Trap Tab only while focus is inside the dialog so HostBar stays navigable after F6.
         const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
           'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])'
         );
@@ -119,7 +120,7 @@ export function CommandPalette({
         id: `sess:${s.session_id}`,
         group: "对话",
         title: s.title,
-        subtitle: `${p?.name ?? s.project_id} · ${s.harness}${s.model ? ` · ${s.model}` : ""}`,
+        subtitle: p?.name,
         run: () => onSelectSession(s.session_id),
       });
     }
@@ -128,7 +129,7 @@ export function CommandPalette({
       list.push({
         id: `proj:${p.project_id}`,
         group: "项目",
-        title: `在 ${p.name} 中新建对话`,
+        title: `在 ${p.name} 中新对话`,
         subtitle: p.repo_path,
         run: () => onCreateSession(p.project_id),
       });
@@ -137,9 +138,10 @@ export function CommandPalette({
     for (const a of aliases) {
       list.push({
         id: `alias:${a.alias}`,
-        group: "模型别名",
-        title: `切换到 @${a.alias}`,
-        subtitle: `${a.harness} · ${a.model_id}${a.effort ? ` (${a.effort})` : ""}`,
+        group: "模型",
+        title: `@${a.alias}`,
+        subtitle: `${a.model_id}${a.effort ? ` · ${a.effort}` : ""}`,
+        keywords: `${a.harness} ${a.model_id}`,
         run: () => onSwitchAlias(a),
       });
     }
@@ -147,72 +149,71 @@ export function CommandPalette({
     list.push(
       {
         id: "cmd:add-project",
-        group: "命令",
-        title: "打开本地项目目录",
-        subtitle: "添加 Git 仓库到工作区",
+        group: "操作",
+        title: "添加项目",
+        keywords: "add project folder git 项目",
         run: onAddProject,
       },
       {
         id: "cmd:drawer-diff",
-        group: "命令",
-        title: "打开变更 Diff 抽屉",
-        subtitle: "CodeMirror 6 大 Diff 与扁平索引检索",
+        group: "操作",
+        title: "打开变更",
+        keywords: "diff changes 变更",
         run: () => onOpenDrawer("diff"),
       },
       {
-        id: "cmd:drawer-workers",
-        group: "命令",
-        title: "打开 Worker 协同抽屉",
-        subtitle: "任务图、隔离 Worker 与组合测试",
-        run: () => onOpenDrawer("workers"),
-      },
-      {
         id: "cmd:drawer-terminal",
-        group: "命令",
-        title: "打开交互式终端 (xterm.js)",
-        subtitle: "本地受控 PTY 与只读安全命令",
+        group: "操作",
+        title: "打开终端",
+        keywords: "terminal shell 终端",
         run: () => onOpenDrawer("terminal"),
-      },
+      }
+    );
+
+    if (hasTeamActivity) {
+      list.push({
+        id: "cmd:drawer-team",
+        group: "操作",
+        title: "打开协同",
+        keywords: "team 协同",
+        run: () => onOpenDrawer("team"),
+      });
+    }
+
+    list.push(
       {
         id: "cmd:toggle-sidebar",
-        group: "命令",
-        title: "折叠 / 展开左侧栏",
-        subtitle: "切换专注工作模式",
+        group: "操作",
+        title: "收起或展开侧栏",
+        keywords: "sidebar 侧栏",
         run: onToggleSidebar,
       },
       {
         id: "cmd:settings-accounts",
-        group: "命令",
-        title: "打开订阅账号与模型别名",
-        subtitle: "登录 Claude / Codex / Antigravity 与额度",
+        group: "操作",
+        title: "账号设置",
+        keywords: "account model 账号 模型",
         run: () => onOpenSettings("accounts"),
       },
       {
         id: "cmd:settings-devices",
-        group: "命令",
-        title: "打开设备与配对中心",
-        subtitle: "管理远程设备、QR 邀请与审批",
+        group: "操作",
+        title: "设备设置",
+        keywords: "device pair 设备 配对",
         run: () => onOpenSettings("devices"),
       },
       {
-        id: "cmd:settings-fleet",
-        group: "命令",
-        title: "打开多机 Fleet 与备份",
-        subtitle: "查看 Runner 节点、备份校验与演练",
-        run: () => onOpenSettings("fleet"),
-      },
-      {
         id: "cmd:settings-memory",
-        group: "命令",
-        title: "打开记忆中心",
-        subtitle: "审核记忆提案与管理项目记忆",
+        group: "操作",
+        title: "记忆设置",
+        keywords: "memory 记忆",
         run: () => onOpenSettings("memory"),
       },
       {
         id: "cmd:settings-appearance",
-        group: "命令",
-        title: "打开外观与动效设置",
-        subtitle: "主题切换、布局预设与 Reduce Motion",
+        group: "操作",
+        title: "外观设置",
+        keywords: "appearance theme light dark 外观 主题 浅色 深色",
         run: () => onOpenSettings("appearance"),
       }
     );
@@ -220,13 +221,18 @@ export function CommandPalette({
     const q = query.trim().toLowerCase();
     if (!q) return list.slice(0, 18);
     return list
-      .filter((item) => `${item.group} ${item.title} ${item.subtitle}`.toLowerCase().includes(q))
+      .filter((item) =>
+        `${item.group} ${item.title} ${item.subtitle ?? ""} ${item.keywords ?? ""}`
+          .toLowerCase()
+          .includes(q)
+      )
       .slice(0, 18);
   }, [
     projects,
     sessions,
     aliases,
     query,
+    hasTeamActivity,
     onSelectSession,
     onCreateSession,
     onSwitchAlias,
@@ -236,7 +242,6 @@ export function CommandPalette({
     onToggleSidebar,
   ]);
 
-  // P2 #17: Clamp active index when items shrink and scroll highlighted option into view.
   const safeIdx = items.length === 0 ? 0 : Math.min(activeIdx, items.length - 1);
 
   useEffect(() => {
@@ -270,7 +275,7 @@ export function CommandPalette({
         ref={dialogRef}
         className="palette-dialog motion-dialog"
         role="dialog"
-        aria-label="全局快捷搜索"
+        aria-label="搜索"
         data-closing={closing ? "true" : "false"}
       >
         <div className="palette-input-row">
@@ -282,12 +287,11 @@ export function CommandPalette({
             ref={inputRef}
             autoFocus
             data-input="command-palette"
-            aria-label="搜索项目、对话、模型或命令"
+            aria-label="搜索对话、项目或操作"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             {...ime.handlers}
             onKeyDown={(e) => {
-              // P1 #8: Unified IME guard before all palette navigation/execution keys.
               if (ime.isComposing(e)) return;
               if (e.key === "Escape") {
                 e.preventDefault();
@@ -303,7 +307,7 @@ export function CommandPalette({
                 execute(items[safeIdx]);
               }
             }}
-            placeholder="搜索项目、对话、@模型别名 或 命令…"
+            placeholder="搜索对话、项目或操作"
           />
           {hasHostApproval && onJumpToHostBar && (
             <button
@@ -320,7 +324,7 @@ export function CommandPalette({
 
         <div ref={listRef} className="palette-list wv-scrollable" role="listbox" aria-label="搜索结果">
           {items.length === 0 ? (
-            <div className="palette-empty">没有匹配的项目、对话或命令</div>
+            <div className="palette-empty">无匹配结果</div>
           ) : (
             items.map((item, idx) => (
               <button
@@ -336,7 +340,7 @@ export function CommandPalette({
                 <span className="palette-group">{item.group}</span>
                 <span className="palette-main">
                   <strong>{item.title}</strong>
-                  <span>{item.subtitle}</span>
+                  {item.subtitle && <span>{item.subtitle}</span>}
                 </span>
               </button>
             ))
