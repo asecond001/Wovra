@@ -141,21 +141,23 @@ export function resolveActiveHostApproval(
   return { active, others, ordered: [active, ...others] };
 }
 
-/** Compact collapsed switcher row for additional pending approvals (never renders decision buttons). */
+/**
+ * Switcher for several pending approvals (never renders decision buttons). While its list is open
+ * the caller hides the card: in a small window the two would leave buttons without their subject.
+ */
 export function HostApprovalQueueBar({
   items,
+  open,
+  onToggle,
   onSelect,
 }: {
+  /** Everything that waits, the card on screen first. */
   items: HostApprovalQueueItem[];
+  open: boolean;
+  onToggle: () => void;
   onSelect: (key: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
-
-  useEffect(() => {
-    if (items.length === 0) setOpen(false);
-  }, [items.length]);
-
-  if (items.length === 0) return null;
+  if (items.length < 2) return null;
 
   return (
     <div className="host-queue-bar" data-host="approval-queue">
@@ -164,12 +166,12 @@ export function HostApprovalQueueBar({
         className="host-queue-toggle"
         data-host="approval-queue-toggle"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={onToggle}
       >
         <span className="host-queue-chevron" aria-hidden="true">
           {open ? "▾" : "▸"}
         </span>
-        <span>还有 {items.length} 项待批准</span>
+        <span>{open ? `${items.length} 项待批准` : `还有 ${items.length - 1} 项待批准`}</span>
       </button>
       {open && (
         <div className="host-queue-list" data-host="approval-queue-list" role="list">
@@ -182,10 +184,7 @@ export function HostApprovalQueueBar({
               data-host="approval-queue-item"
               data-host-queue-key={item.key}
               data-host-queue-kind={item.kind}
-              onClick={() => {
-                setOpen(false);
-                onSelect(item.key);
-              }}
+              onClick={() => onSelect(item.key)}
             >
               <span className="host-queue-type">{item.typeLabel}</span>
               <span className="host-queue-title">{item.title}</span>

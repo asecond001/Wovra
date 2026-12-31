@@ -502,6 +502,7 @@ export function App() {
   activeApprovalKeyRef.current = activeApprovalKey;
   const [approvalActivationSeq, setApprovalActivationSeq] = useState(0);
   const hostApprovalItemsRef = useRef<HostApprovalQueueItem[]>([]);
+  const [approvalListWanted, setApprovalListWanted] = useState(false);
   const [pendingApprovalFocus, setPendingApprovalFocus] = useState<{
     key: string;
     kind: HostApprovalKind;
@@ -3611,10 +3612,16 @@ export function App() {
   ]);
   hostApprovalItemsRef.current = hostApprovalItems;
 
-  const { active: activeHostApproval, others: otherHostApprovals } = useMemo(
+  const { active: activeHostApproval, ordered: orderedHostApprovals } = useMemo(
     () => resolveActiveHostApproval(hostApprovalItems, activeApprovalKey),
     [hostApprovalItems, activeApprovalKey]
   );
+
+  // The open list stands in for the card, whose reading gates start over when it comes back.
+  const approvalListOpen = approvalListWanted && hostApprovalItems.length > 1;
+  useEffect(() => {
+    if (hostApprovalItems.length < 2) setApprovalListWanted(false);
+  }, [hostApprovalItems.length]);
 
   // Latch the currently displayed card before paint so newly arriving approvals never displace it;
   // when the active card disappears or switches, bump activation seq to recalculate 700ms & scroll gates.
@@ -3694,6 +3701,7 @@ export function App() {
       return;
     }
 
+    setApprovalListWanted(false);
     const cur = document.activeElement;
     if (cur instanceof HTMLElement && !hostStackRef.current?.contains(cur)) {
       modalReturnFocusRef.current = cur;
@@ -4517,7 +4525,7 @@ export function App() {
             </details>
           </HostAlert>
         )}
-        {activeHostApproval?.kind === "strict" && activeStrictApproval && (
+        {!approvalListOpen && activeHostApproval?.kind === "strict" && activeStrictApproval && (
           <HostStrictApprovalBar
             approvals={[activeStrictApproval]}
             projects={v2Projects}
@@ -4528,7 +4536,7 @@ export function App() {
             onDecide={(d) => void decideApproval(d)}
           />
         )}
-        {activeHostApproval?.kind === "integration" && activeIntegrationTeam && (
+        {!approvalListOpen && activeHostApproval?.kind === "integration" && activeIntegrationTeam && (
           <HostTeamIntegrationBar
             team={activeIntegrationTeam}
             activeProjectId={activeProjectId}
@@ -4546,7 +4554,7 @@ export function App() {
             onApprove={(t, binding) => void handleApproveTeamIntegration(t, binding)}
           />
         )}
-        {overview && activeHostApproval?.kind === "merge" && activeMergeSummary && (
+        {!approvalListOpen && overview && activeHostApproval?.kind === "merge" && activeMergeSummary && (
           <HostApprovalBar
             summary={activeMergeSummary}
             detail={mergeDetail}
@@ -4580,7 +4588,9 @@ export function App() {
           />
         )}
         <HostApprovalQueueBar
-          items={otherHostApprovals}
+          items={orderedHostApprovals}
+          open={approvalListOpen}
+          onToggle={() => setApprovalListWanted(!approvalListOpen)}
           onSelect={handleSelectQueuedApproval}
         />
         {overview && standaloneSummary && !standaloneSummaryNeedsApproval && (

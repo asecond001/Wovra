@@ -8500,6 +8500,7 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         itemCount: number;
         hasTypeAndTitle: boolean;
         hasDecisionButtonsInList: boolean;
+        cardsOrDecisionsBesideList: number;
       }>(`(() => {
         const list = document.querySelector('[data-host="approval-queue-list"]');
         const items = list ? [...list.querySelectorAll('[data-host="approval-queue-item"]')] : [];
@@ -8512,14 +8513,28 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
             text.includes("批准执行") ||
             text.includes("拒绝")
           ),
+          cardsOrDecisionsBesideList: document.querySelectorAll('.host-stack .host-approval-card, .host-stack [data-host="strict-approve"], .host-stack [data-host="strict-reject"]').length,
         };
       })()`);
       equal(
         "phase6 (single-card deck): expanded queue lists type + title with zero approve/reject buttons",
         queueListAudit,
-        { itemCount: 1, hasTypeAndTitle: true, hasDecisionButtonsInList: false }
+        { itemCount: 2, hasTypeAndTitle: true, hasDecisionButtonsInList: false, cardsOrDecisionsBesideList: 0 }
       );
-      await page.click('[data-host="approval-queue-toggle"]');
+      equal(
+        "phase6 (single-card deck): the card comes back whole and locked once the list is closed",
+        await page.js(`(async () => {
+          document.querySelector('[data-host="approval-queue-toggle"]').click();
+          await new Promise((done) => requestAnimationFrame(() => done()));
+          const card = document.querySelector('[data-host="strict-approval"]');
+          return {
+            title: Boolean(card?.querySelector(".host-approval-title")?.textContent?.includes("排在前面的高敏消息")),
+            atTop: card?.querySelector('[data-host-scroll="true"]')?.scrollTop ?? null,
+            locked: ["strict-approve", "strict-reject"].map((n) => card?.querySelector('[data-host="' + n + '"]')?.disabled ?? null),
+          };
+        })()`),
+        { title: true, atTop: 0, locked: [true, true] }
+      );
 
       // Astra final #1 (Entry 1 — Right drawer "查看批准"): promotes team card B ahead of message A,
       // focuses heading (NEVER decision buttons), and triggers fresh 700ms anti-misclick guard.
