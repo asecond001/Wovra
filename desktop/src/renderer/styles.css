@@ -387,13 +387,13 @@ textarea,
   padding-top: 40px;
 }
 
-/* Give open approval cards enough height to inspect target/scope BEFORE acting, even at 900x560. */
+/* Give open approval cards bounded height so timeline & composer stay usable at every viewport. */
 .host-stack:has(
     [data-host="approval"],
     [data-host="strict-approval"],
     [data-host="team-integration-approval"]
   ) {
-  max-height: min(68vh, 480px);
+  max-height: min(40vh, 340px);
 }
 
 .host-stack > * {
@@ -412,6 +412,58 @@ textarea,
   border-left: 3px solid transparent;
   border-radius: 0;
   font: 12.5px/1.45 system-ui, -apple-system, sans-serif;
+}
+
+/* Bounded approval card: independently scrollable content with a sticky action footer. */
+.host-alert.host-approval-card {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  max-height: min(40vh, 340px);
+  overflow: hidden;
+}
+
+[data-platform="mac"] .host-stack > .host-alert.host-approval-card {
+  max-height: calc(min(40vh, 340px) - 33px);
+}
+
+[data-platform="win"] .host-stack > .host-alert.host-approval-card {
+  max-height: calc(min(40vh, 340px) - 41px);
+}
+
+.host-approval-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 14px 6px;
+}
+
+.host-approval-scroll-inner {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.host-approval-footer {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 6px 14px 8px;
+  border-top: 1px solid #2e2e32;
+}
+
+.host-stack[data-host-mode="light"] .host-approval-footer {
+  border-top-color: #e4e4e7;
+}
+
+.host-approval-footer > .host-actions {
+  justify-content: flex-end;
+  width: 100%;
 }
 
 .host-stack > .host-alert + .host-alert {
@@ -552,7 +604,7 @@ textarea,
 }
 
 .host-binding {
-  flex: 1 1 520px;
+  width: 100%;
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
   align-items: baseline;
@@ -695,10 +747,6 @@ textarea,
 
 .host-stack .host-pre {
   max-height: 160px;
-}
-
-.host-stack:has(.host-approval-body-flow) {
-  max-height: min(72vh, 480px);
 }
 
 /* Long strict approval full text flows inside the card's single scroll container (no cramped 120px inner box). */
@@ -1115,9 +1163,9 @@ button.host-secondary:disabled {
 
 /* 2-column compact binding grid from 720px up so all key fields stay visible even at 900x560. */
 @media (min-width: 720px) {
-  .host-alert[data-host="approval"] > .host-binding,
-  .host-alert[data-host="strict-approval"] > .host-binding,
-  .host-alert[data-host="team-integration-approval"] > .host-binding {
+  .host-alert[data-host="approval"] .host-binding,
+  .host-alert[data-host="strict-approval"] .host-binding,
+  .host-alert[data-host="team-integration-approval"] .host-binding {
     grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
     column-gap: 14px;
   }
@@ -1715,13 +1763,12 @@ summary {
 }
 
 /*
- * Short windows (900x560): approvals still show all target/scope bindings cleanly before
- * the action buttons (never squished into a 2-line scrollbox), while non-approval alerts stay compact.
- * Uses `.workbench > .host-stack` specificity so it always wins over legacy narrow-viewport overrides.
+ * Short windows (900x560): bound host-stack to <=168px so message timeline retains >=120px
+ * even with a 6-line draft, while approval cards scroll internally with a sticky action footer.
  */
 @media (max-width: 960px), (max-height: 680px) {
   .workbench > .host-stack {
-    max-height: min(38vh, 220px);
+    max-height: min(30vh, 168px);
   }
 
   .workbench > .host-stack:has(
@@ -1729,14 +1776,40 @@ summary {
       [data-host="strict-approval"],
       [data-host="team-integration-approval"]
     ) {
-    max-height: min(64vh, 360px);
+    max-height: min(30vh, 168px);
+  }
+
+  .workbench > .host-stack > .host-alert.host-approval-card {
+    max-height: min(30vh, 168px);
+    padding: 0;
+  }
+
+  .workbench[data-platform="mac"] > .host-stack > .host-alert.host-approval-card {
+    max-height: min(30vh, 168px);
+  }
+
+  .workbench[data-platform="win"] > .host-stack > .host-alert.host-approval-card {
+    max-height: calc(min(30vh, 168px) - 41px);
+  }
+
+  .workbench > .host-stack .host-approval-scroll {
+    padding: 6px 12px 4px;
+  }
+
+  .workbench > .host-stack .host-approval-scroll-inner {
+    gap: 4px;
+  }
+
+  .workbench > .host-stack .host-approval-footer {
+    padding: 5px 12px 6px;
+    gap: 4px;
   }
 
   .workbench[data-platform="mac"] > .host-stack:not(:empty) {
     padding: 0 0 0 80px;
   }
 
-  .workbench > .host-stack > .host-alert {
+  .workbench > .host-stack > .host-alert:not(.host-approval-card) {
     gap: 4px 10px;
     padding: 7px 12px;
     line-height: 1.35;
@@ -2674,10 +2747,12 @@ summary {
 
 .error-toast {
   position: absolute;
-  top: 48px;
+  top: 46px;
   right: 16px;
   z-index: 55;
-  max-width: min(420px, calc(100% - 32px));
+  max-width: min(380px, calc(100% - 32px));
+  max-height: max(68px, min(176px, calc(100% - 216px)));
+  overflow: hidden;
   padding: 10px 12px;
   background: var(--surface-raised);
   color: var(--fg-primary);
@@ -2698,6 +2773,7 @@ summary {
 }
 
 .error-toast-head {
+  flex-shrink: 0;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -2720,11 +2796,16 @@ summary {
 }
 
 .error-toast-details {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   font-size: 12px;
   color: var(--fg-muted);
 }
 
 .error-toast-details summary {
+  flex-shrink: 0;
   font-size: 12px;
   font-weight: 500;
   color: var(--fg-muted);
@@ -2732,9 +2813,11 @@ summary {
 }
 
 .error-toast-details pre {
+  flex: 1 1 auto;
+  min-height: 0;
   margin: 6px 0 0;
   padding: 8px;
-  max-height: 140px;
+  max-height: 104px;
   overflow: auto;
   border-radius: var(--radius-md);
   background: var(--surface-subtle);

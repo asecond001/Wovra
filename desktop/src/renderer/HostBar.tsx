@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { effortLabel } from "./conversationParts";
 import { errorText } from "./errors";
 import {
   checkTeamIntegrationApproval,
@@ -85,6 +86,17 @@ export function hasValidAllowedPaths(paths: readonly string[]): boolean {
   return paths.some((p) => p !== READONLY_SENTINEL && p.trim().length > 0);
 }
 
+/** Moves a chosen approval to the front of the displayed queue without changing the rest. */
+export function prioritizeApproval(
+  approvals: readonly V2Approval[],
+  prioritizedApprovalId: string | null
+): V2Approval[] {
+  if (!prioritizedApprovalId || approvals.length <= 1) return [...approvals];
+  const idx = approvals.findIndex((a) => a.approval_id === prioritizedApprovalId);
+  if (idx <= 0) return [...approvals];
+  return [approvals[idx], ...approvals.slice(0, idx), ...approvals.slice(idx + 1)];
+}
+
 /** Formats allowed_paths honestly: only reports read-only when it is strictly `[.wovra-readonly-sentinel]`. */
 export function formatAllowedPaths(paths: readonly string[]): string {
   if (paths.length === 0) return "未提供允许修改的范围";
@@ -95,6 +107,17 @@ export function formatAllowedPaths(paths: readonly string[]): string {
   if (real.length === 0) return "未提供允许修改的范围";
   if (real.includes(".")) return "工作目录里的所有文件";
   return real.join("、");
+}
+
+/** Formats model + optional effort in Chinese matching the composer picker. */
+export function formatModelWithEffort(
+  harness: string,
+  model: string,
+  effort: string | null | undefined
+): string {
+  const base = `${harness} · ${model}`;
+  if (!effort?.trim()) return base;
+  return `${base} · ${effortLabel(effort.trim())}`;
 }
 
 /**
@@ -390,40 +413,141 @@ export function formatDiffStatSummary(diffStat: string): string {
 }
 
 const RAW_TASK_ID_RE = /^(?:turn|graph|task|team|exec|node|worker|m1|m3)-[a-z0-9_-]{6,}$/i;
+/** Matches daemon `active_update_blockers` team detail: `team team-<id> (<goal>)`. */
+const TEAM_BLOCKER_DETAIL_RE = /^team\s+team-[a-z0-9_-]+\s*(?:\((.+)\))?$/i;
 
-/** Resolves a human-readable label for a running task blocking an update restart without guessing. */
+/**
+ * Resolves a human-readable label for a running task blocking an update restart:
+ * - Resolves linked project & conversation when known (never guessing an unrelated conversation).
+ * - Never exposes raw internal IDs (`team-...`, `turn-...`, `graph-...`).
+ * - When a team's conversation cannot be identified, shows the readable goal and states clearly
+ *   that the corresponding conversation could not be identified.
+ */
 export function describeActiveTask(
   task: ActiveTaskRef,
   sessions: readonly V2Session[],
   graphs: readonly GraphSummary[],
-  teams: readonly V2TeamRun[]
+  teams: readonly V2TeamRun[],
+  projects: readonly V2Project[] = []
 ): string {
-  const graph = graphs.find((g) => g.id === task.id);
-  if (graph?.title?.trim()) return graph.title.trim();
-
   const team = teams.find((t) => t.team_id === task.id);
   if (team) {
+    const project = projects.find((p) => p.project_id === team.project_id);
     const sess = sessions.find((s) => s.session_id === team.session_id);
-    if (sess?.title?.trim()) return sess.title.trim();
-    if (team.goal?.trim()) return team.goal.trim();
+    if (project && sess?.title?.trim()) {
+      return `${project.name} · ${sess.title.trim()}`;
+    }
+    if (sess?.title?.trim()) {
+      return sess.title.trim();
+    }
+    const goal = team.goal?.trim();
+    if (project && goal) {
+      return `${project.name} · ${goal}（未能识别对应对话）`;
+    }
+    if (goal) {
+      return `${goal}（未能识别对应对话）`;
+    }
+    return "1 个正在进行的协同任务（未能识别对应对话）";
   }
+
+  const graph = graphs.find((g) => g.id === task.id);
+  if (graph?.title?.trim()) return graph.title.trim();
 
   const bySessionId = sessions.find(
     (s) => s.session_id === task.id || (task.detail && task.detail.includes(s.session_id))
   );
-  if (bySessionId?.title?.trim()) return bySessionId.title.trim();
+  if (bySessionId?.title?.trim()) {
+    const project = projects.find((p) => p.project_id === bySessionId.project_id);
+    return project ? `${project.name} · ${bySessionId.title.trim()}` : bySessionId.title.trim();
+  }
+
+  // Parse daemon team blocker format `team team-<id> (<goal>)` without exposing the internal ID.
+  const detailText = (task.detail || task.title || "").trim();
+  const teamMatch = detailText.match(TEAM_BLOCKER_DETAIL_RE);
+  if (teamMatch) {
+    const goal = teamMatch[1]?.trim() ?? "";
+    return goal ? `${goal}（未能识别对应对话）` : "1 个正在进行的协同任务（未能识别对应对话）";
+  }
 
   const rawTitle = task.title?.trim() ?? "";
-  if (rawTitle && rawTitle !== task.id && !RAW_TASK_ID_RE.test(rawTitle)) {
+  if (
+    rawTitle &&
+    rawTitle !== task.id &&
+    !RAW_TASK_ID_RE.test(rawTitle) &&
+    !/\b(?:team|turn|graph|exec)-[a-z0-9_-]{6,}\b/i.test(rawTitle)
+  ) {
     return rawTitle;
   }
 
-  return "1 个正在进行的任务";
+  return "1 个正在进行的任务（未能识别对应对话）";
 }
 
 function shortRefName(ref: string | null | undefined): string {
   if (!ref) return "未提供";
   return ref.replace(/^refs\/heads\//, "");
+}
+
+/**
+ * Tracks whether the user has viewed to the end of an approval card's scrollable body.
+ * - Bound strictly to `contentKey`: changing the card or its content re-evaluates immediately.
+ * - If the content fits without scrolling, unlocks immediately (zero extra steps).
+ * - If the card overflows (including after resizing down to 900x560), stays locked until scrolled
+ *   to the bottom.
+ */
+function useScrollToEndGate(contentKey: string, enabled: boolean) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const [state, setState] = useState<{ key: string; scrolled: boolean } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!enabled) {
+      setState(null);
+      return;
+    }
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const evaluate = (fromScroll: boolean) => {
+      const node = scrollRef.current;
+      if (!node) return;
+      const overflows = node.scrollHeight > node.clientHeight + 4;
+      const atEnd = node.scrollTop + node.clientHeight >= node.scrollHeight - 8;
+      if (!overflows) {
+        setState((prev) =>
+          prev?.key === contentKey && prev.scrolled
+            ? prev
+            : { key: contentKey, scrolled: false }
+        );
+      } else if (atEnd) {
+        setState({ key: contentKey, scrolled: true });
+      } else if (!fromScroll) {
+        // If viewport/content changed so it now overflows and user had only "fit" before (not scrolled), re-lock!
+        setState((prev) => (prev?.key === contentKey && prev.scrolled ? prev : null));
+      }
+    };
+
+    evaluate(false);
+    const raf = window.requestAnimationFrame(() => evaluate(false));
+    const onScroll = () => evaluate(true);
+    const onResize = () => evaluate(false);
+    el.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onResize);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => evaluate(false)) : null;
+    if (ro) {
+      ro.observe(el);
+      if (innerRef.current) ro.observe(innerRef.current);
+    }
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      el.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onResize);
+      ro?.disconnect();
+    };
+  }, [contentKey, enabled]);
+
+  const needsScroll = enabled && state?.key !== contentKey;
+  return { scrollRef, innerRef, needsScroll };
 }
 
 export function HostAlert({
@@ -438,6 +562,40 @@ export function HostAlert({
   return (
     <div className={`host-alert host-${tone}`} data-host={name} role={tone === "ok" ? "status" : "alert"}>
       {children}
+    </div>
+  );
+}
+
+/** Shared bounded approval card shell: scrollable body on top, fixed action footer at bottom. */
+function HostApprovalCard({
+  tone,
+  name,
+  scrollRef,
+  innerRef,
+  body,
+  footer,
+}: {
+  tone: Tone;
+  name: string;
+  scrollRef: React.RefObject<HTMLDivElement | null>;
+  innerRef: React.RefObject<HTMLDivElement | null>;
+  body: ReactNode;
+  footer: ReactNode;
+}) {
+  return (
+    <div
+      className={`host-alert host-${tone} host-approval-card`}
+      data-host={name}
+      role="alert"
+    >
+      <div className="host-approval-scroll" ref={scrollRef} data-host-scroll="true">
+        <div className="host-approval-scroll-inner" ref={innerRef}>
+          {body}
+        </div>
+      </div>
+      <div className="host-approval-footer" data-host-footer="true">
+        {footer}
+      </div>
     </div>
   );
 }
@@ -532,6 +690,7 @@ export function HostApprovalBar({
   /** The other repository the user has explicitly accepted as the target. */
   const [confirmed, setConfirmed] = useState<string | null>(null);
   const [expandedFiles, setExpandedFiles] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const binding = pendingBinding(summary);
   const integration = detail?.id === summary.id ? detail.integration : null;
   const status = integration?.status ?? summary.integration_status;
@@ -540,6 +699,7 @@ export function HostApprovalBar({
 
   useEffect(() => {
     setExpandedFiles(false);
+    setDetailsOpen(false);
   }, [fileListKey]);
 
   const effectiveDiff = (diffText ?? integration?.diff ?? "").trim();
@@ -548,10 +708,23 @@ export function HostApprovalBar({
     [effectiveDiff]
   );
 
+  const showApprovalCard = Boolean(binding || status === "unverified");
+  const scrollKey = [
+    summary.id,
+    integration?.candidate_id ?? "",
+    binding?.candidate_sha ?? "",
+    status ?? "",
+    effectiveDiff.length,
+    diffSummary.files.length,
+    expandedFiles ? "1" : "0",
+    detailsOpen ? "1" : "0",
+  ].join("|");
+  const { scrollRef, innerRef, needsScroll } = useScrollToEndGate(scrollKey, showApprovalCard);
+
   const outcome = status && status !== "verified_candidate" ? describeOutcome(status) : null;
 
   // Non-paused outcomes without an open approval render a single status banner.
-  if (!binding && status !== "unverified") {
+  if (!showApprovalCard) {
     if (!outcome) return null;
     return (
       <HostAlert tone={outcome.tone} name="integration">
@@ -560,7 +733,7 @@ export function HostApprovalBar({
         {integration?.message && <span>{integration.message}</span>}
         {status === "hand_off_required" && (
           <span className="host-mono" data-host="hand-off">
-            {integration?.published_ref ?? summary.target_ref} → {summary.target_branch}
+            {shortRefName(integration?.published_ref ?? summary.target_ref)} → {shortRefName(summary.target_branch)}
           </span>
         )}
         {integration?.output && (
@@ -607,144 +780,163 @@ export function HostApprovalBar({
         : null;
 
   const tone: Tone = paused || !binding ? "warn" : "pending";
+  const footerReason = !paused ? (blocked ?? (needsScroll ? "看完后可批准" : null)) : null;
 
   return (
-    <HostAlert tone={tone} name="approval">
-      <div className="host-approval-head">
-        <strong>
-          {paused && outcome ? (
-            <span data-outcome={status}>{outcome.text}</span>
-          ) : (
-            <>
-              {binding ? "待批准合并" : "无法批准"}：{summary.title || summary.id}
-            </>
-          )}
-        </strong>
-        {paused && <span className="host-dim">{summary.title || summary.id}</span>}
-        {!paused && outcome && (
-          <span className="host-dim" data-outcome={status}>
-            {outcome.text}
-          </span>
-        )}
-      </div>
-
-      {pausedGuidance && (
-        <div className="host-pause-guide" data-host="merge-pause-guide">
-          <span>{pausedGuidance}</span>
-          {integration?.message && <span className="host-dim">（{integration.message}）</span>}
-        </div>
-      )}
-
-      <dl className="host-binding">
-        <dt>改动范围</dt>
-        <dd data-host="merge-diff-summary">
-          <span>{diffOverview}</span>
-          {review === "complete" && diffSummary.files.length > 0 && (
-            <div className="host-file-list">
-              {(expandedFiles ? diffSummary.files : diffSummary.files.slice(0, 6)).map((f) => (
-                <span key={`${f.kind}:${f.oldPath ?? ""}:${f.path}`} className="host-file-pill">
-                  {formatDiffFilePill(f)}
-                </span>
-              ))}
-              {diffSummary.files.length > 6 && (
-                <button
-                  type="button"
-                  className="host-link"
-                  data-host="toggle-merge-files"
-                  aria-expanded={expandedFiles}
-                  onClick={() => setExpandedFiles((v) => !v)}
-                >
-                  {expandedFiles ? "收起" : `展开全部 ${diffSummary.files.length} 个文件`}
-                </button>
+    <HostApprovalCard
+      tone={tone}
+      name="approval"
+      scrollRef={scrollRef}
+      innerRef={innerRef}
+      body={
+        <>
+          <div className="host-approval-head">
+            <strong>
+              {paused && outcome ? (
+                <span data-outcome={status}>{outcome.text}</span>
+              ) : (
+                <>
+                  {binding ? "待批准合并" : "无法批准"}：{summary.title || summary.id}
+                </>
               )}
+            </strong>
+            {paused && <span className="host-dim">{summary.title || summary.id}</span>}
+            {!paused && outcome && (
+              <span className="host-dim" data-outcome={status}>
+                {outcome.text}
+              </span>
+            )}
+          </div>
+
+          {pausedGuidance && (
+            <div className="host-pause-guide" data-host="merge-pause-guide">
+              <span>{pausedGuidance}</span>
+              {integration?.message && <span className="host-dim">（{integration.message}）</span>}
             </div>
           )}
-        </dd>
-        <dt>目标仓库</dt>
-        <dd data-target="repo_path">{summary.repo_path ?? "未提供"}</dd>
-        <dt>{newRef ? "新建分支" : "目标分支"}</dt>
-        <dd data-target="target_ref">{summary.target_ref || "未提供"}</dd>
-        <dt>批准后影响</dt>
-        <dd>
-          {newRef
-            ? `将在目标仓库新建分支 ${shortBranch} 并写入上述改动，不会改动当前工作分支`
-            : `将更新分支 ${shortBranch} 并写入上述改动`}
-        </dd>
-      </dl>
 
-      <details className="host-details" data-host="approval-details">
-        <summary>详情</summary>
-        <dl className="host-binding host-binding-detail">
-          <dt>仓库与账号</dt>
-          <dd>
-            <span data-target="repo_identity">{summary.repo_identity ?? "未提供"}</span> ·{" "}
-            <span data-target="account_id">{target.account}</span>
-          </dd>
-          <dt>候选提交</dt>
-          <dd data-binding="candidate_sha">
-            {binding?.candidate_sha ?? integration?.candidate_sha ?? "无"}
-          </dd>
-          <dt>当前提交</dt>
-          <dd data-binding="expected_target_sha">{targetSha ?? "无"}</dd>
-          <dt>验证摘要</dt>
-          <dd data-binding="test_digest">
-            {integration && !integration.tests_run ? "未运行验证" : (binding?.test_digest ?? "无")}
-          </dd>
-        </dl>
-        {integration?.output && <pre className="host-pre">{integration.output}</pre>}
-      </details>
+          <dl className="host-binding">
+            <dt>改动范围</dt>
+            <dd data-host="merge-diff-summary">
+              <span>{diffOverview}</span>
+              {review === "complete" && diffSummary.files.length > 0 && (
+                <div className="host-file-list">
+                  {(expandedFiles ? diffSummary.files : diffSummary.files.slice(0, 6)).map((f) => (
+                    <span key={`${f.kind}:${f.oldPath ?? ""}:${f.path}`} className="host-file-pill">
+                      {formatDiffFilePill(f)}
+                    </span>
+                  ))}
+                  {diffSummary.files.length > 6 && (
+                    <button
+                      type="button"
+                      className="host-link"
+                      data-host="toggle-merge-files"
+                      aria-expanded={expandedFiles}
+                      onClick={() => setExpandedFiles((v) => !v)}
+                    >
+                      {expandedFiles ? "收起" : `展开全部 ${diffSummary.files.length} 个文件`}
+                    </button>
+                  )}
+                </div>
+              )}
+            </dd>
+            <dt>目标仓库</dt>
+            <dd data-target="repo_path">{summary.repo_path ?? "未提供"}</dd>
+            <dt>{newRef ? "新建分支" : "目标分支"}</dt>
+            <dd data-host="merge-branch-short">{shortBranch}</dd>
+            <dt>批准后影响</dt>
+            <dd>
+              {newRef
+                ? `将在目标仓库新建分支 ${shortBranch} 并写入上述改动，不会改动当前工作分支`
+                : `将更新分支 ${shortBranch} 并写入上述改动`}
+            </dd>
+          </dl>
 
-      {foreign && blocked === null && !paused && (
-        <label className="host-confirm" data-host="foreign-repo">
-          <input
-            type="checkbox"
-            checked={confirmed === confirmKey}
-            onChange={(e) => setConfirmed(e.target.checked ? confirmKey : null)}
-          />
-          目标不是当前项目仓库（当前为 {target.repoPath}），确认合并到上述仓库
-        </label>
-      )}
-
-      <div className="host-actions">
-        {blocked && !paused && (
-          <span className="host-block-reason" data-host="approval-block">
-            {blocked}
-          </span>
-        )}
-        <button
-          className="host-secondary"
-          data-host="inspect-candidate"
-          onClick={onInspect}
-          disabled={!integration?.candidate_id}
-        >
-          查看变更
-        </button>
-        {paused && onRecheck && (
-          <button
-            className="host-secondary"
-            data-host="recheck-merge"
-            disabled={busy}
-            onClick={onRecheck}
+          <details
+            className="host-details"
+            data-host="approval-details"
+            open={detailsOpen}
+            onToggle={(e) => setDetailsOpen(e.currentTarget.open)}
           >
-            {busy ? "检查中…" : "重新检查"}
-          </button>
-        )}
-        <button
-          className="host-approve"
-          data-host="approve"
-          disabled={
-            busy ||
-            paused ||
-            !binding ||
-            blocked !== null ||
-            (foreign && confirmed !== confirmKey)
-          }
-          onClick={() => binding && onApprove(binding)}
-        >
-          {busy ? "处理中…" : "批准合并"}
-        </button>
-      </div>
-    </HostAlert>
+            <summary>详情</summary>
+            <dl className="host-binding host-binding-detail">
+              <dt>完整引用</dt>
+              <dd data-target="target_ref">{summary.target_ref || "未提供"}</dd>
+              <dt>仓库与账号</dt>
+              <dd>
+                <span data-target="repo_identity">{summary.repo_identity ?? "未提供"}</span> ·{" "}
+                <span data-target="account_id">{target.account}</span>
+              </dd>
+              <dt>候选提交</dt>
+              <dd data-binding="candidate_sha">
+                {binding?.candidate_sha ?? integration?.candidate_sha ?? "无"}
+              </dd>
+              <dt>当前提交</dt>
+              <dd data-binding="expected_target_sha">{targetSha ?? "无"}</dd>
+              <dt>验证摘要</dt>
+              <dd data-binding="test_digest">
+                {integration && !integration.tests_run ? "未运行验证" : (binding?.test_digest ?? "无")}
+              </dd>
+            </dl>
+            {integration?.output && <pre className="host-pre">{integration.output}</pre>}
+          </details>
+        </>
+      }
+      footer={
+        <>
+          {foreign && blocked === null && !paused && (
+            <label className="host-confirm" data-host="foreign-repo">
+              <input
+                type="checkbox"
+                checked={confirmed === confirmKey}
+                onChange={(e) => setConfirmed(e.target.checked ? confirmKey : null)}
+              />
+              目标不是当前项目仓库（当前为 {target.repoPath}），确认合并到上述仓库
+            </label>
+          )}
+          <div className="host-actions">
+            {footerReason && (
+              <span className="host-block-reason" data-host="approval-block">
+                {footerReason}
+              </span>
+            )}
+            <button
+              className="host-secondary"
+              data-host="inspect-candidate"
+              onClick={onInspect}
+              disabled={!integration?.candidate_id}
+            >
+              查看变更
+            </button>
+            {paused && onRecheck && (
+              <button
+                className="host-secondary"
+                data-host="recheck-merge"
+                disabled={busy}
+                onClick={onRecheck}
+              >
+                {busy ? "检查中…" : "重新检查"}
+              </button>
+            )}
+            <button
+              className="host-approve"
+              data-host="approve"
+              disabled={
+                busy ||
+                paused ||
+                !binding ||
+                blocked !== null ||
+                needsScroll ||
+                (foreign && confirmed !== confirmKey)
+              }
+              onClick={() => binding && onApprove(binding)}
+            >
+              {busy ? "处理中…" : "批准合并"}
+            </button>
+          </div>
+        </>
+      }
+    />
   );
 }
 
@@ -797,6 +989,11 @@ export function HostStrictApprovalBar({
     text: string;
   } | null>(null);
   const [retrySeq, setRetrySeq] = useState(0);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+
+  useEffect(() => {
+    setDetailsOpen(false);
+  }, [id]);
 
   useEffect(() => {
     if (!id || !abridged) return;
@@ -816,265 +1013,242 @@ export function HostStrictApprovalBar({
     };
   }, [id, abridged, retrySeq, onRead]);
 
-  // Track whether the user has scrolled to the bottom of an abridged non-team approval's full text.
-  const [readToEndId, setReadToEndId] = useState<string | null>(null);
-  const alertAnchorRef = useRef<HTMLDivElement | null>(null);
-  const bodyEndRef = useRef<HTMLSpanElement | null>(null);
-
   const full = read?.id === id ? read : null;
-  const needsScrollRead = Boolean(id && abridged && !isTeam);
+  const teamCtx =
+    a && isTeam
+      ? parseTeamStrictContext(a, full?.status === "loaded" ? full.text : null, teams)
+      : null;
 
-  useEffect(() => {
-    if (!id || !needsScrollRead) {
-      setReadToEndId(null);
-      return;
-    }
-    if (!full || full.status !== "loaded") {
-      setReadToEndId(null);
-      return;
-    }
-
-    const scroller = alertAnchorRef.current?.closest(".host-stack") as HTMLElement | null;
-    const checkReachedEnd = () => {
-      const endEl = bodyEndRef.current;
-      if (!endEl) return;
-      if (!scroller) {
-        setReadToEndId(id);
-        return;
-      }
-      const sRect = scroller.getBoundingClientRect();
-      const eRect = endEl.getBoundingClientRect();
-      if (
-        scroller.scrollHeight <= scroller.clientHeight + 4 ||
-        scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8 ||
-        eRect.bottom <= sRect.bottom + 8
-      ) {
-        setReadToEndId(id);
-      }
-    };
-
-    const raf = window.requestAnimationFrame(checkReachedEnd);
-    scroller?.addEventListener("scroll", checkReachedEnd, { passive: true });
-    window.addEventListener("resize", checkReachedEnd);
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(checkReachedEnd) : null;
-    if (ro && scroller) ro.observe(scroller);
-    if (ro && alertAnchorRef.current) ro.observe(alertAnchorRef.current);
-
-    return () => {
-      window.cancelAnimationFrame(raf);
-      scroller?.removeEventListener("scroll", checkReachedEnd);
-      window.removeEventListener("resize", checkReachedEnd);
-      ro?.disconnect();
-    };
-  }, [id, needsScrollRead, full?.status, full?.text]);
+  const scrollKey = a
+    ? [
+        a.approval_id,
+        full?.status ?? "none",
+        full?.text.length ?? 0,
+        teamCtx?.goal ?? a.title,
+        detailsOpen ? "1" : "0",
+      ].join("|")
+    : "";
+  const { scrollRef, innerRef, needsScroll } = useScrollToEndGate(scrollKey, Boolean(a));
 
   if (!a) return null;
 
   const project = projects.find((p) => p.project_id === a.project_id);
   const scopeValid = hasValidAllowedPaths(a.allowed_paths);
   const allowedLabel = formatAllowedPaths(a.allowed_paths);
-  const teamCtx = isTeam
-    ? parseTeamStrictContext(a, full?.status === "loaded" ? full.text : null, teams)
-    : null;
+  const modelDisplay = formatModelWithEffort(a.harness, a.model, a.effort);
 
   const timingLocked = readable !== a.approval_id;
   const fullLoaded = !abridged || full?.status === "loaded";
-  const scrolledToEnd = !needsScrollRead || readToEndId === a.approval_id;
-  const waitingForFullRead = needsScrollRead && (!fullLoaded || !scrolledToEnd);
-  const waitingForTeamBody = isTeam && abridged && !fullLoaded;
-  const approveLocked =
-    busy || timingLocked || !scopeValid || !fullLoaded || (needsScrollRead && !scrolledToEnd);
+  const approveLocked = busy || timingLocked || !scopeValid || !fullLoaded || needsScroll;
   const rejectLocked = busy || timingLocked;
 
   const approveBlockHint = !scopeValid
     ? "未提供允许修改的范围，无法批准"
-    : waitingForTeamBody
+    : !fullLoaded
       ? full?.status === "error"
         ? "原文读取失败，请重试后再批准"
         : "正在读取原文，读取完成后可批准"
-      : waitingForFullRead
-        ? "看完全文后可批准"
+      : needsScroll
+        ? "看完后可批准"
         : null;
 
   return (
-    <HostAlert tone="pending" name="strict-approval">
-      <div className="host-approval-head" ref={alertAnchorRef}>
-        <strong>
-          {isTeam
-            ? "待批准：协同执行"
-            : `待批准：${a.turn_id ? "回复消息" : "执行任务"}`}
-        </strong>
-        {approvals.length > 1 && (
-          <span className="host-dim">另有 {approvals.length - 1} 项待批准</span>
-        )}
-      </div>
-
-      {isTeam && teamCtx ? (
+    <HostApprovalCard
+      tone="pending"
+      name="strict-approval"
+      scrollRef={scrollRef}
+      innerRef={innerRef}
+      body={
         <>
-          <dl className="host-binding" data-strict-approval={a.approval_id}>
-            <dt>协同目标</dt>
-            <dd className="host-approval-title" data-binding="team_goal">
-              {teamCtx.goal}
-              {teamCtx.goalFromFallback && (
-                <span className="host-dim">（请在「详情」查看原文）</span>
-              )}
-            </dd>
-            <dt>当前阶段</dt>
-            <dd data-binding="team_phase">{teamCtx.phase}</dd>
-            <dt>项目</dt>
-            <dd>{project ? project.name : a.project_id}</dd>
-            <dt>目录</dt>
-            <dd data-binding="work_dir">{a.work_dir}</dd>
-            <dt>允许修改</dt>
-            <dd data-binding="allowed_paths">{allowedLabel}</dd>
-            <dt>模型</dt>
-            <dd data-binding="model">
-              {a.harness} · {a.model}
-              {a.effort ? ` (${a.effort})` : ""}
-            </dd>
-            <dt>预算上限</dt>
-            <dd data-binding="budget_usd">${a.budget_usd.toFixed(2)}</dd>
-          </dl>
-
-          {abridged && !fullLoaded && (
-            <div className="host-approval-more" data-host="strict-team-body-status">
-              {full?.status === "error" ? (
-                <>
-                  <span className="host-block-reason">{full.text}</span>
-                  <button
-                    type="button"
-                    className="host-link"
-                    data-host="strict-read-retry"
-                    onClick={() => setRetrySeq((n) => n + 1)}
-                  >
-                    重试
-                  </button>
-                </>
-              ) : (
-                <span className="host-dim">正在读取发送给模型的原文…</span>
-              )}
-            </div>
-          )}
-
-          <details className="host-details" data-host="strict-details">
-            <summary>详情</summary>
-            <dl className="host-binding host-binding-detail">
-              <dt>协同 ID</dt>
-              <dd data-binding="team_id">
-                {a.team_id}
-                {a.team_execution_id ? ` · ${a.team_execution_id}` : ""}
-              </dd>
-              <dt>策略版本</dt>
-              <dd data-binding="policy_version">第 {a.policy_version} 版</dd>
-            </dl>
-            {full?.status === "loading" && <p className="host-dim">正在读取发送给模型的原文…</p>}
-            {full?.status === "error" && (
-              <div className="host-approval-more">
-                <span className="host-block-reason">{full.text}</span>
-                <button
-                  type="button"
-                  className="host-link"
-                  onClick={() => setRetrySeq((n) => n + 1)}
-                >
-                  重试
-                </button>
-              </div>
+          <div className="host-approval-head">
+            <strong tabIndex={-1} data-host="strict-approval-heading">
+              {isTeam
+                ? "待批准：协同执行"
+                : `待批准：${a.turn_id ? "回复消息" : "执行任务"}`}
+            </strong>
+            {approvals.length > 1 && (
+              <span className="host-dim">另有 {approvals.length - 1} 项待批准</span>
             )}
-            {(full?.status === "loaded" || !a.abridged) && (
-              <pre
-                className="host-pre host-approval-body"
-                data-approval-body={a.approval_id}
-                tabIndex={0}
+          </div>
+
+          {isTeam && teamCtx ? (
+            <>
+              <dl className="host-binding" data-strict-approval={a.approval_id}>
+                <dt>协同目标</dt>
+                <dd className="host-approval-title" data-binding="team_goal">
+                  {teamCtx.goal}
+                  {teamCtx.goalFromFallback && (
+                    <span className="host-dim">（请在「详情」查看原文）</span>
+                  )}
+                </dd>
+                <dt>当前阶段</dt>
+                <dd data-binding="team_phase">{teamCtx.phase}</dd>
+                <dt>项目</dt>
+                <dd>{project ? project.name : a.project_id}</dd>
+                <dt>目录</dt>
+                <dd data-binding="work_dir">{a.work_dir}</dd>
+                <dt>允许修改</dt>
+                <dd data-binding="allowed_paths">{allowedLabel}</dd>
+                <dt>模型</dt>
+                <dd data-binding="model">{modelDisplay}</dd>
+                <dt>预算上限</dt>
+                <dd data-binding="budget_usd">${a.budget_usd.toFixed(2)}</dd>
+              </dl>
+
+              {abridged && !fullLoaded && (
+                <div className="host-approval-more" data-host="strict-team-body-status">
+                  {full?.status === "error" ? (
+                    <>
+                      <span className="host-block-reason">{full.text}</span>
+                      <button
+                        type="button"
+                        className="host-link"
+                        data-host="strict-read-retry"
+                        onClick={() => setRetrySeq((n) => n + 1)}
+                      >
+                        重试
+                      </button>
+                    </>
+                  ) : (
+                    <span className="host-dim">正在读取发送给模型的原文…</span>
+                  )}
+                </div>
+              )}
+
+              <details
+                className="host-details"
+                data-host="strict-details"
+                open={detailsOpen}
+                onToggle={(e) => setDetailsOpen(e.currentTarget.open)}
               >
-                {full?.status === "loaded" ? full.text : a.title}
-              </pre>
-            )}
-          </details>
-        </>
-      ) : (
-        <>
-          <dl className="host-binding" data-strict-approval={a.approval_id}>
-            {!a.abridged && (
-              <>
-                <dt>内容</dt>
-                <dd className="host-approval-title">{a.title}</dd>
-              </>
-            )}
-            <dt>项目</dt>
-            <dd>{project ? project.name : a.project_id}</dd>
-            <dt>目录</dt>
-            <dd data-binding="work_dir">{a.work_dir}</dd>
-            <dt>允许修改</dt>
-            <dd data-binding="allowed_paths">{allowedLabel}</dd>
-            <dt>模型</dt>
-            <dd data-binding="model">
-              {a.harness} · {a.model}
-              {a.effort ? ` (${a.effort})` : ""}
-            </dd>
-            <dt>预算上限</dt>
-            <dd data-binding="budget_usd">${a.budget_usd.toFixed(2)}</dd>
-            <dt>策略版本</dt>
-            <dd data-binding="policy_version">第 {a.policy_version} 版</dd>
-          </dl>
-
-          {a.abridged && (
-            <div className="host-full-section" data-approval-abridged={fullLoaded ? "false" : "true"}>
-              <div className="host-full-meta">
-                <span>完整内容（共 {a.body_chars} 字）</span>
-                {full?.status === "loading" && <span className="host-dim">正在读取全文…</span>}
+                <summary>详情</summary>
+                <dl className="host-binding host-binding-detail">
+                  <dt>协同 ID</dt>
+                  <dd data-binding="team_id">
+                    {a.team_id}
+                    {a.team_execution_id ? ` · ${a.team_execution_id}` : ""}
+                  </dd>
+                  <dt>策略版本</dt>
+                  <dd data-binding="policy_version">第 {a.policy_version} 版</dd>
+                </dl>
+                {full?.status === "loading" && <p className="host-dim">正在读取发送给模型的原文…</p>}
                 {full?.status === "error" && (
-                  <button
-                    type="button"
-                    className="host-link"
-                    data-host="strict-read-retry"
-                    onClick={() => setRetrySeq((n) => n + 1)}
-                  >
-                    重试
-                  </button>
+                  <div className="host-approval-more">
+                    <span className="host-block-reason">{full.text}</span>
+                    <button
+                      type="button"
+                      className="host-link"
+                      onClick={() => setRetrySeq((n) => n + 1)}
+                    >
+                      重试
+                    </button>
+                  </div>
                 )}
-              </div>
-              {full?.status === "error" && (
-                <div className="host-block-reason">{full.text}</div>
+                {(full?.status === "loaded" || !a.abridged) && (
+                  <pre
+                    className="host-pre host-approval-body host-approval-body-flow"
+                    data-approval-body={a.approval_id}
+                    tabIndex={0}
+                  >
+                    {full?.status === "loaded" ? full.text : a.title}
+                  </pre>
+                )}
+              </details>
+            </>
+          ) : (
+            <>
+              <dl className="host-binding" data-strict-approval={a.approval_id}>
+                {!a.abridged && (
+                  <>
+                    <dt>内容</dt>
+                    <dd className="host-approval-title">{a.title}</dd>
+                  </>
+                )}
+                <dt>项目</dt>
+                <dd>{project ? project.name : a.project_id}</dd>
+                <dt>目录</dt>
+                <dd data-binding="work_dir">{a.work_dir}</dd>
+                <dt>允许修改</dt>
+                <dd data-binding="allowed_paths">{allowedLabel}</dd>
+                <dt>模型</dt>
+                <dd data-binding="model">{modelDisplay}</dd>
+                <dt>预算上限</dt>
+                <dd data-binding="budget_usd">${a.budget_usd.toFixed(2)}</dd>
+              </dl>
+
+              {a.abridged && (
+                <div className="host-full-section" data-approval-abridged={fullLoaded ? "false" : "true"}>
+                  <div className="host-full-meta">
+                    <span>完整内容（共 {a.body_chars} 字）</span>
+                    {full?.status === "loading" && <span className="host-dim">正在读取全文…</span>}
+                    {full?.status === "error" && (
+                      <button
+                        type="button"
+                        className="host-link"
+                        data-host="strict-read-retry"
+                        onClick={() => setRetrySeq((n) => n + 1)}
+                      >
+                        重试
+                      </button>
+                    )}
+                  </div>
+                  {full?.status === "error" && (
+                    <div className="host-block-reason">{full.text}</div>
+                  )}
+                  {full?.status === "loaded" && (
+                    <pre
+                      className="host-pre host-approval-body host-approval-body-flow"
+                      data-approval-body={a.approval_id}
+                      tabIndex={0}
+                    >
+                      {full.text}
+                    </pre>
+                  )}
+                </div>
               )}
-              {full?.status === "loaded" && (
-                <pre
-                  className="host-pre host-approval-body host-approval-body-flow"
-                  data-approval-body={a.approval_id}
-                  tabIndex={0}
-                >
-                  {full.text}
-                </pre>
-              )}
-              <span ref={bodyEndRef} className="host-scroll-end" aria-hidden="true" />
-            </div>
+
+              <details
+                className="host-details"
+                data-host="strict-details"
+                open={detailsOpen}
+                onToggle={(e) => setDetailsOpen(e.currentTarget.open)}
+              >
+                <summary>详情</summary>
+                <dl className="host-binding host-binding-detail">
+                  <dt>策略版本</dt>
+                  <dd data-binding="policy_version">第 {a.policy_version} 版</dd>
+                </dl>
+              </details>
+            </>
           )}
         </>
-      )}
-
-      <div className="host-actions">
-        {approveBlockHint && (
-          <span className="host-block-reason" data-host="strict-read-hint">
-            {approveBlockHint}
-          </span>
-        )}
-        <button
-          className="host-secondary"
-          data-host="strict-reject"
-          disabled={rejectLocked}
-          onClick={() => onDecide(approvalDecision(a, false))}
-        >
-          拒绝
-        </button>
-        <button
-          className="host-approve"
-          data-host="strict-approve"
-          disabled={approveLocked}
-          onClick={() => onDecide(approvalDecision(a, true))}
-        >
-          {busy ? "处理中…" : "批准执行"}
-        </button>
-      </div>
-    </HostAlert>
+      }
+      footer={
+        <div className="host-actions">
+          {approveBlockHint && (
+            <span className="host-block-reason" data-host="strict-read-hint">
+              {approveBlockHint}
+            </span>
+          )}
+          <button
+            className="host-secondary"
+            data-host="strict-reject"
+            disabled={rejectLocked}
+            onClick={() => onDecide(approvalDecision(a, false))}
+          >
+            拒绝
+          </button>
+          <button
+            className="host-approve"
+            data-host="strict-approve"
+            disabled={approveLocked}
+            onClick={() => onDecide(approvalDecision(a, true))}
+          >
+            {busy ? "处理中…" : "批准执行"}
+          </button>
+        </div>
+      }
+    />
   );
 }
 
@@ -1116,24 +1290,51 @@ export function HostTeamIntegrationBar({
   onInspectDiff: (team: V2TeamRun) => void;
   onApprove: (team: V2TeamRun, binding: V2TeamApproveIntegrationInput) => void;
 }) {
-  if (!activeProjectId) return null;
-  const awaiting = teams.filter(
-    (t) =>
-      t.project_id === activeProjectId &&
-      t.status === "awaiting_integration" &&
-      Boolean(t.integration_proposal)
-  );
-  if (awaiting.length === 0) return null;
+  const [detailsOpen, setDetailsOpen] = useState(false);
+
+  const awaiting = activeProjectId
+    ? teams.filter(
+        (t) =>
+          t.project_id === activeProjectId &&
+          t.status === "awaiting_integration" &&
+          Boolean(t.integration_proposal)
+      )
+    : [];
   const team = preferredTeamId
     ? (awaiting.find((t) => t.team_id === preferredTeamId) ?? null)
     : null;
+  const proposal = team?.integration_proposal ?? null;
 
-  if (!team) {
+  useEffect(() => {
+    setDetailsOpen(false);
+  }, [team?.team_id, proposal?.candidate_sha]);
+
+  const scrollKey =
+    team && proposal
+      ? [
+          team.team_id,
+          team.version,
+          proposal.candidate_sha,
+          proposal.diff_stat?.length ?? 0,
+          detailsOpen ? "1" : "0",
+          error ?? "",
+        ].join("|")
+      : "";
+  const { scrollRef, innerRef, needsScroll } = useScrollToEndGate(
+    scrollKey,
+    Boolean(team && proposal)
+  );
+
+  if (!activeProjectId || awaiting.length === 0) return null;
+
+  if (!team || !proposal) {
     const first = awaiting[0];
     return (
       <HostAlert tone="pending" name="team-integration-approval">
         <div className="host-approval-head">
-          <strong>有 {awaiting.length} 项协同变更待批准发布</strong>
+          <strong tabIndex={-1} data-host="team-integration-heading">
+            有 {awaiting.length} 项协同变更待批准发布
+          </strong>
         </div>
         <div className="host-actions">
           <button
@@ -1149,7 +1350,6 @@ export function HostTeamIntegrationBar({
     );
   }
 
-  const proposal = team.integration_proposal!;
   const project = projects.find((p) => p.project_id === team.project_id) ?? null;
   const check = checkTeamIntegrationApproval({
     team,
@@ -1164,86 +1364,108 @@ export function HostTeamIntegrationBar({
   });
 
   const statSummary = formatDiffStatSummary(proposal.diff_stat || "");
+  const shortCandidateBranch = shortRefName(proposal.candidate_branch);
+  const shortTargetBranch = shortRefName(proposal.target_branch);
+  const blockReason = check.blockReason ?? (needsScroll ? "看完后可批准" : null);
 
   return (
-    <HostAlert tone="pending" name="team-integration-approval">
-      <div className="host-approval-head">
-        <strong>
-          待批准发布协同候选分支
-          {awaiting.length > 1 ? `（另有 ${awaiting.length - 1} 项）` : ""}
-        </strong>
-        <span className="host-dim">发布为独立分支，目标基线保持不变</span>
-      </div>
-      <dl className="host-binding" data-team-integration-binding={team.team_id}>
-        <dt>项目</dt>
-        <dd>{project ? project.name : team.project_id}</dd>
-        <dt>目标分支</dt>
-        <dd data-binding="target_branch">
-          新建 {proposal.candidate_branch}（基线 {proposal.target_branch} 保持不变）
-        </dd>
-        <dt>改动范围</dt>
-        <dd data-binding="diff_stat">
-          {statSummary} ·{" "}
-          {proposal.diff_complete ? (check.diffReviewed ? "已审阅" : "待审阅") : "超出审阅上限"}
-        </dd>
-        <dt>验证</dt>
-        <dd>
-          {proposal.tests_run && proposal.tests_passed ? "已通过" : "未通过验证"}
-        </dd>
-      </dl>
+    <HostApprovalCard
+      tone="pending"
+      name="team-integration-approval"
+      scrollRef={scrollRef}
+      innerRef={innerRef}
+      body={
+        <>
+          <div className="host-approval-head">
+            <strong tabIndex={-1} data-host="team-integration-heading">
+              待批准发布协同候选分支
+              {awaiting.length > 1 ? `（另有 ${awaiting.length - 1} 项）` : ""}
+            </strong>
+            <span className="host-dim">发布为独立分支，目标基线保持不变</span>
+          </div>
+          <dl className="host-binding" data-team-integration-binding={team.team_id}>
+            <dt>项目</dt>
+            <dd>{project ? project.name : team.project_id}</dd>
+            <dt>目标分支</dt>
+            <dd data-binding="target_branch">
+              新建 {shortCandidateBranch}（基线 {shortTargetBranch} 保持不变）
+            </dd>
+            <dt>改动范围</dt>
+            <dd data-binding="diff_stat">
+              {statSummary} ·{" "}
+              {proposal.diff_complete ? (check.diffReviewed ? "已审阅" : "待审阅") : "超出审阅上限"}
+            </dd>
+            <dt>验证</dt>
+            <dd>{proposal.tests_run && proposal.tests_passed ? "已通过" : "未通过验证"}</dd>
+          </dl>
 
-      <details className="host-details" data-host="team-integration-details">
-        <summary>详情</summary>
-        <dl className="host-binding host-binding-detail">
-          <dt>协同 ID</dt>
-          <dd data-binding="team_id">{team.team_id}</dd>
-          <dt>候选提交</dt>
-          <dd data-binding="candidate_sha">{proposal.candidate_sha}</dd>
-          <dt>基线提交</dt>
-          <dd data-binding="expected_target_sha">{proposal.expected_target_sha}</dd>
-          <dt>验证摘要</dt>
-          <dd data-binding="test_digest">
-            {proposal.tests_run && proposal.tests_passed
-              ? `${proposal.test_digest ?? "无"}（通过）`
-              : "未通过验证"}
-          </dd>
-          <dt>策略版本</dt>
-          <dd data-binding="policy_version">第 {proposal.policy_version} 版</dd>
-        </dl>
-        {proposal.diff_stat && <pre className="host-pre">{proposal.diff_stat}</pre>}
-      </details>
+          <details
+            className="host-details"
+            data-host="team-integration-details"
+            open={detailsOpen}
+            onToggle={(e) => setDetailsOpen(e.currentTarget.open)}
+          >
+            <summary>详情</summary>
+            <dl className="host-binding host-binding-detail">
+              <dt>协同 ID</dt>
+              <dd data-binding="team_id">{team.team_id}</dd>
+              <dt>完整引用</dt>
+              <dd data-binding="full_refs">
+                {proposal.candidate_branch} ← {proposal.target_branch}
+              </dd>
+              <dt>候选提交</dt>
+              <dd data-binding="candidate_sha">{proposal.candidate_sha}</dd>
+              <dt>基线提交</dt>
+              <dd data-binding="expected_target_sha">{proposal.expected_target_sha}</dd>
+              <dt>验证摘要</dt>
+              <dd data-binding="test_digest">
+                {proposal.tests_run && proposal.tests_passed
+                  ? `${proposal.test_digest ?? "无"}（通过）`
+                  : "未通过验证"}
+              </dd>
+              <dt>策略版本</dt>
+              <dd data-binding="policy_version">第 {proposal.policy_version} 版</dd>
+            </dl>
+            {proposal.diff_stat && (
+              <pre className="host-pre host-approval-body-flow">{proposal.diff_stat}</pre>
+            )}
+          </details>
 
-      {error && (
-        <div className="host-block-reason" role="alert" data-host="team-integration-error">
-          {error}
+          {error && (
+            <div className="host-block-reason" role="alert" data-host="team-integration-error">
+              {error}
+            </div>
+          )}
+        </>
+      }
+      footer={
+        <div className="host-actions">
+          {blockReason && (
+            <span className="host-block-reason" data-host="team-approval-block">
+              {blockReason}
+            </span>
+          )}
+          <button
+            type="button"
+            className="host-secondary"
+            data-host="team-inspect-diff"
+            disabled={busy || !proposal.diff_complete || !diffSurfaceAvailable}
+            onClick={() => onInspectDiff(team)}
+          >
+            查看变更
+          </button>
+          <button
+            type="button"
+            className="host-approve"
+            data-host="team-approve-integration"
+            disabled={busy || !check.ready || !check.binding || needsScroll}
+            onClick={() => check.binding && onApprove(team, check.binding)}
+          >
+            {busy ? "正在发布…" : "批准发布独立候选分支"}
+          </button>
         </div>
-      )}
-      <div className="host-actions">
-        {check.blockReason && (
-          <span className="host-block-reason" data-host="team-approval-block">
-            {check.blockReason}
-          </span>
-        )}
-        <button
-          type="button"
-          className="host-secondary"
-          data-host="team-inspect-diff"
-          disabled={busy || !proposal.diff_complete || !diffSurfaceAvailable}
-          onClick={() => onInspectDiff(team)}
-        >
-          查看变更
-        </button>
-        <button
-          type="button"
-          className="host-approve"
-          data-host="team-approve-integration"
-          disabled={busy || !check.ready || !check.binding}
-          onClick={() => check.binding && onApprove(team, check.binding)}
-        >
-          {busy ? "正在发布…" : "批准发布独立候选分支"}
-        </button>
-      </div>
-    </HostAlert>
+      }
+    />
   );
 }
 
@@ -1253,6 +1475,7 @@ export function HostTeamIntegrationBar({
  */
 export function HostUpdateBar({
   state,
+  projects = [],
   sessions = [],
   graphs = [],
   teams = [],
@@ -1263,6 +1486,7 @@ export function HostUpdateBar({
   onDefer,
 }: {
   state: UpdaterState | null;
+  projects?: V2Project[];
   sessions?: V2Session[];
   graphs?: GraphSummary[];
   teams?: V2TeamRun[];
@@ -1309,7 +1533,7 @@ export function HostUpdateBar({
         <div className="host-task-list" data-host="update-active-task-list">
           {state.activeTasks.map((t) => (
             <span key={`${t.kind}:${t.id}`} className="host-file-pill" data-active-task={t.id}>
-              {describeActiveTask(t, sessions, graphs, teams)}
+              {describeActiveTask(t, sessions, graphs, teams, projects)}
             </span>
           ))}
         </div>

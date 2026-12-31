@@ -68,6 +68,8 @@ export interface TeamWorkersDrawerProps {
   onDeleteTemplate: (templateId: string, projectId: string) => Promise<boolean>;
   onInspectIntegrationDiff: (team: V2TeamRun) => void;
   onInspectWorkspaceDiff: () => void;
+  onViewApproval?: (teamId: string, kind: "strict" | "integration") => void;
+  onOpenTeamConversation?: (teamId: string) => void;
   onStatus: (text: string) => void;
 }
 

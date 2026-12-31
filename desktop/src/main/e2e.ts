@@ -10,6 +10,7 @@ import { app, clipboard, dialog, ipcMain, powerMonitor, type BrowserWindow } fro
 import protobuf from "protobufjs";
 import type { M3FleetStatus, M3TaskSubmitResult, DaemonRoleMode, GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest, V2HomeStatus } from "../shared/types";
 import { SAFE_LAYOUT } from "../shared/layout";
+import * as contract from "./contract";
 import { testHooks } from "./ipc";
 import {
   connectOrLaunchDaemon,
@@ -954,97 +955,175 @@ async function checkDiff(page: Page): Promise<void> {
       // ignore
     }
   }
-  await page.click('[data-action="load-sample-diff"]');
-  await page.until(
-    `Number(document.querySelector(".diff-shell")?.dataset.lines ?? 0) >= 4000 && document.querySelectorAll(".diff-files .chip").length > 1`,
-    "sample diff"
-  );
+  // Demo sample-diff entry is removed from UI; feed synthetic large diffs through the real
+  // candidate diff inspect path so CM6 virtualization and 10 MiB G2 benchmarks remain covered.
+  equal("diff: no demo sample-diff button in UI", await page.count('[data-action="load-sample-diff"]'), 0);
+
   const sample = await page.js<{ lines: number; bytes: number; diff: string }>(
     `window.wovra.m1SampleLargeDiff(4000)`
   );
-  const shell = await page.js<{ lines: string; bytes: string; engine: string; rows: number }>(`(() => {
-    const s = document.querySelector(".diff-shell");
-    return { lines: s.dataset.lines, bytes: s.dataset.bytes, engine: s.dataset.diffEngine,
-             rows: document.querySelectorAll(".diff-line").length };
-  })()`);
-  equal("diff: powered by CodeMirror 6", shell.engine, "codemirror6");
-  equal(
-    "diff: line and UTF-8 byte counts match wovrad",
-    [Number(shell.lines), Number(shell.bytes)],
-    [sample.lines, sample.bytes]
-  );
-  check("diff: only a window of rows is mounted", shell.rows > 0 && shell.rows < 250, shell.rows);
-
-  // Flat-string index search inside CM6 diff viewer
-  await page.click('[data-input="diff-search"]');
-  await page.type("App.tsx");
-  await page.until(`Number(document.querySelector("[data-diff-search-count]")?.dataset.diffSearchCount ?? 0) > 0`, "diff search matches");
-  const searchMs = await page.js<number>(`Number(document.querySelector("[data-diff-search-ms]")?.dataset.diffSearchMs ?? 999)`);
-  check("diff: flat-string index search finishes well within 100ms", searchMs <= 100, searchMs);
-  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-  await page.js(`document.querySelector(".diff-scroller").scrollTop = 0`);
-
-  const box = await page.js<{ x: number; y: number }>(`(() => {
-    const r = document.querySelector(".diff-scroller").getBoundingClientRect();
-    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-  })()`);
-  await page.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", ...box, deltaX: 0, deltaY: 6000 });
-  await page.until(
-    `document.querySelector(".diff-scroller").scrollTop > 3000 &&
-     [...document.querySelectorAll(".cm-lineNumbers .cm-gutterElement")].some((e) => Number(e.innerText) > 100)`,
-    "diff scrolled by wheel"
-  );
-  check("diff: wheel scrolling renders later lines", true);
-
-  await page.click(".diff-files .chip:last-child");
-  const anchor = await page.js<string>(`(async () => {
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const s = document.querySelector(".diff-scroller"), top = s.getBoundingClientRect().top;
-    const row = [...document.querySelectorAll(".diff-line")]
-      .find((e) => e.getBoundingClientRect().bottom > top + 1);
-    return row ? row.innerText : "";
-  })()`);
-  check("diff: file chip jumps to its header", /diff --git .*App\.tsx/.test(anchor), anchor);
-
-  // P2 #18: Per-file filter toggle shows only the selected file and restores all files cleanly.
-  await page.click('[data-action="diff-filter-file"]');
-  await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "file"`, "single-file diff filter");
-  const filteredLines = await page.js<number>(`Number(document.querySelector(".diff-shell")?.dataset.visibleLines ?? 0)`);
-  check("diff: per-file filter narrows view to selected file", filteredLines > 0 && filteredLines < sample.lines, {
-    filteredLines,
-    total: sample.lines,
+  let benchVersion = 1;
+  let benchTeamId: string | null = null;
+  let benchDiff: { lines: number; bytes: number; diff: string } = sample;
+  const BENCH_GRAPH_ID = "e2e-diff-bench";
+  const savedOverviewHook = testHooks.overview;
+  const makeBenchSummary = (ov: M1Overview): GraphSummary => ({
+    id: BENCH_GRAPH_ID,
+    version: benchVersion,
+    title: "大变更基准",
+    team_id: benchTeamId,
+    status: "ready_to_integrate",
+    target_branch: "main",
+    base_commit: "0".repeat(40),
+    target_ref: `refs/heads/wovra/${BENCH_GRAPH_ID}`,
+    repo_identity: ov.repo_identity,
+    repo_path: ov.workspace_dir,
+    workspace_bound: true,
+    budget_limit: 10,
+    budget_reserved: 0,
+    budget_spent: 0,
+    node_count: 1,
+    completed_count: 1,
+    failed_count: 0,
+    integration_status: "unverified",
+    verifying: false,
+    pending_approval_candidate_sha: null,
+    pending_approval_expected_target_sha: null,
+    pending_approval_test_digest: null,
+    created_at_ms: Date.now(),
+    updated_at_ms: Date.now(),
   });
-  await page.click('[data-action="diff-filter-file"]');
-  await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "all"`, "all-files diff filter restored");
-
-  // P1 #4 / P2 #13 / P2 #14: Real 10 MiB / 100k-line Unicode (İ + 𐐀) CM6 end-to-end
-  // input-event -> index -> CM6 DOM highlight visible -> paint wall-clock p95 <= 100ms & file filter tracking.
-  const build10MiBDiff = () => {
-    const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+-=*/0123456789abcdefghijklmnopqrstuvwxyz";
-    const chunkA: string[] = [
-      "diff --git a/src/engine_alpha.ts b/src/engine_alpha.ts",
-      "@@ -1,50000 +1,50000 @@",
-      `+const unicode_head = "İ𐐀_${pad}";`,
-    ];
-    for (let i = 1; i < 50_000; i++) {
-      chunkA.push(`+const alpha_${i} = "${pad}_${i}";`);
-    }
-    const chunkB: string[] = ["diff --git a/src/engine_beta.ts b/src/engine_beta.ts", "@@ -1,50000 +1,50000 @@"];
-    for (let i = 0; i < 50_000; i++) {
-      if (i === 35_000) {
-        chunkB.push(`+const wovra_G2_Needle_10MiB = "${pad}_TARGET";`);
-      } else {
-        chunkB.push(`+const beta_${i} = "${pad}_${i}";`);
-      }
-    }
-    const diff = [...chunkA, ...chunkB].join("\n");
-    return { lines: chunkA.length + chunkB.length, bytes: Buffer.byteLength(diff, "utf8"), diff };
+  testHooks.overview = (ov) => {
+    const base = savedOverviewHook ? savedOverviewHook(ov) : ov;
+    return { ...base, graphs: [makeBenchSummary(base), ...base.graphs] };
   };
-  const huge = build10MiBDiff();
-  testHooks.sampleDiff = () => huge;
+  ipcMain.removeHandler("wovra:m1:getGraph");
+  ipcMain.handle("wovra:m1:getGraph", async (event, graphId: string) => {
+    assertTrustedSender(event);
+    if (graphId === BENCH_GRAPH_ID) {
+      const ov = await withDaemon((s) => s.m1.m1Call("m1.overview"));
+      const parsedOv = contract.overview(ov);
+      const baseSummary = makeBenchSummary(parsedOv);
+      return {
+        ...baseSummary,
+        buddy_id: parsedOv.buddies[0]?.id ?? "buddy-1",
+        combo_test_cmd: null,
+        started: true,
+        last_error: null,
+        nodes: [],
+        integration: {
+          status: "unverified",
+          candidate_id: `cand-bench-${benchVersion}`,
+          tests_run: false,
+          published_ref: null,
+          candidate_sha: "a".repeat(40),
+          expected_target_sha: "0".repeat(40),
+          test_digest: "b".repeat(64),
+          message: "",
+          output: "",
+          diff: benchDiff.diff,
+          diff_total_bytes: benchDiff.bytes,
+          diff_truncated: false,
+        },
+      } satisfies GraphDetail;
+    }
+    const g = contract.graphDetail(await withDaemon((s) => s.m1.m1Call("m1.graph.get", { graph_id: graphId })));
+    return testHooks.graph ? testHooks.graph(g) : g;
+  });
   try {
-    await page.click('[data-action="load-sample-diff"]');
+    await page.until(`document.querySelector('[data-host="inspect-candidate"]:not(:disabled)')`, "bench candidate ready");
+    await page.click('[data-host="inspect-candidate"]');
+    await page.until(
+      `Number(document.querySelector(".diff-shell")?.dataset.lines ?? 0) >= 4000 && document.querySelectorAll(".diff-files .chip").length > 1`,
+      "sample diff"
+    );
+    const shell = await page.js<{ lines: string; bytes: string; engine: string; rows: number }>(`(() => {
+      const s = document.querySelector(".diff-shell");
+      return { lines: s.dataset.lines, bytes: s.dataset.bytes, engine: s.dataset.diffEngine,
+               rows: document.querySelectorAll(".diff-line").length };
+    })()`);
+    equal("diff: powered by CodeMirror 6", shell.engine, "codemirror6");
+    equal(
+      "diff: line and UTF-8 byte counts match wovrad",
+      [Number(shell.lines), Number(shell.bytes)],
+      [sample.lines, sample.bytes]
+    );
+    check("diff: only a window of rows is mounted", shell.rows > 0 && shell.rows < 250, shell.rows);
+
+    // Flat-string index search inside CM6 diff viewer
+    await page.click('[data-input="diff-search"]');
+    await page.type("App.tsx");
+    await page.until(`Number(document.querySelector("[data-diff-search-count]")?.dataset.diffSearchCount ?? 0) > 0`, "diff search matches");
+    const searchMs = await page.js<number>(`Number(document.querySelector("[data-diff-search-ms]")?.dataset.diffSearchMs ?? 999)`);
+    check("diff: flat-string index search finishes well within 100ms", searchMs <= 100, searchMs);
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page.js(`document.querySelector(".diff-scroller").scrollTop = 0`);
+
+    const box = await page.js<{ x: number; y: number }>(`(() => {
+      const r = document.querySelector(".diff-scroller").getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+    await page.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", ...box, deltaX: 0, deltaY: 6000 });
+    await page.until(
+      `document.querySelector(".diff-scroller").scrollTop > 3000 &&
+       [...document.querySelectorAll(".cm-lineNumbers .cm-gutterElement")].some((e) => Number(e.innerText) > 100)`,
+      "diff scrolled by wheel"
+    );
+    check("diff: wheel scrolling renders later lines", true);
+
+    await page.click(".diff-files .chip:last-child");
+    const anchor = await page.js<string>(`(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const s = document.querySelector(".diff-scroller"), top = s.getBoundingClientRect().top;
+      const row = [...document.querySelectorAll(".diff-line")]
+        .find((e) => e.getBoundingClientRect().bottom > top + 1);
+      return row ? row.innerText : "";
+    })()`);
+    check("diff: file chip jumps to its header", /diff --git .*App\.tsx/.test(anchor), anchor);
+
+    // P2 #18: Per-file filter toggle shows only the selected file and restores all files cleanly.
+    await page.click('[data-action="diff-filter-file"]');
+    await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "file"`, "single-file diff filter");
+    const filteredLines = await page.js<number>(`Number(document.querySelector(".diff-shell")?.dataset.visibleLines ?? 0)`);
+    check("diff: per-file filter narrows view to selected file", filteredLines > 0 && filteredLines < sample.lines, {
+      filteredLines,
+      total: sample.lines,
+    });
+    await page.click('[data-action="diff-filter-file"]');
+    await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "all"`, "all-files diff filter restored");
+
+    // P1 #4 / P2 #13 / P2 #14: Real 10 MiB / 100k-line Unicode (İ + 𐐀) CM6 end-to-end
+    // input-event -> index -> CM6 DOM highlight visible -> paint wall-clock p95 <= 100ms & file filter tracking.
+    const build10MiBDiff = () => {
+      const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+-=*/0123456789abcdefghijklmnopqrstuvwxyz";
+      const chunkA: string[] = [
+        "diff --git a/src/engine_alpha.ts b/src/engine_alpha.ts",
+        "@@ -1,50000 +1,50000 @@",
+        `+const unicode_head = "İ𐐀_${pad}";`,
+      ];
+      for (let i = 1; i < 50_000; i++) {
+        chunkA.push(`+const alpha_${i} = "${pad}_${i}";`);
+      }
+      const chunkB: string[] = ["diff --git a/src/engine_beta.ts b/src/engine_beta.ts", "@@ -1,50000 +1,50000 @@"];
+      for (let i = 0; i < 50_000; i++) {
+        if (i === 35_000) {
+          chunkB.push(`+const wovra_G2_Needle_10MiB = "${pad}_TARGET";`);
+        } else {
+          chunkB.push(`+const beta_${i} = "${pad}_${i}";`);
+        }
+      }
+      const diff = [...chunkA, ...chunkB].join("\n");
+      return { lines: chunkA.length + chunkB.length, bytes: Buffer.byteLength(diff, "utf8"), diff };
+    };
+    const huge = build10MiBDiff();
+    benchDiff = huge;
+    benchVersion += 1;
+    await page.until(
+      `document.querySelector('[data-host="approval"] [data-host="merge-diff-summary"]')?.textContent?.includes("engine_beta.ts")`,
+      "10 MiB bench candidate loaded"
+    );
+    await page.click('[data-host="inspect-candidate"]');
     await page.until(
       `Number(document.querySelector(".diff-shell")?.dataset.bytes ?? 0) >= 10485760`,
       "10 MiB diff loaded in CM6",
@@ -1176,7 +1255,16 @@ async function checkDiff(page: Page): Promise<void> {
     })()`);
     check("diff: 10 MiB file chip switches cleanly to second file", /engine_beta\.ts/.test(hugeAnchor), hugeAnchor);
   } finally {
-    testHooks.sampleDiff = undefined;
+    benchTeamId = "team-e2e-bench-cleanup";
+    benchVersion += 1;
+    await page.until(`!document.querySelector('[data-host="approval"]')`, "bench candidate cleared");
+    testHooks.overview = savedOverviewHook;
+    ipcMain.removeHandler("wovra:m1:getGraph");
+    ipcMain.handle("wovra:m1:getGraph", async (event, graphId: string) => {
+      assertTrustedSender(event);
+      const g = contract.graphDetail(await withDaemon((s) => s.m1.m1Call("m1.graph.get", { graph_id: graphId })));
+      return testHooks.graph ? testHooks.graph(g) : g;
+    });
   }
   equal("security: zero CSP violations after CM6 10 MiB diff", await page.getCspViolations(), []);
 }
@@ -2065,6 +2153,30 @@ async function checkIntegration(page: Page, graphId: string): Promise<void> {
   await page.click('[data-host="toggle-merge-files"]');
   await page.until(`document.querySelectorAll('[data-host="merge-diff-summary"] .host-file-pill').length === 7`, "all 7 files expanded");
   equal("approval (#6): >6 changed files expand on click to show all files", [countBeforeExpand, await page.count('[data-host="merge-diff-summary"] .host-file-pill')], [6, 7]);
+
+  // Astra P2 #5 + P1 #2 (Card 3 — Merge approval at 900x560):
+  // Main surface shows short branch (full ref stays in 详情); overflowing card gates approve until scrolled to end.
+  const mergeShortBranch = await page.text('[data-host="merge-branch-short"]');
+  check(
+    "approval (P2 #5): merge card displays short branch name on main surface",
+    mergeShortBranch.length > 0 && !mergeShortBranch.startsWith("refs/heads/"),
+    mergeShortBranch
+  );
+  const sizeBeforeMergeScroll = page.win.getContentSize() as [number, number];
+  page.win.setContentSize(900, 560);
+  await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for merge scroll gate");
+  await page.until(
+    `document.querySelector('[data-host="approve"]')?.disabled === true && document.querySelector('[data-host="approval-block"]')?.textContent?.includes("看完后可批准")`,
+    "overflowing merge approval card blocks approve at 900x560 until scrolled"
+  );
+  await page.js(`(() => { const s = document.querySelector('[data-host="approval"] [data-host-scroll="true"]'); if (s) s.scrollTop = s.scrollHeight; })()`);
+  await page.until(
+    `document.querySelector('[data-host="approve"]:not(:disabled)')`,
+    "scrolling merge approval card to end unlocks approve at 900x560"
+  );
+  check("approval (P1 #2 Card 3 @ 900x560): merge approval requires scrolling to end when overflowing", true);
+  page.win.setContentSize(sizeBeforeMergeScroll[0], sizeBeforeMergeScroll[1]);
+  await page.until(`window.innerWidth >= ${sizeBeforeMergeScroll[0] - 20}`, "restored window size after merge scroll gate");
 
   testHooks.graph = savedGraphHook;
   testHooks.overview = undefined;
@@ -4757,6 +4869,7 @@ async function checkAutoUpdater(): Promise<void> {
   const artifactBody = Buffer.from("wovra-e2e-update-zip-payload-0.3.1-" + "x".repeat(4096));
   const goodSha512 = createHash("sha512").update(artifactBody).digest("base64");
   let serveTampered = false;
+  let serveSameVersion = false;
   const manifestFile = process.platform === "darwin" ? "/latest-mac.yml" : "/latest.yml";
   const server = http.createServer((req, res) => {
     if (req.url === "/redirect-downgrade") {
@@ -4766,7 +4879,7 @@ async function checkAutoUpdater(): Promise<void> {
     }
     if (req.url === manifestFile) {
       const yml = [
-        "version: 0.3.1",
+        `version: ${serveSameVersion ? "0.3.0" : "0.3.1"}`,
         "path: Wovra-0.3.1-arm64-mac.zip",
         `sha512: ${serveTampered ? "badsha512==" : goodSha512}`,
         "releaseDate: '2026-12-27T00:00:00.000Z'",
@@ -4811,7 +4924,7 @@ async function checkAutoUpdater(): Promise<void> {
   check("updater security: file:// update URL is rejected", fileUrlErr.includes("ERR_UPDATE_INSECURE_FEED"), fileUrlErr);
 
   const stepLog: string[] = [];
-  let preflightMode: "active" | "clear" | "error" = "active";
+  let preflightMode: "active" | "active-team" | "clear" | "error" = "active";
   let flushOk = true;
   let shutdownOk = true;
   let quitThrows = false;
@@ -4829,10 +4942,20 @@ async function checkAutoUpdater(): Promise<void> {
     const active_tasks =
       preflightMode === "clear"
         ? []
-        : [
-            { kind: "m1_graph" as const, id: "graph-live-1", title: "Live Graph", state: "verifying" },
-            { kind: "m3_task" as const, id: "task-m3-live-2", title: "Remote Verify", state: "reconciling" },
-          ];
+        : preflightMode === "active-team"
+          ? [
+              {
+                kind: "m1_graph" as const,
+                id: "team-b06ee7292b4205d5",
+                title: "team team-b06ee7292b4205d5 (优化地图加载速度)",
+                detail: "team team-b06ee7292b4205d5 (优化地图加载速度)",
+                state: "running",
+              },
+            ]
+          : [
+              { kind: "m1_graph" as const, id: "graph-live-1", title: "Live Graph", state: "verifying" },
+              { kind: "m3_task" as const, id: "task-m3-live-2", title: "Remote Verify", state: "reconciling" },
+            ];
     return {
       can_install: active_tasks.length === 0,
       active_tasks,
@@ -4865,15 +4988,26 @@ async function checkAutoUpdater(): Promise<void> {
   try {
     equal("updater ui: stays hidden while idle", await page.count('[data-host="update-bar"]'), 0);
 
-    // Check for updates against real local HTTP server
-    await page.js(`window.wovra.updaterCheck()`);
+    // Astra P2 #4: Latest check wins — checking when up-to-date shows "已是最新版本",
+    // then checking again when a newer version is available immediately clears the stale notice.
+    serveSameVersion = true;
+    await openSettings(page, "general");
+    await page.click('[data-action="check-update-settings"]');
     await page.until(
-      `document.querySelector('[data-host="update-status"][data-update-phase="available"]')`,
-      "update available"
+      `document.querySelector('[data-toast="notice"]')?.textContent?.includes("已是最新版本")`,
+      "up-to-date notice shown"
     );
+    serveSameVersion = false;
+    await page.click('[data-action="check-update-settings"]');
+    await page.until(
+      `document.querySelector('[data-host="update-status"][data-update-phase="available"]') && !document.querySelector('[data-toast="notice"]')`,
+      "new version clears stale up-to-date notice"
+    );
+    await closeSettings(page);
     check(
-      "updater ui: check finds v0.3.1 from local HTTP feed",
-      (await page.text('[data-host="update-status"]')).includes("0.3.1")
+      "updater ui (P2 #4): newer check finds v0.3.1 and clears stale '已是最新版本' notice",
+      (await page.text('[data-host="update-status"]')).includes("0.3.1") &&
+        (await page.count('[data-toast="notice"]')) === 0
     );
 
     // Download update & verify SHA-512
@@ -4917,6 +5051,22 @@ async function checkAutoUpdater(): Promise<void> {
       ],
       [1, 1, ["preflight:readonly"]]
     );
+
+    // Astra P1 #1: Team active task blocker hides raw team-<id>, shows readable goal + honesty note when conversation cannot be identified.
+    await page.click('[data-action="update-defer-install"]');
+    await page.until(`!document.querySelector('[data-host="update-active-tasks-guard"]')`, "guard dismissed");
+    preflightMode = "active-team";
+    await page.click('[data-action="update-install"]');
+    await page.until(`document.querySelector('[data-active-task="team-b06ee7292b4205d5"]')`, "team active task guard shown");
+    const teamGuardLabel = await page.text('[data-active-task="team-b06ee7292b4205d5"]');
+    equal(
+      "updater guard (P1 #1): unresolvable team blocker hides internal ID and shows readable goal with honest fallback",
+      teamGuardLabel,
+      "优化地图加载速度（未能识别对应对话）"
+    );
+    await page.click('[data-action="update-defer-install"]');
+    await page.until(`!document.querySelector('[data-host="update-active-tasks-guard"]')`, "team guard dismissed");
+    preflightMode = "active";
 
     // P1-4(a): Draft flush failure MUST abort install before pausing/stopping/installing!
     flushOk = false;
@@ -5041,15 +5191,23 @@ async function checkAutoUpdater(): Promise<void> {
       [false, "pause_reconnect:false", true]
     );
 
-    // Tampered SHA-512 artifact must fail with ERR_UPDATE_INTEGRITY
+    // Tampered SHA-512 artifact must fail with ERR_UPDATE_INTEGRITY and report error in ONE place only (HostUpdateBar, no duplicate toast)
     serveTampered = true;
     updater.resetForTest();
     await page.js(`window.wovra.updaterCheck()`);
-    const badDl = await page.js<{ phase: string; error: string | null }>(`window.wovra.updaterDownload()`);
+    await page.until(`document.querySelector('[data-action="update-download"]')`, "available for tampered download");
+    await page.click('[data-action="update-download"]');
+    await page.until(
+      `document.querySelector('[data-host="update-status"][data-update-phase="error"]')`,
+      "tampered artifact surfaces HostUpdateBar error"
+    );
+    const badDlState = await page.js<{ phase: string; error: string | null }>(`window.wovra.updaterGetState()`);
     check(
-      "updater integrity: tampered artifact sha512 transitions to error with ERR_UPDATE_INTEGRITY",
-      badDl.phase === "error" && Boolean(badDl.error?.includes("ERR_UPDATE_INTEGRITY")),
-      badDl
+      "updater integrity & P2 #4: tampered sha512 fails cleanly in HostUpdateBar with zero duplicate floating error toast",
+      badDlState.phase === "error" &&
+        Boolean(badDlState.error?.includes("ERR_UPDATE_INTEGRITY")) &&
+        (await page.count('[data-toast="error"]')) === 0,
+      { badDlState, toastCount: await page.count('[data-toast="error"]') }
     );
   } finally {
     setDaemonReconnectPaused(false);
@@ -5994,7 +6152,10 @@ async function checkWorkbenchSessions(): Promise<void> {
   await page.click(`${bar} [data-host="strict-approve"]`);
   await answered(4);
   equal("approval: once approved it is answered", await page.count(bar), 0);
-  // P0 #3: Long abridged task auto-loads full text and blocks Approve until scrolled to the end, while Reject stays usable.
+  // P0 #3 + Astra P1 #2 (Card 1 @ 900x560) + P2 #5:
+  // Long abridged task auto-loads full text, moves 策略版本 into 详情, bounds card height at 900x560 so a 6-line draft
+  // still leaves >= 120px for the message timeline with composer/branch row visible, pins footer buttons,
+  // and blocks Approve until scrolled to the end while Reject stays usable.
   const long = `这条不要执行\n${"很长的说明，包含多段细节与操作上下文，请完整阅读每一行后再做决定。\n".repeat(48)}最后一句`;
   await typeDraft(long);
   await page.enter();
@@ -6002,6 +6163,16 @@ async function checkWorkbenchSessions(): Promise<void> {
     `document.querySelector('${bar} [data-approval-body]')?.textContent?.includes("最后一句")`,
     "full long approval text auto-loaded"
   );
+  const sizeBeforeLongStrict = page.win.getContentSize() as [number, number];
+  page.win.setContentSize(900, 560);
+  await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for long strict card");
+  // Fill 6-line draft in composer to verify vertical budget at 900x560.
+  await page.js(`(() => {
+    const el = document.querySelector('${COMPOSER}');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "第一行草稿\\n第二行草稿\\n第三行草稿\\n第四行草稿\\n第五行草稿\\n第六行草稿");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
   // Wait past the 700ms anti-misclick window to prove scroll-to-end is what gates Approve.
   await sleep(800);
   const longGateBeforeScroll = await page.js<{
@@ -6009,24 +6180,68 @@ async function checkWorkbenchSessions(): Promise<void> {
     rejectDisabled: boolean;
     hasReadHint: boolean;
     fullTextMatches: boolean;
-  }>(`(() => ({
-    approveDisabled: Boolean(document.querySelector('${bar} [data-host="strict-approve"]')?.disabled),
-    rejectDisabled: Boolean(document.querySelector('${bar} [data-host="strict-reject"]')?.disabled),
-    hasReadHint: Boolean(document.querySelector('${bar} [data-host="strict-read-hint"]')?.textContent?.includes("看完全文后可批准")),
-    fullTextMatches: document.querySelector('${bar} [data-approval-body]')?.textContent === ${JSON.stringify(long)},
-  }))()`);
-  equal(
-    "approval (P0 #3): long task auto-loads full text and blocks approve until scrolled to end while reject stays enabled",
-    longGateBeforeScroll,
-    { approveDisabled: true, rejectDisabled: false, hasReadHint: true, fullTextMatches: true }
+    policyHiddenInDetails: boolean;
+    timelineHeight: number;
+    composerVisible: boolean;
+    branchVisible: boolean;
+    footerVisible: boolean;
+  }>(`(() => {
+    const card = document.querySelector('${bar}');
+    const mainText = card?.querySelector('[data-host-scroll="true"]')?.innerText ?? "";
+    const vh = window.innerHeight;
+    const timelineEl = document.querySelector('.session-scroll') || document.querySelector('.timeline');
+    const composerEl = document.querySelector('${COMPOSER}');
+    const branchEl = document.querySelector('[data-composer-branch]') || document.querySelector('[data-action="model-picker"]');
+    const footerEl = card?.querySelector('[data-host-footer="true"]');
+    const inView = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.height > 0 && r.top >= -1 && r.bottom <= vh + 1;
+    };
+    return {
+      approveDisabled: Boolean(document.querySelector('${bar} [data-host="strict-approve"]')?.disabled),
+      rejectDisabled: Boolean(document.querySelector('${bar} [data-host="strict-reject"]')?.disabled),
+      hasReadHint: Boolean(document.querySelector('${bar} [data-host="strict-read-hint"]')?.textContent?.includes("看完后可批准")),
+      fullTextMatches: document.querySelector('${bar} [data-approval-body]')?.textContent === ${JSON.stringify(long)},
+      policyHiddenInDetails: !mainText.includes("策略版本") && Boolean(card?.querySelector('[data-host="strict-details"] [data-binding="policy_version"]')),
+      timelineHeight: Math.round(timelineEl?.getBoundingClientRect().height ?? 0),
+      composerVisible: inView(composerEl),
+      branchVisible: inView(branchEl),
+      footerVisible: inView(footerEl),
+    };
+  })()`);
+  check(
+    "approval (P0 #3 + P1 #2 Card 1 + P2 #5 @ 900x560): gates approve until scrolled, hides policy version in 详情, keeps timeline >= 120px with 6-line draft and sticky footer",
+    longGateBeforeScroll.approveDisabled &&
+      !longGateBeforeScroll.rejectDisabled &&
+      longGateBeforeScroll.hasReadHint &&
+      longGateBeforeScroll.fullTextMatches &&
+      longGateBeforeScroll.policyHiddenInDetails &&
+      longGateBeforeScroll.timelineHeight >= 120 &&
+      longGateBeforeScroll.composerVisible &&
+      longGateBeforeScroll.branchVisible &&
+      longGateBeforeScroll.footerVisible,
+    longGateBeforeScroll
   );
-  // Scroll the card container to the end -> Approve unlocks!
-  await page.js(`(() => { const s = document.querySelector(".host-stack"); if (s) s.scrollTop = s.scrollHeight; })()`);
+  // Scroll the card's internal scroll box to the end -> Approve unlocks!
+  await page.js(`(() => { const s = document.querySelector('${bar} [data-host-scroll="true"]'); if (s) s.scrollTop = s.scrollHeight; })()`);
   await page.until(
     `document.querySelector('${bar} [data-host="strict-approve"]:not(:disabled)')`,
     "approve unlocked after reading to the end"
   );
-  check("approval (P0 #3): scrolling to the end unlocks approve", true);
+  check("approval (P0 #3 + P1 #2 Card 1 @ 900x560): scrolling to the end unlocks approve", true);
+  await page.js(`(() => {
+    const el = document.querySelector('${COMPOSER}');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  page.win.setContentSize(sizeBeforeLongStrict[0], sizeBeforeLongStrict[1]);
+  await page.until(`window.innerWidth >= ${sizeBeforeLongStrict[0] - 20}`, "restored window size after long strict card");
+  if ((await page.count('[data-sidebar="true"]')) === 0) {
+    await page.click('[data-action="toggle-sidebar"]');
+    await page.until(`document.querySelector('[data-sidebar="true"]')`, "sidebar restored after long strict card");
+  }
   await shot(page, "approval-full");
   await page.click(`${bar} [data-host="strict-reject"]`);
   await page.until(`document.querySelector('[data-turn-status="cancelled"]')`, "refused message");
@@ -7637,6 +7852,12 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       `document.querySelector('[data-host="team-integration-approval"]')`,
       "HostBar team integration approval card visible"
     );
+    // Team-managed graphs (team_id !== null) MUST NOT be shown as standalone HostApprovalBar or waiting-task alerts!
+    equal(
+      "phase6: team-managed graphs are excluded from standalone HostApprovalBar and waiting-task banners",
+      [await page.count('[data-host="approval"]'), await page.count('[data-host="waiting"]')],
+      [0, 0]
+    );
     const approveBtnText = await page.js<string>(
       `document.querySelector('[data-host="team-approve-integration"]')?.textContent?.trim() || ""`
     );
@@ -7707,6 +7928,38 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       `!document.querySelector('[data-host="team-approve-integration"]')?.disabled`,
       "HostBar approve re-enables when same reviewed CM6 diff returns to view"
     );
+
+    // Astra P2 #5 + P1 #2 (Card 4 — Team integration publish at 900x560):
+    // Short branch shown on main card (full refs in 详情); overflowing card blocks approve until scrolled to end.
+    const teamBranchText = await page.text('[data-host="team-integration-approval"] [data-binding="target_branch"]');
+    check(
+      "phase6 (P2 #5): team integration card displays short branch names on main surface",
+      !teamBranchText.includes("refs/heads/"),
+      teamBranchText
+    );
+    page.win.setContentSize(900, 560);
+    await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for Card 4 scroll gate");
+    await page.click('[data-host="team-integration-details"] summary');
+    await page.until(
+      `document.querySelector('[data-host="team-approve-integration"]')?.disabled === true && document.querySelector('[data-host="team-approval-block"]')?.textContent?.includes("看完后可批准")`,
+      "overflowing team integration card blocks approve at 900x560 until scrolled"
+    );
+    const card4TimelineHeight = await page.js<number>(
+      `Math.round((document.querySelector('.session-scroll') || document.querySelector('.timeline'))?.getBoundingClientRect().height ?? 0)`
+    );
+    await page.js(`(() => { const s = document.querySelector('[data-host="team-integration-approval"] [data-host-scroll="true"]'); if (s) s.scrollTop = s.scrollHeight; })()`);
+    await page.until(
+      `!document.querySelector('[data-host="team-approve-integration"]')?.disabled`,
+      "scrolling team integration card to end unlocks approve at 900x560"
+    );
+    check(
+      "phase6 (P1 #2 Card 4 @ 900x560): team integration approval requires scroll to end when overflowing and preserves timeline height >= 120px",
+      card4TimelineHeight >= 120,
+      { card4TimelineHeight }
+    );
+    await page.click('[data-host="team-integration-details"] summary');
+    page.win.setContentSize(1440, 900);
+    await page.until(`window.innerWidth >= 1400`, "restored 1440x900 after Card 4 scroll gate");
 
     // Screenshot 03: 1440x900 dark — HostBar CAS approval card + right-drawer CM6 complete integration diff
     await phase6Shot(page, "03-team-integration-hostbar-diff.png");
@@ -7790,6 +8043,24 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       };
     });
     try {
+      // Queue a non-team high-sensitivity message AHEAD of the team approval so we can verify
+      // `onViewApproval(teamId, "strict")` promotes the team card to front and never focuses approve/reject.
+      await page.js(`(async () => {
+        await window.wovra.v2SwitchRuntime({ session_id: ${JSON.stringify(sessionId)}, alias: "e2e-astra" });
+        const d = await window.wovra.draft(${JSON.stringify(sessionId)});
+        await window.wovra.send({
+          commandId: "e2e-lead-msg-" + Date.now(),
+          session: ${JSON.stringify(sessionId)},
+          task: "e2e-lead-task-" + Date.now(),
+          text: "排在前面的高敏消息",
+          expectedDraftVersion: d?.version ?? 0,
+        });
+      })()`);
+      await page.until(
+        `document.querySelector('[data-host="strict-approval"] .host-approval-title')?.textContent?.includes("排在前面的高敏消息")`,
+        "leading non-team strict approval visible ahead of team"
+      );
+
       const strictTeamRes = await page.js<{ team: { team_id: string } }>(
         `window.wovra.v2TeamCreate({
           project_id: ${JSON.stringify(projectId)},
@@ -7803,9 +8074,66 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         })`
       );
       await page.until(
-        `document.querySelector('[data-host="strict-approval"] [data-host="strict-team-body-status"] [data-host="strict-read-retry"]')`,
-        "team approval body read failure shows Retry on main surface"
+        `document.querySelector('[data-host="strict-approval"]')?.innerText.includes("另有 1 项待批准")`,
+        "team approval queued behind non-team message"
       );
+      // Invoke real `onViewApproval` prop passed to TeamWorkersDrawer -> promotes team card & focuses heading (NEVER approve/reject!).
+      await page.click('[data-action="toggle-drawer-team"]');
+      await page.until(`document.querySelector('[data-team-drawer="true"]')`, "team drawer open for onViewApproval");
+      const invokedView = await page.js<boolean>(`(() => {
+        const el = document.querySelector('[data-team-drawer="true"]');
+        const k = el && Object.keys(el).find((x) => x.startsWith("__reactFiber$"));
+        const fn = k && el[k]?.return?.memoizedProps?.onViewApproval;
+        if (typeof fn !== "function") return false;
+        fn(${JSON.stringify(strictTeamRes.team.team_id)}, "strict");
+        return true;
+      })()`);
+      equal("phase6 (onViewApproval): TeamWorkersDrawer receives onViewApproval prop", invokedView, true);
+
+      await page.until(
+        `document.querySelector('[data-host="strict-approval"] [data-host="strict-team-body-status"] [data-host="strict-read-retry"]')`,
+        "team approval promoted to front and body read failure shows Retry on main surface"
+      );
+      const focusAfterView = await page.js<{
+        focusedAttr: string | null;
+        focusedApproveOrReject: boolean;
+        promotedGoal: string;
+        approveDisabledImmediately: boolean;
+        rejectDisabledImmediately: boolean;
+      }>(`(() => {
+        const active = document.activeElement;
+        const attr = active?.getAttribute("data-host") ?? null;
+        return {
+          focusedAttr: attr,
+          focusedApproveOrReject: attr === "strict-approve" || attr === "strict-reject",
+          promotedGoal: document.querySelector('[data-host="strict-approval"] [data-binding="team_goal"]')?.textContent?.trim() ?? "",
+          approveDisabledImmediately: Boolean(document.querySelector('[data-host="strict-approve"]')?.disabled),
+          rejectDisabledImmediately: Boolean(document.querySelector('[data-host="strict-reject"]')?.disabled),
+        };
+      })()`);
+      equal(
+        "phase6 (onViewApproval): promotes team strict card ahead of earlier message, focuses heading (not decision buttons), and keeps 700ms guard",
+        focusAfterView,
+        {
+          focusedAttr: "strict-approval-heading",
+          focusedApproveOrReject: false,
+          promotedGoal: "审查文章列表分页边界",
+          approveDisabledImmediately: true,
+          rejectDisabledImmediately: true,
+        }
+      );
+      // Missing target shows "没有找到待批准的内容" and stays on current card.
+      await page.js(`(() => {
+        const el = document.querySelector('[data-team-drawer="true"]');
+        const k = el && Object.keys(el).find((x) => x.startsWith("__reactFiber$"));
+        el[k]?.return?.memoizedProps?.onViewApproval?.("team-does-not-exist", "strict");
+      })()`);
+      await page.until(
+        `document.querySelector('[data-toast="notice"]')?.textContent?.includes("没有找到待批准的内容")`,
+        "missing approval notice shown"
+      );
+      await page.click('[data-action="close-right-drawer"]');
+      await page.until(`!document.querySelector('[data-right-drawer="true"]')`, "team drawer closed");
       await sleep(800);
       const teamFailGate = await page.js<{
         approveDisabled: boolean;
@@ -7830,6 +8158,38 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         `document.querySelector('[data-host="strict-approve"]:not(:disabled)')`,
         "team approval unlocks after retrying full body load"
       );
+
+      // Astra P2 #5 + P1 #2 (Card 2 — High-sensitivity team execution at 900x560):
+      // Effort renders in Chinese ("中等", not "medium"); overflowing card blocks approve until scrolled to end.
+      const teamModelText = await page.text('[data-host="strict-approval"] [data-binding="model"]');
+      check(
+        "phase6 (P2 #5): team strict approval renders Chinese effort label matching composer",
+        teamModelText.includes("中等") && !teamModelText.includes("medium"),
+        teamModelText
+      );
+      page.win.setContentSize(900, 560);
+      await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for Card 2 scroll gate");
+      await page.click('[data-host="strict-details"] summary');
+      await page.until(
+        `document.querySelector('[data-host="strict-approve"]')?.disabled === true && document.querySelector('[data-host="strict-read-hint"]')?.textContent?.includes("看完后可批准")`,
+        "overflowing team strict approval blocks approve at 900x560 until scrolled"
+      );
+      const card2TimelineHeight = await page.js<number>(
+        `Math.round((document.querySelector('.session-scroll') || document.querySelector('.timeline'))?.getBoundingClientRect().height ?? 0)`
+      );
+      await page.js(`(() => { const s = document.querySelector('[data-host="strict-approval"] [data-host-scroll="true"]'); if (s) s.scrollTop = s.scrollHeight; })()`);
+      await page.until(
+        `document.querySelector('[data-host="strict-approve"]:not(:disabled)')`,
+        "scrolling team strict approval to end unlocks approve at 900x560"
+      );
+      check(
+        "phase6 (P1 #2 Card 2 @ 900x560): team strict approval requires scrolling to end when overflowing and preserves timeline height >= 120px",
+        card2TimelineHeight >= 120,
+        { card2TimelineHeight }
+      );
+      await page.click('[data-host="strict-details"] summary');
+      page.win.setContentSize(1440, 900);
+      await page.until(`window.innerWidth >= 1400`, "restored 1440x900 after Card 2 scroll gate");
 
       const teamStrictAudit = await page.js<{
         goal: string;
@@ -7866,7 +8226,13 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         }
       );
       await page.js(`window.wovra.v2TeamCancel(${JSON.stringify(strictTeamRes.team.team_id)}, "e2e strict team check done")`);
-      await page.until(`!document.querySelector('[data-host="strict-approval"]')`, "first strict team approval cleared");
+      // Reject the leading non-team strict approval so the queue is clean before the empty-scope test.
+      await page.until(
+        `document.querySelector('[data-host="strict-approval"] .host-approval-title')?.textContent?.includes("排在前面的高敏消息") && !document.querySelector('[data-host="strict-reject"]')?.disabled`,
+        "leading non-team strict approval returned to front and reject unlocked"
+      );
+      await page.click('[data-host="strict-reject"]');
+      await page.until(`!document.querySelector('[data-host="strict-approval"]')`, "first strict team + leading turn approvals cleared");
 
       // (#1) Empty allowed_paths=[] MUST show "未提供允许修改的范围" and disable approve (never claim read-only!).
       stripAllowedPaths = true;

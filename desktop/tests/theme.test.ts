@@ -15,11 +15,21 @@ import {
   describeActiveTask,
   formatAllowedPaths,
   formatDiffStatSummary,
+  formatModelWithEffort,
   hasValidAllowedPaths,
   parseTeamStrictContext,
   parseUnifiedDiffSummary,
+  prioritizeApproval,
 } from "../src/renderer/HostBar";
-import type { GraphDetail, GraphSummary, ThemeConfig, V2TeamRun } from "../src/shared/types";
+import type {
+  GraphDetail,
+  GraphSummary,
+  ThemeConfig,
+  V2Approval,
+  V2Project,
+  V2Session,
+  V2TeamRun,
+} from "../src/shared/types";
 
 const LEGACY_MIDNIGHT: ThemeConfig = {
   ...BUILTIN_DARK,
@@ -361,24 +371,117 @@ test("HostBar helpers format readonly sentinel, team context, diff summaries, pa
     )?.includes("已暂停")
   );
 
-  // #5: Update guard task label NEVER guesses an unrelated running session when task ID does not match.
+  // #5 & Astra P1 #1: Update guard task label resolves project + session for linked teams,
+  // never exposes raw team-<id> internal IDs, and never guesses unrelated running sessions.
+  const projects = [{ project_id: "proj-city", name: "CityGuide" } as unknown as V2Project];
+  const sessions = [
+    { session_id: "s1", project_id: "proj-city", title: "优化首页加载速度", status: "running" } as unknown as V2Session,
+    { session_id: "s-map", project_id: "proj-city", title: "检查地图标记", status: "idle" } as unknown as V2Session,
+  ];
+  const linkedTeam = {
+    team_id: "team-b06ee7292b4205d5",
+    project_id: "proj-city",
+    session_id: "s-map",
+    goal: "优化地图加载速度",
+  } as unknown as V2TeamRun;
+
   assert.equal(
     describeActiveTask(
       { kind: "m1_graph", id: "turn-56c9b1e8-21f2-43c1-bff4-419fbf2903ae", title: "turn-56c9b1e8-21f2-43c1-bff4-419fbf2903ae", state: "running" },
-      [{ session_id: "s1", title: "优化首页加载速度", status: "running" } as never],
+      sessions,
       [],
-      []
+      [],
+      projects
     ),
-    "1 个正在进行的任务"
+    "1 个正在进行的任务（未能识别对应对话）"
   );
-  // Exact match by session_id or graph id returns its real title.
+  // Exact match by session_id returns project · session (or session title alone if project unknown).
   assert.equal(
     describeActiveTask(
       { kind: "m1_graph", id: "s1", title: "s1", state: "running" },
-      [{ session_id: "s1", title: "优化首页加载速度", status: "running" } as never],
+      sessions,
+      [],
+      [],
+      projects
+    ),
+    "CityGuide · 优化首页加载速度"
+  );
+  assert.equal(
+    describeActiveTask(
+      { kind: "m1_graph", id: "s1", title: "s1", state: "running" },
+      sessions,
+      [],
       [],
       []
     ),
     "优化首页加载速度"
+  );
+  // Linked cross-project team resolves to "project · session".
+  assert.equal(
+    describeActiveTask(
+      {
+        kind: "m1_graph",
+        id: "team-b06ee7292b4205d5",
+        title: "team team-b06ee7292b4205d5 (优化地图加载速度)",
+        detail: "team team-b06ee7292b4205d5 (优化地图加载速度)",
+        state: "running",
+      },
+      sessions,
+      [],
+      [linkedTeam],
+      projects
+    ),
+    "CityGuide · 检查地图标记"
+  );
+  // Unresolved team (not in teams list) strips internal ID and shows readable goal + honesty note.
+  assert.equal(
+    describeActiveTask(
+      {
+        kind: "m1_graph",
+        id: "team-b06ee7292b4205d5",
+        title: "team team-b06ee7292b4205d5 (优化地图加载速度)",
+        detail: "team team-b06ee7292b4205d5 (优化地图加载速度)",
+        state: "running",
+      },
+      sessions,
+      [],
+      [],
+      projects
+    ),
+    "优化地图加载速度（未能识别对应对话）"
+  );
+  // Linked team whose session is missing/unloaded shows project + goal + honesty note (never guesses s1!).
+  assert.equal(
+    describeActiveTask(
+      {
+        kind: "m1_graph",
+        id: "team-b06ee7292b4205d5",
+        title: "team team-b06ee7292b4205d5 (优化地图加载速度)",
+        state: "running",
+      },
+      [sessions[0]],
+      [],
+      [linkedTeam],
+      projects
+    ),
+    "CityGuide · 优化地图加载速度（未能识别对应对话）"
+  );
+
+  // Astra P2 #5: Effort renders in Chinese matching the composer picker.
+  assert.equal(formatModelWithEffort("codex", "gpt-5.4", "low"), "codex · gpt-5.4 · 低");
+  assert.equal(formatModelWithEffort("codex", "gpt-5.4", "medium"), "codex · gpt-5.4 · 中等");
+  assert.equal(formatModelWithEffort("codex", "gpt-5.4", "high"), "codex · gpt-5.4 · 高");
+  assert.equal(formatModelWithEffort("codex", "gpt-5.4", "xhigh"), "codex · gpt-5.4 · 超高");
+  assert.equal(formatModelWithEffort("codex", "gpt-5.4", null), "codex · gpt-5.4");
+
+  // Prioritize team approval helper moves target to front without reordering others.
+  const ap = (id: string) => ({ approval_id: id }) as unknown as V2Approval;
+  assert.deepEqual(
+    prioritizeApproval([ap("a1"), ap("a2"), ap("a3")], "a2").map((x) => x.approval_id),
+    ["a2", "a1", "a3"]
+  );
+  assert.deepEqual(
+    prioritizeApproval([ap("a1"), ap("a2")], "missing").map((x) => x.approval_id),
+    ["a1", "a2"]
   );
 });

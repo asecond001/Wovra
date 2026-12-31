@@ -43,7 +43,6 @@ import {
   beginDiffRequestState,
   beginWorkspaceDiffState,
   cancelWorkspaceDiffState,
-  EMPTY_DIFF,
   initialDiffState,
   resolveExplicitDiffState,
   resolveWorkspaceDiffState,
@@ -72,6 +71,7 @@ import {
   HostTeamIntegrationBar,
   HostUpdateBar,
   pendingBinding,
+  prioritizeApproval,
   type DiffReview,
 } from "./HostBar";
 import { useIme } from "./ime";
@@ -153,6 +153,7 @@ import { EMPTY_TASK_FORM, isActive, WorkersPanel, type TaskForm } from "./Worker
 
 const POLL_ACTIVE_MS = 1_000;
 const POLL_IDLE_MS = 5_000;
+const isStandaloneGraph = (g: GraphSummary): boolean => g.team_id === null;
 const DIFF_CHUNK_BYTES = 256 * 1024;
 const MAX_DIFF_BYTES = 64 * 1024 * 1024;
 const DIFF_ATTEMPTS = 3;
@@ -189,6 +190,7 @@ interface ErrorToast {
   tone: StatusLevel;
   summary: string;
   detail: string | null;
+  tag?: "update-latest";
   /** Optional session & policy binding so stale runtime errors vanish on session/policy change (P2 #16). */
   sessionId?: string;
   policyVersion?: number | null;
@@ -348,6 +350,7 @@ export function App() {
   const [fleetError, setFleetError] = useState<string | null>(null);
   const [updaterState, setUpdaterState] = useState<UpdaterState | null>(null);
   const [updaterBusy, setUpdaterBusy] = useState(false);
+  const [guardResolvedTeams, setGuardResolvedTeams] = useState<V2TeamRun[]>([]);
   const [selectedGraphId, setSelectedGraphId] = useState<string | null>(null);
   const [buddyId, setBuddyId] = useState<string | null>(null);
 
@@ -521,8 +524,25 @@ export function App() {
   activeProjectIdRef.current = activeProjectId;
   const v2ProjectsRef = useRef<V2Project[]>(v2Projects);
   v2ProjectsRef.current = v2Projects;
+  const v2SessionsRef = useRef<V2Session[]>(v2Sessions);
+  v2SessionsRef.current = v2Sessions;
   const approvalsRef = useRef<V2Approval[]>(approvals);
   approvalsRef.current = approvals;
+  const drawerOverlayRef = useRef<boolean>(false);
+  const [prioritizedApprovalId, setPrioritizedApprovalId] = useState<string | null>(null);
+  const [pendingApprovalFocus, setPendingApprovalFocus] = useState<{
+    kind: "strict" | "integration";
+    teamId: string;
+    approvalId?: string;
+    seq: number;
+  } | null>(null);
+  const [pendingTeamOverviewFocus, setPendingTeamOverviewFocus] = useState<{
+    teamId: string;
+    sessionId: string;
+    seq: number;
+  } | null>(null);
+  const approvalFocusSeqRef = useRef(0);
+  const teamOverviewFocusSeqRef = useRef(0);
   const teamsRef = useRef<V2TeamRun[]>(teams);
   teamsRef.current = teams;
   const teamsNextOffsetRef = useRef<number | null>(teamsNextOffset);
@@ -1517,7 +1537,18 @@ export function App() {
       .m1Overview()
       .then((ov) => {
         setOverview(ov);
-        setSelectedGraphId((prev) => prev ?? ov.graphs[0]?.id ?? ov.pending_graphs[0]?.id ?? null);
+        setSelectedGraphId((prev) => {
+          if (prev) {
+            const existing =
+              ov.graphs.find((g) => g.id === prev) ?? ov.pending_graphs.find((g) => g.id === prev);
+            if (!existing || isStandaloneGraph(existing)) return prev;
+          }
+          return (
+            ov.graphs.find(isStandaloneGraph)?.id ??
+            ov.pending_graphs.find(isStandaloneGraph)?.id ??
+            null
+          );
+        });
         return ov;
       })
       .finally(() => {
@@ -1561,19 +1592,80 @@ export function App() {
     void refreshUpdater();
   }, [refreshUpdater]);
 
+  // Clear stale "已是最新版本" toast whenever updater transitions to available/downloading/downloaded/error.
+  useEffect(() => {
+    const phase = updaterState?.phase;
+    if (
+      phase === "available" ||
+      phase === "downloading" ||
+      phase === "downloaded" ||
+      phase === "error"
+    ) {
+      setErrorToast((cur) => (cur?.tag === "update-latest" ? null : cur));
+    }
+  }, [updaterState?.phase]);
+
+  // Resolve cross-project running teams referenced by updater active-tasks guard so the user sees
+  // the real project and conversation instead of raw `team team-...` IDs.
+  const guardTaskIdsKey =
+    updaterState?.blockedByActiveTasks && updaterState.activeTasks.length > 0
+      ? updaterState.activeTasks.map((t) => t.id).join(",")
+      : "";
+  useEffect(() => {
+    if (!guardTaskIdsKey || pairedRef.current) {
+      setGuardResolvedTeams([]);
+      return;
+    }
+    const ids = guardTaskIdsKey
+      .split(",")
+      .filter((id) => id.startsWith("team-"));
+    if (ids.length === 0) {
+      setGuardResolvedTeams([]);
+      return;
+    }
+    let cancelled = false;
+    void Promise.all(
+      ids.map((tid) =>
+        window.wovra
+          .v2TeamGet(tid)
+          .then((res) => res.team)
+          .catch(() => null)
+      )
+    ).then((found) => {
+      if (!cancelled) {
+        setGuardResolvedTeams(found.filter((t): t is V2TeamRun => t !== null));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [guardTaskIdsKey]);
+
   const checkForUpdates = async () => {
     if (updaterBusy) return;
     setUpdaterBusy(true);
+    setErrorToast((cur) => (cur?.tag === "update-latest" ? null : cur));
     try {
       const next = await window.wovra.updaterCheck();
       setUpdaterState(next);
       if (next.phase === "not-available") {
-        setStatus("已是最新版本", "notice");
-      } else if (next.phase === "error") {
-        setStatus(`检查更新失败: ${next.error ?? ""}`, "error");
+        setToastExpanded(false);
+        setErrorToast({
+          id: ++toastIdRef.current,
+          tone: "notice",
+          summary: "已是最新版本",
+          detail: null,
+          tag: "update-latest",
+        });
       }
+      // When `next.phase === "error"`, HostUpdateBar already renders the top error card with
+      // expandable details and Retry — do not emit a duplicate floating error toast.
     } catch (err) {
-      setStatus(`检查更新失败: ${errorText(err)}`, "error");
+      const st = await window.wovra.updaterGetState().catch(() => null);
+      if (st) setUpdaterState(st);
+      if (st?.phase !== "error") {
+        setStatus(`检查更新失败: ${errorText(err)}`, "error");
+      }
     } finally {
       setUpdaterBusy(false);
     }
@@ -1585,11 +1677,13 @@ export function App() {
     try {
       const next = await window.wovra.updaterDownload();
       setUpdaterState(next);
-      if (next.phase === "error") {
-        setStatus(`下载更新失败: ${next.error ?? ""}`, "error");
-      }
+      // HostUpdateBar already renders `phase === "error"` with details and Retry.
     } catch (err) {
-      setStatus(`下载更新失败: ${errorText(err)}`, "error");
+      const st = await window.wovra.updaterGetState().catch(() => null);
+      if (st) setUpdaterState(st);
+      if (st?.phase !== "error") {
+        setStatus(`下载更新失败: ${errorText(err)}`, "error");
+      }
     } finally {
       setUpdaterBusy(false);
     }
@@ -1614,6 +1708,8 @@ export function App() {
   const connected = ping !== null;
   const pairedRemote = ping?.daemonRoleMode === "paired-remote";
   const anyActive = overview?.graphs.some(isActive) ?? false;
+  const anyStandaloneActive =
+    overview?.graphs.some((g) => isStandaloneGraph(g) && isActive(g)) ?? false;
   const refreshTail = timeline.refreshTail;
 
   const reloadAll = useCallback(() => {
@@ -2193,7 +2289,7 @@ export function App() {
     const sid = activeSessionId;
     if (sid === NO_SESSION) return;
     if (switchLock.current.has(sid)) {
-      setStatus("正在切换引擎，切换完成后再发送", "notice");
+      setStatus("正在切换模型，切换完成后再发送", "notice");
       return;
     }
     if (needsRuntime(activeProjectMeta, activeSessionMeta)) {
@@ -2619,7 +2715,17 @@ export function App() {
     for (const [id, g] of live) rows.set(id, g);
     return [...rows.values()].sort((a, b) => b.created_at_ms - a.created_at_ms);
   }, [olderGraphs.items, olderPending.items, detail, live]);
+  const standaloneGraphs = useMemo(() => graphs.filter(isStandaloneGraph), [graphs]);
+  const standalonePending = useMemo(() => pending.filter(isStandaloneGraph), [pending]);
   const summary = graphs.find((g) => g.id === selectedGraphId) ?? null;
+  const standaloneSummary = summary && isStandaloneGraph(summary) ? summary : null;
+  const teamPendingInOverview = (overview?.pending_graphs ?? []).filter(
+    (g) => !isStandaloneGraph(g)
+  ).length;
+  const standalonePendingTotal = Math.max(
+    standalonePending.length,
+    (overview?.pending_graph_total ?? 0) - teamPendingInOverview
+  );
 
   const graphLock = useRef(false);
   const graphAction = async (
@@ -2667,7 +2773,7 @@ export function App() {
         : await window.wovra.m1IntegrateGraph(graphId, false);
       const described = describeOutcome(outcome.status);
       return described.tone === "error"
-        ? { text: `集成结果: ${described.text}`, level: "error" }
+        ? { text: `合并结果：${described.text}`, level: "error" }
         : null;
     });
 
@@ -2697,43 +2803,6 @@ export function App() {
     });
     openDrawerTo("diff");
   };
-
-  const loadSampleDiff = useCallback(async () => {
-    setTeamReviewedDiff(null);
-    setMountedCm6Proof(null);
-    const projId = activeProjectId;
-    const worktreeDir = activeWorktreeDir;
-    const generation = ++diffGenRef.current;
-    setDiffState((prev) => {
-      const next = beginDiffRequestState(prev, projId, generation, worktreeDir);
-      diffStateRef.current = next;
-      return next;
-    });
-    openDrawerTo("diff");
-    try {
-      const s = await window.wovra.m1SampleLargeDiff(4000);
-      if (generation !== diffGenRef.current) return;
-      setDiffState((prev) =>
-        resolveExplicitDiffState(prev, {
-          projectId: projId,
-          worktreeDir,
-          generation,
-          origin: "sample",
-          source: {
-            ...EMPTY_DIFF,
-            title: "变更样本",
-            text: s.diff,
-            totalBytes: s.bytes,
-          },
-        })
-      );
-    } catch (err) {
-      if (generation !== diffGenRef.current) return;
-      setDiffState((prev) => cancelWorkspaceDiffState(prev, ++diffGenRef.current));
-      setStatus(`加载样本失败: ${errorText(err)}`, "error");
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeProjectId, activeWorktreeDir]);
 
   const loadWorkspaceDiff = useCallback(
     async (force = false) => {
@@ -3022,7 +3091,7 @@ export function App() {
         const next = setExplicitDiffState(
           prev,
           {
-            title: `协同变更 ${team.team_id}`,
+            title: `协同变更 · ${team.goal || "当前协同"}`,
             text: "",
             state: "preview",
             totalBytes: prop.diff_total_bytes,
@@ -3066,7 +3135,7 @@ export function App() {
           const next = setExplicitDiffState(
             prev,
             {
-              title: `协同变更 ${team.team_id}`,
+              title: `协同变更 · ${team.goal || "当前协同"}`,
               text: full.text,
               state: full.complete ? "complete" : "incomplete",
               totalBytes: full.totalBytes,
@@ -3472,17 +3541,212 @@ export function App() {
       if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projectId) {
         if (selectedTemplateId === templateId) setSelectedTemplateId(null);
         await loadTeamTemplates(projectId);
-        if (!res.deleted) setStatus("模板未删除", "error");
+        if (!res.deleted) setStatus("预设未删除", "error");
       }
       return res.deleted;
     },
     [loadTeamTemplates, selectedTemplateId]
   );
 
+  const orderedApprovals = useMemo(
+    () => prioritizeApproval(approvals, prioritizedApprovalId),
+    [approvals, prioritizedApprovalId]
+  );
+
+  useEffect(() => {
+    if (prioritizedApprovalId && !approvals.some((a) => a.approval_id === prioritizedApprovalId)) {
+      setPrioritizedApprovalId(null);
+    }
+  }, [approvals, prioritizedApprovalId]);
+
+  const handleViewApproval = useCallback(
+    (teamId: string, kind: "strict" | "integration") => {
+      if (kind === "strict") {
+        const match = approvalsRef.current.find((a) => a.team_id === teamId);
+        if (!match) {
+          setStatus("没有找到待批准的内容", "notice");
+          return;
+        }
+        setPrioritizedApprovalId(match.approval_id);
+        setPendingApprovalFocus({
+          kind: "strict",
+          teamId,
+          approvalId: match.approval_id,
+          seq: ++approvalFocusSeqRef.current,
+        });
+        return;
+      }
+      const match = teamsRef.current.find(
+        (t) =>
+          t.team_id === teamId &&
+          t.project_id === activeProjectIdRef.current &&
+          t.status === "awaiting_integration" &&
+          Boolean(t.integration_proposal)
+      );
+      if (!match) {
+        setStatus("没有找到待批准的内容", "notice");
+        return;
+      }
+      dispatchTeamStore({ type: "SELECT_TEAM", teamId: match.team_id });
+      setPendingApprovalFocus({
+        kind: "integration",
+        teamId: match.team_id,
+        seq: ++approvalFocusSeqRef.current,
+      });
+    },
+    []
+  );
+
+  const handleOpenTeamConversation = useCallback(
+    async (teamId: string) => {
+      let team = teamsRef.current.find((t) => t.team_id === teamId) ?? null;
+      if (!team) {
+        try {
+          team = (await window.wovra.v2TeamGet(teamId)).team;
+        } catch {
+          setStatus("无法读取这个协同所属的对话", "error");
+          return;
+        }
+      }
+      const sessionId = team?.session_id;
+      if (!sessionId) {
+        setStatus("没有找到这个协同所属的对话", "error");
+        return;
+      }
+      const liveSession = v2SessionsRef.current.find((s) => s.session_id === sessionId);
+      if (!liveSession) {
+        try {
+          const [{ projects: allProjects }, { sessions: foundSessions }] = await Promise.all([
+            window.wovra.v2ListProjects(true),
+            window.wovra.v2ListSessions(undefined, true, [sessionId]),
+          ]);
+          const found = foundSessions[0];
+          const foundProject = found
+            ? allProjects.find((p) => p.project_id === found.project_id)
+            : undefined;
+          if (!found) {
+            setStatus("没有找到这个协同所属的对话", "error");
+            return;
+          }
+          if (found.archived || foundProject?.archived) {
+            setStatus("这个协同所属的对话已归档，请先恢复后再查看", "notice");
+            return;
+          }
+          await lists.reload();
+        } catch (err) {
+          setStatus(`无法读取这个协同所属的对话：${errorText(err)}`, "error");
+          return;
+        }
+      } else if (liveSession.archived) {
+        setStatus("这个协同所属的对话已归档，请先恢复后再查看", "notice");
+        return;
+      }
+      if (drawerOverlayRef.current) setDrawerOpen(false);
+      setActiveSessionId(sessionId);
+      setPendingTeamOverviewFocus({
+        teamId,
+        sessionId,
+        seq: ++teamOverviewFocusSeqRef.current,
+      });
+    },
+    [lists]
+  );
+
+  useEffect(() => {
+    if (!pendingApprovalFocus) return;
+    if (pendingApprovalFocus.kind === "strict") {
+      if (orderedApprovals[0]?.approval_id !== pendingApprovalFocus.approvalId) return;
+      const frame = window.requestAnimationFrame(() => {
+        const card = hostStackRef.current?.querySelector<HTMLElement>(
+          '[data-host="strict-approval"]'
+        );
+        if (
+          !card ||
+          !card.querySelector(`[data-strict-approval="${CSS.escape(pendingApprovalFocus.approvalId ?? "")}"]`)
+        ) {
+          return;
+        }
+        const scrollBox = card.querySelector<HTMLElement>('[data-host-scroll="true"]');
+        if (scrollBox) scrollBox.scrollTop = 0;
+        card.scrollIntoView({ block: "nearest" });
+        const heading = card.querySelector<HTMLElement>('[data-host="strict-approval-heading"]');
+        heading?.focus();
+        setPendingApprovalFocus(null);
+      });
+      const timer = window.setTimeout(() => setPendingApprovalFocus(null), 3_000);
+      return () => {
+        window.cancelAnimationFrame(frame);
+        window.clearTimeout(timer);
+      };
+    }
+
+    const frame = window.requestAnimationFrame(() => {
+      const card = hostStackRef.current?.querySelector<HTMLElement>(
+        '[data-host="team-integration-approval"]'
+      );
+      if (
+        !card ||
+        !card.querySelector(
+          `[data-team-integration-binding="${CSS.escape(pendingApprovalFocus.teamId)}"]`
+        )
+      ) {
+        return;
+      }
+      const scrollBox = card.querySelector<HTMLElement>('[data-host-scroll="true"]');
+      if (scrollBox) scrollBox.scrollTop = 0;
+      card.scrollIntoView({ block: "nearest" });
+      // Focus "查看变更" or the card heading — NEVER the approve button.
+      const inspectBtn = card.querySelector<HTMLButtonElement>(
+        '[data-host="team-inspect-diff"]:not(:disabled)'
+      );
+      const heading = card.querySelector<HTMLElement>('[data-host="team-integration-heading"]');
+      (inspectBtn ?? heading)?.focus();
+      setPendingApprovalFocus(null);
+    });
+    const timer = window.setTimeout(() => setPendingApprovalFocus(null), 3_000);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [pendingApprovalFocus, orderedApprovals, selectedTeamId, teams]);
+
   const sessionTeams = useMemo(
     () => teams.filter((t) => t.project_id === activeProjectId && t.session_id === activeSessionId),
     [teams, activeProjectId, activeSessionId]
   );
+
+  useEffect(() => {
+    if (!pendingTeamOverviewFocus) return;
+    if (activeSessionId !== pendingTeamOverviewFocus.sessionId) return;
+    const focusOverview = (): boolean => {
+      const card = document.querySelector<HTMLElement>(
+        `[data-team-overview="${CSS.escape(pendingTeamOverviewFocus.teamId)}"]`
+      );
+      if (!card) return false;
+      card.scrollIntoView({ block: "center" });
+      const action =
+        card.querySelector<HTMLElement>(
+          '[data-team-guide] button:not(:disabled), [data-team-guide] input:not(:disabled), [data-team-guide] select:not(:disabled)'
+        ) ?? card.querySelector<HTMLElement>("button:not(:disabled)");
+      if (action) {
+        action.focus();
+      } else {
+        if (!card.hasAttribute("tabindex")) card.tabIndex = -1;
+        card.focus();
+      }
+      setPendingTeamOverviewFocus(null);
+      return true;
+    };
+    if (focusOverview()) return;
+    const frame = window.requestAnimationFrame(() => {
+      void focusOverview();
+    });
+    const timer = window.setTimeout(() => setPendingTeamOverviewFocus(null), 8_000);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [pendingTeamOverviewFocus, activeSessionId, sessionTeams]);
   const allLoadedTeamWorkers = useMemo(
     () => Object.values(teamWorkersByTeam).flat(),
     [teamWorkersByTeam]
@@ -3507,13 +3771,17 @@ export function App() {
     [teams, activeProjectId]
   );
   const hasAnyHostApproval =
-    approvals.length > 0 || Boolean(detail && pendingBinding(detail)) || hasTeamIntegrationPending;
+    approvals.length > 0 ||
+    Boolean(standaloneSummary && detail && detail.id === standaloneSummary.id && pendingBinding(detail)) ||
+    hasTeamIntegrationPending;
 
   const buddy = buddyId ?? overview?.buddies[0]?.id ?? "";
   const pendingProposals = overview?.pending_proposal_total ?? 0;
-  const waitingElsewhere = pending.filter((g) => g.id !== summary?.id);
-  const waitingTotal =
-    (overview?.pending_graph_total ?? 0) - (pending.length - waitingElsewhere.length);
+  const waitingElsewhere = standalonePending.filter((g) => g.id !== standaloneSummary?.id);
+  const waitingTotal = Math.max(
+    waitingElsewhere.length,
+    standalonePendingTotal - (standalonePending.length - waitingElsewhere.length)
+  );
   const toApprove = waitingElsewhere.filter((g) => pendingBinding(g)).length;
   const activeRuntimeError = visibleRuntimeError(
     runtimeErrors[activeSessionId],
@@ -3589,6 +3857,7 @@ export function App() {
   const effectiveSidebarPx =
     sidebarRendered && !sidebarCollapsed && !(drawerOpen && windowWidth < 1100) ? sidebarWidthPx : 0;
   const drawerOverlay = windowWidth - effectiveSidebarPx - 300 < MIN_CANVAS_PX;
+  drawerOverlayRef.current = drawerOverlay;
   const drawerMaxWidthPx = drawerOverlay
     ? Math.max(300, Math.min(520, windowWidth - 40))
     : Math.max(300, windowWidth - effectiveSidebarPx - MIN_CANVAS_PX);
@@ -3729,7 +3998,6 @@ export function App() {
               activeProjectId ? () => void loadWorkspaceDiff(true) : undefined
             }
             loadingWorkspaceDiff={diffState.loading}
-            onLoadSample={() => void loadSampleDiff()}
           />
         );
       case "team":
@@ -3775,6 +4043,8 @@ export function App() {
               openDrawerTo("diff");
               void loadWorkspaceDiff(true);
             }}
+            onViewApproval={handleViewApproval}
+            onOpenTeamConversation={(tid) => void handleOpenTeamConversation(tid)}
             onStatus={setStatus}
           />
         );
@@ -3860,7 +4130,7 @@ export function App() {
     }
   };
 
-  const activeWorkerCount = (overview?.pending_graph_total ?? 0) + (anyActive ? 1 : 0);
+  const activeWorkerCount = standalonePendingTotal + (anyStandaloneActive ? 1 : 0);
   const hasTeamActivity =
     teams.length > 0 ||
     activeTeamCount > 0 ||
@@ -3886,6 +4156,14 @@ export function App() {
     [teams]
   );
 
+  const guardTeams = useMemo(() => {
+    if (guardResolvedTeams.length === 0) return teams;
+    const byId = new Map<string, V2TeamRun>();
+    for (const t of teams) byId.set(t.team_id, t);
+    for (const t of guardResolvedTeams) byId.set(t.team_id, t);
+    return [...byId.values()];
+  }, [teams, guardResolvedTeams]);
+
   return (
     <div
       className="workbench cindy-workbench"
@@ -3903,9 +4181,10 @@ export function App() {
       >
         <HostUpdateBar
           state={updaterState}
+          projects={v2Projects}
           sessions={v2Sessions}
-          graphs={graphs}
-          teams={teams}
+          graphs={standaloneGraphs}
+          teams={guardTeams}
           busy={updaterBusy}
           onCheck={() => void checkForUpdates()}
           onDownload={() => void downloadUpdate()}
@@ -3987,7 +4266,7 @@ export function App() {
           </HostAlert>
         )}
         <HostStrictApprovalBar
-          approvals={approvals}
+          approvals={orderedApprovals}
           projects={v2Projects}
           teams={teams}
           busy={approvalBusy}
@@ -4014,31 +4293,31 @@ export function App() {
           onInspectDiff={(t) => void inspectTeamIntegrationDiff(t)}
           onApprove={(t, binding) => void handleApproveTeamIntegration(t, binding)}
         />
-        {overview && summary && (
+        {overview && standaloneSummary && (
           <HostApprovalBar
-            summary={summary}
+            summary={standaloneSummary}
             detail={detail}
             target={{
               account: overview.account_id,
               repoIdentity:
-                activeProjectMeta && activeProjectMeta.repo_path === summary.repo_path
-                  ? summary.repo_identity
+                activeProjectMeta && activeProjectMeta.repo_path === standaloneSummary.repo_path
+                  ? standaloneSummary.repo_identity
                   : overview.repo_identity,
               repoPath: activeProjectMeta?.repo_path ?? overview.workspace_dir,
             }}
             review={review}
             diffText={candidateDiffText}
             busy={graphBusy}
-            onApprove={(binding) => void integrate(summary.id, binding)}
-            onRecheck={() => void integrate(summary.id, null)}
+            onApprove={(binding) => void integrate(standaloneSummary.id, binding)}
+            onRecheck={() => void integrate(standaloneSummary.id, null)}
             onInspect={() => {
               if (!candidate?.candidate_id) return;
               const source: DiffSource = {
-                title: `合并候选 ${candidate.candidate_sha?.slice(0, 12) ?? ""}`,
+                title: `待合并变更 · ${standaloneSummary.title || "当前任务"}`,
                 text: candidate.diff,
                 state: candidate.diff_truncated ? "preview" : "complete",
                 totalBytes: candidate.diff_total_bytes,
-                target: { graphId: summary.id, candidateId: candidate.candidate_id },
+                target: { graphId: standaloneSummary.id, candidateId: candidate.candidate_id },
               };
               openDiff(source);
               if (candidate.diff_truncated) void loadFullDiff(source);
@@ -4359,6 +4638,11 @@ export function App() {
         {visibleErrorToast && (
           <div
             className={`error-toast motion-popover${visibleErrorToast.tone === "notice" ? " info-toast" : ""}`}
+            style={
+              !pairedRemote && drawerOpen && !drawerOverlay
+                ? { right: `${Math.min(drawerWidth, drawerMaxWidthPx) + 12}px` }
+                : undefined
+            }
             role={visibleErrorToast.tone === "notice" ? "status" : "alert"}
             data-toast={visibleErrorToast.tone}
             onMouseEnter={() => setToastHovered(true)}
