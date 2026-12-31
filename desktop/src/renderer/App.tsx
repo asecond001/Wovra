@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { SAFE_LAYOUT } from "../shared/layout";
 import type {
   ApprovalBinding,
   CreatedTask,
@@ -9,12 +8,10 @@ import type {
   DiffTarget,
   GraphDetail,
   GraphSummary,
-  LayoutConfig,
   M1Overview,
   M3FleetStatus,
   PendingBubble,
   PingInfo,
-  ThemeConfig,
   UpdaterState,
   V2Approval,
   V2ApprovalDecision,
@@ -24,7 +21,6 @@ import type {
   V2OnboardingStatus,
   V2ParsedTeamPlan,
   V2PendingInputAction,
-  V2PresenceStatus,
   V2Project,
   V2ProviderStatus,
   V2RoleBindingInput,
@@ -160,6 +156,7 @@ const MAX_DIFF_BYTES = 64 * 1024 * 1024;
 const DIFF_ATTEMPTS = 3;
 const MIN_CANVAS_PX = 380;
 const TOAST_AUTO_HIDE_MS = 6_500;
+const INFO_TOAST_HIDE_MS = 3_500;
 
 const PLATFORM: "mac" | "win" | "other" =
   typeof navigator === "undefined"
@@ -179,6 +176,7 @@ type ActiveModal =
 
 interface ErrorToast {
   id: number;
+  tone: "error" | "info";
   summary: string;
   detail: string | null;
   /** Optional session & policy binding so stale runtime errors vanish on session/policy change (P2 #16). */
@@ -188,7 +186,7 @@ interface ErrorToast {
 }
 
 const FAILURE_HINT_RE =
-  /失败|错误|异常|不能|无法|未成功|没有切换|没有生效|未保存|不可用|被拦截|被拒绝|已丢弃|刚在别处改过|另一窗口已接管|已在别处撤回|持续变化|冲突|丢失|离线|超时|中断|尚未连接|未完整加载|尚未完成|请先|先选择模型|正在切换|ERR_/;
+  /失败|错误|异常|不能|无法|未成功|没有切换|没有生效|未保存|不可用|被拦截|被拒绝|已丢弃|内容刚刚变过|刚在别处改过|另一窗口已接管|已在别处撤回|持续变化|冲突|丢失|离线|超时|中断|尚未连接|未完整加载|尚未完成|请先|先选择模型|正在切换|ERR_/;
 
 /**
  * Classifies a status message into a transient user-facing error toast, or null when it is
@@ -265,8 +263,18 @@ export function App() {
     setToastExpanded(false);
     setErrorToast({
       id: ++toastIdRef.current,
+      tone: "error",
       summary: parsed.summary,
       detail: parsed.detail,
+    });
+  }, []);
+  const showInfoToast = useCallback((summary: string) => {
+    setToastExpanded(false);
+    setErrorToast({
+      id: ++toastIdRef.current,
+      tone: "info",
+      summary,
+      detail: null,
     });
   }, []);
   const setScopedError = useCallback(
@@ -279,6 +287,7 @@ export function App() {
       setToastExpanded(false);
       setErrorToast({
         id: ++toastIdRef.current,
+        tone: "error",
         summary: parsed.summary,
         detail: parsed.detail,
         ...scope,
@@ -347,7 +356,6 @@ export function App() {
   activeSessionRef.current = activeSessionId;
   const [v2Catalog, setV2Catalog] = useState<V2RuntimeCatalog | null>(null);
   const [v2Providers, setV2Providers] = useState<V2ProviderStatus[]>([]);
-  const [v2Presence, setV2Presence] = useState<V2PresenceStatus | null>(null);
   // Phase 4: Onboarding & Home / Blind Relay state (unified epoch guards across App + children)
   const [v2Onboarding, setV2Onboarding] = useState<V2OnboardingStatus | null>(null);
   const [v2HomeStatus, setV2HomeStatus] = useState<V2HomeStatus | null>(null);
@@ -1122,7 +1130,7 @@ export function App() {
       } else if (key === ",") {
         e.preventDefault();
         if (activeModal?.kind === "settings") closeModal();
-        else openModal({ kind: "settings", tab: "appearance" });
+        else openModal({ kind: "settings", tab: "general" });
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1194,12 +1202,7 @@ export function App() {
       )
   );
   const readV2Workspace = useCallback(async (): Promise<V2Session[]> => {
-    const [view, presRes] = await Promise.all([
-      lists.reload(),
-      window.wovra.v2PresenceStatus(),
-      loadApprovals(),
-    ]);
-    setV2Presence(presRes);
+    const [view] = await Promise.all([lists.reload(), loadApprovals()]);
     setWorkspaceKnown(true);
     return view.sessions;
   }, [lists, loadApprovals]);
@@ -1515,7 +1518,9 @@ export function App() {
     try {
       const next = await window.wovra.updaterCheck();
       setUpdaterState(next);
-      if (next.phase === "error") {
+      if (next.phase === "not-available") {
+        showInfoToast("已是最新版本");
+      } else if (next.phase === "error") {
         setStatus(`检查更新失败: ${next.error ?? ""}`);
       }
     } catch (err) {
@@ -1752,9 +1757,6 @@ export function App() {
           void loadV2ProvidersAndCatalog();
           break;
         case "presence.changed":
-          if (ev.payload && typeof ev.payload.active === "boolean") {
-            setV2Presence(ev.payload as unknown as V2PresenceStatus);
-          }
           break;
         case "onboarding.changed":
         case "home.relay_changed":
@@ -2342,13 +2344,6 @@ export function App() {
     }
   };
 
-  // ------------------------------------------------------------ layout (fixed single layout)
-
-  const [layout] = useState<LayoutConfig>(SAFE_LAYOUT);
-  const chooseLayout = useCallback((_preset: LayoutConfig) => {
-    // Fixed single-layout UI: layout presets are retired from the interface.
-  }, []);
-
   // ------------------------------------------------------------ theme, appearance & motion
 
   const [appearance, setAppearance] = useState<AppearanceMode>(() => readStoredAppearance());
@@ -2415,6 +2410,7 @@ export function App() {
       setAppearance(next);
       writeStoredAppearance(next);
       setDaemonThemeChanged(false);
+      wasReloadedRef.current = false;
       if (connected && !pairedRef.current) {
         const target =
           next === "light"
@@ -2433,23 +2429,6 @@ export function App() {
     },
     [connected, osPrefersDark, localReduceMotion, refresh]
   );
-
-  const switchTheme = async (next: ThemeConfig) => {
-    setLocalReduceMotion(null);
-    if (next.mode === "light" || next.mode === "dark") {
-      setAppearance(next.mode);
-      writeStoredAppearance(next.mode);
-    }
-    try {
-      const res = await window.wovra.m1SetTheme(JSON.stringify(next));
-      await refresh();
-      if (res.fell_back) {
-        setStatus(`配色不可用: ${res.warning ?? "已恢复默认配色"}`);
-      }
-    } catch (err) {
-      setStatus(`切换配色失败: ${errorText(err)}`);
-    }
-  };
 
   const toggleReduceMotion = (next: boolean) => {
     setLocalReduceMotion(next);
@@ -2842,16 +2821,6 @@ export function App() {
     (returnedDir) =>
       resyncOnWorkDirMismatch(`term:${activeProjectId ?? ""}:${activeWorktreeDir ?? ""}->${returnedDir}`)
   );
-
-  const scrubWal = async () => {
-    try {
-      const clean = await window.wovra.scrub();
-      await timeline.refreshAux();
-      if (!clean) setStatus("清理未完成，仍有任务正在读取");
-    } catch (err) {
-      setStatus(`清理失败: ${errorText(err)}`);
-    }
-  };
 
   // ------------------------------------------------------------ rendering helpers
 
@@ -3418,9 +3387,10 @@ export function App() {
 
   useEffect(() => {
     if (!visibleErrorToast || toastExpanded || toastHovered) return;
+    const delay = visibleErrorToast.tone === "info" ? INFO_TOAST_HIDE_MS : TOAST_AUTO_HIDE_MS;
     const timer = window.setTimeout(() => {
       setErrorToast((cur) => (cur?.id === visibleErrorToast.id ? null : cur));
-    }, TOAST_AUTO_HIDE_MS);
+    }, delay);
     return () => window.clearTimeout(timer);
   }, [visibleErrorToast, toastExpanded, toastHovered]);
 
@@ -3813,13 +3783,8 @@ export function App() {
             name="m3-global-home-mode"
           >
             <strong data-m3-global-mode={fleet.home_mode}>
-              {fleet.home_mode === "sealed" ? "当前处于只读封存状态" : "恢复后处于只读状态"}
+              与其他设备共用的对话目前只能查看
             </strong>
-            <span>
-              {fleet.home_mode === "sealed"
-                ? "仅可查看历史记录与备份，无法执行新任务"
-                : "确认旧设备已离线后，可在设备设置中恢复执行"}
-            </span>
             {!pairedRemote && (
               <div className="host-actions">
                 <button
@@ -3828,7 +3793,7 @@ export function App() {
                   data-action="m3-open-fleet"
                   onClick={() => openSettingsTo("fleet")}
                 >
-                  查看设备
+                  查看
                 </button>
               </div>
             )}
@@ -4113,10 +4078,7 @@ export function App() {
           overview={overview}
           buddyId={buddy}
           activeProject={activeProjectMeta}
-          timeline={timeline}
           providers={v2Providers}
-          catalog={v2Catalog}
-          presence={v2Presence}
           fleet={fleet}
           fleetError={fleetError}
           homeStatus={v2HomeStatus}
@@ -4129,11 +4091,9 @@ export function App() {
           onRefreshOnboardingAndHome={loadOnboardingAndHome}
           onOpenLanding={openLandingIfCurrent}
           updaterState={updaterState}
-          theme={theme}
           appearance={appearance}
           onAppearance={handleAppearance}
-          layout={layout}
-          layoutError={null}
+          onCheckUpdate={() => void checkForUpdates()}
           reduceMotion={reduceMotion}
           memoryForm={memoryForm}
           pendingProposals={pendingProposals}
@@ -4142,10 +4102,7 @@ export function App() {
           onRefreshFleet={pollFleet}
           onReloadProviders={loadV2ProvidersAndCatalog}
           onProviders={mergeProviders}
-          onSwitchTheme={switchTheme}
-          onChooseLayout={chooseLayout}
           onToggleReduceMotion={toggleReduceMotion}
-          onScrubWal={scrubWal}
           onStatus={setStatus}
           hasHostApproval={hasAnyHostApproval}
           onJumpToHostBar={jumpToHostBar}
@@ -4209,9 +4166,9 @@ export function App() {
 
         {visibleErrorToast && (
           <div
-            className="error-toast motion-popover"
-            role="alert"
-            data-toast="error"
+            className={`error-toast motion-popover${visibleErrorToast.tone === "info" ? " info-toast" : ""}`}
+            role={visibleErrorToast.tone === "info" ? "status" : "alert"}
+            data-toast={visibleErrorToast.tone}
             onMouseEnter={() => setToastHovered(true)}
             onMouseLeave={() => setToastHovered(false)}
           >

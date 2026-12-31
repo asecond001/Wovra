@@ -1758,7 +1758,7 @@ async function openSettings(
 }
 
 async function openImportWizard(page: Page): Promise<void> {
-  await openSettings(page, "accounts");
+  await openSettings(page, "general");
   await page.click('[data-action="open-import-settings"]');
   await page.until(`document.querySelector('[data-modal="import"]')`, "import wizard open");
 }
@@ -4848,6 +4848,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   // P2 #10: Reopen drawer on a DIFFERENT tab ("terminal") and verify sliding indicator center falls inside active tab!
   await page.click('[data-action="toggle-drawer-terminal"]');
   await page.until(`document.querySelector('[data-right-drawer="true"] [data-tab="terminal"][aria-selected="true"]')`, "reopened drawer on terminal");
+  await sleep(260);
   const sliderAlign = await page.js<{ ok: boolean; indCenter: number; tabLeft: number; tabRight: number }>(`(async () => {
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     const ind = document.querySelector('.drawer-tabs .motion-indicator')?.getBoundingClientRect();
@@ -5356,7 +5357,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   );
   await shot(page, "worker-form");
   await page.click('[data-form="task"] [type="submit"]');
-  await page.until(`document.querySelector('${bar}').innerText.includes("之后还有 1 个")`, "a second question");
+  await page.until(`document.querySelector('${bar}').innerText.includes("另有 1 项待批准")`, "a second question");
   await asks("会被撤回的问题");
   check("approval: the oldest question comes first", true);
   await open(sid);
@@ -6439,12 +6440,7 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
     const applyThemePreset = async (id: string) => {
       const targetMode = presets.find((p) => p.id === id)?.mode;
       if (targetMode === "dark" || targetMode === "light") {
-        await openSettings(page, "appearance");
-        await page.js(`(() => {
-          const card = [...document.querySelectorAll("[data-theme-preset]")].find((c) => c.innerText.includes("\\n${targetMode}"));
-          if (card) card.click();
-        })()`);
-        await closeSettings(page);
+        await setThemeMode(page, targetMode);
       } else {
         await page.js(`window.wovra.m1Overview().then((o) => {
           const p = o.theme_presets.find((x) => x.id === ${JSON.stringify(id)});
@@ -7031,12 +7027,7 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   const darkPreset = presets.find((p) => p.mode === "dark") ?? presets[0];
   const lightPreset = presets.find((p) => p.mode === "light");
   if (darkPreset) {
-    await openSettings(page, "appearance");
-    await page.js(`(() => {
-      const card = [...document.querySelectorAll("[data-theme-preset]")].find((c) => c.innerText.includes("\\ndark"));
-      if (card) card.click();
-    })()`);
-    await closeSettings(page);
+    await setThemeMode(page, "dark");
   }
 
   // 1. Open Settings -> Devices & Home Relay management panel

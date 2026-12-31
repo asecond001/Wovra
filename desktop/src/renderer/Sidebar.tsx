@@ -355,7 +355,7 @@ export function Sidebar({
           data-action="open-settings"
           title="设置 (⌘,)"
           aria-label="设置"
-          onClick={() => onOpenSettings("appearance")}
+          onClick={() => onOpenSettings("general")}
         >
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <circle cx="8" cy="8" r="2.2" />

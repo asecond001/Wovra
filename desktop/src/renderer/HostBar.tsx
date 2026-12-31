@@ -489,7 +489,7 @@ export function HostTeamIntegrationBar({
     <HostAlert tone="pending" name="team-integration-approval">
       <div className="host-approval-head">
         <strong>
-          待批准合并协同变更
+          待批准发布协同候选分支
           {awaiting.length > 1 ? `（另有 ${awaiting.length - 1} 项）` : ""}
         </strong>
         <span className="host-dim">发布为独立分支，目标基线保持不变</span>
@@ -549,7 +549,7 @@ export function HostTeamIntegrationBar({
           disabled={busy || !check.ready || !check.binding}
           onClick={() => check.binding && onApprove(team, check.binding)}
         >
-          {busy ? "正在合并…" : "批准合并"}
+          {busy ? "正在发布…" : "批准发布独立候选分支"}
         </button>
       </div>
     </HostAlert>
