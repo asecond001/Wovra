@@ -3553,14 +3553,15 @@ async function checkM3FleetAndBackup(): Promise<void> {
       "M3 restored_read_only host alert"
     );
 
-    // 1. The page names the old device and hands over the commands with its identity filled in.
-    const commands = await page.js<string>(`document.querySelector('[data-m3="reactivation-commands"]').textContent`);
-    check(
-      "m3 ui: a restored copy names the old device and the three steps that end read-only mode",
-      (await page.text('[data-m3="origin-home-id"]')).trim() === "home-old-mac" &&
-        ["record-isolation-proof", "reconcile-restored-state", "activate-restored-home"].every((c) => commands.includes(c)) &&
-        commands.includes("--old-home-id 'home-old-mac' --old-home-epoch 7"),
-      commands
+    // 1. The page names the old device and offers no step that would not work from here.
+    equal(
+      "m3 ui: a restored copy names the old device, says it is read-only and hands out no commands",
+      [
+        (await page.text('[data-m3="origin-home-id"]')).trim(),
+        (await page.text('[data-host="m3-home-mode-alert"]')).includes("只能查看"),
+        await page.count('[data-panel="fleet"] pre, [data-panel="fleet"] [data-action="copy-reactivation-commands"]'),
+      ],
+      ["home-old-mac", true, 0]
     );
     // P0-8: the call itself takes no other device, and nothing without a proof.
     const confirm = (id: string, epoch: number, proof: object) =>
@@ -3719,6 +3720,36 @@ async function checkM3FleetAndBackup(): Promise<void> {
       ],
       ["", true, false]
     );
+
+    // The page is listed only once conversations are shared between devices, but opens regardless.
+    const listed = `document.querySelector('[data-settings-tab="fleet"]')`;
+    sim.home_mode = "active";
+    sim.backup_supported = false;
+    sim.backups = [];
+    await page.until(`document.querySelector('[data-m3="backup-unsupported"]')`, "nothing to back up yet");
+    equal(
+      "m3 ui: the open backup page stays usable and listed before devices are connected",
+      [
+        await page.text('[data-m3="backup-unsupported"]'),
+        await page.js<boolean>(`${listed}?.getAttribute("aria-selected") === "true"`),
+      ],
+      ["配对其他设备后才能备份", true]
+    );
+    await page.click('[data-settings-tab="general"]');
+    await page.until(`document.querySelector('[data-panel="general"]') && !${listed}`, "backup page not listed");
+    check("m3 ui: settings do not list backups before devices are connected", true);
+    for (const [name, change] of [
+      ["a local copy that can be backed up", { backup_supported: true }],
+      ["conversations kept on another device", { home_scope: "remote" }],
+      ["a restored copy", { home_mode: "restored_read_only" }],
+      ["a sealed copy", { home_mode: "sealed" }],
+    ] as [string, Partial<typeof sim>][]) {
+      Object.assign(sim, { home_mode: "active", home_scope: "local", backup_supported: false });
+      await page.until(`!${listed}`, "backup page not listed");
+      Object.assign(sim, change);
+      await page.until(listed, `backup page listed for ${name}`);
+      check(`m3 ui: settings list backups for ${name}`, true);
+    }
 
     // 5. 6 failure drills summary
     equal(

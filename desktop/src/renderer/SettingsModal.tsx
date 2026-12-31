@@ -193,10 +193,18 @@ export function SettingsModal({
   if (!open) return null;
 
   const tab = activeTab === "appearance" ? "general" : activeTab;
+  const readOnly = fleet?.home_mode === "restored_read_only" || fleet?.home_mode === "sealed";
+  // Backups hold what is shared between devices, so there is no such page before that is used. It
+  // stays listed while it is open: the banner at the top leads there whatever the state.
+  const showBackup =
+    tab === "fleet" ||
+    readOnly ||
+    (fleet !== null &&
+      (fleet.backup_supported || fleet.home_scope === "remote" || fleet.backups.length > 0));
   const badges: Partial<Record<SettingsTab, number | string>> = {
     devices: deviceRequests ?? homeStatus?.home.pending_pairings.length ?? 0,
     memory: pendingProposals,
-    fleet: fleet?.home_mode === "restored_read_only" || fleet?.home_mode === "sealed" ? "!" : 0,
+    fleet: readOnly ? "!" : 0,
   };
 
   const renderContent = (): ReactNode => {
@@ -342,7 +350,7 @@ export function SettingsModal({
       >
         <nav className="settings-nav" role="tablist" aria-label="设置分类" aria-orientation="vertical">
           <div className="settings-nav-title">设置</div>
-          {SETTINGS_NAV.map((item) => (
+          {SETTINGS_NAV.filter((item) => item.id !== "fleet" || showBackup).map((item) => (
             <button
               type="button"
               key={item.id}

@@ -16,30 +16,6 @@ function formatBytes(bytes: number): string {
 const formatTime = (ms: number) =>
   new Date(ms).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 
-const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
-
-/**
- * Bringing a restored copy back to work takes three commands on the device that holds it: wovrad
- * has no call that does it, on purpose, because each step leaves evidence of its own.
- */
-function reactivationCommands(oldHomeId: string | null, oldHomeEpoch: number | null): string {
-  const id = oldHomeId ? shellQuote(oldHomeId) : "<旧设备标识>";
-  return [
-    "# 把 <数据目录> 换成恢复时选择的目录",
-    "wovra home status --home-dir <数据目录>",
-    "# 把 <恢复标识> 换成上一条命令显示的 restore_instance_id",
-    `wovra home record-isolation-proof --home-dir <数据目录> --restore-instance-id <恢复标识> --old-home-id ${id} --old-home-epoch ${oldHomeEpoch ?? "<旧设备代次>"} --external-attestation <停用旧设备的方式>`,
-    "wovra home reconcile-restored-state --home-dir <数据目录> --restore-instance-id <恢复标识> --operator <你的名字>",
-    "wovra home activate-restored-home --home-dir <数据目录> --restore-instance-id <恢复标识> --operator <你的名字>",
-  ].join("\n");
-}
-
-const restoreCommand = (path: string) =>
-  [
-    "# 先把备份密码存进环境变量 WOVRA_BACKUP_PASSWORD",
-    `wovra backup restore --backup ${shellQuote(path)} --target <新目录> --new-home-id <新设备名> --passphrase-env WOVRA_BACKUP_PASSWORD`,
-  ].join("\n");
-
 export function FleetPanel({
   fleet: externalFleet,
   fleetError: externalError,
@@ -67,9 +43,7 @@ export function FleetPanel({
   const [backupPassphrase, setBackupPassphrase] = useState("");
   const [restorePath, setRestorePath] = useState("");
   const [restorePassphrase, setRestorePassphrase] = useState("");
-  const [checked, setChecked] = useState<{ path: string; result: M3RestoreVerifyResult } | null>(
-    null
-  );
+  const [checked, setChecked] = useState<M3RestoreVerifyResult | null>(null);
 
   const inFlight = useRef<Promise<void> | null>(null);
   const fetchStatus = useCallback((): Promise<void> => {
@@ -140,7 +114,7 @@ export function FleetPanel({
       if (!path) throw new Error("请填写备份文件的位置");
       if (secret.length < MIN_PASSPHRASE) throw new Error("密码至少 8 位");
       const result = await window.wovra.m3VerifyRestore(path, secret);
-      setChecked({ path, result });
+      setChecked(result);
       return result.ok ? "备份完整" : "备份已损坏";
     });
   };
@@ -169,7 +143,6 @@ export function FleetPanel({
   // Never back up here while the conversations are elsewhere: that would save an empty copy.
   const remote = fleet?.home_scope === "remote";
   const unsupported = fleet !== null && (!fleet.backup_supported || remote);
-  const commands = reactivationCommands(fleet?.old_home_id ?? null, fleet?.old_home_epoch ?? null);
   const oldHome = fleet?.old_home_id;
 
   return (
@@ -187,24 +160,8 @@ export function FleetPanel({
           data-m3-home-mode={fleet.home_mode}
           role="alert"
         >
-          <div className="set-row">
-            <div className="set-row-text">
-              与其他设备共用的对话已从备份恢复，目前只能查看。请先停用旧设备
-              {oldHome && (
-                <>
-                  <strong data-m3="origin-home-id"> {oldHome}</strong>
-                </>
-              )}
-              ，再在终端运行恢复命令。两台设备同时使用会使对话互相冲突。
-            </div>
-            <div className="set-row-control">
-              {copyButton("reactivation-commands", "复制命令", commands)}
-            </div>
-          </div>
-          <details>
-            <summary>查看命令</summary>
-            <pre data-m3="reactivation-commands">{commands}</pre>
-          </details>
+          与其他设备共用的对话已从备份恢复，在这台电脑上只能查看。要继续这些对话，请使用旧设备
+          {oldHome && <strong data-m3="origin-home-id"> {oldHome}</strong>}。
         </div>
       )}
       {fleet?.home_mode === "sealed" && (
@@ -267,7 +224,7 @@ export function FleetPanel({
               }}
             >
               <label className="set-field">
-                <span>备份密码，至少 8 位，忘记后无法恢复</span>
+                <span>备份密码，至少 8 位，忘记后无法打开备份</span>
                 <div className="set-inline">
                   <input
                     type="password"
@@ -319,7 +276,7 @@ export function FleetPanel({
         </Section>
       )}
 
-      <Section title="从备份恢复">
+      <Section title="检查备份">
         <div className="set-item">
           <form
             className="set-form"
@@ -357,29 +314,18 @@ export function FleetPanel({
                     busy || !restorePath.trim() || restorePassphrase.length < MIN_PASSPHRASE
                   }
                 >
-                  检查备份
+                  检查
                 </button>
               </div>
             </label>
             {checked && (
-              <div data-m3="restore-verify-result" data-ok={checked.result.ok} role="status">
-                {checked.result.ok ? (
-                  <>
-                    <div className="set-row">
-                      <div className="set-row-text">备份完整。请在新设备的终端运行恢复命令。</div>
-                      <div className="set-row-control">
-                        {copyButton("restore-command", "复制命令", restoreCommand(checked.path))}
-                      </div>
-                    </div>
-                    <details>
-                      <summary>查看命令</summary>
-                      <pre>{restoreCommand(checked.path)}</pre>
-                    </details>
-                  </>
+              <div data-m3="restore-verify-result" data-ok={checked.ok} role="status">
+                {checked.ok ? (
+                  "备份完整，但目前不能在 Wovra 中恢复"
                 ) : (
                   <span className="set-note" data-tone="warn">
-                    备份已损坏，不能用来恢复：缺少 {checked.result.missing_objects} 项，被改动{" "}
-                    {checked.result.tampered_objects} 项
+                    备份已损坏：缺少 {checked.missing_objects} 项，被改动{" "}
+                    {checked.tampered_objects} 项
                   </span>
                 )}
               </div>
