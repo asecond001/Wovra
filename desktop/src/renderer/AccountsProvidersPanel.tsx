@@ -45,7 +45,7 @@ export function AccountsProvidersPanel({
   onReload: () => Promise<void>;
   /** Puts what a call returned on screen, without waiting for the next reload. */
   onProviders: (changed: V2ProviderStatus[]) => void;
-  onStatus: (text: string) => void;
+  onStatus: (text: string, level: "error" | "notice") => void;
 }) {
   const [busyProvider, setBusyProvider] = useState<string | null>(null);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
@@ -60,7 +60,7 @@ export function AccountsProvidersPanel({
       const { providers: fresh } = await window.wovra.v2ProviderRefreshQuota();
       onProviders(fresh);
     } catch (err) {
-      onStatus(`查询额度失败: ${errorText(err)}`);
+      onStatus(`查询额度失败: ${errorText(err)}`, "error");
     } finally {
       setRefreshingQuota(false);
     }
@@ -82,12 +82,17 @@ export function AccountsProvidersPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [unasked]);
 
-  const act = async (provider: V2ProviderId, label: string, action: () => Promise<string>) => {
+  const act = async (
+    provider: V2ProviderId,
+    label: string,
+    action: () => Promise<{ text: string; level: "error" | "notice" } | null>
+  ) => {
     setBusyProvider(provider);
     try {
-      onStatus(await action());
+      const note = await action();
+      if (note) onStatus(note.text, note.level);
     } catch (err) {
-      onStatus(`${label}失败: ${errorText(err)}`);
+      onStatus(`${label}失败: ${errorText(err)}`, "error");
       await onReload();
     } finally {
       setBusyProvider(null);
@@ -98,21 +103,23 @@ export function AccountsProvidersPanel({
     act(provider, "登录", async () => {
       const { provider: status } = await window.wovra.v2ProviderLoginStart(provider, false);
       onProviders([status]);
-      return `请在浏览器中登录 ${PROVIDER_NAMES[status.provider]}`;
+      return null;
     });
 
   const openLoginPage = (provider: V2ProviderId, attemptId: string) =>
     act(provider, "打开登录页面", async () => {
       const page = await window.wovra.v2ProviderLoginOpen(provider, attemptId);
       if (page.user_code) setUserCodes((prev) => ({ ...prev, [attemptId]: page.user_code! }));
-      return page.opened ? "已在浏览器中打开登录页面" : "登录页面还没有准备好，请稍后再试";
+      return page.opened
+        ? null
+        : { text: "登录页面还没有准备好，请稍后再试", level: "notice" };
     });
 
   const cancelLogin = (provider: V2ProviderId, attemptId: string | null) =>
     act(provider, "取消登录", async () => {
       const res = await window.wovra.v2ProviderLoginCancel(provider, attemptId ?? undefined);
       onProviders([res.provider]);
-      return res.cancelled ? "已取消登录" : "这次登录已经结束";
+      return res.cancelled ? null : { text: "这次登录已经结束", level: "notice" };
     });
 
   const logout = (provider: V2ProviderId) =>
@@ -120,7 +127,7 @@ export function AccountsProvidersPanel({
       setConfirmLogout(null);
       const { provider: status } = await window.wovra.v2ProviderLogout(provider);
       onProviders([status]);
-      return `已退出 ${PROVIDER_NAMES[status.provider]}`;
+      return null;
     });
 
   const note = (p: V2ProviderStatus) => {

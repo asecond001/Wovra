@@ -118,6 +118,7 @@ import {
   initialTeamStoreState,
   initialWorkerMessagesStreamState,
   isScopedResponseFresh,
+  isTeamManagedGraph,
   isWorkerEventForActiveProject,
   listTeamsWithFrameFallback,
   readFullTeamIntegrationDiff,
@@ -153,7 +154,6 @@ import { EMPTY_TASK_FORM, isActive, WorkersPanel, type TaskForm } from "./Worker
 
 const POLL_ACTIVE_MS = 1_000;
 const POLL_IDLE_MS = 5_000;
-const isStandaloneGraph = (g: GraphSummary): boolean => g.team_id === null;
 const DIFF_CHUNK_BYTES = 256 * 1024;
 const MAX_DIFF_BYTES = 64 * 1024 * 1024;
 const DIFF_ATTEMPTS = 3;
@@ -197,39 +197,6 @@ interface ErrorToast {
   runtimeVersion?: number | null;
 }
 
-/**
- * Legacy fallback patterns for unmigrated components that still call `onStatus(text)` without
- * an explicit level. Only suppresses clearly benign confirmations, timing, and progress notes;
- * unknown messages default to shown so real failures or actionable warnings are never swallowed.
- */
-const QUIET_FALLBACK_PATTERNS: RegExp[] = [
-  /^就绪$/,
-  /^引导步骤\s+\d+\/\d+/,
-  /^欢迎使用\s+Wovra/,
-  /^正在撤回$/,
-  /^当前这一批完成后停止导入$/,
-  /^历史导入完成[：:]/,
-  /^其他设备(?:现在可以连接|已断开)$/,
-  /^上一次发送其实已入队，已从草稿中去掉这部分$/,
-  /^另一窗口也改过这份草稿，已合并显示$/,
-  /^草稿已落盘(?:\s|\(|$)/,
-  /^待发气泡已落盘(?:\s|\(|$)/,
-  /\(\d+(?:\.\d+)?\s*ms\)\s*$/,
-];
-
-function isQuietFallback(text: string): boolean {
-  if (QUIET_FALLBACK_PATTERNS.some((re) => re.test(text))) return true;
-  // Past-tense confirmations starting with "已" stay quiet even when a user-supplied title
-  // contains words like "错误", "失败", or "离线", unless it is an expiry/invalidation message
-  // or warns of partial failure ("，但...").
-  if (text.startsWith("已")) {
-    if (/^已(?:失效|过期)/.test(text)) return false;
-    if (/^已[^「」]*，但/.test(text)) return false;
-    return true;
-  }
-  return false;
-}
-
 function splitStatusDetail(text: string, level: StatusLevel): ClassifiedStatusNotice {
   if (level === "error") {
     const sepIdx = text.search(/[:：]/);
@@ -255,21 +222,16 @@ function splitStatusDetail(text: string, level: StatusLevel): ClassifiedStatusNo
 }
 
 /**
- * Classifies a status message into a transient user-facing toast, or null when it should stay quiet.
- * Callers should pass an explicit `level` ("error" | "notice"); untagged calls use a conservative
- * quiet-list fallback so failures and actionable warnings are never swallowed.
+ * Classifies an explicitly leveled status message into a transient user-facing toast.
+ * Routine confirmations stay quiet by not calling `setStatus`.
  */
 export function classifyStatusNotice(
   raw: string,
-  level?: StatusLevel
+  level: StatusLevel
 ): ClassifiedStatusNotice | null {
   const text = raw.trim();
   if (!text) return null;
-  if (level !== undefined) {
-    return splitStatusDetail(text, level);
-  }
-  if (isQuietFallback(text)) return null;
-  return splitStatusDetail(text, "error");
+  return splitStatusDetail(text, level);
 }
 
 /** Survives a restart. One entry per account and workspace, so none opens another's session. */
@@ -313,7 +275,7 @@ export function App() {
   const [errorToast, setErrorToast] = useState<ErrorToast | null>(null);
   const [toastExpanded, setToastExpanded] = useState(false);
   const [toastHovered, setToastHovered] = useState(false);
-  const setStatus = useCallback((text: string, level?: StatusLevel) => {
+  const setStatus = useCallback((text: string, level: StatusLevel) => {
     const parsed = classifyStatusNotice(text, level);
     if (!parsed) return;
     setToastExpanded(false);
@@ -1541,11 +1503,11 @@ export function App() {
           if (prev) {
             const existing =
               ov.graphs.find((g) => g.id === prev) ?? ov.pending_graphs.find((g) => g.id === prev);
-            if (!existing || isStandaloneGraph(existing)) return prev;
+            if (!existing || !isTeamManagedGraph(existing)) return prev;
           }
           return (
-            ov.graphs.find(isStandaloneGraph)?.id ??
-            ov.pending_graphs.find(isStandaloneGraph)?.id ??
+            ov.graphs.find((g) => !isTeamManagedGraph(g))?.id ??
+            ov.pending_graphs.find((g) => !isTeamManagedGraph(g))?.id ??
             null
           );
         });
@@ -1709,7 +1671,7 @@ export function App() {
   const pairedRemote = ping?.daemonRoleMode === "paired-remote";
   const anyActive = overview?.graphs.some(isActive) ?? false;
   const anyStandaloneActive =
-    overview?.graphs.some((g) => isStandaloneGraph(g) && isActive(g)) ?? false;
+    overview?.graphs.some((g) => !isTeamManagedGraph(g) && isActive(g)) ?? false;
   const refreshTail = timeline.refreshTail;
 
   const reloadAll = useCallback(() => {
@@ -2715,13 +2677,17 @@ export function App() {
     for (const [id, g] of live) rows.set(id, g);
     return [...rows.values()].sort((a, b) => b.created_at_ms - a.created_at_ms);
   }, [olderGraphs.items, olderPending.items, detail, live]);
-  const standaloneGraphs = useMemo(() => graphs.filter(isStandaloneGraph), [graphs]);
-  const standalonePending = useMemo(() => pending.filter(isStandaloneGraph), [pending]);
+  const standaloneGraphs = useMemo(
+    () => graphs.filter((g) => !isTeamManagedGraph(g)),
+    [graphs]
+  );
+  const standalonePending = useMemo(
+    () => pending.filter((g) => !isTeamManagedGraph(g)),
+    [pending]
+  );
   const summary = graphs.find((g) => g.id === selectedGraphId) ?? null;
-  const standaloneSummary = summary && isStandaloneGraph(summary) ? summary : null;
-  const teamPendingInOverview = (overview?.pending_graphs ?? []).filter(
-    (g) => !isStandaloneGraph(g)
-  ).length;
+  const standaloneSummary = summary && !isTeamManagedGraph(summary) ? summary : null;
+  const teamPendingInOverview = (overview?.pending_graphs ?? []).filter(isTeamManagedGraph).length;
   const standalonePendingTotal = Math.max(
     standalonePending.length,
     (overview?.pending_graph_total ?? 0) - teamPendingInOverview
@@ -4531,6 +4497,7 @@ export function App() {
                 diffCount={changedFiles.length}
                 teamCount={activeTeamCount}
                 workerCount={activeWorkerCount}
+                hasNonBuiltinPlugins={(overview?.plugins ?? []).some((p) => p.id !== "wovra.worker-metrics" && !p.id.startsWith("builtin."))}
                 onSelectTab={setDrawerTab}
                 onClose={() => setDrawerOpen(false)}
                 onResizeWidth={setDrawerWidth}
@@ -4732,7 +4699,7 @@ function useGraphDetail(
   id: string | null,
   live: GraphSummary | undefined,
   overview: M1Overview | null,
-  onStatus: (text: string, level?: StatusLevel) => void
+  onStatus: (text: string, level: StatusLevel) => void
 ): GraphDetail | null {
   const [detail, setDetail] = useState<GraphDetail | null>(null);
   const wanted = useRef<{ id: string; key: unknown } | null>(null);

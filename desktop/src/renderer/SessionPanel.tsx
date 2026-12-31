@@ -85,7 +85,10 @@ const emptyTimeline = (sessionId: string): TimelineData => ({
   hasMore: true,
 });
 
-export function useTimeline(sessionId: string, onStatus: (text: string) => void): Timeline {
+export function useTimeline(
+  sessionId: string,
+  onStatus: (text: string, level: "error" | "notice") => void
+): Timeline {
   const [stored, setStored] = useState<TimelineData>(() => emptyTimeline(sessionId));
   const [loading, setLoading] = useState(false);
   const data = stored.sessionId === sessionId ? stored : emptyTimeline(sessionId);
@@ -185,7 +188,7 @@ export function useTimeline(sessionId: string, onStatus: (text: string) => void)
         gaps: mergeBy(prev.gaps, page.gaps, (g) => g.start),
       }));
     } catch {
-      if (visit.current.number === number) onStatus("更早的消息没有加载出来，请再试一次");
+      if (visit.current.number === number) onStatus("更早的消息没有加载出来，请再试一次", "error");
     } finally {
       if (older.current === number) {
         older.current = null;
@@ -356,7 +359,7 @@ export function SessionPanel({
   onCancelTeam?: (teamId: string, reason?: string) => Promise<void>;
   onSendTeam?: (goal: string) => Promise<boolean>;
   onPlanDraftChange?: (goal: string) => void;
-  onStatus: (text: string) => void;
+  onStatus: (text: string, level: "error" | "notice") => void;
 }) {
   const scrollerRef = useRef<HTMLElement | null>(null);
   const innerRef = useRef<HTMLDivElement | null>(null);
@@ -559,24 +562,20 @@ export function SessionPanel({
     try {
       const outcome = await window.wovra.cancel(b.commandId, `desk-cancel-${crypto.randomUUID()}`);
       await timeline.refreshAux();
-      onStatus(
-        outcome === "withdrawn"
-          ? "已撤回"
-          : outcome === "queued"
-            ? "正在撤回"
-            : "这条消息已经处理，不能撤回"
-      );
+      if (outcome !== "withdrawn" && outcome !== "queued") {
+        onStatus("这条消息已经处理，不能撤回", "notice");
+      }
     } catch (err) {
-      onStatus(describeFailure(errorText(err), "没有撤回，请再试一次").text);
+      onStatus(describeFailure(errorText(err), "没有撤回，请再试一次").text, "error");
     }
   };
 
   const cancelTurn = async (turnId: string) => {
     try {
       const { cancelled } = await window.wovra.v2CancelTurn(turnId);
-      if (!cancelled) onStatus("这条消息已经处理完");
+      if (!cancelled) onStatus("这条消息已经处理完", "notice");
     } catch (err) {
-      onStatus(describeFailure(errorText(err), "没有停止，请再试一次").text);
+      onStatus(describeFailure(errorText(err), "没有停止，请再试一次").text, "error");
     }
   };
 
@@ -590,7 +589,7 @@ export function SessionPanel({
       const res = await window.wovra.v2GetHandoff(handoffId);
       if (res.handoff.session_id === asked) setOpenHandoff(res.handoff);
     } catch (err) {
-      onStatus(describeFailure(errorText(err), "交接内容没有加载出来，请再试一次").text);
+      onStatus(describeFailure(errorText(err), "交接内容没有加载出来，请再试一次").text, "error");
     }
   };
 

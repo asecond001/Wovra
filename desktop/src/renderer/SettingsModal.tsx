@@ -86,7 +86,7 @@ export interface SettingsModalProps extends RetiredProps {
   onReloadProviders: () => Promise<void>;
   onProviders: (changed: V2ProviderStatus[]) => void;
   onToggleReduceMotion: (next: boolean) => void;
-  onStatus: (text: string) => void;
+  onStatus: (text: string, level: "error" | "notice") => void;
   hasHostApproval?: boolean;
   onJumpToHostBar?: () => void;
 }

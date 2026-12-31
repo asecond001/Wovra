@@ -275,7 +275,7 @@ export class DraftStore {
     private readonly save: SaveDraft,
     /** Whether a send that wovrad knows was withdrawn, so that its text may be sent again. */
     private readonly wasWithdrawn: (send: PendingSend) => Promise<boolean>,
-    private readonly onStatus: (text: string) => void
+    private readonly onStatus: (text: string, level: "error" | "notice") => void
   ) {}
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -496,13 +496,10 @@ export class DraftStore {
     }
     if (firstTime && span && this.value.slice(span.start, span.end) === sent.text) {
       this.value = removeSpan(this.value, span);
-      this.onStatus("上一次发送其实已入队，已从草稿中去掉这部分");
     } else if (firstTime) {
       // The user rewrote or replaced the original span while takeover was in flight:
       // keep the full current draft untouched rather than guessing by substring.
-      this.onStatus("上一次发送其实已入队；草稿已被改写，已保留当前全文，请确认后再发送");
-    } else {
-      this.onStatus("上一次发送其实已入队，已从草稿中去掉这部分");
+      this.onStatus("上一次发送其实已入队；草稿已被改写，已保留当前全文，请确认后再发送", "notice");
     }
     this.emit();
   }
@@ -584,7 +581,7 @@ export class DraftStore {
     if (encodeDraft(this.current()) === encodeDraft(doc)) this.savedEdit = this.edit;
     else this.edit++;
     if (this.value !== before) {
-      this.onStatus("另一窗口也改过这份草稿，已合并显示");
+      this.onStatus("另一窗口也改过这份草稿，已合并显示", "notice");
       this.emit();
     }
   }
@@ -636,11 +633,10 @@ export class DraftStore {
   private schedule(ms: number): void {
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = window.setTimeout(() => {
-      const t0 = performance.now();
       this.flush().then(
-        () => this.onStatus(`草稿已落盘 (${(performance.now() - t0).toFixed(2)} ms)`),
+        () => undefined,
         (err: unknown) => {
-          this.onStatus(`草稿保存失败，稍后重试: ${String((err as Error)?.message ?? err)}`);
+          this.onStatus(`草稿保存失败，稍后重试: ${String((err as Error)?.message ?? err)}`, "error");
           this.schedule(RETRY_MS);
         }
       );

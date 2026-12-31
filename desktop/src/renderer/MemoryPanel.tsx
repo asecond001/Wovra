@@ -177,7 +177,7 @@ export function MemoryPanel({
   form: MemoryForm;
   onForm: (form: MemoryForm) => void;
   refresh: () => Promise<unknown>;
-  onStatus: (text: string) => void;
+  onStatus: (text: string, level: "error" | "notice") => void;
 }) {
   const root = useRef<HTMLDivElement | null>(null);
   const [busy, setBusy] = useState(false);
@@ -330,17 +330,20 @@ export function MemoryPanel({
         ? { kind: "project", project_id: project.project_id }
         : { kind: "project" };
 
-  const run = async (label: string, action: () => Promise<string>) => {
+  const run = async (
+    label: string,
+    action: () => Promise<{ text: string; level: "error" | "notice" } | null>
+  ) => {
     if (busy) return;
     setBusy(true);
     try {
       const done = await action();
       await refresh();
-      onStatus(done);
+      if (done) onStatus(done.text, done.level);
     } catch (err) {
       // A version or digest conflict means the list on screen is stale: show the new one.
       await refresh().catch(() => undefined);
-      onStatus(`${label}失败: ${errorText(err)}`);
+      onStatus(`${label}失败: ${errorText(err)}`, "error");
     } finally {
       setBusy(false);
     }
@@ -368,7 +371,7 @@ export function MemoryPanel({
       });
       setText({ title: "", content: "" });
       setAdding(false);
-      return p.status === "deduplicated" ? "已有相同的记忆" : "已添加记忆";
+      return p.status === "deduplicated" ? { text: "已有相同的记忆", level: "notice" } : null;
     });
 
   /** The whole memory as wovrad has it now, or null if there is none any more. */
@@ -393,11 +396,11 @@ export function MemoryPanel({
           memories: entry ? { ...c.memories, [m.id]: entry } : c.memories,
         }));
         if (!read?.entry) {
-          onStatus("内容刚刚变过，请重新查看");
+          onStatus("内容刚刚变过，请重新查看", "notice");
           return;
         }
       } catch (err) {
-        onStatus(`读取记忆失败: ${errorText(err)}`);
+        onStatus(`读取记忆失败: ${errorText(err)}`, "error");
         return;
       } finally {
         setBusy(false);
@@ -425,7 +428,7 @@ export function MemoryPanel({
         setEditing({ base: entry, content: entry.content, conflict: false });
       } else {
         await refresh().catch(() => undefined);
-        onStatus("这条记忆已在别处删除");
+        onStatus("这条记忆已在别处删除", "notice");
       }
     } catch (err) {
       setProblem({ at: id, text: "没有读到全文，暂时不能编辑，请重试", detail: errorText(err) });
@@ -548,7 +551,6 @@ export function MemoryPanel({
       if (end.closed) setEditing(null);
       else if (end.conflict) setEditing((prev) => prev && { ...prev, conflict: true });
       setProblem(end.problem ?? null);
-      if (end.done) onStatus(end.done);
     } finally {
       setBusy(false);
     }
@@ -559,9 +561,9 @@ export function MemoryPanel({
       invalidate();
       setConfirmDelete(null);
       const r = await window.wovra.m1DeleteMemory(m.id);
-      if (!r.logical_deleted) return "记忆没有删除，请重试";
+      if (!r.logical_deleted) return { text: "记忆没有删除，请重试", level: "error" };
       setGone((prev) => new Set(prev).add(m.id));
-      return r.wal_scrubbed ? "已删除记忆" : "已删除记忆，磁盘上的残留会稍后清除";
+      return r.wal_scrubbed ? null : { text: "已删除记忆，磁盘上的残留会稍后清除", level: "notice" };
     });
 
   const readFull = (id: string) =>
@@ -584,7 +586,7 @@ export function MemoryPanel({
           };
         }
       );
-      return full ? "已显示全文" : "内容刚刚变过，请重新查看";
+      return full ? null : { text: "内容刚刚变过，请重新查看", level: "notice" };
     });
 
   const [known, setKnown] = useState<V2Project[]>([]);
@@ -678,7 +680,7 @@ export function MemoryPanel({
                           void run("拒绝", async () => {
                             invalidate();
                             await window.wovra.m1RejectProposal(p.id, p.version);
-                            return "已拒绝";
+                            return null;
                           })
                         }
                       >
@@ -693,7 +695,7 @@ export function MemoryPanel({
                           void run("保存记忆", async () => {
                             invalidate();
                             await window.wovra.m1ApproveProposal(p.id, p.version, p.content_digest);
-                            return "已保存记忆";
+                            return null;
                           })
                         }
                       >

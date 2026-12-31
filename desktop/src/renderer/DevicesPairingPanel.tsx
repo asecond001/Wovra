@@ -214,7 +214,7 @@ export function DevicesPairingPanel({
   directory?: DeviceDirectory;
   /** Shown between the requests and the list: the way to add a device. */
   children?: ReactNode;
-  onStatus: (text: string) => void;
+  onStatus: (text: string, level: "error" | "notice") => void;
   onBadgeCount?: (count: number) => void;
 }) {
   const [home, setHome] = useState<M2HomeStatus | null>(null);
@@ -309,19 +309,18 @@ export function DevicesPairingPanel({
 
   const runAction = async (
     label: string,
-    fn: () => Promise<string>,
+    fn: () => Promise<string | void>,
     onError?: (err: unknown) => void
   ) => {
     if (busy) return;
     setBusy(true);
     try {
-      const msg = await fn();
+      await fn();
       await fetchStatus().catch(() => undefined);
-      onStatus(msg);
     } catch (err) {
       onError?.(err);
       await fetchStatus().catch(() => undefined);
-      if (!onError) onStatus(`${label}失败: ${errorText(err)}`);
+      if (!onError) onStatus(`${label}失败: ${errorText(err)}`, "error");
     } finally {
       setBusy(false);
     }

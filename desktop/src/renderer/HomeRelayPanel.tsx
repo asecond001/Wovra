@@ -39,7 +39,7 @@ export interface HomeRelayPanelProps {
   onRefreshOnboardingAndHome?: () => Promise<void>;
   /** `step`: where the setup starts. Left out: where it was left. */
   onOpenLanding?: (expectedSessionId?: number, step?: 1 | 2 | 3) => void;
-  onStatus: (text: string) => void;
+  onStatus: (text: string, level: "error" | "notice") => void;
   /** How many pairing requests and operations wait for the user. */
   onBadgeCount?: (count: number) => void;
 }
@@ -416,7 +416,6 @@ export function HomeRelayPanel({
       if (!mountedRef.current) return;
       onOnboardingChange?.(next);
       await refreshHome();
-      if (mountedRef.current) onStatus("已改为使用这台电脑");
     } catch (err) {
       if (mountedRef.current) setError(errorText(err));
     } finally {
@@ -456,7 +455,7 @@ export function HomeRelayPanel({
       setPairingPayload(null);
       setCopiedPayload(false);
       setPairingInvalidReason(liveCheck.reason === "none" ? "expired" : liveCheck.reason);
-      onStatus("配对码已失效，请重新生成");
+      onStatus("配对码已失效，请重新生成", "error");
       return;
     }
     const text = pairingPayload.payload;
@@ -469,7 +468,7 @@ export function HomeRelayPanel({
             if (mountedRef.current) setCopiedPayload(false);
           }, 1800);
         },
-        () => onStatus("无法访问剪贴板")
+        () => onStatus("无法访问剪贴板", "error")
       );
     }
   };
@@ -501,10 +500,6 @@ export function HomeRelayPanel({
       setRevocationReport(res);
       setConfirmRevoke(null);
       await loadDevicesPage(0, false);
-      if (res.revoked) onStatus(`已移除 ${confirm.name}`);
-      else if (confirm.targetSource === "account" && res.account === "revoked") {
-        onStatus(`已从账号移除 ${confirm.name}`);
-      }
     } catch (err) {
       if (!mountedRef.current) return;
       const msg = errorText(err);
@@ -534,7 +529,6 @@ export function HomeRelayPanel({
       setConfirmReset(null);
       await refreshHome();
       if (!mountedRef.current) return;
-      onStatus("已退出 Wovra 账号");
       // Guarded by original `modalSessionId`: if Settings was closed/replaced while awaiting, does NOT reopen Landing!
       onOpenLanding?.(modalSessionId);
     } catch (err) {

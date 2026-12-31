@@ -126,7 +126,10 @@ test("resolveTheme upgrades legacy presets to neutral themes, follows system, an
   );
 });
 
-test("classifyStatusNotice honors explicit levels and never swallows actionable warnings or misclassifies success titles", () => {
+test("classifyStatusNotice honors explicit levels and splits raw error details cleanly", () => {
+  assert.equal(classifyStatusNotice("   ", "notice"), null);
+  assert.equal(classifyStatusNotice("", "error"), null);
+
   // Explicit levels never rely on keyword guessing (even when text starts with "已").
   assert.deepEqual(classifyStatusNotice("已是最新版本", "notice"), {
     level: "notice",
@@ -138,9 +141,27 @@ test("classifyStatusNotice honors explicit levels and never swallows actionable 
     summary: "指令已发送，需要重新批准",
     detail: null,
   });
-  assert.deepEqual(classifyStatusNotice("模板未删除", "error"), {
+  assert.deepEqual(
+    classifyStatusNotice("上一次发送其实已入队；草稿已被改写，已保留当前全文，请确认后再发送", "notice"),
+    {
+      level: "notice",
+      summary: "上一次发送其实已入队；草稿已被改写，已保留当前全文，请确认后再发送",
+      detail: null,
+    }
+  );
+  assert.deepEqual(classifyStatusNotice("更早的消息没有加载出来，请再试一次", "error"), {
     level: "error",
-    summary: "模板未删除",
+    summary: "更早的消息没有加载出来，请再试一次",
+    detail: null,
+  });
+  assert.deepEqual(classifyStatusNotice("配对码已失效，请重新生成", "error"), {
+    level: "error",
+    summary: "配对码已失效，请重新生成",
+    detail: null,
+  });
+  assert.deepEqual(classifyStatusNotice("预设未删除", "error"), {
+    level: "error",
+    summary: "预设未删除",
     detail: null,
   });
   assert.deepEqual(classifyStatusNotice("发送失败: ERR_E2E: reply lost", "error"), {
@@ -152,50 +173,6 @@ test("classifyStatusNotice honors explicit levels and never swallows actionable 
     level: "error",
     summary: "项目安全级别已变化",
     detail: "项目安全级别已变化（ERR_POLICY_CHANGED）",
-  });
-
-  // Untagged fallback: success messages starting with "已" stay quiet even when user titles contain failure words.
-  for (const quiet of [
-    "已添加项目 NewsHub",
-    "已新建对话 修复登录错误",
-    "已重命名对话为「…失败…」",
-    "已重命名对话为「离线，但重试」",
-    "已添加项目 离线文档",
-    "已保存项目协作预设：错误修复",
-    "已移除 离线设备",
-    "待发气泡已落盘 (2.41 ms)",
-    "草稿已落盘 (0.85 ms)",
-    "上一次发送其实已入队，已从草稿中去掉这部分",
-    "引导步骤 1/3 · 登录账号",
-    "就绪",
-    "历史导入完成：新增 2 个对话，更新 1 个",
-  ]) {
-    assert.equal(classifyStatusNotice(quiet), null, `expected quiet: ${quiet}`);
-  }
-
-  // Untagged fallback: actionable notices and failures are NEVER swallowed.
-  for (const actionable of [
-    "更早的消息没有加载出来，请再试一次",
-    "上一次发送其实已入队；草稿已被改写，已保留当前全文，请确认后再发送",
-    "配对码已失效，请重新生成",
-    "输入框已有未发送草稿，请确认是否替换或保留草稿",
-    "指令已发送，需要重新批准",
-    "模板未删除",
-    "已保存新内容，但旧记忆没有删除，请手动删除",
-    "草稿刚在别处改过或已发送，请确认后再发送",
-  ]) {
-    assert.deepEqual(
-      classifyStatusNotice(actionable),
-      { level: "error", summary: actionable, detail: null },
-      `expected shown: ${actionable}`
-    );
-  }
-
-  // Untagged fallback also splits raw error details cleanly.
-  assert.deepEqual(classifyStatusNotice("发送失败: ERR_E2E: reply lost"), {
-    level: "error",
-    summary: "发送失败",
-    detail: "ERR_E2E: reply lost",
   });
 });
 

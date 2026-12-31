@@ -18,7 +18,7 @@ export function FleetPanel({
   fleetError: string | null;
   onRefreshFleet: () => Promise<M3FleetStatus | null>;
   /** App.tsx passes it to every panel. Nothing here has anything to report. */
-  onStatus?: (text: string) => void;
+  onStatus?: (text: string, level: "error" | "notice") => void;
 }) {
   const refresh = useRef(onRefreshFleet);
   refresh.current = onRefreshFleet;

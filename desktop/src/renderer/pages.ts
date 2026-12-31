@@ -23,7 +23,7 @@ export interface Pages<T> {
 export function usePages<T extends { id: string }>(
   key: string,
   fetchPage: (cursor: string | null) => Promise<Page<T>>,
-  onStatus: (text: string) => void
+  onStatus: (text: string, level: "error" | "notice") => void
 ): Pages<T> {
   const [state, setState] = useState<{ key: string; items: T[]; done: boolean }>({
     key,
@@ -58,7 +58,7 @@ export function usePages<T extends { id: string }>(
           if (done || enough(pages, page.items)) return;
         }
       } catch (err) {
-        if (gen === generation.current) onStatus(`加载更多失败: ${errorText(err)}`);
+        if (gen === generation.current) onStatus(`加载更多失败: ${errorText(err)}`, "error");
       } finally {
         if (gen === generation.current) {
           busy.current = false;

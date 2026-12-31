@@ -33,7 +33,7 @@ export interface ImportedView {
 /** The part of a conversation from before it was imported, from its end backwards. */
 export function useImportedHistory(
   session: V2Session | null | undefined,
-  onStatus: (text: string) => void
+  onStatus: (text: string, level: "error" | "notice") => void
 ): ImportedView {
   const label = importSourceLabel(session?.imported_from);
   const sessionId = label ? session!.session_id : null;
@@ -41,7 +41,10 @@ export function useImportedHistory(
   status.current = onStatus;
   const [state, setState] = useState<HistoryState | null>(null);
   const [reader] = useState(
-    () => new HistoryReader(window.wovra.v2ImportTurns, setState, (text) => status.current(text))
+    () =>
+      new HistoryReader(window.wovra.v2ImportTurns, setState, (text, level) =>
+        status.current(text, level)
+      )
   );
 
   useEffect(() => {
