@@ -1,0 +1,580 @@
+/*
+ * Settings: the dialog and its pages. Every rule starts at `.settings-modal` or `.set`, the root
+ * of each page. Only the semantic variables of theme.ts are used, so light and dark both hold.
+ */
+
+.settings-modal {
+  width: min(880px, calc(100% - 24px));
+  height: min(640px, calc(100% - 16px));
+  display: flex;
+  overflow: hidden;
+  background: var(--surface-canvas);
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  box-shadow: var(--shadow-popover);
+  font-size: 14px;
+}
+
+.settings-nav {
+  width: 176px;
+  flex-shrink: 0;
+  padding: 16px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--surface-sidebar);
+}
+
+.settings-nav-title {
+  padding: 0 10px 10px;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.settings-modal .settings-nav-item {
+  width: 100%;
+  height: 32px;
+  justify-content: space-between;
+  padding: 0 10px;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.settings-modal .settings-nav-item:hover {
+  background: var(--surface-hover);
+}
+
+.settings-modal .settings-nav-item[aria-selected="true"] {
+  background: var(--surface-active);
+}
+
+.settings-modal .set-badge {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.settings-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-content-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 52px;
+  padding: 0 12px 0 24px;
+}
+
+.settings-content-head > strong {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.settings-modal .settings-close {
+  width: 28px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--fg-muted);
+}
+
+.settings-modal .settings-close:hover {
+  background: var(--surface-hover);
+  color: var(--fg-primary);
+}
+
+.settings-content-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+/* ------------------------------------------------------------------ pages */
+
+.set {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  container: set / inline-size;
+  padding: 4px 24px 28px;
+  color: var(--fg-primary);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+/* A page inside another one, and a page in a panel of its own. */
+.set .set {
+  padding: 0;
+}
+
+.set.set-panel {
+  height: 100%;
+  overflow-y: auto;
+  padding-top: 16px;
+}
+
+/* The dialog scrolls for the page in it. */
+.settings-content-body .set.set-panel {
+  height: auto;
+  overflow: visible;
+  padding-top: 4px;
+}
+
+.set-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  margin-bottom: 4px;
+}
+
+.set-section-head > .set-btn {
+  margin-left: auto;
+}
+
+.set-section-head > h3 {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.set-group {
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  background: var(--surface-subtle);
+}
+
+.set-item {
+  padding: 10px 14px;
+}
+
+.set-item + .set-item {
+  border-top: 1px solid var(--border-soft);
+}
+
+.set-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 32px;
+}
+
+.set-row-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.set-row-control {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.set-value {
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.set-note {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.set-note[data-tone="warn"],
+.set-note em {
+  color: var(--warn-text);
+  font-style: normal;
+}
+
+.set-tag {
+  margin-left: 8px;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.set-text {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.set-text[data-clamp="true"] {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.set-empty {
+  padding: 20px 14px;
+  color: var(--fg-muted);
+  text-align: center;
+}
+
+/* ------------------------------------------------------------------ controls */
+
+.set .set-btn {
+  flex-shrink: 0;
+  min-height: 28px;
+  padding: 0 12px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  color: var(--fg-primary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.set .set-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.set .set-btn[data-kind="plain"] {
+  background: transparent;
+  border-color: transparent;
+  color: var(--fg-muted);
+}
+
+/* Its text lines up with the text above it. */
+.set-item > .set-btn[data-kind="plain"] {
+  margin-left: -12px;
+}
+
+.set .set-btn[data-kind="plain"]:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--fg-primary);
+}
+
+.set .set-btn[data-kind="primary"] {
+  background: var(--accent-solid);
+  border-color: var(--accent-solid);
+  color: var(--on-accent);
+}
+
+.set .set-btn[data-kind="primary"]:hover:not(:disabled) {
+  background: var(--accent-solid-hover);
+}
+
+.set .set-btn[data-kind="danger"] {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger-text);
+}
+
+.set button:focus-visible,
+.settings-modal button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.set .set-switch {
+  flex-shrink: 0;
+  width: 36px;
+  height: 20px;
+  min-height: 20px;
+  padding: 2px;
+  justify-content: flex-start;
+  background: var(--border-strong);
+  border: 0;
+  border-radius: 10px;
+}
+
+.set .set-switch > span {
+  width: 16px;
+  height: 16px;
+  border-radius: 8px;
+  background: var(--surface-canvas);
+  transition: transform var(--dur-micro, 120ms) ease;
+}
+
+.set .set-switch[aria-checked="true"] {
+  background: var(--accent-solid);
+}
+
+.set .set-switch[aria-checked="true"] > span {
+  background: var(--on-accent);
+  transform: translateX(16px);
+}
+
+.set-segments {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-active);
+}
+
+.set .set-segments > button {
+  min-height: 24px;
+  padding: 0 10px;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: var(--fg-muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.set .set-segments > button:is([aria-checked="true"], [aria-pressed="true"]) {
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-sm);
+  color: var(--fg-primary);
+}
+
+.set :is(input:not([type="checkbox"], [type="radio"]), textarea, select) {
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 10px;
+  background: var(--surface-input);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  color: var(--fg-primary);
+  font: 14px/1.5 var(--font-ui);
+}
+
+.set textarea {
+  resize: vertical;
+}
+
+.set ::placeholder {
+  color: var(--fg-faint);
+}
+
+.set-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.set-check > input {
+  flex-shrink: 0;
+  margin-top: 4px;
+}
+
+/* ------------------------------------------------------------------ blocks inside a row */
+
+.set-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 8px 0 4px;
+}
+
+.set-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.set-field > span:first-child {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.set-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.set-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+
+.set-list {
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+}
+
+.set-list > div {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.set-list-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+/* Ends the row, so it takes the padding of the row with it. */
+.set-decision {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  column-gap: 16px;
+  margin: 0 -14px -14px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-soft);
+  border-radius: 0 0 12px 12px;
+  background:
+    linear-gradient(var(--surface-subtle), var(--surface-subtle)), var(--surface-canvas);
+}
+
+.set-decision-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Never shortened: names may differ in their last characters only. */
+.set-decision > strong {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+
+.set-decision-text > span {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.set-decision > .set-actions {
+  flex-wrap: nowrap;
+}
+
+.set-confirm,
+.set-notice {
+  scroll-margin: 16px;
+}
+
+.set-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 8px 0 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+}
+
+.set-code {
+  font: 600 20px/1.4 var(--font-code);
+  letter-spacing: 0.12em;
+  user-select: text;
+}
+
+.set-code[data-long="true"] {
+  font-size: 15px;
+  letter-spacing: 0.02em;
+}
+
+.set-pairing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 20px;
+  padding: 10px 0 6px;
+}
+
+/* A code has to be dark on white to be read, in every theme. The SVG paints both itself. */
+.set-qr {
+  flex-shrink: 0;
+  width: 176px;
+  height: 176px;
+  overflow: hidden;
+  border-radius: 8px;
+}
+
+.set-qr > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.set-pairing-side {
+  flex: 1;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.set-notice {
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--warn-soft);
+  color: var(--fg-primary);
+}
+
+.set-notice[data-tone="error"] {
+  background: var(--danger-soft);
+}
+
+.set summary {
+  width: fit-content;
+  color: var(--fg-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.set pre {
+  max-height: 180px;
+  margin: 6px 0 0;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-canvas);
+  color: var(--fg-primary);
+  font: 12px/1.6 var(--font-code);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+@container set (max-width: 380px) {
+  .set-row {
+    flex-wrap: wrap;
+  }
+
+  .set-row-text {
+    flex-basis: 60%;
+  }
+}

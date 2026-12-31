@@ -7,8 +7,8 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
 };
 use wovra_m1::{
-    DemoMode, EngineConfig, ErrorCode, GraphStatus, IntegrationOutcome as Outcome, M1Engine, MemoryScope,
-    MemorySource, NewProposal, NewTask, NodeStatus,
+    DemoMode, EngineConfig, ErrorCode, GraphOwner, GraphStatus, IntegrationOutcome as Outcome, M1Engine,
+    MemoryScope, MemorySource, NewProposal, NewTask, NodeStatus,
 };
 
 #[test]
@@ -733,4 +733,30 @@ fn waiting_graphs_stay_visible_behind_any_number_of_newer_ones() {
     assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(), 302);
     let v = e.list_graphs(None, None, true).unwrap();
     assert_eq!((v["graphs"].as_array().unwrap().len(), v["next_cursor"].is_null()), (1, true));
+}
+
+#[test]
+fn views_name_the_team_a_graph_belongs_to_also_after_it_ended_and_a_restart() {
+    let f = fixture(&[("a.txt", "a")]);
+    let engine = f.open();
+    let owner = |team: Option<&str>| GraphOwner {
+        project_id: "proj-a".into(),
+        policy_version: 1,
+        team_id: team.map(str::to_owned),
+    };
+    for (id, team) in [("own", None), ("team", Some("team-1"))] {
+        engine.create_graph(plan(&f, id, vec![node("w", &[], &[("b.txt", "b")])])).unwrap();
+        engine.set_graph_owner(id, &owner(team)).unwrap();
+    }
+    engine.create_graph(plan(&f, "unowned", vec![node("w", &[], &[("b.txt", "b")])])).unwrap();
+    engine.discard_node("team", "w").unwrap();
+    drop(engine);
+
+    let engine = f.open();
+    let v = engine.overview(&user()).unwrap();
+    for (id, team) in [("own", None), ("team", Some("team-1")), ("unowned", None)] {
+        let listed = v["graphs"].as_array().unwrap().iter().find(|g| g["id"] == id).unwrap();
+        assert_eq!(listed["team_id"].as_str(), team, "{id}");
+        assert_eq!(engine.graph_detail(id).unwrap()["team_id"].as_str(), team, "{id}");
+    }
 }

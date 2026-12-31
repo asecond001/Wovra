@@ -263,11 +263,23 @@ export type MemoryScopeInput =
   /** Without a project: the workspace wovrad is bound to. */
   | { kind: "project"; project_id?: string };
 
+/** What a memory carries besides its text. An edit writes it back as it was. */
+export interface MemoryPolicy {
+  /** The models that may read it, in the order wovrad has them. Empty: any. */
+  allowed_models: string[];
+  source: "user_direct" | "lead_proposal" | "worker_proposal" | "web_content" | "repo_file";
+  confidence: number;
+}
+
 export interface MemoryEntry {
   id: string;
   scope: MemoryScope;
   title: string;
+  /** The overview shortens long content; the full text comes from `m1ListMemories`. */
   content: string;
+  content_truncated: boolean;
+  /** Null: missing, or nothing wovrad would take back unchanged. Such a memory is not edited. */
+  policy: MemoryPolicy | null;
   version: number;
   /** From this moment on the entry must not be shown, whatever it was read with. Null: never. */
   expires_at_ms: number | null;
@@ -297,6 +309,7 @@ export interface MemoryProposal {
   version: number;
   content_digest: string;
   status: ProposalStatus;
+  policy: MemoryPolicy | null;
   source: string;
   proposed_by: string;
   linked_memory_id: string | null;
@@ -340,6 +353,8 @@ export interface GraphSummary {
   id: string;
   version: number;
   title: string;
+  /** The team that runs this graph, or null for a task of its own. */
+  team_id: string | null;
   status: string;
   target_branch: string;
   base_commit: string;
@@ -2288,6 +2303,8 @@ export interface WovraBridge {
     scope: MemoryScopeInput;
     title: string;
     content: string;
+    /** Of the memory this one replaces. Left out: that of a new one. */
+    policy?: MemoryPolicy;
   }): Promise<MemoryProposal>;
   m1GetProposal(proposalId: string): Promise<MemoryProposal & { memory_revision: number }>;
   m1ApproveProposal(
