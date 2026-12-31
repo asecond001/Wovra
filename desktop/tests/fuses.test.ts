@@ -10,7 +10,9 @@ const load = createRequire(path.join(__DESKTOP__, "package.json"));
 const fuses = load("./scripts/fuses.cjs");
 const { SENTINEL } = load("@electron/fuses/dist/constants");
 
-test("the hook writes the fuses, and what it left out is found on reading back", async () => {
+test("the hook writes the fuses, and what it left out is found on reading back", async (t) => {
+  // The runner reads results from this process's stdout; the line the hook logs there can garble them.
+  const log = t.mock.method(console, "log", () => undefined);
   const dir = mkdtempSync(path.join(tmpdir(), "wovra-fuses-"));
   try {
     const app = path.join(dir, "win-unpacked");
@@ -27,6 +29,7 @@ test("the hook writes the fuses, and what it left out is found on reading back",
       appOutDir: app,
       packager: { appInfo: { productFilename: "Wovra" } },
     });
+    assert.equal(log.mock.callCount(), 1);
     assert.deepEqual(await fuses.fuseProblems(exe), []);
     assert.equal(Object.keys(await fuses.readFuses(exe)).length, 6);
   } finally {
