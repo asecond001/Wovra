@@ -148,6 +148,7 @@ export function LandingFlow({
 
   const reportError = useCallback((summary: string, err: unknown) => {
     const detail = describeOnboardingError(err);
+    setNotice(null);
     setError({ summary, detail });
   }, []);
 
@@ -300,6 +301,7 @@ export function LandingFlow({
     const op = beginBusyOp();
     const attempt = signInAttempt;
     setError(null);
+    setNotice(null);
     setDeviceWarning(null);
     try {
       const next = await window.wovra.v2OnboardingSignInComplete(
@@ -336,6 +338,7 @@ export function LandingFlow({
       const selfSources = page.known_from[page.this_device_id] ?? [];
       if (!page.account_error && selfSources.includes("account")) {
         setDeviceWarning(null);
+        setError(null);
         setNotice("设备已完成登记");
       } else {
         const detail = page.account_error
@@ -448,6 +451,8 @@ export function LandingFlow({
 
   const accountExpired = onboarding?.account?.session === "expired";
   const showSignInControls = !onboarding?.account || accountExpired || reloginRequested;
+  const step1InlineResult = step === 1 && showSignInControls && canSignIn;
+  const showCustomServiceEditor = customServiceOpen && !signInAttempt;
 
   return (
     <div
@@ -552,7 +557,7 @@ export function LandingFlow({
               </div>
             </div>
           )}
-          {error && (
+          {!step1InlineResult && error && (
             <div className="landing-banner danger" role="alert" data-landing-error="true">
               <div>{error.summary}</div>
               <details>
@@ -561,7 +566,7 @@ export function LandingFlow({
               </details>
             </div>
           )}
-          {notice && (
+          {!step1InlineResult && !error && notice && (
             <div className="landing-banner info" role="status" data-landing-notice="true">
               {notice}
             </div>
@@ -613,7 +618,7 @@ export function LandingFlow({
 
               {showSignInControls && (
                 <div className="landing-panel-card">
-                  {!accountService.configured && (
+                  {!accountService.configured && !signInAttempt && (
                     <div className="landing-custom-toggle-row" data-account-unconfigured="true">
                       <button
                         type="button"
@@ -625,7 +630,7 @@ export function LandingFlow({
                     </div>
                   )}
 
-                  {customServiceOpen && (
+                  {showCustomServiceEditor && (
                     <div className="landing-advanced-box">
                       <label>
                         <span>账号服务地址</span>
@@ -658,92 +663,133 @@ export function LandingFlow({
 
                   {canSignIn && (
                     <div className="landing-auth-form">
-                      {effectiveServiceTarget && (
-                        <div className="v2-muted-note" data-landing-auth-target={effectiveServiceTarget}>
-                          <code>{effectiveServiceTarget}</code>
+                      <div className="landing-auth-bar">
+                        <div className="landing-method-tabs" role="tablist" aria-label="登录方式">
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={authMethod === "email"}
+                            disabled={
+                              !customServiceOpen &&
+                              accountService.configured &&
+                              availableMethods.length > 0 &&
+                              !availableMethods.includes("email")
+                            }
+                            className={authMethod === "email" ? "active" : ""}
+                            onClick={() => {
+                              setError(null);
+                              setNotice(null);
+                              clearStep1Sensitive(false, true);
+                              setAuthMethod("email");
+                            }}
+                          >
+                            邮箱
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={authMethod === "oauth"}
+                            disabled={
+                              !customServiceOpen &&
+                              accountService.configured &&
+                              availableMethods.length > 0 &&
+                              !availableMethods.includes("oauth")
+                            }
+                            className={authMethod === "oauth" ? "active" : ""}
+                            onClick={() => {
+                              setError(null);
+                              setNotice(null);
+                              clearStep1Sensitive(false, true);
+                              setAuthMethod("oauth");
+                            }}
+                          >
+                            浏览器
+                          </button>
                         </div>
-                      )}
-                      <div className="landing-method-tabs" role="tablist" aria-label="登录方式">
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={authMethod === "email"}
-                          disabled={
-                            !customServiceOpen &&
-                            accountService.configured &&
-                            availableMethods.length > 0 &&
-                            !availableMethods.includes("email")
-                          }
-                          className={authMethod === "email" ? "active" : ""}
-                          onClick={() => {
-                            clearStep1Sensitive(false, true);
-                            setAuthMethod("email");
-                          }}
-                        >
-                          邮箱
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={authMethod === "oauth"}
-                          disabled={
-                            !customServiceOpen &&
-                            accountService.configured &&
-                            availableMethods.length > 0 &&
-                            !availableMethods.includes("oauth")
-                          }
-                          className={authMethod === "oauth" ? "active" : ""}
-                          onClick={() => {
-                            clearStep1Sensitive(false, true);
-                            setAuthMethod("oauth");
-                          }}
-                        >
-                          浏览器
-                        </button>
+
+                        {signInAttempt ? (
+                          <div className="landing-attempt-target-row">
+                            {effectiveServiceTarget && (
+                              <span
+                                className="landing-attempt-target"
+                                data-landing-auth-target={effectiveServiceTarget}
+                              >
+                                <code>{effectiveServiceTarget}</code>
+                                {signInAttempt.method === "email" && email.trim() && (
+                                  <span> · {email.trim()}</span>
+                                )}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              className="ghost v2-xs-btn"
+                              data-action="landing-edit-signin"
+                              disabled={busy}
+                              onClick={() => {
+                                setError(null);
+                                setNotice(null);
+                                clearStep1Sensitive(false, true);
+                              }}
+                            >
+                              修改
+                            </button>
+                          </div>
+                        ) : (
+                          !customServiceOpen &&
+                          effectiveServiceTarget && (
+                            <div
+                              className="v2-muted-note landing-attempt-target"
+                              data-landing-auth-target={effectiveServiceTarget}
+                            >
+                              <code>{effectiveServiceTarget}</code>
+                            </div>
+                          )
+                        )}
                       </div>
 
-                      {authMethod === "email" ? (
-                        <div className="landing-inline-form">
-                          <input
-                            type="email"
-                            data-input="landing-email"
-                            value={email}
-                            onChange={(e) => setEmail(e.target.value)}
-                            placeholder="name@example.com"
-                            aria-label="邮箱地址"
-                            {...ime.handlers}
-                          />
-                          <button
-                            type="button"
-                            className="primary"
-                            data-action="landing-signin-start"
-                            disabled={busy || !email.trim()}
-                            onClick={() => void handleSignInStart()}
-                          >
-                            发送验证码
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="landing-inline-form">
-                          <select
-                            aria-label="登录方式"
-                            value={oauthProvider}
-                            onChange={(e) => setOauthProvider(e.target.value)}
-                          >
-                            <option value="github">GitHub</option>
-                            <option value="google">Google</option>
-                          </select>
-                          <button
-                            type="button"
-                            className="primary"
-                            data-action="landing-signin-start"
-                            disabled={busy}
-                            onClick={() => void handleSignInStart()}
-                          >
-                            浏览器登录
-                          </button>
-                        </div>
-                      )}
+                      {!signInAttempt &&
+                        (authMethod === "email" ? (
+                          <div className="landing-inline-form">
+                            <input
+                              type="email"
+                              data-input="landing-email"
+                              value={email}
+                              onChange={(e) => setEmail(e.target.value)}
+                              placeholder="name@example.com"
+                              aria-label="邮箱地址"
+                              {...ime.handlers}
+                            />
+                            <button
+                              type="button"
+                              className="primary"
+                              data-action="landing-signin-start"
+                              disabled={busy || !email.trim()}
+                              onClick={() => void handleSignInStart()}
+                            >
+                              发送验证码
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="landing-inline-form">
+                            <select
+                              aria-label="登录方式"
+                              value={oauthProvider}
+                              onChange={(e) => setOauthProvider(e.target.value)}
+                            >
+                              <option value="github">GitHub</option>
+                              <option value="google">Google</option>
+                            </select>
+                            <button
+                              type="button"
+                              className="primary"
+                              data-action="landing-signin-start"
+                              disabled={busy}
+                              onClick={() => void handleSignInStart()}
+                            >
+                              浏览器登录
+                            </button>
+                          </div>
+                        ))}
 
                       {signInAttempt && (
                         <div className="landing-verify-box" data-landing-attempt={signInAttempt.attempt_id}>
@@ -790,6 +836,21 @@ export function LandingFlow({
                               </button>
                             </div>
                           )}
+                        </div>
+                      )}
+
+                      {error && (
+                        <div className="landing-banner danger" role="alert" data-landing-error="true">
+                          <div>{error.summary}</div>
+                          <details>
+                            <summary>详情</summary>
+                            <span>{error.detail}</span>
+                          </details>
+                        </div>
+                      )}
+                      {!error && notice && (
+                        <div className="landing-banner info" role="status" data-landing-notice="true">
+                          {notice}
                         </div>
                       )}
                     </div>

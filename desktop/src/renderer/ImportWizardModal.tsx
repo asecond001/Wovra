@@ -467,7 +467,6 @@ function Report({
   recheck,
   problem,
   sessionTitles,
-  onRecheck,
   onOpen,
 }: {
   report: ImportReport;
@@ -475,18 +474,23 @@ function Report({
   recheck: number;
   problem: { to: ToOpen; why: OpenProblem } | null;
   sessionTitles: ReadonlyMap<string, string>;
-  onRecheck: () => void;
   onOpen: (to: ToOpen, restore?: boolean) => void;
 }) {
   const r = report.receipt;
   const share = report.total === 0 ? 1 : report.done / report.total;
   const skipped = r.skipped_sessions.length + r.omitted_skipped_sessions;
-  const failedCount = report.failures.reduce((sum, f) => sum + f.keys.length, 0);
+  const unconfirmedFailures = report.failures.filter((f) => f.attempted);
+  const hardFailures = report.failures.filter((f) => !f.attempted);
+  const unconfirmedCount = unconfirmedFailures.reduce((sum, f) => sum + f.keys.length, 0);
+  const failedCount = hardFailures.reduce((sum, f) => sum + f.keys.length, 0);
   const stats: [string, string, number][] = [
     ["created", "新增对话", r.created_sessions],
     ["updated", "更新对话", r.updated_sessions],
     ["skipped", "跳过", skipped],
-    ["failed", "失败", failedCount],
+    ...(unconfirmedCount > 0 ? ([["unconfirmed", "未确认", unconfirmedCount]] as [string, string, number][]) : []),
+    ...(unconfirmedCount === 0 || failedCount > 0
+      ? ([["failed", "失败", failedCount]] as [string, string, number][])
+      : []),
   ];
   const [shown, setShown] = useState(GROUP_ROWS);
   const [shownSkipped, setShownSkipped] = useState(GROUP_ROWS);
@@ -572,17 +576,36 @@ function Report({
           )}
         </div>
       )}
-      {!running && recheck > 0 && (
+      {!running && unconfirmedCount > 0 && (
+        <div
+          className="import-problem"
+          role="alert"
+          data-import-recheck={recheck}
+          data-import-unconfirmed={unconfirmedCount}
+        >
+          <strong>有 {count(unconfirmedCount)} 条对话结果未确认</strong>
+          <span>
+            这些对话可能已经写入。请点击下方「重新检查」核对结果，已导入的内容不会重复。
+          </span>
+          <details>
+            <summary>详情</summary>
+            {unconfirmedFailures.map((f, i) => (
+              <div key={i} className="import-failure-detail">
+                <div>
+                  {importSourceLabel(f.source)}：{f.message}
+                </div>
+                {f.titles.map((t, j) => (
+                  <div key={j}>{t}</div>
+                ))}
+              </div>
+            ))}
+          </details>
+        </div>
+      )}
+      {!running && recheck > 0 && unconfirmedCount === 0 && (
         <div className="import-problem" data-import-recheck={recheck}>
-          <strong>
-            {outcome === "unknown"
-              ? `有 ${count(recheck)} 条对话结果未确认`
-              : `有 ${count(recheck)} 条对话未导入`}
-          </strong>
-          <span>可重新检查后继续导入，已导入的内容不会重复</span>
-          <button type="button" className="v2-mini-btn" data-action="import-recheck" onClick={onRecheck}>
-            重新检查这 {count(recheck)} 条
-          </button>
+          <strong>有 {count(recheck)} 条对话未导入</strong>
+          <span>点击下方「重新检查」核对并继续导入，已导入的内容不会重复</span>
         </div>
       )}
       {r.conflicting_turns > 0 && (
@@ -597,12 +620,12 @@ function Report({
           <span>请在下方列表中确认位置</span>
         </div>
       )}
-      {report.failures.map((f, i) => (
+      {hardFailures.map((f, i) => (
         <div key={i} className="import-problem danger" data-import-failure="true">
           <strong>
-            {f.attempted ? "结果未确认" : "未执行"} · {importSourceLabel(f.source)} · {f.titles.length} 条
+            未执行 · {importSourceLabel(f.source)} · {f.titles.length} 条
           </strong>
-          <span>{f.attempted ? "部分内容可能已写入，可点击上方重新检查确认" : "本次导入已停止"}</span>
+          <span>本次导入已停止</span>
           <details>
             <summary>详情</summary>
             <div>{f.message}</div>
@@ -1046,6 +1069,7 @@ export function ImportWizardModal({
   const listed = listedSessions(view);
   const total = (view?.sources ?? []).reduce((n, s) => n + s.session_count, 0);
   const newest = report ? sessionToOpen(report.receipt) : null;
+  const recheckCount = report ? toRecheck(report, picks).length : 0;
 
   const openSession = async (to: ToOpen, restore = false) => {
     const mine = ++opens.current;
@@ -1430,10 +1454,9 @@ export function ImportWizardModal({
           <Report
             report={report}
             running={running}
-            recheck={toRecheck(report, picks).length}
+            recheck={recheckCount}
             problem={openProblem}
             sessionTitles={sessionTitles}
-            onRecheck={recheckReport}
             onOpen={(to, restore) => void openSession(to, restore)}
           />
         )}
@@ -1506,11 +1529,21 @@ export function ImportWizardModal({
               {newest && (
                 <button
                   type="button"
-                  className="primary"
+                  className={recheckCount > 0 ? "ghost" : "primary"}
                   data-action="import-open-session"
                   onClick={() => void openSession(newest)}
                 >
                   打开对话
+                </button>
+              )}
+              {recheckCount > 0 && (
+                <button
+                  type="button"
+                  className="primary"
+                  data-action="import-recheck"
+                  onClick={recheckReport}
+                >
+                  重新检查这 {count(recheckCount)} 条
                 </button>
               )}
             </>

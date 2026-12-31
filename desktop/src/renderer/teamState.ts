@@ -21,6 +21,7 @@ import type {
   V2TeamWorkerStatus,
 } from "../shared/types";
 import { errorText } from "./errors";
+import { featureNameUnder } from "./teamFeatures";
 
 export type TeamBadgeTone = "ok" | "running" | "warn" | "danger" | "idle";
 
@@ -1596,13 +1597,15 @@ export function availableUserDecisions(team: V2TeamRun): UserDecisionOption[] {
   }
 
   if (team.loop_policy === "compete_and_select") {
-    const passed = team.features.filter((f) => f.status === "passed" && f.commit_sha);
-    for (const f of passed) {
+    for (let idx = 0; idx < team.features.length; idx += 1) {
+      const f = team.features[idx];
+      if (f.status !== "passed" || !f.commit_sha) continue;
+      const name = featureNameUnder(team.goal, f, idx);
       out.push({
         decision: "select_candidate",
         featureId: f.feature_id,
-        label: `选择方案：${f.title}`,
-        description: `选定 ${f.feature_id} (${f.commit_sha?.slice(0, 8)}) 进入集成与组合测试`,
+        label: `选择方案：${name}`,
+        description: `选定「${name}」进入合并与组合测试`,
         tone: "primary",
       });
     }
@@ -1615,34 +1618,35 @@ export function availableUserDecisions(team: V2TeamRun): UserDecisionOption[] {
   ) {
     out.push({
       decision: "continue_one_round",
-      label: "再允许 1 轮 Lead 编排",
-      description: "将 Lead 子轮次上限 +1 并继续执行",
+      label: "再允许 1 轮编排",
+      description: "将编排轮次上限加 1 并继续执行",
       tone: "primary",
     });
     out.push({
       decision: "finish_orchestration",
-      label: "结束当前 Lead 编排轮",
-      description: "跳过多余子轮次并推进下一阶段",
+      label: "结束当前编排轮",
+      description: "跳过剩余子轮次并推进下一阶段",
       tone: "secondary",
     });
   } else if (!team.planning_completed) {
     out.push({
       decision: "continue_one_round",
-      label: "重试 Lead 规划",
-      description: "附带可选补充说明后重新触发 Lead 规划",
+      label: "重试规划",
+      description: "附带可选补充说明后重新规划",
       tone: "primary",
     });
   } else {
-    const awaitingFeat =
-      team.features.find((f) => f.status === "awaiting_user") ??
-      team.features.find((f) => f.status !== "passed");
+    const awaitingIdx = team.features.findIndex((f) => f.status === "awaiting_user");
+    const fallbackIdx = awaitingIdx >= 0 ? awaitingIdx : team.features.findIndex((f) => f.status !== "passed");
+    const awaitingFeat = fallbackIdx >= 0 ? team.features[fallbackIdx] : undefined;
     if (awaitingFeat) {
+      const name = featureNameUnder(team.goal, awaitingFeat, fallbackIdx);
       if (awaitingFeat.max_rounds < 5 || awaitingFeat.current_round < awaitingFeat.max_rounds) {
         out.push({
           decision: "continue_one_round",
           featureId: awaitingFeat.feature_id,
-          label: `再修审 1 轮 (${awaitingFeat.title})`,
-          description: `允许 ${awaitingFeat.feature_id} 继续一轮修复与审查`,
+          label: `再修审 1 轮（${name}）`,
+          description: `允许「${name}」继续一轮修复与审查`,
           tone: "primary",
         });
       }
@@ -1650,8 +1654,8 @@ export function availableUserDecisions(team: V2TeamRun): UserDecisionOption[] {
         out.push({
           decision: "accept_candidate",
           featureId: awaitingFeat.feature_id,
-          label: `采纳当前候选 (${awaitingFeat.commit_sha.slice(0, 8)})`,
-          description: `跳过进一步打回，直接将 ${awaitingFeat.feature_id} 标为通过`,
+          label: `采纳当前候选（${name}）`,
+          description: `跳过进一步打回，直接将「${name}」标为通过`,
           tone: "secondary",
         });
       }
@@ -1661,7 +1665,7 @@ export function availableUserDecisions(team: V2TeamRun): UserDecisionOption[] {
   out.push({
     decision: "cancel",
     label: "取消协同",
-    description: "停止所有 Worker 并清理隔离工作树",
+    description: "停止所有成员并清理未合并改动",
     tone: "danger",
   });
   return out;
@@ -1670,7 +1674,7 @@ export function availableUserDecisions(team: V2TeamRun): UserDecisionOption[] {
 export function decodeBase64ToBytes(b64: string): Uint8Array {
   if (!b64) return new Uint8Array(0);
   if (b64.length % 4 !== 0 || !STRICT_B64.test(b64)) {
-    throw new Error("ERR_DIFF_BASE64_INVALID: 集成 Diff 分页 Base64 编码损坏");
+    throw new Error("ERR_DIFF_BASE64_INVALID: 候选变更分页编码损坏");
   }
   if (typeof Buffer !== "undefined") {
     return Uint8Array.from(Buffer.from(b64, "base64"));
@@ -1801,7 +1805,7 @@ export async function readFullTeamIntegrationDiff(
 } | null> {
   const expectedDigest = expected.diffObjectSha256?.trim().toLowerCase() ?? "";
   if (!SHA256_HEX.test(expectedDigest)) {
-    throw new Error("ERR_DIFF_DIGEST_MISSING: 提案缺少有效的 Diff SHA-256 摘要，禁止审阅放行");
+    throw new Error("ERR_DIFF_DIGEST_MISSING: 提案缺少有效的变更摘要，禁止审阅放行");
   }
   if (
     expected.totalBytes !== undefined &&
@@ -1809,7 +1813,7 @@ export async function readFullTeamIntegrationDiff(
       expected.totalBytes < 0 ||
       expected.totalBytes > MAX_TEAM_INTEGRATION_DIFF_BYTES)
   ) {
-    throw new Error("ERR_DIFF_INCOMPLETE: 候选 Diff 超过 64 MiB 完整审阅上限");
+    throw new Error("ERR_DIFF_INCOMPLETE: 候选变更超过 64 MiB 完整审阅上限");
   }
 
   const clampedPageBytes = Math.max(1, Math.min(256 * 1024, Math.trunc(pageBytes)));
@@ -1833,23 +1837,23 @@ export async function readFullTeamIntegrationDiff(
       throw new Error("ERR_DIFF_OWNERSHIP_MISMATCH: 分页响应与当前候选提案归属不一致");
     }
     if (!page.diff_complete) {
-      throw new Error("ERR_DIFF_INCOMPLETE: 后端报告该候选 Diff 未完整可审阅");
+      throw new Error("ERR_DIFF_INCOMPLETE: 后端报告该候选变更未完整可审阅");
     }
     const pageDigest = typeof page.diff_object_sha256 === "string" ? page.diff_object_sha256.toLowerCase() : "";
     if (pageDigest !== expectedDigest) {
-      throw new Error("ERR_DIFF_DIGEST_MISMATCH: 分页声明的 Diff 摘要与提案不一致");
+      throw new Error("ERR_DIFF_DIGEST_MISMATCH: 分页声明的变更摘要与提案不一致");
     }
     if (
       !Number.isInteger(page.total_bytes) ||
       page.total_bytes < 0 ||
       page.total_bytes > MAX_TEAM_INTEGRATION_DIFF_BYTES
     ) {
-      throw new Error("ERR_DIFF_INCOMPLETE: 集成 Diff 总字节数超出 64 MiB 完整审阅上限");
+      throw new Error("ERR_DIFF_INCOMPLETE: 候选变更总大小超出 64 MiB 完整审阅上限");
     }
     if (totalBytes === null) {
       totalBytes = page.total_bytes;
     } else if (page.total_bytes !== totalBytes) {
-      throw new Error("ERR_DIFF_DIGEST_MISMATCH: 分页加载期间 Diff 总字节数发生变化");
+      throw new Error("ERR_DIFF_DIGEST_MISMATCH: 分页加载期间变更大小发生变化");
     }
     if (page.offset !== offset) {
       throw new Error(
@@ -1886,13 +1890,13 @@ export async function readFullTeamIntegrationDiff(
       break;
     }
     if (bytes.byteLength === 0 || page.next_offset >= totalBytes) {
-      throw new Error("ERR_DIFF_PAGINATION_STALLED: 集成 Diff 分页未推进或末页标志异常");
+      throw new Error("ERR_DIFF_PAGINATION_STALLED: 候选变更分页未推进或末页标志异常");
     }
     offset = page.next_offset;
   }
 
   if (!finished || totalBytes === null || receivedBytes !== totalBytes) {
-    throw new Error("ERR_DIFF_INCOMPLETE: 集成 Diff 分页未能完整收齐");
+    throw new Error("ERR_DIFF_INCOMPLETE: 候选变更分页未能完整收齐");
   }
 
   const combined = new Uint8Array(receivedBytes);
@@ -1914,7 +1918,7 @@ export async function readFullTeamIntegrationDiff(
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(combined);
   } catch {
-    throw new Error("ERR_DIFF_DECODE_FAILED: 候选 Diff 包含无法无损 UTF-8 解码的字节，禁止批准发布");
+    throw new Error("ERR_DIFF_DECODE_FAILED: 候选变更包含无法无损 UTF-8 解码的字节，禁止批准发布");
   }
 
   return {
@@ -1937,25 +1941,25 @@ export function validateTeamTemplateForm(input: {
   roleBindings: Record<string, V2RoleBindingInput>;
 }): { ok: true; payload: V2TeamTemplateSaveInput } | { ok: false; error: string } {
   if (!input.projectId) {
-    return { ok: false, error: "请先选择项目后再保存协作模板" };
+    return { ok: false, error: "请先选择项目后再保存预设" };
   }
   const name = input.name.trim();
-  if (!name) return { ok: false, error: "模板名称不能为空" };
-  if (name.length > 120) return { ok: false, error: "模板名称过长（最多 120 字）" };
+  if (!name) return { ok: false, error: "预设名称不能为空" };
+  if (name.length > 120) return { ok: false, error: "预设名称过长（最多 120 字）" };
 
   if (
     input.loopPolicy !== "per_feature_review" &&
     input.loopPolicy !== "compete_and_select" &&
     input.loopPolicy !== "parallel_and_verify"
   ) {
-    return { ok: false, error: `不支持的修审策略：${input.loopPolicy}` };
+    return { ok: false, error: `不支持的协作方式：${input.loopPolicy}` };
   }
   if (
     !Number.isInteger(input.maxReviewRounds) ||
     input.maxReviewRounds < 1 ||
     input.maxReviewRounds > 5
   ) {
-    return { ok: false, error: "最大修审轮次必须为 1–5 之间的整数" };
+    return { ok: false, error: "最多审查轮次必须为 1–5 之间的整数" };
   }
   const cleanedBindings: Record<string, V2RoleBindingInput> = {};
   for (const [role, spec] of Object.entries(input.roleBindings)) {
@@ -1966,7 +1970,7 @@ export function validateTeamTemplateForm(input: {
     const model = spec.model?.trim();
     const effort = spec.effort?.trim();
     if (!alias && !(harness && model)) {
-      return { ok: false, error: `角色 ${roleLabel(r)} 必须指定模型别名或完整引擎/模型` };
+      return { ok: false, error: `角色 ${roleLabel(r)} 必须指定模型别名或完整账号/模型` };
     }
     cleanedBindings[r] = {
       ...(alias ? { alias } : {}),
@@ -2268,7 +2272,7 @@ export function buildTeamResumePayload(opts: {
   if (opts.requirePendingInputAction && !effectivePendingAction) {
     return {
       ok: false,
-      error: "存在未消费的纠偏/指令输入，请先明确选择「迁移 (migrate)」或「丢弃 (discard)」后再恢复",
+      error: "仍有未送达的指令，请先选择「迁移」或「丢弃」后再继续",
     };
   }
 

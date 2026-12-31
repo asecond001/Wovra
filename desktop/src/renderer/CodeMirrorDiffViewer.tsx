@@ -5,6 +5,7 @@ import {
   EditorView,
   lineNumbers,
   ViewPlugin,
+  WidgetType,
   type DecorationSet,
   type ViewUpdate,
 } from "@codemirror/view";
@@ -16,6 +17,8 @@ import {
   searchDiffIndex,
   sliceFileDiff,
   stepDiffMatch,
+  WORKSPACE_SECTION_STAGED,
+  WORKSPACE_SECTION_UNSTAGED,
   type DiffMatchRange,
   type DiffSearchResult,
 } from "./diffIndex";
@@ -85,6 +88,7 @@ const searchOverlayField = StateField.define<SearchOverlayState>({
 
 const LINE_DECOS = {
   file: Decoration.line({ attributes: { class: "diff-line diff-meta wv-diff-file" } }),
+  section: Decoration.line({ attributes: { class: "diff-line diff-meta diff-section-line" } }),
   meta: Decoration.line({ attributes: { class: "diff-line diff-meta" } }),
   hunk: Decoration.line({ attributes: { class: "diff-line diff-hunk" } }),
   add: Decoration.line({ attributes: { class: "diff-line diff-add" } }),
@@ -92,14 +96,37 @@ const LINE_DECOS = {
   plain: Decoration.line({ attributes: { class: "diff-line" } }),
 };
 
+class SectionHeaderWidget extends WidgetType {
+  constructor(readonly label: string) {
+    super();
+  }
+  eq(other: SectionHeaderWidget): boolean {
+    return other.label === this.label;
+  }
+  toDOM(): HTMLElement {
+    const el = document.createElement("span");
+    el.className = "diff-section-heading";
+    el.textContent = this.label;
+    return el;
+  }
+}
+
+const SECTION_REPLACE_UNSTAGED = Decoration.replace({
+  widget: new SectionHeaderWidget("未暂存"),
+});
+const SECTION_REPLACE_STAGED = Decoration.replace({
+  widget: new SectionHeaderWidget("已暂存"),
+});
+
 const MARK_HIT = Decoration.mark({ class: "cm-search-hit" });
 const MARK_CURRENT = Decoration.mark({ class: "cm-search-hit cm-search-current" });
 
-/** Computes diff line classes and exact `[from, to)` search marks ONLY for visible CM6 ranges. */
+/** Computes diff line classes, localized section labels, and exact `[from, to)` search marks ONLY for visible CM6 ranges. */
 function buildVisibleDecorations(view: EditorView): DecorationSet {
   const lineBuilder = new RangeSetBuilder<Decoration>();
   const doc = view.state.doc;
   const seenLines = new Set<number>();
+  const replacedRanges: { from: number; to: number; deco: Decoration }[] = [];
 
   for (const { from, to } of view.visibleRanges) {
     let pos = from;
@@ -109,7 +136,25 @@ function buildVisibleDecorations(view: EditorView): DecorationSet {
         seenLines.add(line.number);
         const text = line.text;
         let deco = LINE_DECOS.plain;
-        if (text.startsWith("diff --git")) deco = LINE_DECOS.file;
+        if (text === WORKSPACE_SECTION_UNSTAGED) {
+          deco = LINE_DECOS.section;
+          if (line.to > line.from) {
+            replacedRanges.push({
+              from: line.from,
+              to: line.to,
+              deco: SECTION_REPLACE_UNSTAGED,
+            });
+          }
+        } else if (text === WORKSPACE_SECTION_STAGED) {
+          deco = LINE_DECOS.section;
+          if (line.to > line.from) {
+            replacedRanges.push({
+              from: line.from,
+              to: line.to,
+              deco: SECTION_REPLACE_STAGED,
+            });
+          }
+        } else if (text.startsWith("diff --git")) deco = LINE_DECOS.file;
         else if (text.startsWith("+++") || text.startsWith("---")) deco = LINE_DECOS.meta;
         else if (text.startsWith("@@")) deco = LINE_DECOS.hunk;
         else if (text.startsWith("+")) deco = LINE_DECOS.add;
@@ -122,58 +167,60 @@ function buildVisibleDecorations(view: EditorView): DecorationSet {
   }
 
   const search = view.state.field(searchOverlayField);
-  if (search.froms.length === 0 && !search.activeRange) {
-    return lineBuilder.finish();
+  const inlineDecos: { from: number; to: number; deco: Decoration }[] = [...replacedRanges];
+  const overlapsReplaced = (f: number, t: number) =>
+    replacedRanges.some((r) => f < r.to && t > r.from);
+
+  if (search.froms.length > 0 || search.activeRange) {
+    const active = search.activeRange;
+    let activeAdded = false;
+
+    for (const { from, to } of view.visibleRanges) {
+      const startIdx = lowerBoundOffset(search.froms, Math.max(0, from - 64));
+      for (let i = startIdx; i < search.froms.length; i++) {
+        const mFrom = search.froms[i];
+        if (mFrom > to) break;
+        const mTo = Math.min(doc.length, search.tos[i]);
+        if (mTo <= from || mTo <= mFrom || overlapsReplaced(mFrom, mTo)) continue;
+        const isCurrent = active !== null && mFrom === active.from && mTo === active.to;
+        if (isCurrent) activeAdded = true;
+        inlineDecos.push({ from: mFrom, to: mTo, deco: isCurrent ? MARK_CURRENT : MARK_HIT });
+      }
+      if (
+        active &&
+        !activeAdded &&
+        active.from <= to &&
+        active.to >= from &&
+        active.to > active.from &&
+        !overlapsReplaced(active.from, Math.min(doc.length, active.to))
+      ) {
+        inlineDecos.push({
+          from: active.from,
+          to: Math.min(doc.length, active.to),
+          deco: MARK_CURRENT,
+        });
+        activeAdded = true;
+      }
+    }
   }
 
-  const marks: { from: number; to: number; deco: Decoration }[] = [];
-  const active = search.activeRange;
-  let activeAdded = false;
-
-  for (const { from, to } of view.visibleRanges) {
-    const startIdx = lowerBoundOffset(search.froms, Math.max(0, from - 64));
-    for (let i = startIdx; i < search.froms.length; i++) {
-      const mFrom = search.froms[i];
-      if (mFrom > to) break;
-      const mTo = Math.min(doc.length, search.tos[i]);
-      if (mTo <= from || mTo <= mFrom) continue;
-      const isCurrent = active !== null && mFrom === active.from && mTo === active.to;
-      if (isCurrent) activeAdded = true;
-      marks.push({ from: mFrom, to: mTo, deco: isCurrent ? MARK_CURRENT : MARK_HIT });
-    }
-    if (
-      active &&
-      !activeAdded &&
-      active.from <= to &&
-      active.to >= from &&
-      active.to > active.from
-    ) {
-      marks.push({
-        from: active.from,
-        to: Math.min(doc.length, active.to),
-        deco: MARK_CURRENT,
-      });
-      activeAdded = true;
-    }
-  }
-
-  if (marks.length === 0) return lineBuilder.finish();
-  marks.sort((a, b) => a.from - b.from || a.to - b.to);
+  if (inlineDecos.length === 0) return lineBuilder.finish();
+  inlineDecos.sort((a, b) => a.from - b.from || a.to - b.to);
 
   const merged = new RangeSetBuilder<Decoration>();
   const lineSet = lineBuilder.finish();
   const lineIter = lineSet.iter();
   let mi = 0;
 
-  while (lineIter.value !== null || mi < marks.length) {
+  while (lineIter.value !== null || mi < inlineDecos.length) {
     const takeLine =
       lineIter.value !== null &&
-      (mi >= marks.length || lineIter.from <= marks[mi].from);
+      (mi >= inlineDecos.length || lineIter.from <= inlineDecos[mi].from);
     if (takeLine) {
       merged.add(lineIter.from, lineIter.to, lineIter.value!);
       lineIter.next();
     } else {
-      const m = marks[mi++];
+      const m = inlineDecos[mi++];
       merged.add(m.from, m.to, m.deco);
     }
   }
@@ -199,15 +246,35 @@ const diffHighlightPlugin = ViewPlugin.fromClass(
 );
 
 function normalizeDiffTitle(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed === "Diff" || trimmed === "工作区 Diff" || trimmed === "变更 Diff") {
-    return "变更";
-  }
-  return trimmed
-    .replace(/工作区\s*Diff/g, "项目变更")
+  const cleaned = raw
+    .trim()
+    .replace(/[（(]\s*读取不完整\s*[）)]/g, "")
+    .replace(/[（(]\s*跟踪变更未在\s*unified\s*diff\s*展示\s*[）)]/gi, "（部分变更未显示）")
+    .replace(/跟踪变更未在\s*unified\s*diff\s*展示/gi, "部分变更未显示")
+    .replace(/^变更\s*Diff\s*查看器$/i, "变更")
+    .replace(/变更\s*Diff\s*查看器/gi, "变更")
+    .replace(/工作区\s*Diff/gi, "项目变更")
     .replace(/工作区变更/g, "项目变更")
     .replace(/工作区/g, "项目")
-    .replace(/\s*Diff$/i, " 变更");
+    .replace(/变更\s*Diff/gi, "变更")
+    .replace(/\s*Diff$/i, "变更")
+    .trim();
+  if (!cleaned || cleaned === "Diff") {
+    return "变更";
+  }
+  return cleaned;
+}
+
+function normalizeOutdatedText(raw: string): string {
+  return raw
+    .replace(/当前尝试尚未产出\s*Diff。?/g, "尚无变更。")
+    .replace(/这个\s*Worker\s*还没有运行，没有\s*Diff。?/g, "尚未运行，暂无变更。")
+    .replace(/最近一次尝试没有留下\s*Diff。?/g, "最近一次尝试未产生变更。")
+    .replace(/这个\s*Worker\s*已有新的尝试，旧\s*Diff\s*已丢弃。请从任务图重新打开。?/g, "已有新的尝试，旧变更已丢弃，请从任务重新打开。")
+    .replace(/候选已变化，旧\s*Diff\s*已丢弃。请从任务图重新打开当前候选。?/g, "候选已变化，旧变更已丢弃，请从任务重新打开。")
+    .replace(/上一次尝试的\s*Diff\s*已丢弃。?/g, "上一次尝试的变更已丢弃。")
+    .replace(/Diff/g, "变更")
+    .replace(/Worker/g, "任务");
 }
 
 /**
@@ -531,9 +598,28 @@ export function CodeMirrorDiffViewer({
   }, [currentFileLine]);
 
   const displayTitle = normalizeDiffTitle(title);
+  const displayOutdated = outdated ? normalizeOutdatedText(outdated) : null;
+  const hasBothSections = useMemo(() => {
+    let staged = false;
+    let unstaged = false;
+    for (const f of fullIndex.files) {
+      if (f.section === "staged") staged = true;
+      else if (f.section === "unstaged") unstaged = true;
+      if (staged && unstaged) return true;
+    }
+    return false;
+  }, [fullIndex.files]);
+  const emptyLoadFailure =
+    !outdated &&
+    !loadingWorkspaceDiff &&
+    activeIndex.lineCount === 0 &&
+    trackedStatusShort.length === 0 &&
+    totalChangedCount <= untrackedTotalCount &&
+    untrackedFiles.length === 0 &&
+    (state !== "complete" || Boolean(warning));
   const incompleteMessage =
     state === "not_ready"
-      ? "变更尚未生成"
+      ? "尚无变更"
       : state === "preview"
         ? "当前仅显示部分变更，请加载全部后再审阅"
         : untrackedTotalCount > untrackedFiles.length
@@ -691,33 +777,40 @@ export function CodeMirrorDiffViewer({
         </div>
       )}
 
-      {outdated && (
+      {displayOutdated && (
         <div className="host-note" role="alert">
-          {outdated}
+          {displayOutdated}
         </div>
       )}
-      {!outdated && (warning || state !== "complete") && (
-        <div className="host-note" role="alert" data-diff-warning={warning ? "true" : undefined}>
-          <span>{incompleteMessage}</span>
-          {onLoadFull && state !== "complete" && (
-            <button type="button" data-action="load-full-diff" onClick={onLoadFull}>
-              {state === "preview" ? "加载全部" : "重试"}
-            </button>
-          )}
-          {!onLoadFull && onRefreshWorkspaceDiff && (
-            <button
-              type="button"
-              data-action="refresh-workspace-diff"
-              disabled={loadingWorkspaceDiff}
-              onClick={onRefreshWorkspaceDiff}
-            >
-              重试
-            </button>
-          )}
+      {!displayOutdated && (warning || state !== "complete") && (
+        <div
+          className="host-note"
+          role="alert"
+          data-diff-warning={warning ? "true" : undefined}
+          data-diff-incomplete-empty={emptyLoadFailure ? "true" : undefined}
+        >
+          <div className="diff-note-row">
+            <span>{incompleteMessage}</span>
+            {onLoadFull && state !== "complete" && (
+              <button type="button" data-action="load-full-diff" onClick={onLoadFull}>
+                {state === "preview" ? "加载全部" : "重试"}
+              </button>
+            )}
+            {!onLoadFull && onRefreshWorkspaceDiff && (
+              <button
+                type="button"
+                data-action="refresh-workspace-diff"
+                disabled={loadingWorkspaceDiff}
+                onClick={onRefreshWorkspaceDiff}
+              >
+                重试
+              </button>
+            )}
+          </div>
           {warning && (
             <details className="diff-warning-details">
               <summary>详情</summary>
-              <span>{warning}</span>
+              <div className="diff-warning-detail-body">{warning}</div>
             </details>
           )}
         </div>
@@ -736,8 +829,12 @@ export function CodeMirrorDiffViewer({
               }
               onClick={() => jumpToFile(idx)}
             >
-              {f.section === "staged" && <span className="diff-section-tag">已暂存</span>}
-              {f.section === "unstaged" && <span className="diff-section-tag">未暂存</span>}
+              {hasBothSections && f.section === "staged" && (
+                <span className="diff-section-tag">已暂存</span>
+              )}
+              {hasBothSections && f.section === "unstaged" && (
+                <span className="diff-section-tag">未暂存</span>
+              )}
               <span>{f.name}</span>
               <span className="wv-plus">+{f.added}</span>
               <span className="wv-minus">-{f.removed}</span>
@@ -844,31 +941,7 @@ export function CodeMirrorDiffViewer({
                 ))}
               </ul>
             </div>
-          ) : state !== "complete" || warning ? (
-            <div className="wv-diff-empty" data-diff-incomplete-empty="true">
-              <strong>变更内容不完整</strong>
-              {onLoadFull && state !== "complete" ? (
-                <button
-                  type="button"
-                  className="wv-btn wv-sm"
-                  data-action="load-full-diff"
-                  onClick={onLoadFull}
-                >
-                  {state === "preview" ? "加载全部" : "重试"}
-                </button>
-              ) : onRefreshWorkspaceDiff ? (
-                <button
-                  type="button"
-                  className="wv-btn wv-sm"
-                  data-action="refresh-workspace-diff"
-                  disabled={loadingWorkspaceDiff}
-                  onClick={onRefreshWorkspaceDiff}
-                >
-                  重试
-                </button>
-              ) : null}
-            </div>
-          ) : cleanVerified ? (
+          ) : emptyLoadFailure ? null : cleanVerified ? (
             <div className="wv-diff-empty" data-diff-clean="true">
               <span>没有变更</span>
             </div>

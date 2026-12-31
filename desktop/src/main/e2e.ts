@@ -1255,8 +1255,19 @@ async function checkMemory(page: Page): Promise<void> {
 
 type Combo = "missing" | "failing" | "passing" | "handoff";
 
+/** Opens the collapsible new-task form when tasks already exist in the panel. */
+async function ensureTaskFormOpen(page: Page): Promise<void> {
+  const hasForm = await page.js<boolean>(`Boolean(document.querySelector('[data-form="task"]'))`);
+  if (!hasForm) {
+    await page.until(`document.querySelector('[data-action="toggle-new-task"]')`, "new task toggle button");
+    await page.click('[data-action="toggle-new-task"]');
+    await page.until(`document.querySelector('[data-form="task"]')`, "task form expanded");
+  }
+}
+
 /** Fills in the real form and follows the task until its candidate has been verified. */
 async function runFormTask(page: Page, combo: Combo): Promise<GraphDetail> {
+  await ensureTaskFormOpen(page);
   const fill = async (label: string, text: string) => {
     await page.click(`[data-form="task"] [aria-label="${label}"]`);
     await page.type(text);
@@ -1285,7 +1296,10 @@ async function runFormTask(page: Page, combo: Combo): Promise<GraphDetail> {
     [done.status, done.nodes.map((n) => [n.status, n.changed_files, n.diff.includes("+def double(x):")])],
     ["ready_to_integrate", [["completed", ["lib.py"], true]]]
   );
+  // Form collapses after creation when tasks exist; expanding it confirms it was reset empty.
+  await ensureTaskFormOpen(page);
   equal(`task (${combo} combo test): the form is empty again`, await page.value('[aria-label="任务标题"]'), "");
+  await page.click('[data-action="toggle-new-task"]');
 
   await page.until(`document.querySelector('[data-active-graph="${id}"]')`, "new task selected");
   await page.click('[data-action="verify"]');
@@ -1295,6 +1309,7 @@ async function runFormTask(page: Page, combo: Combo): Promise<GraphDetail> {
 
 /** Form → main process → wovrad → isolated worker → candidate → approval, for every kind of outcome. */
 async function checkTaskChain(page: Page): Promise<void> {
+  await ensureTaskFormOpen(page);
   equal(
     "task form: incomplete task cannot be submitted",
     await page.js(`document.querySelector('[data-form="task"] [type="submit"]').disabled`),
@@ -1371,6 +1386,7 @@ async function checkTaskChain(page: Page): Promise<void> {
 
 /** While a retry has produced nothing, nothing of the attempt before may stand in for it. */
 async function checkRetry(page: Page): Promise<void> {
+  await ensureTaskFormOpen(page);
   const title = "重试演练";
   for (const [label, text] of [
     ["任务标题", title],
@@ -1405,7 +1421,7 @@ async function checkRetry(page: Page): Promise<void> {
   await page.until(`document.querySelector('[data-diff-state="outdated"]')`, "old diff dropped");
   check(
     "retry: the open diff says the new attempt has none yet",
-    (await page.text(".diff-shell .host-note")).includes("当前尝试尚未产出 Diff") && (await page.count(".diff-line")) === 0,
+    (await page.text(".diff-shell .host-note")).includes("尚无变更") && (await page.count(".diff-line")) === 0,
     await page.text(".diff-shell")
   );
   await openDrawer(page, "workers");
@@ -1416,7 +1432,7 @@ async function checkRetry(page: Page): Promise<void> {
   );
   await page.click('[data-action="node-log"]');
   await page.until(`document.querySelector(".node-card .mini-pre")`, "log pane");
-  equal("retry: the log says so as well", await page.text(".node-card .mini-pre"), "当前尝试尚未产出日志。");
+  equal("retry: the log says so as well", await page.text(".node-card .mini-pre"), "尚无日志");
   const chunk = await page.js<{ ready: boolean; text: string }>(
     `window.wovra.m1GetDiff({ graphId: "${id}", attemptId: "${second.attempt_id}" }, 0, 1024)`
   );
@@ -5443,6 +5459,7 @@ async function checkWorkbenchSessions(): Promise<void> {
 
   // ---- where things run
   await openDrawer(page, "workers");
+  await ensureTaskFormOpen(page);
   equal("workers: the form names the directory of the project", await page.text("[data-task-dir]"), fs.realpathSync(second));
   const run = (cmd: string) =>
     page.js<string>(`window.wovra.m1ExecTerminal(${JSON.stringify(cmd)}, ${JSON.stringify(projectId)}).then((r) => r.stdout)`);
@@ -5463,9 +5480,10 @@ async function checkWorkbenchSessions(): Promise<void> {
   await askForMissing();
   await page.until(`document.querySelector("[data-runtime-error]")`, "refusal shown under standard policy");
   // Chosen while the project is standard, and still in the form when it is not any more.
-  const taskEngine = '[data-form="task"] [aria-label="执行引擎"]';
+  const taskEngine = '[data-form="task"] [aria-label="账号"]';
   const agyOption = `document.querySelector('${taskEngine} option[value="antigravity"]')`;
   await openDrawer(page, "workers");
+  await ensureTaskFormOpen(page);
   await page.js(`(() => {
     const el = document.querySelector('${taskEngine}');
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, "antigravity");
@@ -5481,6 +5499,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   );
   await page.js(`window.wovra.v2AliasesDelete("e2e-gone")`);
   await openDrawer(page, "workers");
+  await ensureTaskFormOpen(page);
   await page.until(`document.querySelector('${taskEngine}').value === "codex"`, "another engine in the form");
   equal(
     "workers: a sensitive project offers and keeps no engine it cannot use, and says so",
@@ -5573,6 +5592,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   await asks("会被撤回的问题");
 
   await openDrawer(page, "workers");
+  await ensureTaskFormOpen(page);
   const field = (label: string) => `[data-form="task"] [aria-label="${label}"]`;
   for (const [label, text] of [["任务标题", "高敏任务"], ["任务描述", "什么都不做"], ["允许修改的路径", "where.txt"]]) {
     await page.click(field(label));
@@ -5580,7 +5600,7 @@ async function checkWorkbenchSessions(): Promise<void> {
   }
   equal(
     "workers: the form names the model it will use",
-    [await page.value(field("执行引擎")), await page.value(field("任务模型")), await page.value(field("任务预算上限"))],
+    [await page.value(field("账号")), await page.value(field("任务模型")), await page.value(field("任务预算上限"))],
     ["codex", "gpt-e2e-listed", "20"]
   );
   equal(
@@ -5746,6 +5766,7 @@ async function checkWorkbenchSessions(): Promise<void> {
     mainPtyProject,
   ], [false, false, ""]);
   await openDrawer(page, "workers");
+  await ensureTaskFormOpen(page);
   equal("workers: the form follows the project", await page.text("[data-task-dir]"), workspace);
   await openDrawer(page, "terminal");
   for (const call of [
@@ -6344,13 +6365,36 @@ async function checkHistoryImport(): Promise<void> {
     await page.js(`[".import-chosen", ".import-detail"].map((s) => document.querySelector(s + " [data-import-level]")?.innerText)`),
     ["严格审批", "严格审批"]
   );
-  // The receipt gets lost: nobody may say that nothing was imported.
+  // The receipt gets lost: nobody may say that nothing was imported, nor count unconfirmed as failed.
   testHooks.importExecute = () => {
     testHooks.importExecute = undefined;
     throw new Error("ERR_IPC_TIMEOUT: no reply");
   };
   await run();
   equal("import: without a receipt the result is unknown", await outcome(), "unknown");
+  const unknownCheck = await page.js<{
+    unconfirmedStat: number | null;
+    failedStat: number | null;
+    mentionsWritten: boolean;
+    recheckIsPrimaryInFoot: boolean;
+  }>(`(() => {
+    const unconf = document.querySelector('[data-import-stat="unconfirmed"] strong');
+    const failed = document.querySelector('[data-import-stat="failed"] strong');
+    const reportText = document.querySelector('[data-import-report]')?.innerText ?? "";
+    const recheckBtn = document.querySelector('.import-foot [data-action="import-recheck"]');
+    return {
+      unconfirmedStat: unconf ? Number(unconf.innerText) : null,
+      failedStat: failed ? Number(failed.innerText) : null,
+      mentionsWritten: reportText.includes("可能已经写入"),
+      recheckIsPrimaryInFoot: Boolean(recheckBtn && recheckBtn.classList.contains("primary")),
+    };
+  })()`);
+  equal("import: lost receipt counts as unconfirmed (not failed), states may be written, and makes recheck primary", unknownCheck, {
+    unconfirmedStat: 1,
+    failedStat: null,
+    mentionsWritten: true,
+    recheckIsPrimaryInFoot: true,
+  });
   check("import: and is not called nothing", !(await page.text("[data-import-report]")).includes("未导入任何对话"));
   await page.click('[data-action="import-recheck"]');
   await page.until(`/1 条可导入/.test(document.querySelector("[data-import-summary]")?.innerText)`, "looked at once more", 60_000);
@@ -6802,18 +6846,57 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
     );
     check("phase6: custom project collaboration template saved via UI and appears in drawer & composer presets", true);
 
-    // Also test save + delete round-trip on a throwaway custom template
-    const throwawayTpl = await page.js<{ template: { template_id: string } }>(
-      `window.wovra.v2TeamTemplatesSave({
-        project_id: ${JSON.stringify(projectId)},
-        name: "临时待删模板",
-        role_bindings: { lead: { alias: "e2e-neon" }, implementer: { alias: "e2e-neon" } },
-      })`
+    // Also test save + UI delete confirmation (names project, preset, non-impact on running collaborations)
+    await page.js(`(() => {
+      const set = (sel, val) => {
+        const el = document.querySelector(sel);
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+        setter.call(el, val);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      set('[data-input="template-name"]', "临时待删预设");
+      set('[data-input="template-role-lead"]', "e2e-neon");
+      set('[data-input="template-role-implementer"]', "e2e-neon");
+    })()`);
+    await page.click('[data-action="save-team-template"]');
+    await page.until(
+      `document.querySelector('[data-team-template-manager="true"]')?.innerText.includes("临时待删预设")`,
+      "throwaway preset visible in drawer template manager"
     );
-    const delRes = await page.js<{ deleted: boolean }>(
-      `window.wovra.v2TeamTemplatesDelete(${JSON.stringify(throwawayTpl.template.template_id)}, ${JSON.stringify(projectId)})`
+    const throwawayTplId = await page.js<string>(
+      `window.wovra.v2TeamTemplatesList(${JSON.stringify(projectId)}).then((r) => r.templates.find((t) => t.name === "临时待删预设")?.template_id || "")`
     );
-    equal("phase6: custom team template save & delete round-trip cleanly", delRes.deleted, true);
+    check("phase6: throwaway preset created for UI delete confirmation test", Boolean(throwawayTplId), throwawayTplId);
+    await page.click(`[data-action="delete-template-${throwawayTplId}"]`);
+    await page.until(
+      `document.querySelector('[data-confirm-delete-template="${throwawayTplId}"]')`,
+      "preset delete confirmation displayed"
+    );
+    const deleteConfirmText = await page.text(`[data-confirm-delete-template="${throwawayTplId}"]`);
+    check(
+      "phase6 (P1 #1): preset delete confirmation names project, preset, and non-impact on running collaborations",
+      deleteConfirmText.includes("临时待删预设") &&
+        deleteConfirmText.includes("不会影响进行中或已完成的协同") &&
+        deleteConfirmText.includes("不可撤销") &&
+        /项目「.+」/.test(deleteConfirmText),
+      deleteConfirmText
+    );
+    await page.click(`[data-action="cancel-delete-template-${throwawayTplId}"]`);
+    await page.until(
+      `!document.querySelector('[data-confirm-delete-template="${throwawayTplId}"]') && Boolean(document.querySelector('[data-template-item="${throwawayTplId}"]'))`,
+      "cancelling preset delete keeps preset intact"
+    );
+    await page.click(`[data-action="delete-template-${throwawayTplId}"]`);
+    await page.until(
+      `document.querySelector('[data-action="confirm-delete-template-${throwawayTplId}"]')`,
+      "confirm delete button visible"
+    );
+    await page.click(`[data-action="confirm-delete-template-${throwawayTplId}"]`);
+    await page.until(
+      `!document.querySelector('[data-template-item="${throwawayTplId}"]')`,
+      "confirmed preset deleted via UI"
+    );
+    check("phase6: custom team template save & confirmed UI delete round-trip cleanly", true);
 
     const savedTplId = await page.js<string>(
       `window.wovra.v2TeamTemplatesList(${JSON.stringify(projectId)}).then((r) => r.templates.find((t) => t.name === "Neon 实现 + Astra 审查 (E2E)")?.template_id || "")`
@@ -7011,6 +7094,37 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       "feature completed 2 real review rounds (R1 CHANGES_REQUESTED -> R2 PASS)"
     );
     check("phase6: real multi-agent review loop (R1 CHANGES_REQUESTED -> R2 PASS) reached awaiting_integration", true);
+
+    // P1 #5: TeamWorkersDrawer shows overall team status separately from member status,
+    // provides actionable inspect/jump buttons, never embeds an approval button, and jumps to HostBar.
+    const drawerOverallAudit = await page.js<{
+      overallStatus: string | null;
+      overallText: string;
+      hasInspectBtn: boolean;
+      hasJumpApprovalBtn: boolean;
+      approveButtonsInsideDrawer: number;
+    }>(`(() => {
+      const bar = document.querySelector('[data-team-drawer] [data-team-overall-status]');
+      return {
+        overallStatus: bar?.getAttribute('data-team-overall-status') ?? null,
+        overallText: bar?.innerText ?? "",
+        hasInspectBtn: Boolean(document.querySelector('[data-team-drawer] [data-action="team-drawer-inspect-integration"]')),
+        hasJumpApprovalBtn: Boolean(document.querySelector('[data-team-drawer] [data-action="team-drawer-jump-approval"]')),
+        approveButtonsInsideDrawer: document.querySelectorAll('[data-team-drawer] [data-host*="approve"]').length,
+      };
+    })()`);
+    check(
+      "phase6 (P1 #5): TeamWorkersDrawer displays overall team status separately with jump-to-approval and zero in-drawer approve buttons",
+      drawerOverallAudit.overallStatus === "awaiting_integration" &&
+        drawerOverallAudit.overallText.includes("待合并") &&
+        drawerOverallAudit.hasInspectBtn &&
+        drawerOverallAudit.hasJumpApprovalBtn &&
+        drawerOverallAudit.approveButtonsInsideDrawer === 0,
+      drawerOverallAudit
+    );
+    await page.click('[data-team-drawer] [data-action="team-drawer-jump-approval"]');
+    const jumpedToHostBar = await page.js<boolean>(`Boolean(document.activeElement?.closest(".host-stack"))`);
+    equal("phase6 (P1 #5): clicking 查看批准 in TeamWorkersDrawer focuses HostBar", jumpedToHostBar, true);
 
     // Select Reviewer worker tab in right drawer so structured Review JSON (verdict + P1/P2 findings) renders!
     await page.until(
@@ -7743,6 +7857,17 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
         return;
       }
       if (req.url === "/v1/auth/token") {
+        let parsed: { code?: string } = {};
+        try {
+          parsed = JSON.parse(raw || "{}");
+        } catch {
+          parsed = {};
+        }
+        if (parsed.code === "000000") {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ error: "invalid_code", message: "验证码无效或已过期" }));
+          return;
+        }
         res.end(
           JSON.stringify({
             access_token: "tok-e2e-access-0123456789abcdef",
@@ -7802,6 +7927,11 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     // Switch back to email tab cleanly (must unlock busy and clear OAuth attempt)
     await page.click('[role="tab"]:first-child');
     await page.until(`document.querySelector('[data-input="landing-email"]')`, "switched to email tab");
+    // P1 #2: At 900x560 with custom account service, sending code collapses URL editor,
+    // keeps target service & edit action visible, fits code/verify/skip in viewport,
+    // and replaces notice with inline visible error on failure (never showing both).
+    page.win.setContentSize(900, 560);
+    await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for custom service check");
     await page.js(`(() => {
       const inp = document.querySelector('[data-input="landing-email"]');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
@@ -7810,6 +7940,84 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     })()`);
     await page.click('[data-action="landing-signin-start"]');
     await page.until(`document.querySelector('[data-input="landing-email-code"]')`, "email code input visible");
+    const sentAt900 = await page.js<{
+      urlInputCount: number;
+      hasTarget: boolean;
+      hasEditBtn: boolean;
+      codeVisible: boolean;
+      verifyVisible: boolean;
+      skipVisible: boolean;
+      noticeCount: number;
+    }>(`(() => {
+      const inView = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height >= 24 && r.top >= 0 && r.bottom <= window.innerHeight + 1;
+      };
+      return {
+        urlInputCount: document.querySelectorAll('[data-input="landing-custom-service-url"]').length,
+        hasTarget: Boolean(document.querySelector('[data-landing-auth-target]')),
+        hasEditBtn: inView('[data-action="landing-edit-signin"]'),
+        codeVisible: inView('[data-input="landing-email-code"]'),
+        verifyVisible: inView('[data-action="landing-signin-complete"]'),
+        skipVisible: inView('[data-action="landing-skip-local"]'),
+        noticeCount: document.querySelectorAll('[data-landing-notice="true"]').length,
+      };
+    })()`);
+    equal("phase4 (P1 #2 @ 900x560): after sending code, URL inputs collapse and target/code/verify/skip all fit in viewport", sentAt900, {
+      urlInputCount: 0,
+      hasTarget: true,
+      hasEditBtn: true,
+      codeVisible: true,
+      verifyVisible: true,
+      skipVisible: true,
+      noticeCount: 1,
+    });
+    // Trigger verification failure: error must be visible in viewport and replace stale "验证码已发送" notice!
+    await page.js(`(() => {
+      const inp = document.querySelector('[data-input="landing-email-code"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(inp, "000000");
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await page.click('[data-action="landing-signin-complete"]');
+    await page.until(`document.querySelector('[data-landing-error="true"]')`, "inline login failure error shown");
+    const failedAt900 = await page.js<{
+      errorVisible: boolean;
+      noticeCount: number;
+      verifyVisible: boolean;
+      skipVisible: boolean;
+    }>(`(() => {
+      const inView = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= window.innerHeight + 1;
+      };
+      return {
+        errorVisible: inView('[data-landing-error="true"]'),
+        noticeCount: document.querySelectorAll('[data-landing-notice="true"]').length,
+        verifyVisible: inView('[data-action="landing-signin-complete"]'),
+        skipVisible: inView('[data-action="landing-skip-local"]'),
+      };
+    })()`);
+    equal("phase4 (P1 #2 @ 900x560): login failure replaces sent notice and stays visible with verify & skip buttons", failedAt900, {
+      errorVisible: true,
+      noticeCount: 0,
+      verifyVisible: true,
+      skipVisible: true,
+    });
+    // Clicking "修改" restores custom service editor with preserved URL, then re-send & complete cleanly
+    await page.click('[data-action="landing-edit-signin"]');
+    await page.until(`document.querySelector('[data-input="landing-custom-service-url"]')`, "edit button reopened custom service URL");
+    equal(
+      "phase4 (P1 #2): clicking 修改 returns to custom service editor with URL preserved",
+      await page.value('[data-input="landing-custom-service-url"]'),
+      mockAuthUrl
+    );
+    await page.click('[data-action="landing-signin-start"]');
+    await page.until(`document.querySelector('[data-input="landing-email-code"]')`, "email code input visible again");
     await page.js(`(() => {
       const inp = document.querySelector('[data-input="landing-email-code"]');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
@@ -7817,6 +8025,7 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
       inp.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
     await page.click('[data-action="landing-signin-complete"]');
+    page.win.setContentSize(1440, 900);
     await page.until(
       `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`,
       "email sign-in succeeded and advanced to Step 2"

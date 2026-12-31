@@ -12,7 +12,7 @@ import type {
 import { errorText } from "./errors";
 import { pendingBinding } from "./HostBar";
 import "./panels.css";
-import { nodeDiff, notReady, type DiffSource } from "./plugins";
+import { nodeDiff, type DiffSource } from "./plugins";
 import {
   canChoose,
   canUse,
@@ -96,6 +96,12 @@ const STATUS: Record<string, { text: string; tone: Tone }> = {
 export const describeStatus = (status: string): { text: string; tone: Tone } =>
   STATUS[status] ?? { text: "未知", tone: "idle" };
 
+function nodeNotReadyText(node: GraphNodeDetail, kind: "变更" | "日志"): string {
+  if (node.attempt_id === null) return kind === "变更" ? "尚未运行" : "暂无日志";
+  if (node.status === "running") return kind === "变更" ? "尚无变更" : "尚无日志";
+  return kind === "变更" ? "未产生变更" : "暂无日志";
+}
+
 function formatTime(ms: number): string {
   const mins = Math.floor((Date.now() - ms) / 60_000);
   if (mins >= 0 && mins < 1) return "刚刚";
@@ -160,22 +166,32 @@ export function WorkersPanel({
   onVerify: (graphId: string) => void;
   onInspectDiff: (diff: DiffSource) => void;
 }) {
+  const [showCreateForm, setShowCreateForm] = useState(false);
   const shown = summary && detail?.id === summary.id ? detail : null;
   const notStarted = !!shown && !shown.started && summary?.status === "running";
   const graphTitle = summary?.title || "未命名任务";
+  const hasTasks = graphs.length > 0 || pending.length > 0 || overview.pending_graph_total > 0;
+
+  const handleCreateTask = async (input: CreateTaskInput): Promise<boolean> => {
+    const ok = await onCreate(input);
+    if (ok) setShowCreateForm(false);
+    return ok;
+  };
 
   return (
     <div className="wv wv-scroll">
-      <TaskSubmit
-        overview={overview}
-        buddyId={buddyId}
-        form={form}
-        onForm={onForm}
-        busy={busy}
-        project={project}
-        catalog={catalog}
-        onCreate={onCreate}
-      />
+      {!hasTasks && (
+        <TaskSubmit
+          overview={overview}
+          buddyId={buddyId}
+          form={form}
+          onForm={onForm}
+          busy={busy}
+          project={project}
+          catalog={catalog}
+          onCreate={handleCreateTask}
+        />
+      )}
 
       {overview.pending_graph_total > 0 && (
         <>
@@ -210,29 +226,53 @@ export function WorkersPanel({
         </>
       )}
 
-      <div className="wv-sec">
-        <h3>任务列表</h3>
-        <span className="wv-count">
-          {graphs.length}
-          {graphs.length > 0 && !more.done ? "+" : ""}
-        </span>
-      </div>
-      {graphs.length === 0 && <div className="wv-empty">暂无任务</div>}
-      <div className="wv-list wv-scrollable" role="listbox" aria-label="任务列表">
-        {graphs.map((g) => (
-          <GraphRow key={g.id} graph={g} selected={g.id === summary?.id} onSelect={onSelect} />
-        ))}
-      </div>
-      {graphs.length > 0 && !more.done && (
-        <button
-          type="button"
-          className="wv-btn wv-wide"
-          data-action="more-graphs"
-          disabled={more.loading}
-          onClick={more.load}
-        >
-          {more.loading ? "加载中" : "加载更多"}
-        </button>
+      {hasTasks && (
+        <>
+          <div className="wv-sec">
+            <h3>任务列表</h3>
+            <span className="wv-count">
+              {graphs.length}
+              {graphs.length > 0 && !more.done ? "+" : ""}
+            </span>
+            <button
+              type="button"
+              className={`wv-btn wv-sm ${showCreateForm ? "wv-primary" : ""}`}
+              data-action="toggle-new-task"
+              aria-expanded={showCreateForm}
+              onClick={() => setShowCreateForm((v) => !v)}
+            >
+              {showCreateForm ? "收起" : "新建任务"}
+            </button>
+          </div>
+          {showCreateForm && (
+            <TaskSubmit
+              overview={overview}
+              buddyId={buddyId}
+              form={form}
+              onForm={onForm}
+              busy={busy}
+              project={project}
+              catalog={catalog}
+              onCreate={handleCreateTask}
+            />
+          )}
+          <div className="wv-list wv-scrollable" role="listbox" aria-label="任务列表">
+            {graphs.map((g) => (
+              <GraphRow key={g.id} graph={g} selected={g.id === summary?.id} onSelect={onSelect} />
+            ))}
+          </div>
+          {graphs.length > 0 && !more.done && (
+            <button
+              type="button"
+              className="wv-btn wv-wide"
+              data-action="more-graphs"
+              disabled={more.loading}
+              onClick={more.load}
+            >
+              {more.loading ? "加载中" : "加载更多"}
+            </button>
+          )}
+        </>
       )}
 
       {summary && (
@@ -542,7 +582,9 @@ function NodeCard({
           </button>
         )}
       </div>
-      {node.attempt_id && !node.ready && <div className="wv-note">{notReady(node, "Diff")}</div>}
+      {node.attempt_id && !node.ready && (
+        <div className="wv-note">{nodeNotReadyText(node, "变更")}</div>
+      )}
       {logError && (
         <div className="wv-note" data-tone="err">
           <details>
@@ -553,7 +595,7 @@ function NodeCard({
       )}
       {log && (
         <pre className="mini-pre wv-pre wv-scrollable">
-          {log.text || (log.ready ? "暂无日志" : notReady(node, "日志"))}
+          {log.text || (log.ready ? "暂无日志" : nodeNotReadyText(node, "日志"))}
         </pre>
       )}
     </div>
@@ -704,10 +746,10 @@ function TaskSubmit({
           />
         </label>
         <label className="wv-field">
-          <span>执行引擎</span>
+          <span>账号</span>
           <select
             className="wv-input"
-            aria-label="执行引擎"
+            aria-label="账号"
             value={form.engine}
             onChange={(e) => onForm({ ...form, engine: e.target.value, model: "", effort: "" })}
           >

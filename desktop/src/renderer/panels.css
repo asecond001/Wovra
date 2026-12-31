@@ -730,12 +730,34 @@
 
 .wv.diff-shell > .host-note {
   flex: none;
-  margin: 5px 10px;
-  padding: 5px 9px;
+  margin: 8px 10px;
+  padding: 8px 11px;
+  max-height: none;
+  overflow: visible;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.wv .diff-note-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wv .diff-warning-detail-body {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.wv .diff-section-heading {
+  font-family: var(--wv-ui);
   font-size: 11.5px;
-  line-height: 1.35;
-  max-height: 52px;
-  overflow-y: auto;
+  font-weight: 600;
+  color: var(--wv-muted);
 }
 
 .wv.cm-diff-shell .diff-header {
@@ -1244,8 +1266,44 @@
   flex-direction: column;
   gap: 6px;
   margin: 8px 10px 0;
-  padding: 8px 10px;
+  padding: 8px 11px;
+  border: 1px solid color-mix(in srgb, #fbbf24 45%, var(--wv-term-bg));
   border-radius: 8px;
+  background: color-mix(in srgb, #f59e0b 16%, var(--wv-term-bg));
+  color: color-mix(in srgb, #fde68a 82%, var(--wv-term-fg));
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.wv .terminal-error-bar summary {
+  color: var(--wv-term-fg);
+}
+
+.wv .terminal-error-bar summary:hover {
+  color: #ffffff;
+}
+
+.wv .terminal-error-bar summary::before {
+  border-color: var(--wv-term-fg);
+}
+
+.wv .terminal-error-bar code {
+  display: block;
+  color: var(--wv-term-fg);
+  font-family: var(--wv-term);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.wv .terminal-error-bar .wv-btn {
+  border: 1px solid color-mix(in srgb, var(--wv-term-fg) 30%, transparent);
+  background: color-mix(in srgb, var(--wv-term-fg) 14%, transparent);
+  color: var(--wv-term-fg);
+}
+
+.wv .terminal-error-bar .wv-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--wv-term-fg) 24%, transparent);
 }
 
 .wv .terminal-error-head {
@@ -1544,7 +1602,8 @@
   overflow-wrap: anywhere;
 }
 
-.wv .host-note > button {
+.wv .host-note > button,
+.wv .host-note .diff-note-row > button {
   min-height: 24px;
   margin-left: 6px;
   padding: 0 9px;
@@ -1556,8 +1615,25 @@
   cursor: pointer;
 }
 
-.wv .host-note > button:hover {
+.wv .host-note > button:hover,
+.wv .host-note .diff-note-row > button:hover {
   background: #38506a;
+}
+
+.wv .host-note summary {
+  color: #dcebfb;
+}
+
+.wv .host-note summary:hover {
+  color: #ffffff;
+}
+
+.wv .host-note summary::before {
+  border-color: #dcebfb;
+}
+
+.wv .host-note details > *:not(summary) {
+  color: #e6edf3;
 }
 
 .wv .host-alert {

@@ -12,6 +12,7 @@ import type {
 } from "../shared/types";
 import { useIme } from "./ime";
 import { MarkdownView } from "./MarkdownView";
+import { featureNameUnder } from "./teamFeatures";
 import {
   buildWorkerScopeKey,
   classifyWorkerMessage,
@@ -68,6 +69,7 @@ export interface TeamWorkersDrawerProps {
   onDeleteTemplate: (templateId: string, projectId: string) => Promise<boolean>;
   onInspectIntegrationDiff: (team: V2TeamRun) => void;
   onInspectWorkspaceDiff: () => void;
+  onJumpToHostBar?: () => void;
   onStatus: (text: string) => void;
 }
 
@@ -104,6 +106,7 @@ export function TeamWorkersDrawer({
   onDeleteTemplate,
   onInspectIntegrationDiff,
   onInspectWorkspaceDiff,
+  onJumpToHostBar,
   onStatus,
 }: TeamWorkersDrawerProps) {
   const [steerDrafts, setSteerDrafts] = useState<Record<string, VersionedSteerDraft>>({});
@@ -206,6 +209,15 @@ export function TeamWorkersDrawer({
   }, [activeProjectId, showTemplateMgr]);
 
   useEffect(() => {
+    if (!confirmDeleteTplId) return;
+    requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLElement>("[data-confirm-delete-template]")
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  }, [confirmDeleteTplId]);
+
+  useEffect(() => {
     msgEndRef.current?.scrollIntoView({ block: "nearest", behavior: "auto" });
   }, [displayedMessages.length, workerScopeKey]);
 
@@ -228,6 +240,44 @@ export function TeamWorkersDrawer({
         terminal: false,
       })
     : null;
+
+  const teamMeta = activeTeam
+    ? (TEAM_STATUS_META[activeTeam.status] ?? {
+        label: "未知",
+        tone: "idle" as const,
+        active: false,
+        terminal: false,
+      })
+    : null;
+
+  const activeWorkerFeatureLabel = useMemo(() => {
+    if (!activeTeam || !activeWorker?.feature_id) return null;
+    const idx = activeTeam.features.findIndex((f) => f.feature_id === activeWorker.feature_id);
+    if (idx < 0) return null;
+    return featureNameUnder(activeTeam.goal, activeTeam.features[idx], idx);
+  }, [activeTeam, activeWorker?.feature_id]);
+
+  const jumpToHostBar = () => {
+    if (onJumpToHostBar) {
+      onJumpToHostBar();
+      return;
+    }
+    const target =
+      document.querySelector<HTMLElement>(".host-stack button:not(:disabled)") ??
+      document.querySelector<HTMLElement>(".host-stack [tabindex]") ??
+      document.querySelector<HTMLElement>(".host-stack");
+    target?.scrollIntoView({ block: "nearest" });
+    target?.focus();
+  };
+
+  const focusTeamOverview = (teamId: string) => {
+    const cards = Array.from(document.querySelectorAll<HTMLElement>("[data-team-overview]"));
+    const card = cards.find((el) => el.dataset.teamOverview === teamId);
+    if (!card) return;
+    card.scrollIntoView({ block: "center", behavior: "auto" });
+    const btn = card.querySelector<HTMLElement>("button:not(:disabled)");
+    (btn ?? card).focus();
+  };
 
   const canSteer = Boolean(
     activeWorker &&
@@ -347,14 +397,11 @@ export function TeamWorkersDrawer({
               value={activeTeam?.team_id ?? ""}
               onChange={(e) => onSelectTeam(e.target.value)}
             >
-              {teams.map((t) => {
-                const st = TEAM_STATUS_META[t.status]?.label ?? "未知";
-                return (
-                  <option key={t.team_id} value={t.team_id}>
-                    {t.goal.slice(0, 36)} · {st}
-                  </option>
-                );
-              })}
+              {teams.map((t) => (
+                <option key={t.team_id} value={t.team_id}>
+                  {t.goal.slice(0, 44)}
+                </option>
+              ))}
             </select>
           ) : (
             <span className="v2-muted-note" style={{ flex: 1 }}>
@@ -381,6 +428,91 @@ export function TeamWorkersDrawer({
             预设
           </button>
         </div>
+
+        {activeTeam && teamMeta && (
+          <div
+            className={`team-overall-bar ${teamMeta.tone}`}
+            data-team-overall-status={activeTeam.status}
+          >
+            <div className="team-overall-head">
+              <span className="v2-muted-note">协同状态</span>
+              <span className={`team-status-pill ${teamMeta.tone}`}>
+                {teamMeta.tone === "running" && (
+                  <span className="team-pulse-dot" aria-hidden="true" />
+                )}
+                {teamMeta.label}
+              </span>
+              {activeTeam.features.length > 0 && (
+                <span className="v2-muted-note">
+                  {activeTeam.features.filter((f) => f.status === "passed").length}/
+                  {activeTeam.features.length} 项完成
+                </span>
+              )}
+            </div>
+            {activeTeam.status === "awaiting_approval" && (
+              <div className="team-overall-action">
+                <span>需在顶部批准后继续</span>
+                <button
+                  type="button"
+                  className="primary v2-xs-btn"
+                  data-action="team-drawer-jump-approval"
+                  onClick={jumpToHostBar}
+                >
+                  查看批准
+                </button>
+              </div>
+            )}
+            {activeTeam.status === "awaiting_integration" && (
+              <div className="team-overall-action">
+                <span>候选变更已就绪，请审阅并在顶部批准</span>
+                <div className="team-overview-actions">
+                  <button
+                    type="button"
+                    className="ghost v2-xs-btn"
+                    data-action="team-drawer-inspect-integration"
+                    onClick={() => onInspectIntegrationDiff(activeTeam)}
+                  >
+                    查看变更
+                  </button>
+                  <button
+                    type="button"
+                    className="primary v2-xs-btn"
+                    data-action="team-drawer-jump-approval"
+                    onClick={jumpToHostBar}
+                  >
+                    查看批准
+                  </button>
+                </div>
+              </div>
+            )}
+            {activeTeam.status === "awaiting_user" && (
+              <div className="team-overall-action">
+                <span>等待你在对话中确认</span>
+                <button
+                  type="button"
+                  className="primary v2-xs-btn"
+                  data-action="team-drawer-focus-overview"
+                  onClick={() => focusTeamOverview(activeTeam.team_id)}
+                >
+                  去对话处理
+                </button>
+              </div>
+            )}
+            {activeTeam.status === "awaiting_auth" && (
+              <div className="team-overall-action">
+                <span>部分成员需要登录或更换账号</span>
+                <button
+                  type="button"
+                  className="primary v2-xs-btn"
+                  data-action="team-drawer-focus-overview"
+                  onClick={() => focusTeamOverview(activeTeam.team_id)}
+                >
+                  去对话处理
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {teamsTruncated && (
           <div className="v2-muted-note" data-team-list-truncated="true">
@@ -447,18 +579,38 @@ export function TeamWorkersDrawer({
                   className="team-template-item"
                   data-template-item={tpl.template_id}
                 >
-                  <div>
-                    <strong>{tpl.name}</strong>
-                    {tpl.builtin && <span className="v2-tag">内置</span>}
-                    <div className="v2-muted-note">
-                      {loopPolicyLabel(tpl.loop_policy)} · {tpl.max_review_rounds} 轮 ·{" "}
-                      {Object.entries(tpl.role_bindings)
-                        .map(([r, b]) => `${roleLabel(r)} ${b.alias ?? b.model}`)
-                        .join(" / ")}
+                  <div className="team-template-item-row">
+                    <div>
+                      <strong>{tpl.name}</strong>
+                      {tpl.builtin && <span className="v2-tag">内置</span>}
+                      <div className="v2-muted-note">
+                        {loopPolicyLabel(tpl.loop_policy)} · {tpl.max_review_rounds} 轮 ·{" "}
+                        {Object.entries(tpl.role_bindings)
+                          .map(([r, b]) => `${roleLabel(r)} ${b.alias ?? b.model}`)
+                          .join(" / ")}
+                      </div>
                     </div>
+                    {!tpl.builtin && project && confirmDeleteTplId !== tpl.template_id && (
+                      <button
+                        type="button"
+                        className="ghost v2-xs-btn"
+                        data-action={`delete-template-${tpl.template_id}`}
+                        disabled={tplBusy}
+                        onClick={() => setConfirmDeleteTplId(tpl.template_id)}
+                      >
+                        删除
+                      </button>
+                    )}
                   </div>
-                  {!tpl.builtin && project && (
-                    confirmDeleteTplId === tpl.template_id ? (
+                  {!tpl.builtin && project && confirmDeleteTplId === tpl.template_id && (
+                    <div
+                      className="team-template-confirm"
+                      role="alert"
+                      data-confirm-delete-template={tpl.template_id}
+                    >
+                      <div>
+                        确认从项目「{project.name}」删除预设「{tpl.name}」？此操作不可撤销，不会影响进行中或已完成的协同。
+                      </div>
                       <div className="team-overview-actions">
                         <button
                           type="button"
@@ -475,22 +627,13 @@ export function TeamWorkersDrawer({
                         <button
                           type="button"
                           className="ghost v2-xs-btn"
+                          data-action={`cancel-delete-template-${tpl.template_id}`}
                           onClick={() => setConfirmDeleteTplId(null)}
                         >
                           取消
                         </button>
                       </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="ghost v2-xs-btn"
-                        data-action={`delete-template-${tpl.template_id}`}
-                        disabled={tplBusy}
-                        onClick={() => setConfirmDeleteTplId(tpl.template_id)}
-                      >
-                        删除
-                      </button>
-                    )
+                    </div>
                   )}
                 </div>
               ))}
@@ -644,6 +787,7 @@ export function TeamWorkersDrawer({
                 </span>
               </div>
               <div className="team-worker-meta-line">
+                {activeWorkerFeatureLabel && <span>{activeWorkerFeatureLabel}</span>}
                 <span>{activeWorker.model}</span>
                 <span>
                   {activeWorker.workspace_mode === "read_only_snapshot" ? "只读" : "独立分支"}

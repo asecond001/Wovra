@@ -531,7 +531,7 @@ export function TerminalPanel({
             </div>
           )}
           {ptyError && (
-            <div className="v2-warn-line terminal-error-bar" role="alert" data-pty-error="true">
+            <div className="terminal-error-bar" role="alert" data-pty-error="true">
               <div className="terminal-error-head">
                 <span>{ptyError.summary}</span>
                 {ptyUnavailable && (
