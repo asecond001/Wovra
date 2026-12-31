@@ -1,165 +1,189 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type {
   M2ApprovalVerdict,
   M2Device,
   M2DeviceRole,
   M2HomeStatus,
-  M2PairingInvite,
   M2PendingApproval,
   M2PendingPairing,
   M2SessionAccess,
+  V2Session,
 } from "../shared/types";
 import { errorText } from "./errors";
-import "./panels.css";
-import { encodeQr } from "./qr";
+import { Notice, Row, Section, Switch } from "./settingsUi";
 
 const POLL_MS = 2_000;
-const INVITE_TTL_SECS = 120;
-/** From here on a countdown is shown as a warning. */
-const URGENT_MS = 30_000;
 
 const ROLE_OPTIONS: readonly { role: M2DeviceRole; label: string }[] = [
-  { role: "read", label: "只读 (read)" },
-  { role: "submit", label: "提交任务 (submit)" },
-  { role: "approve", label: "在线审批 (approve)" },
-  { role: "execute", label: "执行节点 (execute)" },
-  { role: "manage", label: "设备管理 (manage)" },
+  { role: "read", label: "查看对话" },
+  { role: "submit", label: "发送消息" },
+  { role: "approve", label: "批准操作" },
+  { role: "execute", label: "执行任务" },
+  { role: "manage", label: "管理设备" },
 ];
 
-interface PairingDraft {
+const roleLabel = (role: M2DeviceRole) => ROLE_OPTIONS.find((o) => o.role === role)?.label ?? role;
+
+interface AccessDraft {
+  all: boolean;
+  sessions: string[];
+  confirmAll: boolean;
+}
+
+interface PairingDraft extends AccessDraft {
   shortCode: string;
   roles: M2DeviceRole[];
-  accessMode: "only" | "all";
-  sessionsText: string;
-  confirmAllSessions: boolean;
 }
 
-interface DeviceAccessDraft {
-  accessMode: "only" | "all";
-  sessionsText: string;
-  confirmAllSessions: boolean;
-}
-
-function formatCountdown(expiresAtMs: number | null, nowMs: number): {
-  text: string;
-  expired: boolean;
-  urgent: boolean;
-} {
-  if (expiresAtMs === null) return { text: "无期限", expired: false, urgent: false };
+function timeLeft(expiresAtMs: number | null, nowMs: number): { text: string; expired: boolean } {
+  if (expiresAtMs === null) return { text: "", expired: false };
   const rem = Math.ceil((expiresAtMs - nowMs) / 1000);
-  if (rem <= 0) return { text: "已过期", expired: true, urgent: false };
+  if (rem <= 0) return { text: "已过期", expired: true };
   const mins = Math.floor(rem / 60);
-  const secs = rem % 60;
   return {
-    text: mins > 0 ? `${mins}m ${String(secs).padStart(2, "0")}s` : `${secs}s`,
+    text: mins > 0 ? `剩余 ${mins} 分 ${rem % 60} 秒` : `剩余 ${rem} 秒`,
     expired: false,
-    urgent: rem * 1000 <= URGENT_MS,
   };
 }
 
-function parseSessionList(raw: string): string[] {
-  return raw
-    .split(/[,\s]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-function describeSessionAccess(access: M2SessionAccess): string {
-  if (access.mode === "all") return "全部会话 (all)";
-  if (access.sessions.length === 0) return "无会话权限 (only: 空)";
-  return `仅限会话 (${access.sessions.join(", ")})`;
-}
+const toAccess = (d: AccessDraft): M2SessionAccess =>
+  d.all ? { mode: "all" } : { mode: "only", sessions: d.sessions };
 
 function isLoopbackAddr(addr: string | null): boolean {
   if (!addr) return false;
   return /^(127\.|localhost:|\[::1\]:)/i.test(addr.trim());
 }
 
-function describeApprovalStatus(status: string): { label: string; chipClass: string } {
-  switch (status) {
-    case "approved":
-      return { label: "已批准", chipClass: "host-ok" };
-    case "denied":
-    case "rejected":
-      return { label: "已拒绝", chipClass: "host-error" };
-    case "expired":
-      return { label: "已过期", chipClass: "host-warn" };
-    default:
-      return { label: status, chipClass: "host-pending" };
-  }
-}
-
-/** Explains M2 approval conflict/policy errors clearly while keeping the exact daemon code. */
-function describeApprovalError(err: unknown): string {
-  const raw = errorText(err);
+/** What went wrong with a decision, in words; the original error is shown next to it. */
+function describeApprovalError(raw: string): string {
   if (/VERSION_CONFLICT|APPROVAL_CONFLICT|ALREADY_DECIDED|STALE/i.test(raw)) {
-    return `审批并发冲突（已被其他设备裁决或状态已变化）：${raw}`;
+    return "这个操作已经在其他设备上处理过了";
   }
   if (/POLICY_GENERATION|PERMISSIONS CHANGED/i.test(raw)) {
-    return `策略代次已变更（设备权限或撤权已更新，需按新代次重新核对）：${raw}`;
+    return "设备权限刚刚变过，请重新核对后再处理";
   }
   if (/DIGEST|DIFFERS FROM WHAT WAS SHOWN/i.test(raw)) {
-    return `审批摘要不匹配，已拒绝执行：${raw}`;
+    return "操作内容与显示的不一致，没有执行";
   }
-  if (/EXPIRED/i.test(raw)) {
-    return `审批已过期，无法执行：${raw}`;
-  }
-  return `审批操作失败：${raw}`;
+  if (/EXPIRED/i.test(raw)) return "这个操作已经过期，没有执行";
+  return "处理失败，请重试";
 }
 
-function countdownChip(cd: { expired: boolean; urgent: boolean }, calm: string): string {
-  return `host-chip ${cd.expired ? "host-error" : cd.urgent ? "host-warn" : calm}`;
-}
-
-function SectionHead({ title, count }: { title: string; count?: number }) {
+/** Which conversations a device may see. All of them, future ones included, is confirmed apart. */
+function AccessEditor({
+  name,
+  draft,
+  sessions,
+  onChange,
+}: {
+  name: string;
+  draft: AccessDraft;
+  sessions: V2Session[];
+  onChange: (patch: Partial<AccessDraft>) => void;
+}) {
+  const titles = new Map(sessions.map((s) => [s.session_id, s.title]));
+  const ids = [...new Set([...sessions.map((s) => s.session_id), ...draft.sessions])];
   return (
-    <div className="wv-sec">
-      <h3>{title}</h3>
-      {count !== undefined && <span className="wv-count">{count}</span>}
+    <div className="set-field" data-m2="access-editor">
+      <span>可以访问的对话</span>
+      <div className="set-options" role="radiogroup" aria-label={`${name} 可以访问的对话`}>
+        <label className="set-check">
+          <input
+            type="radio"
+            data-m2-access-mode="only"
+            checked={!draft.all}
+            onChange={() => onChange({ all: false, confirmAll: false })}
+          />
+          <span>指定对话</span>
+        </label>
+        <label className="set-check">
+          <input
+            type="radio"
+            data-m2-access-mode="all"
+            checked={draft.all}
+            onChange={() => onChange({ all: true, confirmAll: false })}
+          />
+          <span>全部对话</span>
+        </label>
+      </div>
+      {draft.all ? (
+        <label className="set-check">
+          <input
+            type="checkbox"
+            data-m2-confirm-all-sessions
+            checked={draft.confirmAll}
+            onChange={(e) => onChange({ confirmAll: e.target.checked })}
+          />
+          <span>允许 {name} 访问全部对话，包括以后新建的对话</span>
+        </label>
+      ) : (
+        <>
+          <div className="set-list">
+            {ids.map((id) => (
+              <label key={id} className="set-check">
+                <input
+                  type="checkbox"
+                  data-m2-session={id}
+                  checked={draft.sessions.includes(id)}
+                  onChange={(e) =>
+                    onChange({
+                      sessions: e.target.checked
+                        ? [...draft.sessions, id]
+                        : draft.sessions.filter((s) => s !== id),
+                    })
+                  }
+                />
+                <span>{titles.get(id) || (id === "main" ? "主对话" : id)}</span>
+              </label>
+            ))}
+          </div>
+          {draft.sessions.length === 0 && (
+            <div className="set-note" data-tone="warn" data-m2="empty-sessions-note">
+              没有选择对话，{name} 将看不到任何对话
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }
 
-/** What the device may do. Host-owned like the rest of a device's identity (ADR §4.2). */
-function GrantedRoles({ roles }: { roles: M2DeviceRole[] }) {
-  return (
-    <div className="host-perm-row">
-      {roles.map((r) => (
-        <span key={r} className="host-perm-pill">
-          {r}
-        </span>
-      ))}
-    </div>
-  );
+/** What the page around this one knows about the same devices from the account. */
+export interface DeviceDirectory {
+  /** The way to remove a device everywhere, or null if it is only known here. */
+  removal: (deviceId: string) => { button: ReactNode; confirm: ReactNode; warning: ReactNode } | null;
+  /** The devices that are not among `shown`; this computer only if `withSelf`. */
+  others: (shown: ReadonlySet<string>, withSelf: boolean) => ReactNode[];
+  /** Below the list. */
+  after?: ReactNode;
 }
 
 export function DevicesPairingPanel({
+  manageable = true,
+  directory,
+  children,
   onStatus,
   onBadgeCount,
 }: {
+  /** False while the conversations are kept on another device, which then decides who may in. */
+  manageable?: boolean;
+  directory?: DeviceDirectory;
+  /** Shown between the requests and the list: the way to add a device. */
+  children?: ReactNode;
   onStatus: (text: string) => void;
   onBadgeCount?: (count: number) => void;
 }) {
   const [home, setHome] = useState<M2HomeStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  // LAN bind host & fixed port options (empty = let wovrad auto-detect LAN bind)
-  const [bindHost, setBindHost] = useState("");
-  const [pairingPort, setPairingPort] = useState("");
-  const [syncPort, setSyncPort] = useState("");
-
-  // Active 2-minute invite
-  const [invite, setInvite] = useState<M2PairingInvite | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [sessions, setSessions] = useState<V2Session[]>([]);
 
   // Per-pairing approval inputs
   const [pairingDrafts, setPairingDrafts] = useState<Record<string, PairingDraft>>({});
-  // Per-device explicit session_access editor + revoke confirmation
-  const [deviceDrafts, setDeviceDrafts] = useState<Record<string, DeviceAccessDraft>>({});
+  // The one device whose access is being changed, and the one about to be removed
+  const [editing, setEditing] = useState<{ deviceId: string; draft: AccessDraft } | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
-
-  // Online approval conflict / error alert (host-fixed styling)
   const [approvalError, setApprovalError] = useState<string | null>(null);
 
   const inFlight = useRef<Promise<M2HomeStatus> | null>(null);
@@ -183,13 +207,17 @@ export function DevicesPairingPanel({
   }, [onBadgeCount]);
 
   useEffect(() => {
+    if (!manageable) {
+      onBadgeCount?.(0);
+      return;
+    }
     let stopped = false;
     let timer = 0;
     const tick = async () => {
       try {
         await fetchStatus();
       } catch {
-        // Shown inline via `loadError`; never disrupts M1 panels.
+        // Shown inline via `loadError`.
       }
       if (!stopped) timer = window.setTimeout(tick, POLL_MS);
     };
@@ -198,13 +226,29 @@ export function DevicesPairingPanel({
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [fetchStatus]);
+  }, [fetchStatus, manageable, onBadgeCount]);
 
-  // 1-second clock for invite, pairing, and approval countdowns.
-  const hasCountdown =
-    invite !== null ||
-    (home?.pending_pairings.some((p) => p.expires_at_ms !== null) ?? false) ||
-    (home?.pending_approvals.some((a) => a.expires_at_ms !== null) ?? false);
+  const pairings = home?.pending_pairings ?? [];
+  const approvals = home?.pending_approvals ?? [];
+
+  // Titles for the choice of conversations.
+  const choosing = pairings.length > 0 || editing !== null;
+  useEffect(() => {
+    if (!choosing) return;
+    let stale = false;
+    window.wovra.v2ListSessions().then(
+      (r) => {
+        if (!stale) setSessions(r.sessions);
+      },
+      () => undefined // what is already allowed stays listed
+    );
+    return () => {
+      stale = true;
+    };
+  }, [choosing]);
+
+  // 1-second clock for the countdowns.
+  const hasCountdown = [...pairings, ...approvals].some((p) => p.expires_at_ms !== null);
   useEffect(() => {
     if (!hasCountdown) return;
     setNowMs(Date.now());
@@ -226,835 +270,428 @@ export function DevicesPairingPanel({
     } catch (err) {
       onError?.(err);
       await fetchStatus().catch(() => undefined);
-      onStatus(`${label}失败: ${errorText(err)}`);
+      if (!onError) onStatus(`${label}失败: ${errorText(err)}`);
     } finally {
       setBusy(false);
     }
   };
 
   const startHome = () =>
-    runAction("启动 Home 服务", async () => {
-      const input: { bind_host?: string; pairing_port?: number; sync_port?: number } = {};
-      if (bindHost.trim()) input.bind_host = bindHost.trim();
-      if (pairingPort.trim()) {
-        const p = Number(pairingPort.trim());
-        if (!Number.isInteger(p) || p < 0 || p > 65535) {
-          throw new Error("pairing_port 必须是 0–65535 的整数");
-        }
-        input.pairing_port = p;
-      }
-      if (syncPort.trim()) {
-        const p = Number(syncPort.trim());
-        if (!Number.isInteger(p) || p < 0 || p > 65535) {
-          throw new Error("sync_port 必须是 0–65535 的整数");
-        }
-        input.sync_port = p;
-      }
-      const next = await window.wovra.m2HomeStart(input);
-      setHome(next);
-      return `Home 服务已启动（sync: ${next.sync_addr ?? "—"}，pairing: ${next.pairing_addr ?? "—"}）`;
+    runAction("允许设备连接", async () => {
+      setHome(await window.wovra.m2HomeStart({}));
+      return "其他设备现在可以连接";
     });
 
   const stopHome = () =>
-    runAction("停止 Home 服务", async () => {
-      const next = await window.wovra.m2HomeStop();
-      setHome(next);
-      setInvite(null);
-      return "Home 服务已停止";
+    runAction("停止设备连接", async () => {
+      setHome(await window.wovra.m2HomeStop());
+      return "其他设备已断开";
     });
-
-  const createInvite = () =>
-    runAction("生成配对邀请", async () => {
-      const inv = await window.wovra.m2CreateInvite({ ttl_secs: INVITE_TTL_SECS });
-      setInvite(inv);
-      setNowMs(Date.now());
-      return `已生成单次配对邀请 ${inv.invite_id}（有效期 ${INVITE_TTL_SECS} 秒）`;
-    });
-
-  const copyText = async (label: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
-      onStatus(`已复制${label}`);
-    } catch {
-      onStatus(`无法访问剪贴板，请手动复制${label}`);
-    }
-  };
 
   const draftForPairing = (p: M2PendingPairing): PairingDraft =>
     pairingDrafts[p.pairing_id] ?? {
       shortCode: "",
       roles: p.requested_roles.length > 0 ? [...p.requested_roles] : ["read", "submit"],
-      accessMode: "only",
-      sessionsText: "main",
-      confirmAllSessions: false,
+      all: false,
+      sessions: ["main"],
+      confirmAll: false,
     };
 
   const updatePairingDraft = (p: M2PendingPairing, patch: Partial<PairingDraft>) => {
     setPairingDrafts((prev) => ({
       ...prev,
-      [p.pairing_id]: { ...draftForPairing(p), ...patch },
+      [p.pairing_id]: { ...draftForPairing(p), ...prev[p.pairing_id], ...patch },
     }));
   };
 
   const togglePairingRole = (p: M2PendingPairing, role: M2DeviceRole) => {
     const cur = draftForPairing(p);
-    const next = cur.roles.includes(role)
-      ? cur.roles.filter((r) => r !== role)
-      : [...cur.roles, role];
-    updatePairingDraft(p, { roles: next });
+    updatePairingDraft(p, {
+      roles: cur.roles.includes(role) ? cur.roles.filter((r) => r !== role) : [...cur.roles, role],
+    });
   };
 
   const approvePairing = (p: M2PendingPairing) =>
-    runAction("核对短码并签发", async () => {
+    runAction("配对", async () => {
       const d = draftForPairing(p);
       const code = d.shortCode.trim();
-      if (!code) throw new Error("请输入手机端显示的 6 位核对短码");
-      if (d.roles.length === 0) throw new Error("请至少选择一个设备分权角色");
-      if (d.accessMode === "all" && !d.confirmAllSessions) {
-        throw new Error("开放全部会话前请先勾选二次确认");
-      }
-      const session_access: M2SessionAccess =
-        d.accessMode === "all"
-          ? { mode: "all" }
-          : { mode: "only", sessions: parseSessionList(d.sessionsText) };
-      const res = await window.wovra.m2ApprovePairing({
+      if (!code) throw new Error("请输入设备上显示的验证码");
+      if (d.roles.length === 0) throw new Error("请至少选择一项权限");
+      if (d.all && !d.confirmAll) throw new Error("请先确认开放全部对话");
+      await window.wovra.m2ApprovePairing({
         pairing_id: p.pairing_id,
         short_code: code,
         roles: d.roles,
-        session_access,
+        session_access: toAccess(d),
       });
       setPairingDrafts((prev) => {
         const copy = { ...prev };
         delete copy[p.pairing_id];
         return copy;
       });
-      return `已签发设备证书：${res.device_id || p.device_name}（角色: ${res.roles.join(", ")} · ${describeSessionAccess(res.session_access)}）`;
+      return `已配对 ${p.device_name}`;
     });
 
-  const rejectPairing = (pairingId: string) =>
+  const rejectPairing = (p: M2PendingPairing) =>
     runAction("拒绝配对", async () => {
-      await window.wovra.m2RejectPairing(pairingId);
-      return `已拒绝配对请求 ${pairingId}`;
+      await window.wovra.m2RejectPairing(p.pairing_id);
+      return `已拒绝 ${p.device_name}`;
     });
 
-  const revokeDevice = (deviceId: string) =>
-    runAction("撤销设备", async () => {
-      const res = await window.wovra.m2RevokeDevice(deviceId);
+  const revokeDevice = (dev: M2Device) =>
+    runAction("移除设备", async () => {
+      await window.wovra.m2RevokeDevice(dev.device_id);
       setConfirmRevokeId(null);
-      return `已撤销设备 ${deviceId}${
-        res.policy_generation !== null ? `（policy_generation → ${res.policy_generation}）` : ""
-      }`;
+      return `已移除 ${dev.name}`;
     });
 
-  const draftForDevice = (dev: M2Device): DeviceAccessDraft =>
-    deviceDrafts[dev.device_id] ?? {
-      accessMode: dev.session_access.mode,
-      sessionsText: dev.session_access.mode === "only" ? dev.session_access.sessions.join(", ") : "",
-      confirmAllSessions: dev.session_access.mode === "all",
-    };
-
-  const updateDeviceDraft = (dev: M2Device, patch: Partial<DeviceAccessDraft>) => {
-    setDeviceDrafts((prev) => ({
-      ...prev,
-      [dev.device_id]: { ...draftForDevice(dev), ...patch },
-    }));
-  };
-
-  const saveDeviceSessions = (dev: M2Device) =>
-    runAction("更新设备会话权限", async () => {
-      const d = draftForDevice(dev);
-      if (d.accessMode === "all" && !d.confirmAllSessions) {
-        throw new Error("开放全部会话前请先勾选二次确认");
-      }
-      const session_access: M2SessionAccess =
-        d.accessMode === "all"
-          ? { mode: "all" }
-          : { mode: "only", sessions: parseSessionList(d.sessionsText) };
-      const res = await window.wovra.m2SetDeviceSessions(dev.device_id, session_access);
-      setDeviceDrafts((prev) => {
-        const copy = { ...prev };
-        delete copy[dev.device_id];
-        return copy;
-      });
-      return `已更新设备 ${dev.device_id} 会话权限: ${describeSessionAccess(res.session_access)}`;
+  const editAccess = (dev: M2Device) =>
+    setEditing({
+      deviceId: dev.device_id,
+      draft: {
+        all: dev.session_access.mode === "all",
+        sessions: dev.session_access.mode === "only" ? [...dev.session_access.sessions] : [],
+        confirmAll: dev.session_access.mode === "all",
+      },
     });
 
-  const createTestApproval = () =>
-    runAction("创建测试审批", async () => {
-      const suffix = crypto.randomUUID().slice(0, 8);
-      const created = await window.wovra.m2CreateTestApproval({
-        task_id: `task-m2-${suffix}`,
-        action_id: `act-${suffix}`,
-        title: `联调在线审批 #${suffix}`,
-        summary: "桌面与手机在线审批联调动作（可批准或拒绝）",
-        diff_preview: "--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-old\n+new\n",
-        ttl_secs: 180,
-      });
-      return `已创建联调审批 ${created.approval_id}`;
+  const saveAccess = (dev: M2Device, draft: AccessDraft) =>
+    runAction("保存权限", async () => {
+      if (draft.all && !draft.confirmAll) throw new Error("请先确认开放全部对话");
+      await window.wovra.m2SetDeviceSessions(dev.device_id, toAccess(draft));
+      setEditing(null);
+      return `已更新 ${dev.name} 的权限`;
     });
 
   const decideApproval = (a: M2PendingApproval, verdict: M2ApprovalVerdict) =>
     runAction(
-      verdict === "approve" ? "在线批准" : "在线拒绝",
+      verdict === "approve" ? "批准" : "拒绝",
       async () => {
         setApprovalError(null);
-        const res = await window.wovra.m2DecideApproval({
+        await window.wovra.m2DecideApproval({
           approval_id: a.approval_id,
           action_id: a.action_id,
           params_digest_hex: a.params_digest_hex,
           policy_generation: a.policy_generation,
           verdict,
         });
-        return `审批 ${a.approval_id} 已${verdict === "approve" ? "批准" : "拒绝"}（终态: ${res.status}${
-          res.decided_by ? ` · 裁决者: ${res.decided_by}` : ""
-        }）`;
+        return `已${verdict === "approve" ? "批准" : "拒绝"}「${a.title}」`;
       },
-      (err) => {
-        setApprovalError(describeApprovalError(err));
-      }
+      (err) => setApprovalError(errorText(err))
     );
 
-  const inviteCountdown = invite ? formatCountdown(invite.expires_at_ms, nowMs) : null;
-  const qr = useMemo(
-    () => (invite && !inviteCountdown?.expired ? encodeQr(invite.qr_payload) : null),
-    [invite, inviteCountdown?.expired]
-  );
+  const describeAccess = (access: M2SessionAccess) =>
+    access.mode === "all"
+      ? "全部对话"
+      : access.sessions.length === 0
+        ? "没有可访问的对话"
+        : `${access.sessions.length} 个对话`;
 
   const localOperators = (home?.devices ?? []).filter((d) => d.is_local_operator);
-  const remoteDevices = (home?.devices ?? []).filter((d) => !d.is_local_operator);
+  const paired = (home?.devices ?? []).filter((d) => !d.is_local_operator && !d.revoked);
+  const shown = new Set((home?.devices ?? []).map((d) => d.device_id));
+  const others = directory?.others(shown, localOperators.length === 0) ?? [];
   const loopbackOnly =
     home?.running === true &&
     (isLoopbackAddr(home.pairing_addr) || isLoopbackAddr(home.sync_addr));
 
   return (
-    <div className="wv wv-scroll" data-panel="devices-pairing">
-      <SectionHead title="本机 Home 服务" />
-      {loadError && (
-        <div className="host-alert host-warn" data-m2="status-error" role="alert">
-          <strong>M2 Home 状态不可用</strong>
-          <span>{loadError}</span>
-        </div>
+    <div className="set" data-panel="devices-pairing">
+      {loadError && manageable && (
+        <Notice data-m2="status-error" detail={loadError}>
+          无法读取已配对的设备，正在重试
+        </Notice>
       )}
 
-      <div className="wv-card wv-stack" data-m2="home-card">
-        <div className="wv-card-head">
-          <div className="wv-title">
-            <span className="wv-dot" data-tone={home?.running ? "ok" : "warn"} />
-            服务状态
-          </div>
-          <span
-            className={`host-chip ${home?.running ? "host-ok" : "host-warn"}`}
-            data-m2="home-running"
-          >
-            {home?.running ? "运行中" : "已停止"}
-          </span>
-        </div>
-        <dl className="host-identity-box host-fields">
-          <dt>Home</dt>
-          <dd>
-            <span data-m2="home-id">{home?.home_id || "—"}</span> · epoch {home?.home_epoch ?? 0}
-          </dd>
-          <dt>配对地址</dt>
-          <dd data-m2="pairing-addr">
-            {home?.pairing_addr ?? "未监听"}
-          </dd>
-          <dt>同步地址</dt>
-          <dd data-m2="sync-addr">
-            {home?.sync_addr ?? "未监听"}
-          </dd>
-          <dt title="policy_generation">策略代次</dt>
-          <dd data-m2="policy-generation">
-            {home?.policy_generation ?? 0}
-          </dd>
-          <dt>证书指纹</dt>
-          <dd data-m2="home-cert-fp">
-            {home?.home_cert_fp ?? "—"}
-          </dd>
-        </dl>
-
-        {loopbackOnly && (
-          <div className="host-alert host-warn" data-m2="loopback-warn" role="alert">
-            <span>
-              当前仅监听回环地址；若需同一 Wi-Fi 手机扫码连接，请停止后配置本机 LAN 地址（如
-              0.0.0.0 或局域网 IP）与固定端口。
-            </span>
-          </div>
-        )}
-
-        {!home?.running && (
-          <details>
-            <summary>局域网绑定与端口（可选）</summary>
-            <div className="wv-stack">
-              <label className="wv-field">
-                <span>绑定主机</span>
-                <input
-                  className="wv-input wv-code"
-                  data-m2-input="bind-host"
-                  aria-label="LAN 绑定主机"
-                  value={bindHost}
-                  onChange={(e) => setBindHost(e.target.value)}
-                  placeholder="留空自动探测，或 0.0.0.0"
-                />
-              </label>
-              <div className="wv-grid wv-2">
-                <label className="wv-field">
-                  <span>配对端口</span>
-                  <input
-                    className="wv-input wv-code"
-                    data-m2-input="pairing-port"
-                    aria-label="配对端口"
-                    value={pairingPort}
-                    onChange={(e) => setPairingPort(e.target.value)}
-                    placeholder="留空自动分配"
-                  />
-                </label>
-                <label className="wv-field">
-                  <span>同步端口</span>
-                  <input
-                    className="wv-input wv-code"
-                    data-m2-input="sync-port"
-                    aria-label="同步端口"
-                    value={syncPort}
-                    onChange={(e) => setSyncPort(e.target.value)}
-                    placeholder="留空自动分配"
-                  />
-                </label>
-              </div>
-            </div>
-          </details>
-        )}
-
-        <div className="wv-actions">
-          {!home?.running ? (
-            <button
-              className="wv-btn wv-primary"
-              data-action="m2-home-start"
-              disabled={busy}
-              onClick={() => void startHome()}
-            >
-              启动 Home 服务
-            </button>
-          ) : (
-            <button
-              className="wv-btn wv-danger"
-              data-action="m2-home-stop"
-              disabled={busy}
-              onClick={() => void stopHome()}
-            >
-              停止 Home 服务
-            </button>
-          )}
-          <button
-            className="wv-btn"
-            data-action="m2-home-refresh"
-            disabled={busy}
-            onClick={() => void fetchStatus().catch(() => undefined)}
-          >
-            刷新
-          </button>
-        </div>
-      </div>
-
-      <SectionHead title="配对新设备" />
-      <div className="wv-card wv-stack" data-m2="invite-card">
-        {invite && (
-          <div className="wv-stack" data-m2="invite-active">
-            <div className="wv-card-head">
-              <div className="wv-title">用手机扫码配对</div>
-              <span
-                className={countdownChip(inviteCountdown!, "host-ok")}
-                data-m2="invite-countdown"
+      {pairings.length > 0 && (
+        <Section title="配对请求">
+          {pairings.map((p) => {
+            const d = draftForPairing(p);
+            const left = timeLeft(p.expires_at_ms, nowMs);
+            return (
+              <Row
+                key={p.pairing_id}
+                label={p.device_name}
+                note={left.text}
+                data-m2-pairing={p.pairing_id}
+                below={
+                  <div className="set-form">
+                    <label className="set-field">
+                      <span>输入设备上显示的验证码</span>
+                      <input
+                        data-m2-input="short-code"
+                        inputMode="numeric"
+                        autoComplete="off"
+                        value={d.shortCode}
+                        maxLength={32}
+                        onChange={(e) => updatePairingDraft(p, { shortCode: e.target.value })}
+                      />
+                    </label>
+                    <div className="set-field" role="group" aria-label="允许这台设备">
+                      <span>允许这台设备</span>
+                      <div className="set-options">
+                        {ROLE_OPTIONS.map((opt) => (
+                          <label key={opt.role} className="set-check">
+                            <input
+                              type="checkbox"
+                              data-m2-role={opt.role}
+                              checked={d.roles.includes(opt.role)}
+                              onChange={() => togglePairingRole(p, opt.role)}
+                            />
+                            <span>{opt.label}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                    <AccessEditor
+                      name={p.device_name}
+                      draft={d}
+                      sessions={sessions}
+                      onChange={(patch) => updatePairingDraft(p, patch)}
+                    />
+                    <div className="set-actions">
+                      <button
+                        type="button"
+                        className="set-btn"
+                        data-action="m2-reject-pairing"
+                        disabled={busy}
+                        onClick={() => void rejectPairing(p)}
+                      >
+                        拒绝
+                      </button>
+                      <button
+                        type="button"
+                        className="set-btn"
+                        data-kind="primary"
+                        data-action="m2-approve-pairing"
+                        disabled={
+                          busy ||
+                          left.expired ||
+                          !d.shortCode.trim() ||
+                          d.roles.length === 0 ||
+                          (d.all && !d.confirmAll)
+                        }
+                        onClick={() => void approvePairing(p)}
+                      >
+                        允许配对
+                      </button>
+                    </div>
+                  </div>
+                }
               >
-                {inviteCountdown?.text}
-              </span>
-            </div>
-            {qr ? (
-              <div className="wv-qr">
-                <svg
-                  data-m2="qr-svg"
-                  data-qr-version={qr.version}
-                  viewBox={`0 0 ${qr.viewBoxSize} ${qr.viewBoxSize}`}
-                  width={184}
-                  height={184}
-                  shapeRendering="crispEdges"
-                  role="img"
-                  aria-label={`配对二维码 ${invite.invite_id}`}
-                >
-                  <rect width={qr.viewBoxSize} height={qr.viewBoxSize} fill="#ffffff" />
-                  <path d={qr.svgPath} fill="#000000" />
-                </svg>
-              </div>
-            ) : (
-              <div className="host-alert host-warn" role="alert">
-                {inviteCountdown?.expired
-                  ? "此配对邀请已过期，请重新生成。"
-                  : "载荷超出二维码容量，请直接复制下方 JSON 载荷。"}
-              </div>
-            )}
-            <div className="host-identity-box">
-              <dl className="host-fields">
-                <dt>邀请 ID</dt>
-                <dd>{invite.invite_id}</dd>
-                <dt>配对地址</dt>
-                <dd>{invite.pairing_addr ?? home?.pairing_addr ?? "—"}</dd>
-                <dt>同步地址</dt>
-                <dd>{invite.sync_addr ?? home?.sync_addr ?? "—"}</dd>
-                <dt>证书指纹</dt>
-                <dd>{invite.home_cert_fp ?? home?.home_cert_fp ?? "—"}</dd>
-              </dl>
-              <pre className="host-pre host-payload" data-m2="qr-payload">
-                {invite.qr_payload}
-              </pre>
-            </div>
-          </div>
-        )}
-        <div className="wv-actions">
-          <button
-            className="wv-btn wv-primary"
-            data-action="m2-create-invite"
-            disabled={busy || !home?.running}
-            onClick={() => void createInvite()}
-          >
-            生成 2 分钟配对邀请
-          </button>
-          {invite && (
-            <button
-              className="wv-btn"
-              data-action="m2-copy-qr"
-              onClick={() => void copyText("配对 QR 载荷", invite.qr_payload)}
-            >
-              复制 QR 载荷
-            </button>
-          )}
-        </div>
-        <div className="wv-note">
-          {home?.running
-            ? "每个邀请只能使用一次，最长 120 秒有效。"
-            : "请先启动本机 Home 服务再生成配对邀请。"}
-        </div>
-      </div>
-
-      <SectionHead title="待核验配对" count={home?.pending_pairings.length ?? 0} />
-      {(home?.pending_pairings.length ?? 0) === 0 ? (
-        <div className="wv-empty">暂无待核验的新设备配对请求</div>
-      ) : (
-        home!.pending_pairings.map((p) => {
-          const d = draftForPairing(p);
-          const cd = formatCountdown(p.expires_at_ms, nowMs);
-          const parsedSessions = parseSessionList(d.sessionsText);
-          const needsAllConfirm = d.accessMode === "all" && !d.confirmAllSessions;
-          return (
-            <div key={p.pairing_id} className="wv-card wv-stack" data-m2-pairing={p.pairing_id}>
-              <div className="host-identity-box">
-                <div className="host-identity-head">
-                  <strong>{p.device_name}</strong>
-                  <span className={countdownChip(cd, "host-pending")}>{cd.text}</span>
-                </div>
-                <dl className="host-fields">
-                  <dt>配对 ID</dt>
-                  <dd>{p.pairing_id}</dd>
-                  {p.device_cert_fp && (
-                    <>
-                      <dt>设备指纹</dt>
-                      <dd>{p.device_cert_fp}</dd>
-                    </>
-                  )}
-                </dl>
-              </div>
-
-              <div className="host-alert host-pending host-code-box" data-m2="short-code-box">
-                <span>请核对手机端显示的 6 位短码</span>
-                <strong className="host-short-code" data-m2="short-code">
+                <strong className="set-code" data-m2="short-code" aria-label="验证码">
                   {p.short_code}
                 </strong>
-              </div>
+              </Row>
+            );
+          })}
+        </Section>
+      )}
 
-              <label className="wv-field">
-                <span>输入手机显示的短码</span>
-                <input
-                  className="wv-input wv-code"
-                  data-m2-input="short-code"
-                  aria-label="输入 6 位核对短码"
-                  value={d.shortCode}
-                  maxLength={32}
-                  onChange={(e) => updatePairingDraft(p, { shortCode: e.target.value })}
-                  placeholder="6 位短码"
-                />
-              </label>
-
-              <div className="wv-field">
-                <span>授予角色</span>
-                <div className="wv-roles">
-                  {ROLE_OPTIONS.map((opt) => (
-                    <label key={opt.role} className="wv-check">
-                      <input
-                        type="checkbox"
-                        data-m2-role={opt.role}
-                        checked={d.roles.includes(opt.role)}
-                        onChange={() => togglePairingRole(p, opt.role)}
-                      />
-                      <span>{opt.label}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              <div className="wv-field">
-                <span>会话范围</span>
-                <div className="wv-box">
-                  <label className="wv-check">
-                    <input
-                      type="checkbox"
-                      data-m2-access-mode="all"
-                      checked={d.accessMode === "all"}
-                      onChange={(e) =>
-                        updatePairingDraft(p, {
-                          accessMode: e.target.checked ? "all" : "only",
-                          confirmAllSessions: false,
-                        })
-                      }
-                    />
-                    <span>开放全部会话 (mode: all)</span>
-                  </label>
-                  {d.accessMode === "all" ? (
-                    <div className="host-alert host-warn" role="alert">
-                      <label className="host-confirm">
-                        <input
-                          type="checkbox"
-                          data-m2-confirm-all-sessions
-                          checked={d.confirmAllSessions}
-                          onChange={(e) =>
-                            updatePairingDraft(p, { confirmAllSessions: e.target.checked })
-                          }
-                        />
-                        <span>我确认授权该设备访问本工作区全部会话（含未来新建会话）</span>
-                      </label>
-                    </div>
-                  ) : (
-                    <>
-                      <input
-                        className="wv-input wv-code"
-                        data-m2-input="allowed-sessions"
-                        aria-label="仅限授权会话列表"
-                        value={d.sessionsText}
-                        onChange={(e) => updatePairingDraft(p, { sessionsText: e.target.value })}
-                        placeholder="会话名，逗号分隔；留空为无权限"
-                      />
-                      {parsedSessions.length === 0 && (
-                        <div className="wv-note" data-m2="empty-sessions-note">
-                          当前范围：无会话权限（空列表不会开放全部会话）
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              </div>
-
-              <div className="wv-actions">
+      {approvalError && (
+        <Notice
+          tone="error"
+          data-m2="approval-error"
+          detail={approvalError}
+          actions={
+            <button type="button" className="set-btn" onClick={() => setApprovalError(null)}>
+              知道了
+            </button>
+          }
+        >
+          {describeApprovalError(approvalError)}
+        </Notice>
+      )}
+      {approvals.length > 0 && (
+        <Section title="待批准的操作">
+          {approvals.map((a) => {
+            const left = timeLeft(a.expires_at_ms, nowMs);
+            const closed = busy || left.expired || !a.params_digest_hex;
+            return (
+              <Row
+                key={a.approval_id}
+                label={a.title}
+                note={left.text}
+                role="alert"
+                data-m2-approval={a.approval_id}
+                below={
+                  <>
+                    {a.summary && <p className="set-text">{a.summary}</p>}
+                    {a.diff_preview && <pre>{a.diff_preview}</pre>}
+                  </>
+                }
+              >
                 <button
-                  className="host-approve"
-                  data-action="m2-approve-pairing"
-                  disabled={
-                    busy ||
-                    cd.expired ||
-                    !d.shortCode.trim() ||
-                    d.roles.length === 0 ||
-                    needsAllConfirm
-                  }
-                  onClick={() => void approvePairing(p)}
-                >
-                  核对短码并签发
-                </button>
-                <button
-                  className="wv-btn wv-danger"
-                  data-action="m2-reject-pairing"
-                  disabled={busy}
-                  onClick={() => void rejectPairing(p.pairing_id)}
+                  type="button"
+                  className="set-btn"
+                  data-action="m2-approval-deny"
+                  disabled={closed}
+                  onClick={() => void decideApproval(a, "deny")}
                 >
                   拒绝
                 </button>
-              </div>
-            </div>
-          );
-        })
+                <button
+                  type="button"
+                  className="set-btn"
+                  data-action="m2-approval-approve"
+                  disabled={closed}
+                  onClick={() => void decideApproval(a, "approve")}
+                >
+                  批准
+                </button>
+              </Row>
+            );
+          })}
+        </Section>
       )}
 
-      {localOperators.length > 0 && (
-        <>
-          <SectionHead title="本机主控" count={localOperators.length} />
-          {localOperators.map((dev) => (
-            <div
-              key={dev.device_id}
-              className="host-identity-box"
-              data-m2-local-operator={dev.device_id}
-            >
-              <div className="host-identity-head">
-                <strong>{dev.name}</strong>
-                <span className="host-chip host-ok" data-m2="local-operator-badge">
-                  本机主控（受保护）
-                </span>
-              </div>
-              <dl className="host-fields">
-                <dt>设备 ID</dt>
-                <dd>{dev.device_id}</dd>
-              </dl>
-              <div className="host-scope">管理恢复路径不可在此撤销</div>
-              <GrantedRoles roles={dev.roles} />
-              <div className="host-scope" data-m2="device-scope">
-                会话范围: {describeSessionAccess(dev.session_access)}
-              </div>
-            </div>
-          ))}
-        </>
+      {manageable && (
+        <Section>
+          <Row
+            label="允许其他设备连接"
+            note={
+              loopbackOnly ? (
+                <span data-m2="loopback-warn">这台电脑没有连上网络，联网后请重新打开</span>
+              ) : undefined
+            }
+            tone="warn"
+            data-m2="home-running"
+            data-running={home?.running === true}
+          >
+            <Switch
+              label="允许其他设备连接"
+              checked={home?.running === true}
+              disabled={busy || home === null}
+              data-action={home?.running ? "m2-home-stop" : "m2-home-start"}
+              onChange={(on) => void (on ? startHome() : stopHome())}
+            />
+          </Row>
+          {children}
+        </Section>
       )}
 
-      <SectionHead title="已配对远端设备" count={remoteDevices.length} />
-      {remoteDevices.length === 0 ? (
-        <div className="wv-empty">尚无已配对远端设备</div>
-      ) : (
-        remoteDevices.map((dev) => {
-          const d = draftForDevice(dev);
-          const dirty = deviceDrafts[dev.device_id] !== undefined;
+      <Section title="已配对的设备">
+        {localOperators.map((dev) => (
+          <Row
+            key={dev.device_id}
+            label="这台电脑"
+            data-m2-local-operator={dev.device_id}
+          />
+        ))}
+        {paired.map((dev) => {
+          const everywhere = directory?.removal(dev.device_id) ?? null;
+          const draft = editing?.deviceId === dev.device_id ? editing.draft : null;
           const confirming = confirmRevokeId === dev.device_id;
-          const parsedSessions = parseSessionList(d.sessionsText);
-          const needsAllConfirm = d.accessMode === "all" && !d.confirmAllSessions;
           return (
-            <div key={dev.device_id} className="wv-card wv-stack" data-m2-device={dev.device_id}>
-              <div className="host-identity-box">
-                <div className="host-identity-head">
-                  <strong>{dev.name}</strong>
-                  <span
-                    className={`host-chip ${
-                      dev.revoked ? "host-error" : dev.connected ? "host-ok" : "host-warn"
-                    }`}
-                    data-m2="device-state"
-                  >
-                    {dev.revoked ? "已撤销" : dev.connected ? "在线" : "离线"}
-                  </span>
-                </div>
-                <dl className="host-fields">
-                  <dt>设备 ID</dt>
-                  <dd>{dev.device_id}</dd>
-                  {dev.cert_fp && (
-                    <>
-                      <dt>指纹</dt>
-                      <dd>{dev.cert_fp}</dd>
-                    </>
-                  )}
-                </dl>
-                <GrantedRoles roles={dev.roles} />
-                <div className="host-scope" data-m2="device-scope">
-                  会话范围: {describeSessionAccess(dev.session_access)}
-                </div>
-              </div>
-
-              {!dev.revoked && (
+            <Row
+              key={dev.device_id}
+              label={
                 <>
-                  <div className="wv-box">
-                    <label className="wv-check">
-                      <input
-                        type="checkbox"
-                        data-m2-device-access-mode="all"
-                        checked={d.accessMode === "all"}
-                        onChange={(e) =>
-                          updateDeviceDraft(dev, {
-                            accessMode: e.target.checked ? "all" : "only",
-                            confirmAllSessions: false,
-                          })
+                  {dev.name}
+                  <span className="set-tag" data-m2="device-state">
+                    {dev.connected ? "在线" : "离线"}
+                  </span>
+                </>
+              }
+              note={
+                <span data-m2="device-scope">
+                  {[dev.roles.map(roleLabel).join("、"), describeAccess(dev.session_access)]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+              }
+              data-m2-device={dev.device_id}
+              below={
+                <>
+                  {everywhere?.warning}
+                  {draft && (
+                    <div className="set-form">
+                      <AccessEditor
+                        name={dev.name}
+                        draft={draft}
+                        sessions={sessions}
+                        onChange={(patch) =>
+                          setEditing({ deviceId: dev.device_id, draft: { ...draft, ...patch } })
                         }
                       />
-                      <span>全部会话 (all)</span>
-                    </label>
-                    {d.accessMode === "all" ? (
-                      <div className="host-alert host-warn" role="alert">
-                        <label className="host-confirm">
-                          <input
-                            type="checkbox"
-                            data-m2-confirm-all-sessions
-                            checked={d.confirmAllSessions}
-                            onChange={(e) =>
-                              updateDeviceDraft(dev, { confirmAllSessions: e.target.checked })
-                            }
-                          />
-                          <span>确认开放本工作区全部会话</span>
-                        </label>
-                      </div>
-                    ) : (
-                      <>
-                        <input
-                          className="wv-input wv-code"
-                          data-m2-input="device-sessions"
-                          aria-label={`设备 ${dev.device_id} 会话权限`}
-                          value={d.sessionsText}
-                          onChange={(e) => updateDeviceDraft(dev, { sessionsText: e.target.value })}
-                          placeholder="会话名，逗号分隔；留空为无权限"
-                        />
-                        {parsedSessions.length === 0 && (
-                          <div className="wv-note" data-m2="empty-sessions-note">
-                            保存后将为「无会话权限」（不会开放全部会话）
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-
-                  {confirming && (
-                    <div className="host-alert host-error" data-host="m2-revoke-confirm" role="alert">
-                      <strong>确认撤销设备 {dev.name}？</strong>
-                      <span>
-                        撤销将立即递增 policy_generation 并断开该设备的活跃 mTLS 连接，且不可恢复。
-                      </span>
-                      <div className="host-actions">
-                        <button
-                          className="host-deny"
-                          data-action="m2-confirm-revoke"
-                          disabled={busy}
-                          onClick={() => void revokeDevice(dev.device_id)}
-                        >
-                          确认撤销设备
+                      <div className="set-actions">
+                        <button type="button" className="set-btn" onClick={() => setEditing(null)}>
+                          取消
                         </button>
                         <button
-                          className="host-secondary"
+                          type="button"
+                          className="set-btn"
+                          data-kind="primary"
+                          data-action="m2-save-sessions"
+                          disabled={busy || (draft.all && !draft.confirmAll)}
+                          onClick={() => void saveAccess(dev, draft)}
+                        >
+                          保存
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {everywhere?.confirm}
+                  {!everywhere && confirming && (
+                    <div className="set-confirm" data-host="m2-revoke-confirm" role="alert">
+                      <span>移除 {dev.name}？它会立即断开，再次使用需要重新配对。</span>
+                      <div className="set-actions">
+                        <button
+                          type="button"
+                          className="set-btn"
                           onClick={() => setConfirmRevokeId(null)}
                         >
                           取消
                         </button>
+                        <button
+                          type="button"
+                          className="set-btn"
+                          data-kind="danger"
+                          data-action="m2-confirm-revoke"
+                          disabled={busy}
+                          onClick={() => void revokeDevice(dev)}
+                        >
+                          移除
+                        </button>
                       </div>
                     </div>
                   )}
-                  <div className="wv-actions">
-                    <button
-                      className="wv-btn wv-sm"
-                      data-action="m2-save-sessions"
-                      disabled={busy || !dirty || needsAllConfirm}
-                      onClick={() => void saveDeviceSessions(dev)}
-                    >
-                      保存会话权限
-                    </button>
-                    {!confirming && (
-                      <button
-                        className="wv-btn wv-sm wv-danger wv-push"
-                        data-action="m2-revoke-device"
-                        disabled={busy}
-                        onClick={() => setConfirmRevokeId(dev.device_id)}
-                      >
-                        撤销设备
-                      </button>
-                    )}
-                  </div>
                 </>
-              )}
-            </div>
-          );
-        })
-      )}
-
-      <div className="wv-sec">
-        <h3>待处理在线审批</h3>
-        <span className="wv-count" data-tone={home?.pending_approvals.length ? "warn" : undefined}>
-          {home?.pending_approvals.length ?? 0}
-        </span>
-        <button
-          className="wv-btn wv-sm"
-          data-action="m2-create-test-approval"
-          disabled={busy || !home?.running}
-          onClick={() => void createTestApproval()}
-        >
-          创建测试审批
-        </button>
-      </div>
-
-      {approvalError && (
-        <div className="host-alert host-error" data-m2="approval-error" role="alert">
-          <strong>在线审批冲突或失败</strong>
-          <span>{approvalError}</span>
-          <button className="host-secondary" onClick={() => setApprovalError(null)}>
-            关闭提示
-          </button>
-        </div>
-      )}
-
-      {(home?.pending_approvals.length ?? 0) === 0 ? (
-        <div className="wv-empty">暂无待处理的在线审批动作</div>
-      ) : (
-        home!.pending_approvals.map((a) => {
-          const cd = formatCountdown(a.expires_at_ms, nowMs);
-          return (
-            <div
-              key={a.approval_id}
-              className="host-alert host-pending"
-              data-m2-approval={a.approval_id}
-              role="alert"
+              }
             >
-              <div className="host-approval-head">
-                <strong>{a.title}</strong>
-                <span className={countdownChip(cd, "host-pending")}>{cd.text}</span>
-              </div>
-              {a.summary && <div>{a.summary}</div>}
-              <dl className="host-binding">
-                <dt>审批 ID</dt>
-                <dd>{a.approval_id}</dd>
-                <dt>动作</dt>
-                <dd>{a.action_id}</dd>
-                <dt>策略代次</dt>
-                <dd>g{a.policy_generation}</dd>
-                <dt>参数摘要</dt>
-                <dd>{a.params_digest_hex || "无"}</dd>
-              </dl>
-              {a.diff_preview && <pre className="host-pre">{a.diff_preview}</pre>}
-              <div className="host-actions">
+              {!draft && (
                 <button
-                  className="host-approve"
-                  data-action="m2-approval-approve"
-                  disabled={busy || cd.expired || !a.params_digest_hex}
-                  onClick={() => void decideApproval(a, "approve")}
+                  type="button"
+                  className="set-btn"
+                  data-action="m2-edit-access"
+                  disabled={busy}
+                  onClick={() => editAccess(dev)}
                 >
-                  在线批准
+                  对话权限
                 </button>
-                <button
-                  className="host-deny"
-                  data-action="m2-approval-deny"
-                  disabled={busy || cd.expired || !a.params_digest_hex}
-                  onClick={() => void decideApproval(a, "deny")}
-                >
-                  在线拒绝
-                </button>
-              </div>
-            </div>
+              )}
+              {everywhere
+                ? everywhere.button
+                : !confirming && (
+                    <button
+                      type="button"
+                      className="set-btn"
+                      data-action="m2-revoke-device"
+                      disabled={busy}
+                      onClick={() => setConfirmRevokeId(dev.device_id)}
+                    >
+                      移除
+                    </button>
+                  )}
+            </Row>
           );
-        })
-      )}
-
-      {(home?.decided_approvals.length ?? 0) > 0 && (
-        <>
-          <SectionHead title="已处理审批" count={home!.decided_approvals.length} />
-          {home!.decided_approvals.map((a) => {
-            const st = describeApprovalStatus(a.status);
-            return (
-              <div
-                key={a.approval_id}
-                className="wv-card"
-                data-m2-decided-approval={a.approval_id}
-                data-m2-approval-status={a.status}
-              >
-                <div className="wv-card-head">
-                  <div className="wv-title">{a.title}</div>
-                  <span className={`host-chip ${st.chipClass}`} data-m2="decided-status">
-                    {st.label}
-                  </span>
-                </div>
-                <div className="wv-note">
-                  <span className="wv-mono">{a.approval_id}</span> · 动作{" "}
-                  <span className="wv-mono">{a.action_id}</span>
-                </div>
-                <div className="wv-note" data-m2="decided-by">
-                  裁决者: {a.decided_by ?? "未记录"} · 终态: {a.status}
-                </div>
-              </div>
-            );
-          })}
-        </>
-      )}
+        })}
+        {others}
+        {localOperators.length + paired.length + others.length === 0 && (
+          <div className="set-empty">还没有配对的设备</div>
+        )}
+        {directory?.after}
+      </Section>
     </div>
   );
 }

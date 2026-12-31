@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { M1Overview, MemoryEntry, MemoryScopeInput, V2Project } from "../shared/types";
+import type { M1Overview, MemoryEntry, MemoryScope, MemoryScopeInput, V2Project } from "../shared/types";
 import { errorText } from "./errors";
 import { usePages } from "./pages";
-import "./panels.css";
+import { Row, Section } from "./settingsUi";
+import "./settings.css";
 
 type ScopeKind = MemoryScopeInput["kind"];
 
@@ -14,20 +15,56 @@ export interface MemoryForm {
 
 export const EMPTY_MEMORY_FORM: MemoryForm = { scope: "project", title: "", content: "" };
 
-const SCOPE_NAME: Record<string, string> = {
-  project: "项目域",
-  buddy_private: "伙伴私密域",
-  user: "用户域",
-  task_note: "任务笔记",
-};
+// Counted in bytes by wovrad, so Chinese text reaches them sooner.
+const MAX_TITLE = 200;
+const MAX_CONTENT = 8 * 1024;
+const encoder = new TextEncoder();
+const fits = (text: string, max: number) => encoder.encode(text.trim()).length <= max;
 
-const PROPOSAL_STATUS: Record<string, { text: string; tone: string }> = {
-  pending: { text: "待审", tone: "warn" },
-  approved: { text: "已批准", tone: "ok" },
-  rejected: { text: "已拒绝", tone: "err" },
-  tombstoned: { text: "已删除", tone: "idle" },
-  deduplicated: { text: "已去重", tone: "idle" },
-};
+const TooLong = () => (
+  <span className="set-note" data-tone="warn" data-memory-too-long>
+    太长了，请精简
+  </span>
+);
+
+/** Who a memory is for, in words. */
+function describeScope(scope: MemoryScope, projects: Map<string, string>): string {
+  switch (scope.kind) {
+    case "user":
+      return "所有项目";
+    case "project":
+      return projects.get(scope.project_id) ?? "其他项目";
+    case "buddy_private":
+      return `仅 ${scope.buddy_id}`;
+    case "task_note":
+      return "仅当前任务";
+  }
+}
+
+/** The same scope as the main process takes it. Notes of a task have none and stay as they are. */
+function scopeInput(scope: MemoryScope, workspaceId: string): MemoryScopeInput | null {
+  switch (scope.kind) {
+    case "user":
+      return { kind: "user" };
+    case "project":
+      // What belongs to wovrad's own workspace is under no project ID.
+      return scope.project_id === workspaceId
+        ? { kind: "project" }
+        : { kind: "project", project_id: scope.project_id };
+    case "buddy_private":
+      return { kind: "buddy_private", buddy_id: scope.buddy_id };
+    case "task_note":
+      return null;
+  }
+}
+
+/**
+ * Who asked to remember something. A name of the system account ("user:501") says only which
+ * account the request came in under, not that its owner wrote it, so it is left out.
+ */
+const proposer = (by: string) => (/^user\b/.test(by) ? null : `${by} 想记住`);
+
+const isLong = (text: string) => text.length > 160 || text.split("\n").length > 3;
 
 interface Expiring {
   expires_at_ms: number | null;
@@ -63,12 +100,11 @@ function useExpiry(entries: Expiring[]): void {
 /** Memory text this panel read on request, together with the state it was read under. */
 interface Cache {
   key: string;
-  results: MemoryEntry[] | null;
   /** Full text of shortened proposals, by the version it was read at. */
   fullText: Record<string, Expiring & { content: string; linked_memory_id: string | null }>;
 }
 
-const emptyCache = (key: string): Cache => ({ key, results: null, fullText: {} });
+const emptyCache = (key: string): Cache => ({ key, fullText: {} });
 
 /**
  * wovrad's `memory_revision`, as far as this window knows it: from the overview or from a
@@ -124,7 +160,10 @@ export function MemoryPanel({
   onStatus: (text: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
-  const [keyword, setKeyword] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState<{ id: string; content: string } | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
 
   // Cached text is shown only under the exact revision it was read in, so any change hides
   // it in the same render. The effect then frees it.
@@ -133,8 +172,7 @@ export function MemoryPanel({
   const keyAt = (rev: number) => `${rev}:${view}`;
   const cacheKey = keyAt(revision);
   const [cache, setCache] = useState<Cache>(() => emptyCache(cacheKey));
-  const { results: found, fullText } = cache.key === cacheKey ? cache : emptyCache(cacheKey);
-  const results = found?.filter(isAlive) ?? null;
+  const { fullText } = cache.key === cacheKey ? cache : emptyCache(cacheKey);
   const generation = useRef(0);
   const invalidate = () => {
     generation.current++;
@@ -182,6 +220,12 @@ export function MemoryPanel({
     );
   }, [older.items, overview.memories]);
   const memories = listed.filter(isAlive);
+  // Whether there is more than the overview shows is known only after asking for it.
+  const { loadMore } = older;
+  useEffect(() => {
+    loadMore(new Set(overview.memories.map((m) => m.id)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revision, expiries, owner]);
 
   // Remember known memory expiries for this (owner, revision) so a deduplicated proposal
   // linked to an expiring memory still expires on time even after paged memories drop it.
@@ -193,7 +237,7 @@ export function MemoryPanel({
   if (knownMemoryExpiry.current.key !== revKey) {
     knownMemoryExpiry.current = { key: revKey, map: new Map() };
   }
-  for (const m of [...overview.memories, ...older.items, ...(found ?? [])]) {
+  for (const m of [...overview.memories, ...older.items]) {
     if (m.expires_at_ms !== null) {
       const prev = knownMemoryExpiry.current.map.get(m.id) ?? null;
       knownMemoryExpiry.current.map.set(m.id, earlierExpiry(prev, m.expires_at_ms)!);
@@ -217,27 +261,23 @@ export function MemoryPanel({
     const expired = !isAlive({ expires_at_ms: effective });
     return { p, textKey, effective, expired };
   });
-  const visibleProposals = proposalRows.filter(
-    ({ p, expired }) => !expired || p.status === "pending" || p.status === "tombstoned"
-  );
+  const pending = proposalRows.filter(({ p }) => p.status === "pending");
 
   // Expired text disappears with the render the timer causes; the effect then frees it.
   const fullTextExpiring = Object.values(fullText).map((t) => ({
     expires_at_ms: effectiveProposalExpiry(t),
   }));
-  const cachedText = [...(found ?? []), ...fullTextExpiring];
   useExpiry([
-    ...cachedText,
+    ...fullTextExpiring,
     ...listed,
     ...proposalRows.map((r) => ({ expires_at_ms: r.effective })),
   ]);
-  const expiredCache = !cachedText.every(isAlive);
+  const expiredCache = !fullTextExpiring.every(isAlive);
   const expiredPage = !older.items.every(isAlive);
   useEffect(() => {
     if (expiredCache) {
       setCache((prev) => ({
         ...prev,
-        results: prev.results?.filter(isAlive) ?? null,
         fullText: Object.fromEntries(
           Object.entries(prev.fullText).filter(([, t]) =>
             isAlive({ expires_at_ms: effectiveProposalExpiry(t) })
@@ -249,11 +289,11 @@ export function MemoryPanel({
   }, [expiredCache, expiredPage]);
 
   const scope = (): MemoryScopeInput =>
-    form.scope === "buddy_private"
-      ? { kind: "buddy_private", buddy_id: buddyId }
-      : form.scope === "project" && project
+    form.scope === "user"
+      ? { kind: "user" }
+      : project
         ? { kind: "project", project_id: project.project_id }
-        : { kind: form.scope };
+        : { kind: "project" };
 
   const run = async (label: string, action: () => Promise<string>) => {
     if (busy) return;
@@ -271,341 +311,386 @@ export function MemoryPanel({
     }
   };
 
-  const propose = () =>
-    run("提交提案", async () => {
-      const p = await window.wovra.m1ProposeMemory({
+  const setText = (patch: Partial<MemoryForm>) => onForm({ ...form, ...patch });
+
+  /** Adds what the user wrote. They are the author, so asking them to approve it adds nothing. */
+  const save = async (input: { scope: MemoryScopeInput; title: string; content: string }) => {
+    invalidate();
+    const p = await window.wovra.m1ProposeMemory(input);
+    if (p.status === "pending") {
+      await window.wovra.m1ApproveProposal(p.id, p.version, p.content_digest);
+    }
+    return p;
+  };
+
+  const add = () =>
+    run("添加记忆", async () => {
+      const content = form.content.trim();
+      const p = await save({
         scope: scope(),
-        title: form.title.trim() || "未命名记忆提案",
-        content: form.content.trim(),
+        title: form.title.trim() || content.split("\n")[0].slice(0, 40),
+        content,
       });
-      onForm({ ...form, title: "", content: "" });
-      return `记忆提案已提交（状态: ${p.status}）`;
+      setText({ title: "", content: "" });
+      setAdding(false);
+      return p.status === "deduplicated" ? "已有相同的记忆" : "已添加记忆";
     });
 
-  const search = () =>
-    run("检索记忆", async () => {
-      const kw = keyword.trim();
-      const found = await readInto(
-        window.wovra.m1QueryMemory({ scope: scope(), ...(kw ? { keyword: kw } : {}) }),
-        (_cache, { memories }) => ({ results: memories.filter(isAlive) })
-      );
-      return found
-        ? `检索到 ${found.memories.filter(isAlive).length} 条记忆`
-        : "检索期间记忆或所选域发生变化，结果已丢弃，请重新检索";
+  /** A memory cannot be changed in place: the new text is saved first, then the old is deleted. */
+  const change = (m: MemoryEntry, next: string) =>
+    run("修改记忆", async () => {
+      const target = scopeInput(m.scope, overview.workspace_id);
+      if (!target) throw new Error("这条记忆不能修改");
+      const p = await save({ scope: target, title: m.title, content: next.trim() });
+      setEditing(null);
+      if (p.status === "deduplicated") {
+        return p.linked_memory_id === m.id ? "内容没有变化" : "已有相同的记忆，没有修改";
+      }
+      const r = await window.wovra.m1DeleteMemory(m.id);
+      if (!r.logical_deleted) return "已保存新内容，但旧记忆没有删除，请手动删除";
+      setGone((prev) => new Set(prev).add(m.id));
+      return "已修改记忆";
     });
+
+  const remove = (m: MemoryEntry) =>
+    run("删除记忆", async () => {
+      invalidate();
+      setConfirmDelete(null);
+      const r = await window.wovra.m1DeleteMemory(m.id);
+      if (!r.logical_deleted) return "记忆没有删除，请重试";
+      setGone((prev) => new Set(prev).add(m.id));
+      return r.wal_scrubbed ? "已删除记忆" : "已删除记忆，磁盘上的残留会稍后清除";
+    });
+
+  const readFull = (id: string) =>
+    run("读取记忆", async () => {
+      const full = await readInto(
+        window.wovra.m1GetProposal(id),
+        (c, { id, version, content_digest, content, expires_at_ms, linked_memory_id }) => {
+          const effective = effectiveProposalExpiry({ expires_at_ms, linked_memory_id });
+          return {
+            fullText: isAlive({ expires_at_ms: effective })
+              ? {
+                  ...c.fullText,
+                  [`${id}@${version}:${content_digest}`]: {
+                    content,
+                    expires_at_ms: effective,
+                    linked_memory_id,
+                  },
+                }
+              : c.fullText,
+          };
+        }
+      );
+      return full ? "已显示全文" : "内容刚刚变过，请重新查看";
+    });
+
+  const [known, setKnown] = useState<V2Project[]>([]);
+  useEffect(() => {
+    let stale = false;
+    window.wovra.v2ListProjects().then(
+      (r) => {
+        if (!stale) setKnown(r.projects);
+      },
+      () => undefined // the names stay general
+    );
+    return () => {
+      stale = true;
+    };
+  }, []);
+  const projects = new Map([
+    [overview.workspace_id, project?.name ?? "当前项目"],
+    ...known.map((p) => [p.project_id, p.name] as const),
+    ...(project ? [[project.project_id, project.name] as const] : []),
+  ]);
+  const shown = memories.filter((m) => !m.deleted && !m.logical_deleted && !gone.has(m.id));
 
   return (
-    <div className="wv wv-scroll">
-      <div className="wv-card wv-stack">
-        <label className="wv-scope">
-          <span className="wv-title">记忆域</span>
-          <select
-            className="wv-input"
-            aria-label="记忆域"
-            value={form.scope}
-            onChange={(e) => onForm({ ...form, scope: e.target.value as ScopeKind })}
-          >
-            <option value="project">项目域 ({project?.name ?? overview.workspace_id})</option>
-            <option value="buddy_private">伙伴私密域 ({buddyId})</option>
-            <option value="user">用户域</option>
-          </select>
-          <span className="wv-note">三域互相隔离，提案与检索都只作用于所选域</span>
-        </label>
-        <hr className="wv-divider" />
-        <div className="wv-halves">
-          <div className="wv-stack">
-            <h4 className="wv-h4">提交提案</h4>
-            <input
-              className="wv-input"
-              value={form.title}
-              maxLength={200}
-              aria-label="提案标题"
-              onChange={(e) => onForm({ ...form, title: e.target.value })}
-              placeholder="标题，例如：合入前必须跑组合测试"
-            />
-            <div className="wv-inline">
-              <input
-                className="wv-input"
-                value={form.content}
-                maxLength={8000}
-                aria-label="提案正文"
-                onChange={(e) => onForm({ ...form, content: e.target.value })}
-                placeholder="记忆正文"
-              />
-              <button
-                className="wv-btn wv-primary"
-                disabled={busy || !form.content.trim()}
-                onClick={() => void propose()}
-              >
-                提议
-              </button>
-            </div>
-            <div className="wv-note">重复内容会自动去重；你批准之后才会入库。</div>
-          </div>
-          <div className="wv-stack">
-            <h4 className="wv-h4">检索记忆</h4>
-            <div className="wv-inline">
-              <input
-                className="wv-input"
-                value={keyword}
-                maxLength={200}
-                aria-label="检索关键词"
-                onChange={(e) => setKeyword(e.target.value)}
-                placeholder="关键词，可留空"
-              />
-              <button className="wv-btn" disabled={busy} onClick={() => void search()}>
-                检索
-              </button>
-            </div>
-            {results && (
-              <div className="wv-results wv-scrollable" data-memory-results={results.length}>
-                {results.length === 0 ? (
-                  <div className="wv-note">没有匹配的记忆</div>
-                ) : (
-                  results.map((m) => (
-                    <div key={m.id} className="wv-result">
-                      <strong>{m.title}</strong>: {m.content}
+    <div className="set set-panel" data-panel="memory">
+      {pending.length > 0 && (
+        <Section title="等待确认">
+          {pending.map(({ p, textKey, expired }) => {
+            const erased = expired || (p.linked_memory_id !== null && gone.has(p.linked_memory_id));
+            const content = erased
+              ? ""
+              : p.content_truncated
+                ? fullText[textKey]?.content
+                : p.content;
+            return (
+              <Row
+                key={p.id}
+                label={erased ? "已过期" : p.title || "未命名"}
+                note={[proposer(p.proposed_by), describeScope(p.scope, projects)]
+                  .filter(Boolean)
+                  .join(" · ")}
+                data-proposal={p.id}
+                below={
+                  <>
+                    <p className="set-text" data-memory-text>
+                      {content ?? `${p.content}…`}
+                    </p>
+                    <div className="bubble-actions set-actions">
+                      {content === undefined && (
+                        <button
+                          type="button"
+                          className="set-btn"
+                          disabled={busy}
+                          onClick={() => void readFull(p.id)}
+                        >
+                          查看全文
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="set-btn"
+                        data-action="reject-proposal"
+                        disabled={busy}
+                        onClick={() =>
+                          void run("拒绝", async () => {
+                            invalidate();
+                            await window.wovra.m1RejectProposal(p.id, p.version);
+                            return "已拒绝";
+                          })
+                        }
+                      >
+                        拒绝
+                      </button>
+                      <button
+                        type="button"
+                        className="set-btn"
+                        data-action="approve-proposal"
+                        disabled={busy || expired || !p.content_digest || content === undefined}
+                        onClick={() =>
+                          void run("保存记忆", async () => {
+                            invalidate();
+                            await window.wovra.m1ApproveProposal(p.id, p.version, p.content_digest);
+                            return "已保存记忆";
+                          })
+                        }
+                      >
+                        记住
+                      </button>
                     </div>
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+                  </>
+                }
+              />
+            );
+          })}
+        </Section>
+      )}
 
-      <div className="wv-sec">
-        <h3>记忆提案</h3>
-        <span className="wv-count">{visibleProposals.length}</span>
-        {overview.pending_proposal_total > 0 && (
-          <span className="wv-count" data-tone="warn">
-            待审 {overview.pending_proposal_total}
-          </span>
-        )}
-      </div>
-      {visibleProposals.length === 0 && <div className="wv-empty">还没有记忆提案</div>}
-      {visibleProposals.map(({ p, textKey, expired }) => {
-        const erased = expired || (p.linked_memory_id !== null && gone.has(p.linked_memory_id));
-        const content = erased
-          ? ""
-          : p.content_truncated
-            ? fullText[textKey]?.content
-            : p.content;
-        const status = PROPOSAL_STATUS[p.status] ?? { text: p.status, tone: "idle" };
-        const body = content ?? `${p.content}…`;
-        return (
-          <div key={p.id} className="wv-card wv-stack" data-proposal={p.id}>
-            <div className="wv-card-head">
-              <div className="wv-title">
-                {expired ? "(已过期)" : (!erased && p.title) || "(已清除)"}
+      <Section
+        title={pending.length > 0 ? "已保存" : undefined}
+        action={
+          !adding && (
+            <button
+              type="button"
+              className="set-btn"
+              data-action="add-memory"
+              onClick={() => setAdding(true)}
+            >
+              添加记忆
+            </button>
+          )
+        }
+      >
+        {adding && (
+          <div className="set-item">
+            <div className="set-form">
+              <label className="set-field">
+                <span>内容</span>
+                <textarea
+                  rows={3}
+                  data-memory-input="content"
+                  value={form.content}
+                  autoFocus
+                  onChange={(e) => setText({ content: e.target.value })}
+                />
+                {!fits(form.content, MAX_CONTENT) && <TooLong />}
+              </label>
+              <label className="set-field">
+                <span>标题，可不填</span>
+                <input
+                  data-memory-input="title"
+                  value={form.title}
+                  onChange={(e) => setText({ title: e.target.value })}
+                />
+                {!fits(form.title, MAX_TITLE) && <TooLong />}
+              </label>
+              <label className="set-field">
+                <span>用于</span>
+                <select
+                  data-memory-input="scope"
+                  value={form.scope === "user" ? "user" : "project"}
+                  onChange={(e) => setText({ scope: e.target.value as ScopeKind })}
+                >
+                  <option value="project">{project?.name ?? "当前项目"}</option>
+                  <option value="user">所有项目</option>
+                </select>
+              </label>
+              <div className="set-actions">
+                <button type="button" className="set-btn" onClick={() => setAdding(false)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="set-btn"
+                  data-kind="primary"
+                  data-action="save-memory"
+                  disabled={
+                    busy ||
+                    !form.content.trim() ||
+                    !fits(form.content, MAX_CONTENT) ||
+                    !fits(form.title, MAX_TITLE)
+                  }
+                  onClick={() => void add()}
+                >
+                  添加
+                </button>
               </div>
-              <span className="wv-pill" data-tone={status.tone} title={p.status}>
-                {status.text}
-              </span>
             </div>
-            {body && <p className="wv-text">{body}</p>}
-            <div className="wv-tags">
-              <span className="wv-tag wv-role" title={p.scope.kind}>
-                {SCOPE_NAME[p.scope.kind] ?? p.scope.kind}
-              </span>
-              <span className="wv-tag">
-                <i>来源</i>
-                {p.source}
-              </span>
-              <span className="wv-tag">
-                <i>提出者</i>
-                {p.proposed_by}
-              </span>
-              <span className="wv-tag">v{p.version}</span>
-              <span className="wv-tag wv-code">
-                <i>摘要</i>
-                {p.content_digest.slice(0, 16) || "无"}
-              </span>
-            </div>
-            {p.status === "pending" && (
-              <div className="bubble-actions wv-actions">
-                {content === undefined && (
+          </div>
+        )}
+        {shown.length === 0 && !adding && (
+          <div className="set-empty">{older.done ? "还没有记忆" : "正在加载…"}</div>
+        )}
+        {shown.map((m) => {
+          const draft = editing?.id === m.id ? editing.content : null;
+          const confirming = confirmDelete === m.id;
+          const clamped = isLong(m.content) && !open.has(m.id);
+          return (
+            <Row
+              key={m.id}
+              label={m.title || "未命名"}
+              note={describeScope(m.scope, projects)}
+              data-memory={m.id}
+              below={
+                draft === null ? (
+                  <>
+                    <p className="set-text" data-memory-text data-clamp={clamped}>
+                      {m.content}
+                    </p>
+                    {isLong(m.content) && (
+                      <button
+                        type="button"
+                        className="set-btn"
+                        data-kind="plain"
+                        aria-expanded={!clamped}
+                        onClick={() =>
+                          setOpen((prev) => {
+                            const next = new Set(prev);
+                            if (!next.delete(m.id)) next.add(m.id);
+                            return next;
+                          })
+                        }
+                      >
+                        {clamped ? "展开" : "收起"}
+                      </button>
+                    )}
+                    {confirming && (
+                      <div className="set-confirm" role="alert">
+                        <span>删除「{m.title || "未命名"}」？删除后无法找回。</span>
+                        <div className="set-actions">
+                          <button
+                            type="button"
+                            className="set-btn"
+                            onClick={() => setConfirmDelete(null)}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="set-btn"
+                            data-kind="danger"
+                            data-action="confirm-delete-memory"
+                            disabled={busy}
+                            onClick={() => void remove(m)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="set-form">
+                    <textarea
+                      rows={5}
+                      aria-label="记忆内容"
+                      data-memory-input="edit"
+                      value={draft}
+                      autoFocus
+                      onChange={(e) => setEditing({ id: m.id, content: e.target.value })}
+                    />
+                    {!fits(draft, MAX_CONTENT) && <TooLong />}
+                    <div className="set-actions">
+                      <button type="button" className="set-btn" onClick={() => setEditing(null)}>
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="set-btn"
+                        data-kind="primary"
+                        data-action="save-memory-edit"
+                        disabled={
+                          busy ||
+                          !draft.trim() ||
+                          !fits(draft, MAX_CONTENT) ||
+                          draft.trim() === m.content.trim()
+                        }
+                        onClick={() => void change(m, draft)}
+                      >
+                        保存
+                      </button>
+                    </div>
+                  </div>
+                )
+              }
+            >
+              {/* Saving anew would drop an expiry, so a memory that has one is not edited. */}
+              {draft === null &&
+                m.expires_at_ms === null &&
+                scopeInput(m.scope, overview.workspace_id) && (
                   <button
-                    className="wv-btn"
+                    type="button"
+                    className="set-btn"
+                    data-action="edit-memory"
                     disabled={busy}
-                    onClick={() =>
-                      void run("读取提案", async () => {
-                        const full = await readInto(
-                          window.wovra.m1GetProposal(p.id),
-                          (
-                            c,
-                            {
-                              id,
-                              version,
-                              content_digest,
-                              content,
-                              expires_at_ms,
-                              linked_memory_id,
-                            }
-                          ) => {
-                            const effective = effectiveProposalExpiry({
-                              expires_at_ms,
-                              linked_memory_id,
-                            });
-                            return {
-                              fullText: isAlive({ expires_at_ms: effective })
-                                ? {
-                                    ...c.fullText,
-                                    [`${id}@${version}:${content_digest}`]: {
-                                      content,
-                                      expires_at_ms: effective,
-                                      linked_memory_id,
-                                    },
-                                  }
-                                : c.fullText,
-                            };
-                          }
-                        );
-                        return full ? "已显示提案全文" : "提案已变化，全文已丢弃";
-                      })
-                    }
+                    onClick={() => {
+                      setConfirmDelete(null);
+                      setEditing({ id: m.id, content: m.content });
+                    }}
                   >
-                    查看全文
+                    编辑
                   </button>
                 )}
+              {draft === null && !confirming && (
                 <button
-                  className="host-approve"
-                  data-action="approve-proposal"
-                  disabled={busy || expired || !p.content_digest || content === undefined}
-                  onClick={() =>
-                    void run("批准提案", async () => {
-                      invalidate();
-                      await window.wovra.m1ApproveProposal(p.id, p.version, p.content_digest);
-                      return `已批准记忆提案「${p.title}」(v${p.version})`;
-                    })
-                  }
-                >
-                  批准入库
-                </button>
-                <button
-                  className="wv-btn wv-danger"
-                  disabled={busy}
-                  onClick={() =>
-                    void run("拒绝提案", async () => {
-                      invalidate();
-                      await window.wovra.m1RejectProposal(p.id, p.version);
-                      return `已拒绝记忆提案「${p.title}」`;
-                    })
-                  }
-                >
-                  拒绝
-                </button>
-              </div>
-            )}
-          </div>
-        );
-      })}
-
-      <div className="wv-sec">
-        <h3>已入库记忆</h3>
-        <span className="wv-count">
-          {memories.length}
-          {older.done ? "" : "+"}
-        </span>
-      </div>
-      {memories.length === 0 && <div className="wv-empty">还没有记忆</div>}
-      {memories.map((m) => {
-        const deleted = m.deleted || m.logical_deleted || gone.has(m.id);
-        return (
-          <div key={m.id} className="wv-card wv-stack" data-memory={m.id}>
-            <div className="wv-card-head">
-              <div className="wv-title">
-                {deleted ? "(已删除的记忆)" : m.title || "(无标题)"}
-              </div>
-              {!deleted && (
-                <button
-                  className="wv-btn wv-sm wv-danger"
+                  type="button"
+                  className="set-btn"
                   data-action="delete-memory"
                   disabled={busy}
-                  onClick={() =>
-                    void run("删除记忆", async () => {
-                      invalidate();
-                      const r = await window.wovra.m1DeleteMemory(m.id);
-                      if (!r.logical_deleted) return "记忆未被删除，请刷新后重试";
-                      setGone((prev) => new Set(prev).add(m.id));
-                      return r.wal_scrubbed
-                        ? "记忆已删除，WAL 物理擦除完成"
-                        : "记忆已逻辑删除，WAL 物理擦除尚未完成";
-                    })
-                  }
+                  onClick={() => setConfirmDelete(m.id)}
                 >
-                  墓碑删除
+                  删除
                 </button>
               )}
-            </div>
-            {!deleted && <p className="wv-text">{m.content}</p>}
-            <div className="wv-tags">
-              <span className="wv-tag wv-role" title={m.scope.kind}>
-                {SCOPE_NAME[m.scope.kind] ?? m.scope.kind}
-              </span>
-              <span className="wv-tag">v{m.version}</span>
-            </div>
-            {deleted && (
-              <DeletionState memory={gone.has(m.id) ? { ...m, logical_deleted: true } : m} />
-            )}
-          </div>
-        );
-      })}
-
-      {!older.done && (
+            </Row>
+          );
+        })}
+      </Section>
+      {!older.done && memories.length > 0 && (
         <button
-          className="wv-btn wv-wide"
+          type="button"
+          className="set-btn"
+          data-kind="plain"
           data-action="more-memories"
           disabled={older.loading}
           onClick={() => older.loadMore(new Set(memories.map((m) => m.id)))}
         >
-          {older.loading ? "加载中…" : "加载更多记忆"}
+          加载更多
         </button>
       )}
-
-      <div className="wv-sec">
-        <h3>安全审计日志</h3>
-      </div>
-      {overview.audit_log.length === 0 ? (
-        <div className="wv-empty">暂无审计记录</div>
-      ) : (
-        <div className="wv-card wv-flush">
-          {overview.audit_log.slice(0, 40).map((a) => (
-            <div key={a.id} className="wv-audit">
-              <span className="wv-pill" data-tone={a.allowed ? "ok" : "err"}>
-                {a.allowed ? "ALLOW" : "DENY"}
-              </span>
-              <div>
-                <div className="wv-mono">
-                  {a.actor} → {a.action} ({a.target})
-                </div>
-                <div className="wv-note">{a.reason}</div>
-              </div>
-              <time className="wv-note" title={new Date(a.at_ms).toLocaleString()}>
-                {new Date(a.at_ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}
-              </time>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** Unreadable and physically gone are different promises, so they are shown separately. */
-function DeletionState({ memory }: { memory: MemoryEntry }) {
-  return (
-    <div className="wv-tags">
-      <span className={`host-chip ${memory.logical_deleted ? "host-ok" : "host-error"}`}>
-        {memory.logical_deleted ? "逻辑已删" : "逻辑删除未确认"}
-      </span>
-      <span className={`host-chip ${memory.wal_scrubbed ? "host-ok" : "host-warn"}`}>
-        {memory.wal_scrubbed
-          ? "WAL 物理擦除完成"
-          : `WAL 物理擦除待完成${
-              memory.pending_scrub_gen === null ? "" : `（第 ${memory.pending_scrub_gen} 代）`
-            }`}
-      </span>
     </div>
   );
 }

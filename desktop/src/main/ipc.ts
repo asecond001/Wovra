@@ -45,6 +45,7 @@ export const testHooks: {
   /** The reply has been read from wovrad, the page has not received it yet. */
   afterQuery?: () => Promise<void>;
   afterList?: () => Promise<void>;
+  afterProposal?: () => Promise<void>;
   diffChunk?: (c: DiffChunk) => DiffChunk;
   logChunk?: (c: TextChunk) => TextChunk;
   /** Sees what wovrad found, before the page does. */
@@ -232,9 +233,11 @@ export function registerIpcHandlers(): void {
   });
   handle("wovra:m1:getProposal", 1, async (proposalId) => {
     const proposal_id = v.id(proposalId, "proposalId");
-    return contract.readProposal(
+    const read = contract.readProposal(
       await withDaemon((s) => s.m1.m1Call("m1.memory.proposal", { proposal_id }))
     );
+    await testHooks.afterProposal?.();
+    return read;
   });
   handle("wovra:m1:approveProposal", 3, async (proposalId, version, digest) => {
     const params = {
