@@ -1690,6 +1690,31 @@ async function checkIntegration(page: Page, graphId: string): Promise<void> {
   await showOutcome(page, null);
 }
 
+/** Engine and model the conversation on screen uses. */
+const modelInUse = (page: Page) =>
+  page.js<string[]>(`(() => {
+    const el = document.querySelector('[data-action="model-picker"]');
+    return [el?.dataset.harness ?? "", el?.dataset.model ?? ""];
+  })()`);
+
+async function openModels(page: Page): Promise<void> {
+  if ((await page.count('[data-model-menu="true"]')) === 0) await page.click('[data-action="model-picker"]');
+  await page.until(`document.querySelector('[data-model-menu="true"]')`, "model menu");
+}
+
+async function closeModels(page: Page): Promise<void> {
+  if ((await page.count('[data-model-menu="true"]')) > 0) await page.click('[data-action="model-picker"]');
+}
+
+/** Chooses the first model of an engine, or the one named, in the menu below the input. */
+async function chooseModel(page: Page, harness: string, model?: string): Promise<void> {
+  await openModels(page);
+  const option = model
+    ? `[data-model-option="${harness}/${model}"]`
+    : `[data-model-group="${harness}"] [data-model-option]`;
+  await page.click(option);
+}
+
 async function closeSettings(page: Page): Promise<void> {
   if ((await page.count('[data-modal="settings"]')) > 0) {
     await page.click('[data-action="close-settings"]');
@@ -4847,19 +4872,15 @@ async function checkWorkbenchSessions(): Promise<void> {
   await page.until(`!document.querySelector('[data-modal="command-palette"]')`, "command palette closed");
   equal("modal: closing modal clears background inert", await page.js(`!!document.querySelector(".workbench-stage-bg")?.inert`), false);
 
-  // P1 #6 / Phase 6: Honest work mode selector — unimplemented `chat` remains disabled,
-  // `auto_code` is active by default, and Phase 6 `team` mode is unlocked on local Home.
-  const workModes = await page.js<Record<string, { disabled: boolean; pressed: string | null }>>(`Object.fromEntries(
-    ["chat", "auto_code", "team"].map((m) => {
-      const el = document.querySelector('[data-work-mode="' + m + '"]');
-      return [m, { disabled: !!el?.disabled, pressed: el?.getAttribute("aria-pressed") ?? null }];
-    })
-  )`);
-  equal("phase3/phase6: work mode exposes honest semantics (chat disabled, auto_code active, team unlocked)", workModes, {
-    chat: { disabled: true, pressed: "false" },
-    auto_code: { disabled: false, pressed: "true" },
-    team: { disabled: false, pressed: "false" },
-  });
+  // One model works by default; several working together is a switch that is off, and there is
+  // no mode that cannot be used.
+  await page.click('[data-action="composer-add"]');
+  equal(
+    "composer: working together is a switch that is off, and nothing unusable is offered",
+    await page.js(`[...document.querySelectorAll("[data-work-mode]")].map((e) => [e.dataset.workMode, e.ariaChecked, e.disabled])`),
+    [["team", "false", false]]
+  );
+  await page.click('[data-action="composer-add"]');
 
   // P1 #12: @file completion works even on a clean workspace via controlled file index.
   await page.click(COMPOSER);
@@ -4878,8 +4899,54 @@ async function checkWorkbenchSessions(): Promise<void> {
   })()`);
   check("phase3: @file autocomplete resolves clean workspace files", true);
 
+  // Under a long draft in the smallest window the list stays inside the conversation, and
+  // whatever is selected in it can be seen.
+  const sizeBeforeMention = page.win.getSize() as [number, number];
+  page.win.setSize(900, 560);
+  await page.until(`window.innerWidth <= 920`, "smallest window for the list");
+  await page.click(COMPOSER);
+  await page.js(`(() => {
+    const el = document.querySelector('${COMPOSER}');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "很长的说明\\n\\n".repeat(12));
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.setSelectionRange(el.value.length, el.value.length);
+  })()`);
+  await page.type("@");
+  await page.until(`document.querySelectorAll('[data-mention-popover="true"] [role="option"]').length > 1`, "list under a long draft");
+  const options = await page.count('[data-mention-popover="true"] [role="option"]');
+  const outOfSight: unknown[] = [];
+  for (let n = 0; n <= options; n++) {
+    await sleep(60);
+    const seen = await page.js<{ ok: boolean; at: number[] }>(`(() => {
+      const box = (el) => el.getBoundingClientRect();
+      const list = document.querySelector('[data-mention-popover="true"]');
+      const active = list.querySelector('[aria-selected="true"]');
+      const col = box(document.querySelector(".session-col")), l = box(list), a = box(active);
+      const top = document.elementFromPoint(a.x + a.width / 2, a.y + a.height / 2);
+      return {
+        ok: l.top >= col.top && l.bottom <= col.bottom && a.top >= l.top && a.bottom <= l.bottom && active.contains(top),
+        at: [col.top, col.bottom, l.top, l.bottom, a.top, a.bottom].map(Math.round),
+      };
+    })()`);
+    if (!seen.ok) outOfSight.push([n, seen.at]);
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
+  }
+  equal("composer: the selected suggestion is always in sight at 900x560", outOfSight, []);
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.js(`(() => {
+    const el = document.querySelector('${COMPOSER}');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  page.win.setSize(...sizeBeforeMention);
+  await page.until(`window.innerWidth >= ${sizeBeforeMention[0] - 20}`, "window size after the list");
+
   // P1 #11 & P2 #10: Narrow window (900x560) keeps center canvas >= 380px, Send + Close Drawer clickable,
-  // "加载更早" single-line (no wrap), and reopening RightDrawer on a different tab aligns the sliding pill.
+  // and reopening RightDrawer on a different tab aligns the sliding pill.
   page.win.setSize(900, 560);
   await page.until(`window.innerWidth <= 920`, "narrow window resize");
   await openDrawer(page, "diff");
@@ -4887,14 +4954,12 @@ async function checkWorkbenchSessions(): Promise<void> {
     centerW: number;
     sendHit: boolean;
     closeHit: boolean;
-    loadOlderH: number;
-    titleTruncated: boolean;
+    overflows: boolean;
   }>(`(() => {
     const c = document.querySelector(".cindy-canvas")?.getBoundingClientRect();
     const s = document.querySelector('[data-action="send"]');
     const x = document.querySelector('[data-action="close-right-drawer"]');
-    const lo = document.querySelector('[data-action="load-older"]')?.getBoundingClientRect();
-    const titleEl = document.querySelector('[data-active-session]');
+    const column = document.querySelector('[data-active-session]');
     const hit = (el) => {
       if (!el) return false;
       const r = el.getBoundingClientRect();
@@ -4906,18 +4971,15 @@ async function checkWorkbenchSessions(): Promise<void> {
       centerW: Math.round(c?.width ?? 0),
       sendHit: hit(s),
       closeHit: hit(x),
-      loadOlderH: Math.round(lo?.height ?? 0),
-      titleTruncated: !!titleEl && titleEl.scrollWidth > titleEl.clientWidth + 1,
+      overflows: !column || column.scrollWidth > column.clientWidth + 1,
     };
   })()`);
   check(
-    "layout: 900x560 narrow window keeps center >= 380px, send/close clickable, load-older single-line, short title intact",
+    "layout: 900x560 narrow window keeps center >= 380px, send/close clickable, nothing cut off",
     narrow.centerW >= 380 &&
       narrow.sendHit &&
       narrow.closeHit &&
-      narrow.loadOlderH > 0 &&
-      narrow.loadOlderH <= 36 &&
-      !narrow.titleTruncated,
+      !narrow.overflows,
     narrow
   );
   await page.click('[data-action="close-right-drawer"]');
@@ -4963,17 +5025,7 @@ async function checkWorkbenchSessions(): Promise<void> {
     await page.js(`document.querySelector('${COMPOSER}').select()`);
     await page.type(text);
   };
-  /** Chooses in a menu the way a user does: value first, then the change event React listens to. */
-  const choose = (name: string, value: string) =>
-    page.js(`(() => {
-      const el = document.querySelector('[data-select="${name}"]');
-      if (![...el.options].some((o) => o.value === ${JSON.stringify(value)})) {
-        el.add(new Option("e2e", ${JSON.stringify(value)}));
-      }
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, ${JSON.stringify(value)});
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    })()`);
-  const runtime = () => Promise.all([page.value('[data-select="harness"]'), page.value('[data-select="model"]')]);
+  const runtime = () => modelInUse(page);
 
   // ---- a second project, added and opened through the sidebar
   const pick = dialog.showOpenDialog;
@@ -5127,6 +5179,12 @@ async function checkWorkbenchSessions(): Promise<void> {
     async () => (await withDaemon((s) => s.data.draft(sid))).text === DRAFT_2
   );
   equal("drafts: main keeps its own on disk", await storedDraft(), "只属于 main 的草稿");
+  // An alias of a model the account does not have: the way to ask for one the menu does not offer.
+  await page.js(`window.wovra.v2AliasesSet({ alias: "e2e-gone", harness: "antigravity", model_id: "gemini-of-tomorrow", description: "" })`);
+  const askForMissing = async () => {
+    await typeDraft("/model e2e-gone");
+    await page.enter();
+  };
 
   await page.close();
   disconnect();
@@ -5147,7 +5205,7 @@ async function checkWorkbenchSessions(): Promise<void> {
     const turns = await page.js<string[]>(`[...document.querySelectorAll("[data-turn]")].map((e) => e.innerText)`);
     if (await page.count('[data-turn-status="failed"]')) throw new Error(`a turn failed: ${turns.join(" | ")}`);
   };
-  const lastTurn = () => page.js<string>(`[...document.querySelectorAll("[data-turn]")].at(-1).querySelector(".card-body")?.innerText ?? ""`);
+  const lastTurn = () => page.js<string>(`[...document.querySelectorAll("[data-turn]")].at(-1).querySelector("[data-turn-answer]")?.innerText ?? ""`);
   equal("engines: a new session starts with an available one", await runtime(), ["antigravity", "gemini-4-neon-high"]);
   await page.click(COMPOSER);
   await page.enter();
@@ -5156,44 +5214,58 @@ async function checkWorkbenchSessions(): Promise<void> {
   check("phase3: rich markdown renderer renders timeline turns", (await page.count('[data-turn] [data-markdown="true"]')) >= 1);
   await shown("");
 
-  await choose("model", "gemini-of-tomorrow");
+  await askForMissing();
   await page.until(`document.querySelector("[data-runtime-error]")`, "refusal of an unknown model");
-  check(
-    "engines: a refusal says why",
-    (await page.text("[data-runtime-error]")).includes("ERR_MODEL_NOT_IN_CATALOG"),
-    await page.text("[data-runtime-error]")
-  );
-  equal("engines: after a refusal the menus show what is still used", await runtime(), ["antigravity", "gemini-4-neon-high"]);
   equal(
-    "engines: a signed-out one cannot be chosen",
-    await page.js(`document.querySelector('[data-select="harness"] option[value="claude"]').disabled`),
-    true
+    "engines: a refusal says why, and has the original message in its details",
+    await page.js(`(() => {
+      const el = document.querySelector("[data-runtime-error]");
+      return [el.innerText.includes("你的账号不能使用这个模型"), el.innerText.includes("ERR_"), el.textContent.includes("ERR_MODEL_NOT_IN_CATALOG")];
+    })()`),
+    [true, false, true]
   );
-  await choose("harness", "claude");
-  await page.until(`/没有可用的模型/.test(document.querySelector("[data-runtime-error]")?.innerText)`, "refusal of claude");
+  equal("engines: after a refusal the menu shows what is still used", await runtime(), ["antigravity", "gemini-4-neon-high"]);
+  await shown("/model e2e-gone");
+  await typeDraft("现在由谁回答？");
+  await openModels(page);
+  equal(
+    "engines: a signed-out one cannot be chosen, only signed in to",
+    [await page.count('[data-model-group="claude"]'), await page.count('[data-login-engine="claude"]')],
+    [0, 1]
+  );
+  await closeModels(page);
   equal("engines: nothing was switched instead", await runtime(), ["antigravity", "gemini-4-neon-high"]);
 
   const handoffs = () =>
-    page.js<string[]>(`[...document.querySelectorAll("[data-handoff-state]")].map((e) => e.dataset.handoffState + ":" + e.innerText)`);
-  await choose("harness", "codex");
+    page.js<string[]>(`[...document.querySelectorAll("[data-handoff-state]")].map((e) => e.dataset.handoffState)`);
+  await chooseModel(page, "codex");
   await page.until(`document.querySelector('[data-handoff-state="pending"]')`, "handoff waiting");
-  equal("handoff: it waits for the next message", await handoffs(), ["pending:待下一轮承接"]);
+  equal("handoff: it waits for the next message", await handoffs(), ["pending"]);
+  check(
+    "handoff: the conversation says which model goes on",
+    (await page.text("[data-switch-kind]")).includes("已切换到 GPT Listed · 中等"),
+    await page.text("[data-switch-kind]")
+  );
+  await page.click('[data-action="toggle-handoff"]');
+  await page.until(`document.querySelector("[data-handoff-id]")`, "what is handed over");
+  check("handoff: what the new model is told can be read", (await page.text("[data-handoff-id]")).includes("agy gemini-4-neon-high high"));
+  await page.click('[data-action="toggle-handoff"]');
   await typeDraft("现在由谁回答？");
   await page.enter();
   await answered(2);
   check("handoff: Codex was started with it", /^codex gpt-e2e-listed medium with-handoff$/.test(await lastTurn()), await lastTurn());
   await page.until(`document.querySelector('[data-handoff-state="consumed"]')`, "handoff taken over");
-  equal("handoff: shown as taken over only now", await handoffs(), ["consumed:已自动承接"]);
+  equal("handoff: shown as taken over only now", await handoffs(), ["consumed"]);
   equal(
     "timeline: the switch stands between the messages before and after it",
     await page.js(`[...document.querySelectorAll("[data-turn], [data-switch-kind]")].map((e) => e.dataset.switchKind ?? "turn")`),
     ["turn", "harness_handoff", "turn"]
   );
-  const chosenModel = `[document.querySelector('[data-select="model"]')?.selectedOptions[0]?.innerText ?? "", document.querySelector("[data-verification-badge]")?.innerText ?? ""]`;
+  const chosenModel = `[document.querySelector('[data-action="model-picker"]')?.innerText.trim() ?? "", document.querySelector('[data-action="model-picker"]')?.dataset.verification ?? ""]`;
   equal(
-    "engines: a list that may be of another account proves nothing (and badge is not duplicated in select)",
+    "engines: a list that may be of another account proves nothing",
     await page.js(chosenModel),
-    ["GPT Listed", "未核实"]
+    ["GPT Listed · 中等", "unverified"]
   );
 
   // ---- signing in: cancel, open the page, finish
@@ -5268,23 +5340,22 @@ async function checkWorkbenchSessions(): Promise<void> {
   await shot(page, "aliases");
 
   await open(sid);
-  await page.until(`JSON.stringify(${chosenModel}) === JSON.stringify(["GPT Listed", "缓存"])`, "the list of this account");
+  await page.until(`JSON.stringify(${chosenModel}) === JSON.stringify(["GPT Listed · 中等", "cached"])`, "the list of this account");
   check("engines: a list written since then is marked as saved", true);
-  await page.until(`!document.querySelector('[data-select="harness"] option[value="claude"]').disabled`, "claude available");
+  await openModels(page);
+  await page.until(`document.querySelector('[data-model-group="claude"] [data-model-option]')`, "claude available");
   equal(
     "engines: nothing can be sent while the engine is being switched",
     await page.js(`(async () => {
-      const el = document.querySelector('[data-select="harness"]');
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, "claude");
-      el.dispatchEvent(new Event("change", { bubbles: true }));
+      document.querySelector('[data-model-group="claude"] [data-model-option]').click();
       await new Promise((r) => setTimeout(r, 0));
       const send = document.querySelector('[data-action="send"]');
-      return [send.disabled, send.innerText.trim()];
+      return [send.disabled, send.dataset.busy ?? ""];
     })()`),
-    [true, "切换中…"]
+    [true, "true"]
   );
-  await page.until(`document.querySelector('[data-select="harness"]').value === "claude" &&
-    !document.querySelector('[data-select="harness"]').disabled`, "claude chosen");
+  await page.until(`document.querySelector('[data-action="model-picker"]').dataset.harness === "claude" &&
+    !document.querySelector('[data-action="model-picker"]').disabled`, "claude chosen");
   await typeDraft("第三个引擎");
   await page.enter();
   await answered(3);
@@ -5310,7 +5381,7 @@ async function checkWorkbenchSessions(): Promise<void> {
     page.until(`document.querySelector('${bar} [data-host="strict-approve"]:not(:disabled)') &&
       document.querySelector('${bar} .host-approval-title').innerText.includes(${JSON.stringify(what)})`, `question about ${what}`);
   // P2 fix: a runtime refusal under standard policy must vanish immediately when policy_version moves.
-  await choose("model", "nonexistent-before-policy-change");
+  await askForMissing();
   await page.until(`document.querySelector("[data-runtime-error]")`, "refusal shown under standard policy");
   // Chosen while the project is standard, and still in the form when it is not any more.
   const taskEngine = '[data-form="task"] [aria-label="执行引擎"]';
@@ -5329,6 +5400,7 @@ async function checkWorkbenchSessions(): Promise<void> {
     await page.count("[data-runtime-error]"),
     0
   );
+  await page.js(`window.wovra.v2AliasesDelete("e2e-gone")`);
   await openDrawer(page, "workers");
   await page.until(`document.querySelector('${taskEngine}').value === "codex"`, "another engine in the form");
   equal(
@@ -5477,8 +5549,10 @@ async function checkWorkbenchSessions(): Promise<void> {
   await project("标准");
   await page.until(`!document.querySelector('${bar}')`, "question withdrawn");
   await open(sid);
-  const resend = '[data-turn-status="cancelled"] [data-action="resend-turn"]';
-  await page.until(`document.querySelector('${resend}')`, "message ended by the change");
+  // A refused message further up can be put back too, so the one ended by the change is found by its text.
+  const endedByChange = `[...document.querySelectorAll('[data-turn-status="cancelled"]')].find((t) => t.innerText.includes("策略变化前的问题") && t.querySelector('[data-action="resend-turn"]'))`;
+  await page.until(`!!${endedByChange}`, "message ended by the change");
+  const resend = `[data-turn="${await page.js<string>(`${endedByChange}.dataset.turn`)}"] [data-action="resend-turn"]`;
   await new Promise((r) => setTimeout(r, 1500));
   equal("approval: a change of policy executes nothing", await engineRuns(), runs);
   await answered(4);
@@ -5507,16 +5581,19 @@ async function checkWorkbenchSessions(): Promise<void> {
   await open("main");
   await shown("只属于 main 的草稿");
   await page.until(`document.querySelector("[data-needs-runtime]")`, "guidance");
-  check("no engine: it says what to do", (await page.text("[data-needs-runtime]")).includes("选择引擎和模型"));
+  check("no engine: it says what to do", (await page.text("[data-needs-runtime]")).includes("先选择模型"));
   equal("no engine: the button is off", await page.js(`document.querySelector('[data-action="send"]').disabled`), true);
+  await page.click('[data-needs-runtime] [data-action="choose-model"]');
   equal(
     "no engine: the menu asks for one, and offers none that cannot be used",
-    await page.js(`(() => {
-      const el = document.querySelector('[data-select="harness"]');
-      return [el.value, el.selectedOptions[0].innerText, el.querySelector('[value="antigravity"]').disabled, el.querySelector('[value="codex"]').disabled];
-    })()`),
-    ["", "选择引擎…", true, false]
+    [
+      await page.text('[data-action="model-picker"]'),
+      await page.count('[data-model-group="antigravity"]'),
+      await page.count('[data-model-group="codex"]'),
+    ],
+    ["选择模型", 0, 1]
   );
+  await closeModels(page);
   const runsBefore = await engineRuns();
   await page.click(COMPOSER);
   await page.enter();
@@ -6230,24 +6307,34 @@ async function checkHistoryImport(): Promise<void> {
   await openSession(longSession);
   await page.until(`document.querySelector('[data-imported-turn="130"]')`, "the last imported turn");
   equal("history: it opens at its end", await page.count('[data-imported-turn="0"]'), 0);
+  // P2 #10: the way to earlier messages stays on one line in the smallest window.
+  const sizeBefore = page.win.getSize() as [number, number];
+  page.win.setSize(900, 560);
+  await page.until(`window.innerWidth <= 920`, "smallest window");
+  const loadOlderH = await page.js<number>(
+    `Math.round(document.querySelector('[data-action="load-older"]')?.getBoundingClientRect().height ?? 0)`
+  );
+  check("layout: 900x560 load-older is a single line", loadOlderH > 0 && loadOlderH <= 36, loadOlderH);
+  page.win.setSize(...sizeBefore);
+  await page.until(`window.innerWidth >= ${sizeBefore[0] - 20}`, "window size restored");
   for (let n = 0; n < 6 && !(await page.count('[data-imported-turn="0"]')); n++) {
     await page.js(`document.querySelector(".timeline").scrollTop = 0`);
-    await page.until(`!document.querySelector('[data-action="load-older"]').innerText.includes("加载中")`, "a page before");
+    await page.until(`!document.querySelector('[data-action="load-older"]')?.innerText.includes("加载中")`, "a page before");
     await sleep(250);
   }
   // Rows keep their place when others come before them, so the top is still to be scrolled to.
   const readToStart = () =>
-    page.js<{ turn: number; head: string }>(`(async () => {
+    page.js<{ turn: number; atStart: boolean }>(`(async () => {
       document.querySelector(".timeline").scrollTop = 0;
       await new Promise((r) => setTimeout(r, 200));
       return {
         turn: Number(document.querySelector("[data-imported-turn]")?.dataset.importedTurn ?? -1),
-        head: document.querySelector("[data-imported-head]")?.innerText ?? "",
+        atStart: document.querySelector("[data-imported-head]")?.dataset.atStart === "true",
       };
     })()`);
   let start = await readToStart();
-  for (let n = 0; n < 20 && !(start.turn === 0 && start.head.includes("已到开头")); n++) start = await readToStart();
-  check("history: its first turn is reached", start.turn === 0 && start.head.includes("共 131 轮，已到开头"), start);
+  for (let n = 0; n < 20 && !(start.turn === 0 && start.atStart); n++) start = await readToStart();
+  check("history: its first turn is reached", start.turn === 0 && start.atStart, start);
   check("history: all of it can be read back to the beginning", true);
 
   // ---- going on with one
@@ -6267,21 +6354,15 @@ async function checkHistoryImport(): Promise<void> {
     };
   })()`);
   equal("history: it is shown like the rest, with where it is from", timeline, {
-    source: "导入自 Claude Code · 已脱敏", secret: false, markup: 0, code: true,
+    source: "导入自 Claude Code", secret: false, markup: 0, code: true,
   });
-  const choose = (name: string, value: string) =>
-    page.js(`(() => {
-      const el = document.querySelector('[data-select="${name}"]');
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, "${value}");
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    })()`);
-  await choose("harness", "codex");
-  await page.until(`document.querySelector('[data-select="harness"]').value === "codex" && document.querySelector('[data-handoff-state="pending"]')`, "handoff of an imported conversation");
+  await chooseModel(page, "codex");
+  await page.until(`document.querySelector('[data-action="model-picker"]').dataset.harness === "codex" && document.querySelector('[data-handoff-state="pending"]')`, "handoff of an imported conversation");
   await page.click(COMPOSER);
   await page.type("接着刚才的登录修复，还差什么？");
   await page.enter();
   await page.until(`document.querySelector('[data-turn-status="completed"], [data-turn-status="failed"]')`, "an answer", 30_000);
-  const reply = await page.js<string>(`document.querySelector("[data-turn] .card-body").innerText`);
+  const reply = await page.js<string>(`document.querySelector("[data-turn] [data-turn-answer]").innerText`);
   check("continue: another engine goes on with what was imported", /^codex \S+ \S+ with-handoff$/.test(reply), reply);
   const packet = await page.js<string>(`window.wovra.v2SessionSwitches("${login}").then(async (r) =>
     (await window.wovra.v2GetHandoff(r.switches.find((s) => s.handoff_id).handoff_id)).handoff.rendered_prompt)`);
@@ -6559,13 +6640,9 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
     );
 
     // 2. Unlock Composer "协同" mode + test template save/delete via REAL UI + plan.parse preflight
-    const teamModeBtn = '[data-work-mode="team"]';
-    await page.until(
-      `document.querySelector('${teamModeBtn}') && !document.querySelector('${teamModeBtn}').disabled`,
-      "composer team mode unlocked"
-    );
+    await page.click('[data-action="composer-add"]');
+    await page.click('[data-work-mode="team"]');
     check("phase6: Composer 协同 mode is unlocked and enabled on local Home", true);
-    await page.click(teamModeBtn);
     await page.until(`document.querySelector('[data-team-composer-bar="true"]')`, "team composer bar mounted");
 
     // Open team drawer -> template manager -> save custom project template through UI!
@@ -6625,16 +6702,99 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
     const blockedText = await page.text('[data-team-preflight="blocked"]');
     check(
       "phase6: plan.parse blocks unresolved alias & missing auth without silent fallback",
-      blockedText.includes("绝不静默替换模型") &&
+      blockedText.includes("不会换成别的模型") &&
         (await page.count('[data-action="preflight-open-accounts"]')) === 1,
       blockedText
     );
+    equal(
+      "phase6: why roles cannot work is told once, for all roles it holds for",
+      [
+        blockedText.split("不能使用这个模型").length - 1,
+        blockedText.split("登录账号").length - 1,
+        blockedText.includes("引擎"),
+        blockedText.includes("没有找到「ghost-nonexistent」"),
+      ],
+      [1, 1, false, true]
+    );
+
+    // What several models are about to do can be read in full before they start, with the models,
+    // the scope and the limits beside it, also in the smallest window.
+    const setGoal = (goal: string) =>
+      page.js(`(() => {
+        const ta = document.querySelector('${COMPOSER}');
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+        setter.call(ta, ${JSON.stringify(goal)});
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+        // Asked at once, before anything had time to fetch the plan for the new text.
+        return new Promise((r) => queueMicrotask(() => r(document.querySelector('[data-action="send"]').disabled)));
+      })()`);
+    /** The plan in the smallest window: which of its parts are cut off or covered. */
+    const hiddenParts = () =>
+      page.js<string[]>(`(() => {
+        const col = document.querySelector(".session-col").getBoundingClientRect();
+        const parts = {
+          content: "[data-plan-content]", models: "[data-preflight-role]", scope: "[data-plan-scope]",
+          limit: "[data-plan-limit]", send: '[data-action="send"]', branch: "[data-composer-branch]",
+        };
+        return Object.entries(parts).filter(([, sel]) => {
+          const el = document.querySelector(sel);
+          if (!el) return true;
+          const r = el.getBoundingClientRect();
+          if (r.top < col.top || r.bottom > col.bottom + 1) return true;
+          return [r.top + 3, r.bottom - 3].some((y) => {
+            const top = document.elementFromPoint(r.x + Math.min(20, r.width / 2), y);
+            return !(top && (el.contains(top) || top.contains(el)));
+          });
+        }).map(([name]) => name);
+      })()`);
+    const planSize = page.win.getSize() as [number, number];
+    page.win.setSize(900, 560);
+    await page.until(`window.innerWidth <= 920`, "smallest window for the plan");
+    const planned = (text: string) =>
+      page.until(
+        `document.querySelector('[data-team-preflight="ok"] [data-plan-content]')?.textContent.includes(${JSON.stringify(text)})`,
+        `plan with ${text}`
+      );
+    const LAST = "最后总结修改和测试结果";
+    await setGoal(`用 e2e-neon 实现，用 e2e-astra 审查。${"覆盖首次加载、向下滚动、空列表和重试。".repeat(12)}\n\n${LAST}`);
+    await planned(LAST);
+    await page.click('[data-plan-content] [data-action="toggle-full-text"]');
+    const wholePlan = await page.js<{ whole: boolean; reached: boolean }>(`(() => {
+      const list = document.querySelector("[data-plan-content]");
+      const text = list.querySelector(".cv-clamped-text");
+      list.scrollTop = list.scrollHeight;
+      const l = list.getBoundingClientRect(), t = text.getBoundingClientRect();
+      return {
+        whole: text.scrollHeight <= text.clientHeight + 1 && text.innerText.trim().endsWith(${JSON.stringify(LAST)}),
+        reached: t.bottom <= l.bottom + 1,
+      };
+    })()`);
+    equal("phase6: a long plan can be read to its end before it starts", wholePlan, { whole: true, reached: true });
+    equal("phase6: beside a long plan nothing is cut off at 900x560", await hiddenParts(), []);
+
+    const steps = ["首次加载", "分页触发", "空列表", "连续触底", "断网重试", "切换订阅源", "缓存失效", "切换主题"];
+    equal(
+      "phase6: a goal whose plan is not on screen yet cannot be started",
+      await setGoal(`用 e2e-neon 实现以下任务，用 e2e-astra 审查。\n${steps.map((s) => `- 覆盖${s}的测试`).join("\n")}`),
+      true
+    );
+    await planned(steps[7]!);
+    equal("phase6: beside eight tasks nothing is cut off at 900x560", await hiddenParts(), []);
+
+    const counted = "用 e2e-neon 实现 3 个功能，用 e2e-astra 审查";
+    await setGoal(counted);
+    await planned("第 3 项");
+    const countedText = await page.js<string>(`document.querySelector("[data-plan-content]").textContent`);
+    equal(
+      "phase6: numbered tasks are named in the user's language and the goal is told once",
+      [countedText.includes("Feature"), countedText.split(counted).length - 1],
+      [false, 1]
+    );
+    page.win.setSize(...planSize);
+    await page.until(`window.innerWidth >= ${planSize[0] - 20}`, "window size after the plan");
 
     // Now select our saved valid template chip and type a real team goal -> preflight passes!
-    await page.until(
-      `document.querySelector('[data-team-template="${savedTplId}"]')`,
-      "saved template chip present in composer"
-    );
+    await page.click('[data-action="team-template-menu"]');
     await page.click(`[data-team-template="${savedTplId}"]`);
     await page.js(`(() => {
       const ta = document.querySelector('${COMPOSER}');
@@ -6647,6 +6807,13 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       "preflight passed with valid template bindings"
     );
     check("phase6: valid preset template passes plan.parse preflight cleanly", true);
+
+    const planText = await page.text('[data-team-preflight="ok"]');
+    check(
+      "phase6: before it starts the plan names the models, and what they can and cannot change",
+      ["规划", "实现", "审查", "GPT Listed", "独立副本", "main 分支保持不变", "发布前要你批准"].every((t) => planText.includes(t)),
+      planText
+    );
 
     // Screenshot 01: Composer in Team mode + presets + preflight box (1440x900 dark)
     await phase6Shot(page, "01-team-composer-presets-dark.png");
@@ -6762,17 +6929,20 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
           if (!el) return 0;
           const st = getComputedStyle(el);
           const fg = parseRgb(st.color);
-          const bg = parseRgb(st.backgroundColor);
+          // The text stands on the first surface behind it that is not transparent.
+          let on = el;
+          while (on.parentElement && /, 0\\)$/.test(getComputedStyle(on).backgroundColor)) on = on.parentElement;
+          const bg = parseRgb(getComputedStyle(on).backgroundColor);
           const [hi, lo] = [lum(fg), lum(bg)].sort((a, b) => b - a);
           return (hi + 0.05) / (lo + 0.05);
         };
         return {
-          pillRatio: ratio(document.querySelector('.team-status-pill.ok')),
-          nodeRatio: ratio(document.querySelector('.team-pipe-node.done')),
+          pillRatio: ratio(document.querySelector('[data-team-overview] .cv-feature-state[data-tone="ok"]')),
+          nodeRatio: ratio(document.querySelector('[data-team-overview] .cv-feature-mark[data-tone="ok"]')),
         };
       })()`);
       check(
-        "phase6 (P2 #6): light theme success pill & pipeline node contrast >= 4.5:1",
+        "phase6 (P2 #6): light theme finished item state & mark contrast >= 4.5:1",
         lightContrast.pillRatio >= 4.5 && lightContrast.nodeRatio >= 4.5,
         lightContrast
       );
@@ -6792,9 +6962,20 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       `window.innerWidth <= 920 && window.innerHeight <= 580 && document.querySelector('[data-right-drawer]')?.dataset.overlay === "false"`,
       "resized to 900x560 narrow viewport and settled non-overlay layout"
     );
+    // The panes make room one after the other: measure once the composer keeps its place.
+    await page.js(`(async () => {
+      const at = () => JSON.stringify(document.querySelector('[data-action="send"]')?.getBoundingClientRect());
+      for (let same = 0, last = at(), n = 0; same < 5 && n < 60; n++) {
+        await new Promise((r) => setTimeout(r, 50));
+        const now = at();
+        same = now === last ? same + 1 : 0;
+        last = now;
+      }
+    })()`);
     const narrowAudit = await page.js<{
       overflowX: boolean;
       composerOverlap: boolean;
+      composerRects: number[][];
       composerClipped: boolean;
       hostInspectHit: boolean;
       hostApproveVisible: boolean;
@@ -6817,28 +6998,21 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         return Boolean(hit && (hit === el || el.contains(hit) || hit.contains(el)));
       };
 
-      const modeGroup = document.querySelector('.mode-pill-group');
       const sendBtn = document.querySelector('[data-action="send"]');
-      const runtimeDock = document.querySelector('[data-runtime-dock]');
-      const composerRow = document.querySelector('.composer-row');
-      let composerOverlap = false;
-      let composerClipped = false;
-      if (modeGroup && sendBtn) {
-        const mr = modeGroup.getBoundingClientRect();
-        const sr = sendBtn.getBoundingClientRect();
-        if (overlaps(mr, sr)) composerOverlap = true;
-        if (mr.bottom > vh + 1 || sr.bottom > vh + 1 || sr.right > vw + 1) composerClipped = true;
-        if (runtimeDock) {
-          const dr = runtimeDock.getBoundingClientRect();
-          if (dr.width > 0 && dr.height > 0 && overlaps(mr, dr)) composerOverlap = true;
-        }
-      } else if (composerRow) {
-        composerClipped = true;
-      }
+      const addBtn = document.querySelector('[data-action="composer-add"]');
+      const composerControls = [
+        addBtn,
+        document.querySelector('[data-action="team-mode-off"]'),
+        document.querySelector('[data-action="team-template-menu"]'),
+        sendBtn,
+      ];
+      const rects = composerControls.filter(Boolean).map((e) => e.getBoundingClientRect());
+      const composerOverlap = rects.some((a, i) => rects.some((b, j) => i < j && overlaps(a, b)));
+      const composerClipped =
+        rects.length < composerControls.length || rects.some((r) => r.bottom > vh + 1 || r.right > vw + 1);
 
       const hostInspect = document.querySelector('[data-host="team-inspect-diff"]');
       const hostApprove = document.querySelector('[data-host="team-approve-integration"]');
-      const teamModeBtn = document.querySelector('[data-work-mode="team"]');
       const steerInput = document.querySelector('[data-input="worker-steer"]');
       const msgBox = document.querySelector('.team-worker-messages');
       const msgRect = msgBox ? msgBox.getBoundingClientRect() : { height: 0, top: 0, bottom: 0 };
@@ -6855,10 +7029,11 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       return {
         overflowX: document.documentElement.scrollWidth > vw + 2,
         composerOverlap,
+        composerRects: rects.map((r) => [r.left, r.top, r.right, r.bottom].map(Math.round)),
         composerClipped,
         hostInspectHit: hitSelf(hostInspect),
         hostApproveVisible,
-        teamModeHit: hitSelf(teamModeBtn),
+        teamModeHit: hitSelf(document.querySelector('[data-action="team-mode-off"]')),
         sendHit: hitSelf(sendBtn),
         steerHit: hitSelf(steerInput),
         workerMsgHeight: Math.round(msgRect.height),

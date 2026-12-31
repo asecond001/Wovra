@@ -277,7 +277,7 @@ async function capture(app) {
       try {
         if (error) throw error;
         await resize(width, height);
-        await verify?.();
+        const checks = await verify?.();
         await js("document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))))");
         const image = await wc.capturePage();
         const file = [name, mode, width + "x" + height].join("-") + ".png";
@@ -287,7 +287,9 @@ async function capture(app) {
         write(path.join(env.SHOTS_OUTPUT, file), png);
         const layout = await js(`(() => {
           const positions = {};
-          for (const sel of ['.session-col','.timeline-inner','.cv-box','.cv-plan','[data-plan-scope]','[data-team-preflight]', '[data-action="send"]','.cv-mentions','[role="menu"]','.md-code-pre']) {
+          for (const sel of ['.session-col','.timeline-inner','.cv-box','.cv-plan','[data-plan-scope]','[data-team-preflight]',
+            '[data-plan-content]','.cv-roles','[data-plan-limit]','[data-composer-branch]','[data-team-overview]',
+            '[data-action="send"]','.cv-mentions','[role="menu"]','.md-code-pre']) {
             const el = document.querySelector(sel);
             if (!el) continue;
             const { x,y,width,height } = el.getBoundingClientRect();
@@ -295,7 +297,7 @@ async function capture(app) {
           }
           return positions;
         })()`);
-        result.shots.push({ ...info, file, layout });
+        result.shots.push({ ...info, file, layout, checks });
       } catch (err) {
         result.missing.push({ ...info, reason: String(err) });
         console.warn(mode, name, width, String(err));
@@ -442,12 +444,37 @@ async function capture(app) {
   ].join("\n\n");
   await scene("long-draft", () => type(longText),
     () => wait(element(composer) + "?.value === " + json(longText), "complete draft"));
-  await scene("long-mention", async () => {}, async () => {
-    await type(longText + "\n@");
-    await see('[data-mention-popover]');
-    await sleep(300);
-  });
-  await safe(() => key("Escape", 27));
+  // Exercise both directions including wraparound, checking the visible hit target after every key.
+  async function mentions(name, text) {
+    await scene(name, async () => {}, async () => {
+      await type(text + "\n@");
+      await see('[data-mention-popover] [role="option"]');
+      await sleep(550);
+      const options = await js('document.querySelectorAll("[data-mention-popover] [role=option]").length');
+      const trace = [];
+      for (let i = 0; i <= options * 2; i++) {
+        if (i) {
+          if (i <= options) await key("ArrowDown", 40);
+          else await key("ArrowUp", 38);
+          await sleep(65);
+        }
+        trace.push(await js(`(() => {
+          const list = document.querySelector("[data-mention-popover]");
+          const active = list.querySelector('[aria-selected="true"]');
+          const c = document.querySelector(".session-col").getBoundingClientRect();
+          const l = list.getBoundingClientRect(), a = active.getBoundingClientRect();
+          return { index: [...list.querySelectorAll("[role=option]")].indexOf(active),
+            visible: l.top >= c.top && l.bottom <= c.bottom && a.top >= l.top && a.bottom <= l.bottom &&
+              [a.top + 2, a.bottom - 2].every(y => active.contains(document.elementFromPoint(a.x + a.width / 2, y))) };
+        })()`));
+      }
+      return { options, trace };
+    });
+    await scene(name + "-last", () => key("ArrowUp", 38),
+      () => see('[data-mention-popover] [role="option"]:last-child[aria-selected="true"]'));
+    await safe(() => key("Escape", 27));
+  }
+  await mentions("long-mention", longText);
   await safe(() => type(""));
 
   for (const [name, text, trigger] of [
@@ -498,16 +525,18 @@ async function capture(app) {
   }
   await scene("team-blocked", () => plan("用 ghost-nonexistent 实现分页加载，再用 claude/claude-opus-4-6 审查", "blocked"));
   await scene("team-plan", () => plan("用 neon 实现文章列表的分页加载，完成后用 codex 审查"));
+  await mentions("team-mention", "用 neon 实现文章列表的分页加载，完成后用 codex 审查。\n" + longText);
+  const scrollPlan = async () => {
+    await see("[data-plan-content]");
+    await js('(() => {const list=document.querySelector("[data-plan-content]"); list.scrollTop=list.scrollHeight})()');
+    await sleep(120);
+  };
   await scene("team-long", () => plan("用 neon 实现以下任务，完成后用 codex 审查。\n" + longText));
+  await scene("team-long-end", () => click("[data-plan-content] " + action("toggle-full-text")), scrollPlan);
   const steps = ["首次加载", "分页触发", "空列表", "连续触底", "断网重试", "切换订阅源", "缓存失效", "切换主题"];
   await scene("team-list", () => plan("用 neon 实现以下任务，完成后用 codex 审查。\n" +
     steps.map((s) => "- 覆盖" + s + "的测试").join("\n")));
-  await scene("team-list-scope", async () => {
-    await js(element("[data-plan-scope]") + '.scrollIntoView({block:"center"})');
-  }, async () => {
-    await js(element("[data-plan-scope]") + '.scrollIntoView({block:"center"})');
-    await sleep(200);
-  });
+  await scene("team-list-scope", async () => {}, scrollPlan);
   await safe(() => type(""));
   await safe(() => click(action("team-mode-off") + ',[data-work-mode="auto_code"]'));
   if (storyId) await safe(() => select(storyId));
@@ -559,6 +588,31 @@ async function capture(app) {
     await enableTeam();
     await plan("用 codex 实现文章列表的分页加载，完成后用 codex 审查");
   });
+  // Try a real mouse click during the debounce interval. Use the isolated high-sensitivity
+  // project and never confirm any operation. Record the daemon's team count on both sides.
+  const counted = "用 codex 实现 6 个功能：搜索、收藏、置顶、取消订阅、导入、导出，完成后用 codex 审查。";
+  const teamCount = async () => (await api("v2TeamList", { session_id: blank })).teams.length;
+  await scene("team-counted", async () => {}, async () => {
+    await plan("用 codex 实现文章列表的分页加载，完成后用 codex 审查");
+    await see(action("send") + ":enabled");
+    const before = await teamCount();
+    await js('(() => {const e=' + element(composer) + ';e.focus();e.select()})()');
+    const start = performance.now();
+    await cdp("Input.insertText", { text: counted });
+    const { x,y,disabled,state } = await js(`(() => {
+      const btn = document.querySelector('[data-action="send"]'), r = btn.getBoundingClientRect();
+      return {x:r.x+r.width/2,y:r.y+r.height/2,disabled:btn.disabled,
+        state:document.querySelector('[data-team-preflight]')?.dataset.teamPreflight};
+    })()`);
+    for (const type of ["mousePressed","mouseReleased"]) {
+      await cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+    }
+    const clickMs = Math.round(performance.now() - start);
+    await see('[data-team-preflight="ok"] [data-plan-content]', 5000);
+    await sleep(300);
+    return { before, after: await teamCount(), clickMs, disabled, state,
+      ready: await has(action("send") + ":enabled"), text: await js(element("[data-plan-content]") + ".innerText") };
+  });
   await scene("team-approval", async () => {
     await see('[data-team-preflight="ok"]');
     await click(action("send"));
@@ -566,6 +620,17 @@ async function capture(app) {
     await dismiss("close-right-drawer", drawer);
     await see('[data-team-guide="awaiting_approval"]', 6000);
   }, () => see('[data-team-guide="awaiting_approval"]'));
+  await scene("team-overview", async () => {}, async () => {
+    await see("[data-team-overview]");
+    await js(element("[data-team-overview]") + '.scrollIntoView({block:"start"})');
+    await sleep(180);
+    return { text: await js(element("[data-team-overview]") + ".innerText") };
+  });
+  await scene("team-overview-end", async () => {}, async () => {
+    await see('[data-team-guide="awaiting_approval"]');
+    await js(element("[data-team-overview]") + '.scrollIntoView({block:"end"})');
+    await sleep(180);
+  });
   await safe(async () => {
     const id = await js('document.querySelector("[data-team-overview]")?.dataset.teamOverview');
     if (id) await api("v2TeamCancel", id, "Visual review complete");
