@@ -126,7 +126,7 @@ test("mention popover keeps keyboard selection isolated from mouse hover (P2 #7)
   const fs = await import("node:fs");
   const path = await import("node:path");
   const src = fs.readFileSync(
-    path.resolve(process.cwd(), "src/renderer/SessionPanel.tsx"),
+    path.resolve(process.cwd(), "src/renderer/Composer.tsx"),
     "utf8"
   );
   const start = src.indexOf('data-mention-popover="true"');
