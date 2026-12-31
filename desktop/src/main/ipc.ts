@@ -45,6 +45,8 @@ export const testHooks: {
   /** The reply has been read from wovrad, the page has not received it yet. */
   afterQuery?: () => Promise<void>;
   afterList?: () => Promise<void>;
+  /** Replaces what wovrad listed, before it is checked. */
+  memoryList?: (raw: unknown) => unknown;
   afterProposal?: () => Promise<void>;
   /** Sees what is about to be written to the memories. May fail instead. */
   memoryWrite?: (method: "propose" | "approve" | "delete") => void;
@@ -227,9 +229,8 @@ export function registerIpcHandlers(): void {
           scope: await resolveScope(p.scope, s),
           title: p.title,
           content: p.content,
-          source: "user_direct",
           proposed_by: "user",
-          allowed_models: ["codex"],
+          ...(p.policy ?? { source: "user_direct", allowed_models: ["codex"] }),
         })
       )
     );
@@ -284,7 +285,10 @@ export function registerIpcHandlers(): void {
   handle("wovra:m1:listMemories", 1, async (cursor) => {
     const params = page(cursor);
     const found = contract.memoryPage(
-      await withDaemon((s) => s.m1.m1Call("m1.memory.list", params))
+      await withDaemon(async (s) => {
+        const raw = await s.m1.m1Call("m1.memory.list", params);
+        return testHooks.memoryList ? testHooks.memoryList(raw) : raw;
+      })
     );
     await testHooks.afterList?.();
     return found;

@@ -70,7 +70,7 @@ export interface SettingsModalProps extends RetiredProps {
   onOnboardingChange?: (next: V2OnboardingStatus) => void;
   onRefreshHome?: () => Promise<V2HomeStatus | null>;
   onRefreshOnboardingAndHome?: () => Promise<void>;
-  onOpenLanding?: (expectedSessionId?: number) => void;
+  onOpenLanding?: (expectedSessionId?: number, step?: 1 | 2) => void;
   updaterState: UpdaterState | null;
   /** Without both of these the row is left out. */
   appearance?: Appearance;
@@ -338,7 +338,6 @@ export function SettingsModal({
             fleetError={fleetError}
             onRefreshFleet={onRefreshFleet}
             onStatus={onStatus}
-            onChangeHome={onOpenLanding ? () => onOpenLanding(modalSessionId) : undefined}
           />
         );
     }

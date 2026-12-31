@@ -84,8 +84,8 @@ function Decision({
 }) {
   return (
     <div className="set-decision" data-m2="decision">
+      <strong data-m2="decision-device">{name}</strong>
       <div className="set-decision-text">
-        <strong data-m2="decision-device">{name}</strong>
         <span data-m2="decision-roles">
           {roles.length > 0
             ? `可以${ROLE_OPTIONS.filter((o) => roles.includes(o.role))

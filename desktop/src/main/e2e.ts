@@ -8,7 +8,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { app, clipboard, dialog, powerMonitor, type BrowserWindow } from "electron";
 import protobuf from "protobufjs";
-import type { M3FleetStatus, M3TaskSubmitResult, DaemonRoleMode, GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest } from "../shared/types";
+import type { M3FleetStatus, M3TaskSubmitResult, DaemonRoleMode, GraphDetail, GraphSummary, LayoutConfig, M1Overview, PluginManifest, V2HomeStatus } from "../shared/types";
 import { SAFE_LAYOUT } from "../shared/layout";
 import { testHooks } from "./ipc";
 import {
@@ -356,6 +356,12 @@ async function checkSecurity(page: Page): Promise<void> {
     ["forged workspace", `m1ProposeMemory({scope:{kind:"project",workspace_id:"x"},title:"t",content:"c"})`],
     ["project of another scope", `m1ProposeMemory({scope:{kind:"user",project_id:"x"},title:"t",content:"c"})`],
     ["forged source", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",source:"user_direct"})`],
+    ["models that are no list", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{allowed_models:"codex",source:"user_direct",confidence:0.9}})`],
+    ["a model that is no text", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{allowed_models:[1],source:"user_direct",confidence:0.9}})`],
+    ["too many models", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{allowed_models:Array(65).fill("m"),source:"user_direct",confidence:0.9}})`],
+    ["overlong model", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{allowed_models:["m".repeat(201)],source:"user_direct",confidence:0.9}})`],
+    ["policy without models", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{source:"user_direct",confidence:0.9}})`],
+    ["unknown memory source", `m1ProposeMemory({scope:{kind:"user"},title:"t",content:"c",policy:{allowed_models:[],source:"root",confidence:0.9}})`],
     [
       "task path traversal",
       `m1CreateTask({title:"t",prompt:"p",allowed_paths:["../x"],engine:"codex"})`,
@@ -1324,6 +1330,186 @@ async function checkMemoryEdits(page: Page): Promise<void> {
     testHooks.memoryWrite = undefined;
     testHooks.afterList = undefined;
   }
+
+  // A long, expanded memory in a small window: what went wrong is seen, also after the list was read again.
+  const longText = `${"小窗里编辑很长的记忆，提示也要看得到。\n".repeat(40)}尾`;
+  const longId = await add("小窗提示", longText);
+  const longRow = `[data-memory="${longId}"]`;
+  const settled = async () => {
+    await page.until(
+      `!document.querySelector('${longRow} [data-memory-text]') || document.querySelector('${longRow} [data-memory-text]').textContent === ${JSON.stringify(longText)}`,
+      "read again in full"
+    );
+    await sleep(2_500); // at least one more poll of the overview
+    return page.js<boolean>(`(() => {
+      const r = document.querySelector('${longRow} [data-memory-problem]').getBoundingClientRect();
+      const v = document.querySelector(".settings-content-body").getBoundingClientRect();
+      return r.height > 0 && r.top >= v.top && r.bottom <= v.bottom;
+    })()`);
+  };
+  const size = page.win.getContentSize();
+  page.win.setContentSize(900, 560);
+  await page.until(`window.innerHeight <= 580`, "small window");
+  try {
+    await page.click(`${longRow} [data-action="toggle-memory"]`);
+    await page.until(`document.querySelector('${longRow} [data-memory-text]').dataset.clamp === "false"`, "expanded");
+    const seen: Record<string, boolean> = {};
+    testHooks.memoryWrite = () => {
+      throw new Error("ERR_STORAGE: disk full");
+    };
+    await edit(longId, longText, "一");
+    await save();
+    await problem(longId);
+    seen.unsaved = await settled();
+    testHooks.memoryWrite = (method) => {
+      if (method !== "approve") return;
+      testHooks.afterList = async () => {
+        throw new Error("ERR_STORAGE: read failed");
+      };
+    };
+    await save();
+    await problem(longId);
+    testHooks.afterList = undefined;
+    testHooks.memoryWrite = undefined;
+    await add("小窗提示", "又多了一条，列表会重新读取"); // moves everything below it
+    await page.until(`document.querySelector('${longRow} [data-memory-text]')`, "both listed");
+    seen.both = await settled();
+    testHooks.memoryWrite = undefined;
+    await edit(longId, longText, "二");
+    testHooks.memoryList = (raw) => {
+      for (const m of (raw as { memories: Stored[] }).memories) if (m.id === longId) m.content = "别处改过";
+      return raw;
+    };
+    await save();
+    await problem(longId);
+    seen.conflict = await settled();
+    testHooks.memoryList = undefined;
+    await page.click(`${longRow} .set-form .set-actions button`);
+    equal("memory: in a small window every problem of an edit stays in view", seen, { unsaved: true, both: true, conflict: true });
+  } finally {
+    testHooks.memoryWrite = undefined;
+    testHooks.memoryList = undefined;
+    testHooks.afterList = undefined;
+  }
+  for (const m of await stored("小窗提示")) await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: m.id }));
+  page.win.setContentSize(size[0], size[1]);
+  await page.until(`window.innerWidth === ${size[0]}`, "size restored");
+
+  // An edit changes the text only: not who may read it, nor what else is known of it.
+  type Whole = Stored & { allowed_models: string[]; source: string; confidence: number; scope: unknown; expires_at_ms: number | null };
+  const all = async () =>
+    ((await withDaemon((s) => s.m1.m1Call("m1.memory.list", { limit: 100 }))) as { memories: Whole[] }).memories;
+  const besides = (m: Whole) => [m.title, m.scope, m.allowed_models, m.source, m.confidence, m.expires_at_ms];
+  const fresh = await add("新建的范围", "新建的记忆仍用默认范围");
+  equal("memory: a new one gets the same models as before", (await all()).find((m) => m.id === fresh)?.allowed_models, ["codex"]);
+  await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: fresh }));
+
+  const project = { kind: "project", project_id: resolveConfig().workspace };
+  const made = async (key: string, fields: Record<string, unknown>): Promise<Whole> => {
+    const p = (await withDaemon((s) =>
+      s.m1.m1Call("m1.memory.propose", { id: `e2e-${key}`, scope: { kind: "user" }, title: key, content: `范围 ${key}`, source: "user_direct", ...fields })
+    )) as { id: string; version: number; content_digest: string };
+    await withDaemon((s) =>
+      s.m1.m1Call("m1.memory.approve", { proposal_id: p.id, expected_version: p.version, expected_digest: p.content_digest })
+    );
+    const m = (await all()).find((x) => x.content === `范围 ${key}`)!;
+    await page.until(`document.querySelector('[data-memory="${m.id}"] [data-action="edit-memory"]:not(:disabled)')`, `${key} listed`);
+    return m;
+  };
+  for (const [what, key, fields] of [
+    ["several models", "several", { allowed_models: ["gpt-5.4", "codex", "claude-opus-4-6"], source: "lead_proposal", confidence: 0.3 }],
+    ["any model", "any", { allowed_models: [], scope: project, title: "" }],
+    ["one model other than codex", "one", { allowed_models: ["claude-opus-4-6"], scope: project, source: "worker_proposal", confidence: 0.55 }],
+    ["text of a website", "web", { allowed_models: [], scope: project, source: "web_content" }],
+  ] as [string, string, Record<string, unknown>][]) {
+    const before = await made(key, fields);
+    equal(`memory: ${what} is what was stored`, before.allowed_models, fields.allowed_models);
+    await edit(before.id, before.content, " 已改");
+    await save();
+    await page.until(`!document.querySelector('[data-memory="${before.id}"]')`, "old text replaced");
+    const after = (await all()).filter((m) => m.content.startsWith(before.content));
+    equal(`memory: an edit leaves everything but the text (${what})`, after.map((m) => [m.content, besides(m)]), [
+      [`${before.content} 已改`, besides(before)],
+    ]);
+    for (const m of after) await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: m.id }));
+  }
+
+  const guarded = await made("guarded", { content: `范围 guarded`, allowed_models: ["codex", "gpt-5.4"] });
+  const listed = (change: (m: Record<string, unknown>) => void) => {
+    testHooks.memoryList = (raw) => {
+      for (const m of (raw as { memories: Record<string, unknown>[] }).memories) if (m.id === guarded.id) change(m);
+      return raw;
+    };
+  };
+  const writes: string[] = [];
+  testHooks.memoryWrite = (method) => void writes.push(method);
+  try {
+    const refusal = async (): Promise<boolean> => {
+      await page.click(`[data-memory="${guarded.id}"] [data-action="edit-memory"]`);
+      await page.until(
+        `document.querySelector('[data-memory="${guarded.id}"] [data-memory-problem]') && document.querySelector('[data-memory="${guarded.id}"] [data-action="edit-memory"]:not(:disabled)')`,
+        "the refusal is shown"
+      );
+      return page.js<boolean>(`!document.querySelector('[data-memory-input="edit"]')`);
+    };
+    // Between two refusals an edit that opens removes the message of the first.
+    const reset = async () => {
+      testHooks.memoryList = undefined;
+      testHooks.afterList = undefined;
+      await page.click(`[data-memory="${guarded.id}"] [data-action="edit-memory"]`);
+      await page.until(`document.querySelector('[data-memory-input="edit"]')`, "editor open");
+      await page.click(`[data-memory="${guarded.id}"] .set-form .set-actions button`);
+    };
+    testHooks.afterList = async () => {
+      throw new Error("ERR_STORAGE: read failed");
+    };
+    check("memory: no editor without the full text (read fails)", await refusal());
+    await reset();
+    listed((m) => {
+      m.content = String(m.content).slice(0, 4);
+      m.content_truncated = true;
+    });
+    check("memory: no editor without the full text (shortened)", await refusal());
+    await reset();
+    listed((m) => delete m.allowed_models);
+    check("memory: no editor without the models", await refusal());
+    await reset();
+    listed((m) => (m.allowed_models = ["codex", 7]));
+    check("memory: no editor if the models cannot be written back", await refusal());
+    await reset();
+
+    await edit(guarded.id, guarded.content, "改");
+    listed((m) => (m.allowed_models = ["codex"]));
+    await save();
+    await problem(guarded.id);
+    check(
+      "memory: models changed elsewhere during the edit stop it",
+      await page.js<boolean>(`document.querySelector('[data-action="save-memory-edit"]').disabled`)
+    );
+    equal("memory: none of this wrote anything", writes, []);
+    testHooks.memoryList = undefined;
+    await page.click(`[data-memory="${guarded.id}"] .set-form .set-actions button`);
+
+    // What was saved differs in its models: the old one is not deleted.
+    testHooks.memoryWrite = (method) => {
+      if (method === "approve") {
+        testHooks.memoryList = (raw) => {
+          for (const m of (raw as { memories: Whole[] }).memories) if (m.id !== guarded.id) m.allowed_models = ["codex"];
+          return raw;
+        };
+      }
+      check("memory: nothing is deleted while the models differ", method !== "delete");
+    };
+    await edit(guarded.id, guarded.content, "再改");
+    await save();
+    await problem(guarded.id);
+    check("memory: the old one stays if the models were not kept", (await all()).some((m) => m.id === guarded.id));
+  } finally {
+    testHooks.memoryList = undefined;
+    testHooks.memoryWrite = undefined;
+    testHooks.afterList = undefined;
+  }
+  for (const m of await stored("guarded")) await withDaemon((s) => s.m1.m1Call("m1.memory.delete", { memory_id: m.id }));
 
   // Deleted in another window while it is being edited: the draft stays, nothing is brought back.
   const other = await add("别处删除", text);
@@ -3278,6 +3464,38 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
       "m2 ui: conversations are listed under their project",
       await page.js<boolean>(`[...document.querySelectorAll('[data-m2-pairing="pair-iphone-1"] [data-m2-session]')].every((e) => e.closest("[data-m2-project]"))`)
     );
+    // The longest name wovrad takes has to be read to its end next to the button.
+    const longest = `${"Wovra-Editorial-MacBook-".repeat(5).slice(0, 118)}-7`;
+    const decision = (row: string) =>
+      page.js<{ name: string; whole: boolean; inView: boolean }>(`(() => {
+        const body = document.querySelector(".settings-content-body");
+        const box = document.querySelector('${row} [data-m2="decision"]');
+        const item = box.closest(".set-item");
+        const v = body.getBoundingClientRect();
+        const name = box.querySelector('[data-m2="decision-device"]');
+        const seen = (e) => {
+          const r = e.getBoundingClientRect();
+          return r.height > 0 && r.top >= v.top && r.bottom <= v.bottom && r.left >= v.left && r.right <= v.right;
+        };
+        return {
+          name: name.textContent,
+          whole: name.scrollHeight <= name.clientHeight && name.scrollWidth <= name.clientWidth && getComputedStyle(name).webkitLineClamp === "none",
+          // At its top and at its end.
+          inView: ["start", "end"].every((block) => {
+            item.scrollIntoView({ block });
+            return [name, ...box.querySelectorAll('[data-m2="decision-roles"], [data-m2="decision-access"], button')].every(seen);
+          }),
+        };
+      })()`);
+    page.win.setContentSize(900, 560);
+    await page.until(`window.innerHeight <= 580`, "small window");
+    sim.pending_pairings[0].device_name = longest;
+    await page.until(`document.querySelector('[data-m2="decision-device"]')?.textContent === ${JSON.stringify(longest)}`, "long name shown");
+    equal("m2 ui: a name of 120 bytes is whole next to the approval in a small window", [Buffer.byteLength(longest), await decision('[data-m2-pairing="pair-iphone-1"]')], [
+      120,
+      { name: longest, whole: true, inView: true },
+    ]);
+    sim.pending_pairings[0].device_name = "Alice 的 iPhone";
     await page.click('[data-m2-pairing="pair-iphone-1"] [data-m2-session="main"]');
     await page.until(
       `document.querySelector('[data-m2-pairing="pair-iphone-1"] [data-m2="empty-sessions-note"]')`,
@@ -3306,6 +3524,13 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
 
     // P0-2: Switching device to `all` requires secondary confirmation checkbox before save enables!
     await page.click('[data-m2-device="dev-iphone-1"] [data-action="m2-edit-access"]');
+    const paired = sim.devices.find((d) => d.device_id === "dev-iphone-1")!;
+    paired.name = longest;
+    await page.until(`document.querySelector('[data-m2="decision-device"]')?.textContent === ${JSON.stringify(longest)}`, "long name shown");
+    equal("m2 ui: and next to a change of what it may see", await decision('[data-m2-device="dev-iphone-1"]'), { name: longest, whole: true, inView: true });
+    paired.name = "Alice 的 iPhone";
+    page.win.setContentSize(1440, 900);
+    await page.until(`window.innerWidth >= 1400`, "size restored");
     await page.click('[data-m2-device="dev-iphone-1"] [data-m2-access-mode="all"]');
     equal(
       "m2 ui: mode=all requires explicit secondary confirmation before save",
@@ -3751,9 +3976,7 @@ async function checkM3FleetAndBackup(): Promise<void> {
       ["另一台设备接管", "只能查看"].every((t) => sealedText.includes(t)),
       sealedText
     );
-    await globalSealed.click('[data-action="m3-change-home"]');
-    await globalSealed.until(`document.querySelector('[data-modal="landing"]')`, "choice of where conversations are kept");
-    check("m3 ui: a sealed copy leads to the choice of another device", true);
+    equal("m3 ui: a sealed copy offers nothing that leads nowhere", await globalSealed.count('[data-panel="fleet"] button'), 0);
     await globalSealed.close();
     sim.home_mode = "restored_read_only";
 
@@ -3764,15 +3987,16 @@ async function checkM3FleetAndBackup(): Promise<void> {
       "M3 restored_read_only host alert"
     );
 
-    // 1. The page names the old device and offers no step that would not work from here.
+    // 1. The page says where to go on, without internal names, and offers no step that would not work.
+    const restoredText = await page.text('[data-host="m3-home-mode-alert"]');
     equal(
-      "m3 ui: a restored copy names the old device, says it is read-only and hands out no commands",
+      "m3 ui: a restored copy says it is read-only and where to go on, without IDs or commands",
       [
-        (await page.text('[data-m3="origin-home-id"]')).trim(),
-        (await page.text('[data-host="m3-home-mode-alert"]')).includes("只能查看"),
+        ["只能查看", "原来的设备"].every((t) => restoredText.includes(t)),
+        ["home-", "备份"].some((t) => restoredText.includes(t)),
         await page.count('[data-panel="fleet"] pre, [data-panel="fleet"] button, [data-panel="fleet"] input'),
       ],
-      ["home-old-mac", true, 0]
+      [true, false, 0]
     );
     // P0-8: the call itself takes no other device, and nothing without a proof.
     const confirm = (id: string, epoch: number, proof: object) =>
@@ -4725,6 +4949,10 @@ async function checkDaemonRoles(): Promise<number> {
     "paired-remote"
   );
 
+  const elsewhere = {
+    home_mode: "remote_self_hosted_home",
+    remote: { device_id: "home-elsewhere", display_name: "书房电脑", lan_addr: "127.0.0.1:9", home_cert_fp: "a".repeat(64) },
+  };
   const cfg = resolveConfig();
   const embedded = await withDaemon(async (s) => s.identity());
   disconnect();
@@ -4775,6 +5003,7 @@ async function checkDaemonRoles(): Promise<number> {
     check("test Home is offline before paired startup", await origin.waitForLaunchedExit());
   }
 
+  const { home_cert_fp: pairedWith } = JSON.parse(fs.readFileSync(identityFile, "utf8")) as { home_cert_fp: string };
   try {
     process.env.WOVRA_REMOTE_HOME_IDENTITY = identityFile;
     process.env.WOVRA_SOCKET_PATH = `${cfg.socketPath}.paired`;
@@ -4809,11 +5038,81 @@ async function checkDaemonRoles(): Promise<number> {
       });
       await page.until(`document.querySelector('[data-bubble="e2e-paired-offline"]')`, "paired replica refresh");
       equal("paired polling keeps the replica online without local overview", await page.count('[data-host="connection"]'), 0);
+
+      await page.js(`window.wovra.v2OnboardingSkipLocal({ continue_setup: true })
+        .then(() => window.wovra.v2OnboardingSetHomeMode(${JSON.stringify({ ...elsewhere, remote: { ...elsewhere.remote, home_cert_fp: pairedWith } })}))`);
+      // There is no top bar in this mode, only the shortcut.
+      await page.js(`window.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true }))`);
+      await page.until(`document.querySelector('[data-modal="settings"]')`, "settings open by shortcut");
+      await openSettings(page, "devices");
+      await page.until(`document.querySelector("[data-home-activation]")?.innerText.includes("书房电脑")`, "the device conversations are kept on");
+      equal(
+        "home: started for another device, settings name it and offer no change",
+        [
+          (await page.text("[data-home-activation]")).startsWith("对话保存在"),
+          await page.count("[data-home-activation] button"),
+          await page.count('[data-home-not-switched], [data-action="home-use-this-computer"], [data-action="home-setup-relay"], [data-action="open-landing-from-settings"]'),
+        ],
+        [true, 0, 0]
+      );
     } finally {
       await page.close();
       const pid = paired.launchedPid();
       if (pid !== null) process.kill(pid);
       check("paired test daemon exited", await paired.waitForLaunchedExit());
+    }
+  } finally {
+    disconnect();
+    restoreEnv();
+  }
+
+  // Another device was chosen, yet Wovra runs for this computer: the choice has no effect.
+  try {
+    process.env.WOVRA_SOCKET_PATH = `${cfg.socketPath}.chosen`;
+    process.env.WOVRA_DB = path.join(dir, "chosen", "replica.db");
+    const local = await withDaemon(async (s) => s);
+    const v2 = <T>(method: string, params: Record<string, unknown> = {}) =>
+      withDaemon((s) => s.m1.m1Call(method, params)) as Promise<T>;
+    await v2("v2.onboarding.skip_local", { continue_setup: true });
+    await v2("v2.onboarding.set_home_mode", { home_mode: "local_embedded_home" });
+    await v2("v2.onboarding.complete");
+    await v2("v2.home.configure_relay", {
+      relay_url: "ws://127.0.0.1:9",
+      allow_insecure_loopback: true,
+      enabled: true,
+      start_home: false,
+    });
+    const page = await Page.open("embedded-home");
+    try {
+      const relayBefore = (await v2<V2HomeStatus>("v2.home.status")).relay;
+      await page.js(`window.wovra.v2OnboardingSetHomeMode(${JSON.stringify(elsewhere)})`);
+      await openSettings(page, "devices");
+      await page.until(`document.querySelector("[data-home-not-switched]")`, "the choice without effect");
+      equal(
+        "home: a device that was only chosen is said not to be connected",
+        [
+          (await page.text("[data-home-not-switched] .set-row-text")).trim(),
+          await page.count("[data-home-activation]"),
+          (await v2<{ sessions: unknown[] }>("v2.session.list", {})).sessions.length > 0,
+        ],
+        ["没有连接到「书房电脑」，对话仍保存在这台电脑上", 0, true]
+      );
+      await page.click('[data-action="home-use-this-computer"]');
+      await page.until(`!document.querySelector("[data-home-not-switched]")`, "back to this computer");
+      const after = await v2<V2HomeStatus>("v2.home.status");
+      check("home: the relay was there to be lost", relayBefore?.url.includes("127.0.0.1:9") === true && relayBefore.enabled, relayBefore);
+      equal(
+        "home: using this computer again keeps the relay as it was",
+        [after.home_mode, after.home_activation.state, after.relay?.url, after.relay?.enabled, after.relay?.allow_insecure_loopback, after.lan_access, after.autostart],
+        ["local_embedded_home", "active", relayBefore?.url, true, true, false, false]
+      );
+      await page.until(`document.querySelector('[data-action="home-generate-pairing-payload"]') && document.querySelector('[data-action="home-disable-relay"]')`, "devices can be paired again");
+      equal("home: nothing is said once it is this computer", (await page.text('[data-panel="home-relay"]')).includes("保存在"), false);
+    } finally {
+      await page.close();
+      const pid = local.launchedPid();
+      if (pid !== null) process.kill(pid);
+      check("daemon with the choice exited", await local.waitForLaunchedExit());
     }
   } finally {
     disconnect();
@@ -7207,6 +7506,18 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   // 1. Open Settings -> Devices & Home Relay management panel
   await page.click('[data-action="open-settings-devices"]');
   await page.until(`document.querySelector('[data-panel="home-relay"]')`, "home-relay panel mounted");
+
+  await page.until(`document.querySelector('[data-action="home-generate-pairing-payload"]')`, "this computer's own settings shown");
+  equal(
+    "phase4: where conversations are kept is no matter while it is this computer",
+    [
+      (await page.text('[data-panel="home-relay"]')).includes("对话保存在"),
+      await page.count('[data-home-not-switched]'),
+      await page.count('[data-action="m2-home-start"], [data-action="m2-home-stop"]'),
+      await page.count('[data-action="home-setup-relay"]'),
+    ],
+    [false, 0, 1, 1]
+  );
 
   // 2a. Verify P1 #2: main-process OAuth authorize opener refuses arbitrary URLs and unbound attemptIds
   const oauthUrlRefused = await page.js<string>(

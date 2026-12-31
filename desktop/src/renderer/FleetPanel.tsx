@@ -13,15 +13,12 @@ export function FleetPanel({
   fleet,
   fleetError,
   onRefreshFleet,
-  onChangeHome,
 }: {
   fleet: M3FleetStatus | null;
   fleetError: string | null;
   onRefreshFleet: () => Promise<M3FleetStatus | null>;
   /** App.tsx passes it to every panel. Nothing here has anything to report. */
   onStatus?: (text: string) => void;
-  /** Opens the choice of where conversations are kept. */
-  onChangeHome?: () => void;
 }) {
   const refresh = useRef(onRefreshFleet);
   refresh.current = onRefreshFleet;
@@ -55,28 +52,12 @@ export function FleetPanel({
       )}
       {mode === "restored_read_only" && (
         <Notice data-host="m3-home-mode-alert" data-m3-home-mode={mode}>
-          与其他设备共用的对话已从备份恢复，在这台电脑上只能查看。要继续这些对话，请使用旧设备
-          {fleet?.old_home_id && <strong data-m3="origin-home-id"> {fleet.old_home_id}</strong>}。
+          与其他设备共用的对话在这台电脑上只能查看。要继续这些对话，请使用原来的设备。
         </Notice>
       )}
       {mode === "sealed" && (
-        <Notice
-          data-host="m3-home-mode-alert"
-          data-m3-home-mode={mode}
-          actions={
-            onChangeHome && (
-              <button
-                type="button"
-                className="set-btn"
-                data-action="m3-change-home"
-                onClick={onChangeHome}
-              >
-                更改
-              </button>
-            )
-          }
-        >
-          与其他设备共用的对话已由另一台设备接管，在这台电脑上只能查看。要继续使用，请改为连接那台设备。
+        <Notice data-host="m3-home-mode-alert" data-m3-home-mode={mode}>
+          与其他设备共用的对话已由另一台设备接管，在这台电脑上只能查看。要继续这些对话，请使用那台设备。
         </Notice>
       )}
       {fleet && !readOnly && fleet.home_scope === "remote" && (

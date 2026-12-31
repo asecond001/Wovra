@@ -71,6 +71,10 @@ const withLineBreaksOf = (original: string, text: string) =>
     ? text.replace(/\r?\n/g, "\r\n")
     : text;
 
+/** Everything of a memory that an edit must leave as it was. */
+const kept = (m: Pick<MemoryEntry, "title" | "scope" | "policy" | "expires_at_ms">) =>
+  JSON.stringify([m.title, m.scope, m.policy, m.expires_at_ms]);
+
 /** How an edit ended when it was not simply saved. `at` is the memory it is shown with. */
 interface EditProblem {
   at: string;
@@ -175,6 +179,7 @@ export function MemoryPanel({
   refresh: () => Promise<unknown>;
   onStatus: (text: string) => void;
 }) {
+  const root = useRef<HTMLDivElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<{
@@ -414,7 +419,9 @@ export function MemoryPanel({
     setProblem(null);
     try {
       const { entry } = await findMemory(id);
-      if (entry) {
+      if (entry && !entry.policy) {
+        setProblem({ at: id, text: "没有读到这条记忆的完整信息，暂时不能编辑" });
+      } else if (entry) {
         setEditing({ base: entry, content: entry.content, conflict: false });
       } else {
         await refresh().catch(() => undefined);
@@ -436,37 +443,45 @@ export function MemoryPanel({
     base: MemoryEntry,
     content: string
   ): Promise<{ closed: boolean; conflict?: boolean; problem?: EditProblem; done?: string }> => {
-    const kept = (text: string, err?: unknown) => ({
+    const unsaved = (text: string, err?: unknown) => ({
       closed: false,
       problem: { at: base.id, text, detail: err === undefined ? undefined : errorText(err) },
     });
-    const both = (text: string, err?: unknown) => ({ ...kept(text, err), closed: true });
+    const both = (text: string, err?: unknown) => ({ ...unsaved(text, err), closed: true });
     const same = (now: MemoryEntry | null) =>
       now !== null &&
       now.version === base.version &&
-      now.title === base.title &&
+      kept(now) === kept(base) &&
       now.content === base.content;
 
     const target = scopeInput(base.scope, overview.workspace_id);
-    if (!target) return kept("这条记忆不能修改");
+    if (!target || !base.policy) return unsaved("这条记忆不能修改");
     try {
       if (!same((await findMemory(base.id)).entry)) {
         return {
-          ...kept("这条记忆已在别处修改或删除，没有保存。请复制需要的内容，取消后重新编辑"),
+          ...unsaved("这条记忆已在别处修改或删除，没有保存。请复制需要的内容，取消后重新编辑"),
           conflict: true,
         };
       }
     } catch (err) {
-      return kept("无法核对原来的内容，没有保存，请重试", err);
+      return unsaved("无法核对原来的内容，没有保存，请重试", err);
     }
 
-    const title = base.title || [...content.trim().split("\n")[0].trim()].slice(0, 40).join("");
     invalidate();
     let p;
     try {
-      p = await window.wovra.m1ProposeMemory({ scope: target, title, content });
+      p = await window.wovra.m1ProposeMemory({
+        scope: target,
+        title: base.title,
+        content,
+        policy: base.policy,
+      });
     } catch (err) {
-      return kept("没有保存，原来的记忆还在，请重试", err);
+      return unsaved("没有保存，原来的记忆还在，请重试", err);
+    }
+    if (p.status === "pending" && (kept(p) !== kept(base) || p.content !== content)) {
+      await window.wovra.m1RejectProposal(p.id, p.version).catch(() => undefined);
+      return unsaved("保存会改变这条记忆的使用范围，没有保存，原来的记忆还在");
     }
     if (p.status === "pending") {
       let failed: unknown = null;
@@ -481,11 +496,11 @@ export function MemoryPanel({
       }
       if (p.status === "pending") {
         await window.wovra.m1RejectProposal(p.id, p.version).catch(() => undefined);
-        return kept("没有保存，原来的记忆还在，请重试", failed ?? undefined);
+        return unsaved("没有保存，原来的记忆还在，请重试", failed ?? undefined);
       }
     }
     if (p.status === "deduplicated") {
-      return kept(
+      return unsaved(
         p.linked_memory_id === base.id
           ? "只有大小写或首尾空白不同，没有保存"
           : "已有相同的记忆，没有保存"
@@ -495,12 +510,7 @@ export function MemoryPanel({
     const savedId = p.linked_memory_id;
     try {
       const saved = savedId ? (await findMemory(savedId)).entry : null;
-      if (
-        !saved ||
-        saved.content !== content ||
-        saved.title !== title ||
-        JSON.stringify(saved.scope) !== JSON.stringify(base.scope)
-      ) {
+      if (!saved || saved.content !== content || kept(saved) !== kept(base)) {
         return both("新内容没有完整保存，这条旧内容没有删除。请核对，如有两条请删除一条");
       }
       if (!same((await findMemory(base.id)).entry)) {
@@ -595,15 +605,28 @@ export function MemoryPanel({
     ...known.map((p) => [p.project_id, p.name] as const),
     ...(project ? [[project.project_id, project.name] as const] : []),
   ]);
-  const kept = memories.filter((m) => !m.deleted && !m.logical_deleted && !gone.has(m.id));
+  const saved = memories.filter((m) => !m.deleted && !m.logical_deleted && !gone.has(m.id));
   // What is being edited stays, or a deletion elsewhere would take the user's own words along.
   const shown =
-    editing && !kept.some((m) => m.id === editing.base.id) ? [editing.base, ...kept] : kept;
-  // Saving can add a row above it, so it is brought back into view when it moves too.
-  const problemRow = problem ? shown.findIndex((m) => m.id === problem.at) : -1;
+    editing && !saved.some((m) => m.id === editing.base.id) ? [editing.base, ...saved] : saved;
+  // The list goes on changing after it appeared: rows are added and texts are read in full. It is
+  // kept in view through all of that, until the user moves on.
   useEffect(() => {
-    if (problem) document.querySelector("[data-memory-problem]")?.scrollIntoView({ block: "nearest" });
-  }, [problem, problemRow]);
+    const panel = root.current;
+    if (!problem || !panel) return;
+    const show = () =>
+      panel.querySelector("[data-memory-problem]")?.scrollIntoView({ block: "nearest" });
+    const observer = new ResizeObserver(show);
+    const stop = () => observer.disconnect();
+    show();
+    observer.observe(panel);
+    const moves = ["wheel", "pointerdown", "keydown", "touchmove"];
+    for (const type of moves) window.addEventListener(type, stop, { capture: true, passive: true });
+    return () => {
+      stop();
+      for (const type of moves) window.removeEventListener(type, stop, { capture: true });
+    };
+  }, [problem]);
   const problemNotice = problem && (
     <Notice tone="error" data-memory-problem detail={problem.detail}>
       {problem.text}
@@ -611,7 +634,7 @@ export function MemoryPanel({
   );
 
   return (
-    <div className="set set-panel" data-panel="memory">
+    <div ref={root} className="set set-panel" data-panel="memory">
       {problem && !shown.some((m) => m.id === problem.at) && problemNotice}
       {pending.length > 0 && (
         <Section title="等待确认">
@@ -775,6 +798,7 @@ export function MemoryPanel({
               below={
                 draft === null ? (
                   <>
+                    {problem?.at === m.id && problemNotice}
                     <p className="set-text" data-memory-text data-clamp={clamped}>
                       {m.content_truncated ? `${m.content}…` : m.content}
                     </p>
@@ -810,7 +834,6 @@ export function MemoryPanel({
                         删除「{m.title || "未命名"}」？删除后无法找回。
                       </Confirm>
                     )}
-                    {problem?.at === m.id && problemNotice}
                   </>
                 ) : (
                   <div className="set-form">
