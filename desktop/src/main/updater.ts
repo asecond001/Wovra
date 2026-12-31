@@ -431,7 +431,7 @@ class UpdaterService {
       // `app.getVersion()` is Electron's own version when started without our package.
       return packageVersion();
     } catch {
-      return "0.3.0";
+      return "0.3.1";
     }
   }
 
