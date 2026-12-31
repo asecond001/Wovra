@@ -288,7 +288,7 @@ test("diffState strictly gates cleanVerified and preserves tracked non-unified/s
   assert.deepEqual(subRes.trackedStatusShort, [" M libs/sub"]);
   assert.equal(subRes.totalChangedCount, 1);
   assert.equal(subRes.untrackedFiles.length, 0);
-  assert.match(subRes.source.title, /跟踪变更/);
+  assert.match(subRes.source.title, /部分变更未显示/);
 });
 
 test("diffState flags incomplete & lists omitted tracked items when normal file + submodule change together (Round 5 P1 #2)", () => {
@@ -316,7 +316,7 @@ test("diffState flags incomplete & lists omitted tracked items when normal file 
   assert.equal(mixedRes.origin, "workspace");
   assert.equal(mixedRes.source.state, "incomplete");
   assert.deepEqual(mixedRes.omittedTrackedStatusShort, [" M libs/sub"]);
-  assert.match(mixedRes.warning ?? "", /1 项已跟踪变更未在 unified diff 中完整展示/);
+  assert.match(mixedRes.warning ?? "", /1 项变更未完整展示差异/);
 
   // When ALL tracked items ARE covered by unified diff, omittedTrackedStatusShort is empty and state is complete
   const coveredSnap = gitSnap({

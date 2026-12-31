@@ -36,6 +36,7 @@ import {
   inspectRebindSelections,
   isPendingInputActionRequiredError,
   isScopedResponseFresh,
+  isTeamManagedGraph,
   isWorkerEventForActiveProject,
   listTeamsWithFrameFallback,
   MAX_REVIEW_FINDINGS_DISPLAY,
@@ -50,6 +51,7 @@ import {
   rebindComboKey,
   resolveSelectedTeamId,
   sha256HexBytes,
+  TEAM_STATUS_META,
   teamIntegrationCandidateKey,
   teamStoreReducer,
   upsertTeamInList,
@@ -1339,7 +1341,7 @@ test("P1 #1 & P1 #4: ADR-002 approval requires full 5-tuple + mandatory digest +
     currentDiffGen: 7,
   });
   assert.equal(noDiffPanel.ready, false);
-  assert.match(noDiffPanel.blockReason ?? "", /自定义布局未包含可显示的 Diff 面板/);
+  assert.match(noDiffPanel.blockReason ?? "", /未包含变更面板/);
 
   // Round 2 P1 #1 Case 2: Custom layout with Diff tab present but inactive -> blocked until activated!
   const inactiveDiffLayout: LayoutConfig = {
@@ -1385,7 +1387,7 @@ test("P1 #1 & P1 #4: ADR-002 approval requires full 5-tuple + mandatory digest +
     currentDiffGen: 7,
   });
   assert.equal(mountFailed.ready, false);
-  assert.match(mountFailed.blockReason ?? "", /CodeMirror 6 尚未成功挂载/);
+  assert.match(mountFailed.blockReason ?? "", /尚未加载完成/);
 
   // Mutating ONLY expected_target_sha or test_digest MUST invalidate old review proof!
   const targetMoved = checkTeamIntegrationApproval({
@@ -1922,8 +1924,8 @@ test("teamState guards paired-remote, validates templates & IPC args, and maps u
   assert.ok(decs.includes("accept_candidate"));
   assert.ok(decs.includes("cancel"));
 
-  assert.match(describeTeamError("ERR_CAS_CONFLICT: target moved"), /CAS 冲突.*ERR_CAS_CONFLICT/);
-  assert.match(describeTeamError("ERR_POLICY_CHANGED: stale policy"), /安全策略版本已变更/);
+  assert.match(describeTeamError("ERR_CAS_CONFLICT: target moved"), /合并已中止.*ERR_CAS_CONFLICT/);
+  assert.match(describeTeamError("ERR_POLICY_CHANGED: stale policy"), /安全策略已变更/);
 
   const summary = planBlockingSummary({
     project_id: "proj-1",
@@ -1941,5 +1943,13 @@ test("teamState guards paired-remote, validates templates & IPC args, and maps u
     requires_approval: false,
     missing_providers: [],
   });
-  assert.match(summary ?? "", /绝不会静默替换模型/);
+  assert.match(summary ?? "", /不会自动替换模型/);
+});
+
+test("isTeamManagedGraph checks GraphSummary.team_id directly", () => {
+  assert.equal(TEAM_STATUS_META.awaiting_integration.label, "等待你批准发布");
+  assert.equal(isTeamManagedGraph({ team_id: "team-9" }), true);
+  assert.equal(isTeamManagedGraph({ team_id: null }), false);
+  assert.equal(isTeamManagedGraph(null), false);
+  assert.equal(isTeamManagedGraph(undefined), false);
 });

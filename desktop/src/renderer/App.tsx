@@ -4165,6 +4165,7 @@ export function App() {
                 diffCount={changedFiles.length}
                 teamCount={activeTeamCount}
                 workerCount={activeWorkerCount}
+                hasNonBuiltinPlugins={(overview?.plugins ?? []).some((p) => p.id !== "wovra.worker-metrics" && !p.id.startsWith("builtin."))}
                 onSelectTab={setDrawerTab}
                 onClose={() => setDrawerOpen(false)}
                 onResizeWidth={setDrawerWidth}

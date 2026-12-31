@@ -25,35 +25,25 @@ export function DeclarativePluginPane({
   onCreateDraft,
 }: DeclarativePluginPaneProps) {
   const shown = pluginId ? plugins.filter((p) => p.id === pluginId) : plugins;
-  const locked = plugins.filter((p) => !shown.includes(p));
+  if (shown.length === 0) return null;
+
   return (
     <div className="wv plugin-pane wv-stack">
-      <div className="host-note" data-host="plugin-policy">
-        外部扩展安装已锁定：M1 仅展示内置清单，来源、签名与摘要校验开放前不接受外部安装。
-      </div>
-      {shown.length === 0 && (
-        <div className="wv-empty">布局引用的扩展 {pluginId ?? ""} 未安装，此处保留占位。</div>
-      )}
       {shown.map((plugin) => {
         const blocked = pluginBlock(plugin);
         return (
           <div key={plugin.id} className="wv-stack" data-plugin={plugin.id}>
             <div className="wv-card wv-stack">
-              <div>
-                <div className="wv-title">{plugin.name}</div>
-                <div className="wv-mono wv-note">
-                  {plugin.id}@{plugin.version}
-                </div>
-              </div>
-              <p className="wv-sub">{plugin.description}</p>
+              <div className="wv-title">{plugin.name}</div>
+              {plugin.description && <p className="wv-sub">{plugin.description}</p>}
               <div className="host-identity-box host-perm-row" aria-label="扩展权限" role="group">
                 {plugin.permissions.map((perm) => (
                   <span key={perm} className="host-perm-pill">
-                    已授权:{perm}
+                    已授权：{perm}
                   </span>
                 ))}
                 {plugin.permissions.length === 0 && (
-                  <span className="host-perm-pill">未授予任何权限</span>
+                  <span className="host-perm-pill">无权限</span>
                 )}
               </div>
             </div>
@@ -62,25 +52,24 @@ export function DeclarativePluginPane({
                 {blocked}
               </div>
             ) : (
-              plugin.panels.map((panel) => (
-                <div key={panel.id} className="wv-card wv-stack" data-panel-kind={panel.kind}>
-                  <div className="wv-title">
-                    {panel.title} <span className="wv-mono wv-note">{panel.kind}</span>
+              plugin.panels.map((panel) => {
+                const view = projectPanel(plugin, panel, graph);
+                if (view.kind === "empty") return null;
+                return (
+                  <div key={panel.id} className="wv-card wv-stack" data-panel-kind={panel.kind}>
+                    <div className="wv-title">{panel.title}</div>
+                    <Panel
+                      view={view}
+                      onInspectDiff={onInspectDiff}
+                      onCreateDraft={onCreateDraft}
+                    />
                   </div>
-                  <Panel
-                    view={projectPanel(plugin, panel, graph)}
-                    onInspectDiff={onInspectDiff}
-                    onCreateDraft={onCreateDraft}
-                  />
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         );
       })}
-      {locked.length > 0 && (
-        <div className="wv-note">另有 {locked.length} 个扩展未在此布局中打开</div>
-      )}
     </div>
   );
 }
@@ -90,7 +79,7 @@ function Panel({
   onInspectDiff,
   onCreateDraft,
 }: {
-  view: PanelView;
+  view: Exclude<PanelView, { kind: "empty" }>;
   onInspectDiff: DeclarativePluginPaneProps["onInspectDiff"];
   onCreateDraft: DeclarativePluginPaneProps["onCreateDraft"];
 }) {
@@ -101,16 +90,14 @@ function Panel({
           {view.reason}
         </div>
       );
-    case "empty":
-      return <div className="wv-note">{view.text}</div>;
     case "task-list":
       return (
         <div className="wv-rows">
           {view.rows.map((r) => (
             <div key={r.id} className="wv-line" data-plugin-task={r.id}>
               <span>{r.title}</span>
-              <span className="wv-pill" data-tone={describeStatus(r.status).tone} title={r.status}>
-                {describeStatus(r.status).text} ×{r.runs}
+              <span className="wv-pill" data-tone={describeStatus(r.status).tone}>
+                {describeStatus(r.status).text}
               </span>
             </div>
           ))}
@@ -120,7 +107,7 @@ function Panel({
       return (
         <>
           <div className="wv-note">
-            总预留 {view.reserved} / {view.limit} units
+            已预留 {view.reserved} / {view.limit}
           </div>
           <div className="wv-bars">
             {view.bars.map((b) => (
@@ -129,7 +116,7 @@ function Panel({
                 <div className="bar-track">
                   <div className="bar-fill" style={{ width: `${b.percent}%` }} />
                 </div>
-                <span className="wv-mono">{b.units}u</span>
+                <span className="wv-mono">{b.units}</span>
               </div>
             ))}
           </div>
@@ -144,8 +131,8 @@ function Panel({
                 <div>{c.id}</div>
                 <div className="wv-mono wv-note">{c.files.join(", ")}</div>
               </div>
-              <button className="wv-btn wv-sm" onClick={() => onInspectDiff(c.source)}>
-                查看 Diff
+              <button type="button" className="wv-btn wv-sm" onClick={() => onInspectDiff(c.source)}>
+                查看变更
               </button>
             </div>
           ))}
@@ -174,7 +161,7 @@ function DraftForm({ onCreateDraft }: { onCreateDraft: (text: string) => void })
         value={text}
         maxLength={4000}
         rows={2}
-        aria-label="扩展表单内容"
+        aria-label="草稿内容"
         onChange={(e) => setText(e.target.value)}
       />
       <div className="wv-actions">

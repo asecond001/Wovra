@@ -35,13 +35,13 @@ export interface DiffSource {
   nodeId?: string;
 }
 
-export const DIFF_NOT_READY = "当前尝试尚未产出 Diff。";
+export const DIFF_NOT_READY = "尚无变更";
 
-/** Why a worker's latest attempt has no diff or log to show. */
-export function notReady(n: GraphNodeDetail, what: "Diff" | "日志"): string {
-  const gap = what === "Diff" ? " " : "";
-  if (n.attempt_id === null) return `这个 Worker 还没有运行，没有${gap}${what}。`;
-  return n.status === "running" ? `当前尝试尚未产出${gap}${what}。` : `最近一次尝试没有留下${gap}${what}。`;
+/** Why a task's latest attempt has no change or log to show. */
+export function notReady(n: GraphNodeDetail, what: "Diff" | "日志" | "变更"): string {
+  const label = what === "Diff" ? "变更" : what;
+  if (n.attempt_id === null) return `尚未运行，暂无${label}`;
+  return n.status === "running" ? `尚无${label}` : `本次未产生${label}`;
 }
 
 /**
@@ -54,13 +54,13 @@ export function outdatedReason(source: DiffSource, graph: GraphDetail | null): s
   if ("candidateId" in target) {
     return graph.integration?.candidate_id === target.candidateId
       ? null
-      : "候选已变化，旧 Diff 已丢弃。请从任务图重新打开当前候选。";
+      : "候选已变化，旧变更已丢弃，请从任务重新打开当前候选";
   }
   const node = graph.nodes.find((n) => n.id === nodeId);
   if (node?.attempt_id === target.attemptId) return null;
   return node && !node.ready
-    ? `${notReady(node, "Diff")}上一次尝试的 Diff 已丢弃。`
-    : "这个 Worker 已有新的尝试，旧 Diff 已丢弃。请从任务图重新打开。";
+    ? `${notReady(node, "变更")}，上一次尝试的变更已丢弃`
+    : "已有新的尝试，旧变更已丢弃，请从任务重新打开";
 }
 
 export type PanelView =
@@ -87,11 +87,11 @@ const refused = (reason: string): PanelView => ({ kind: "refused", reason });
 /** Why the whole plugin may not show anything, or null when it may. */
 export function pluginBlock(plugin: PluginManifest): string | null {
   if (!BUILTIN_PLUGINS.includes(plugin.id)) {
-    return "外部扩展在 M1 中保持锁定：来源与签名校验开放前不会渲染";
+    return "外部扩展暂未开放，来源与签名校验开放前不会加载";
   }
   const unknown = plugin.permissions.filter((p) => !KNOWN_PERMISSIONS.includes(p));
   if (unknown.length > 0) return `包含未知权限：${unknown.join(", ")}`;
-  if (!plugin.permissions.includes("openPanel")) return "未授予 openPanel 权限，面板不能打开";
+  if (!plugin.permissions.includes("openPanel")) return "未授予打开面板权限，无法显示";
   return null;
 }
 
@@ -124,7 +124,7 @@ export function projectPanel(
   if (!plugin.permissions.includes("subscribe")) {
     return refused("未授予 subscribe 权限，不提供任务数据");
   }
-  if (!graph) return { kind: "empty", text: "尚无选中的任务图" };
+  if (!graph) return { kind: "empty", text: "尚无选中的任务" };
 
   switch (panel.kind) {
     case "task-list":
@@ -156,14 +156,14 @@ export function projectPanel(
           files: n.changed_files,
           source: nodeDiff(graph.id, n),
         }));
-      return cards.length > 0 ? { kind: "diff-card", cards } : { kind: "empty", text: "暂无候选 Diff" };
+      return cards.length > 0 ? { kind: "diff-card", cards } : { kind: "empty", text: "暂无候选变更" };
     }
   }
 }
 
 export function nodeDiff(graphId: string, n: GraphNodeDetail): DiffSource {
   return {
-    title: `Worker ${n.id} Diff`,
+    title: n.title ? `${n.title} · 变更` : "任务变更",
     nodeId: n.id,
     text: n.diff,
     state: !n.diff_truncated ? "complete" : n.attempt_id ? "preview" : "incomplete",

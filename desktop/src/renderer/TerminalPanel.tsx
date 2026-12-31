@@ -6,12 +6,10 @@ import { withScopedStyleNonce } from "./cspNonce";
 import { errorText } from "./errors";
 import { verifyV2ResponseWorkDir } from "./gitState";
 import { useIme } from "./ime";
-import { useSlidingIndicator } from "./motion";
 import { encodeBase64, plainText, type PtyStore } from "./ptyStore";
 import "./panels.css";
 
 const MAX_LINES = 200;
-const WELCOME = "Wovra 工作区终端：只执行固定的只读 / 工作区安全命令，不经过 shell。";
 const NO_PROJECT = "";
 
 /** Must match `desktop/src/main/ipc.ts` v2PtyResize bounds (`20..400` cols, `5..200` rows). */
@@ -53,9 +51,8 @@ export interface TerminalState {
 }
 
 /**
- * Read-only commands of the active `(projectId, worktreeDir)` on screen. Isolates output
- * history per worktree so switching worktrees inside the same project never mixes command output (P2 #5),
- * and requires a non-empty matching `work_dir` on v2 responses (Round 5 P2 #4, Round 6 P2 #3).
+ * Read-only fallback commands of the active `(projectId, worktreeDir)` on screen.
+ * Isolates output history per worktree and requires a matching `work_dir` on v2 responses.
  */
 export function useTerminal(
   projectId: string | null,
@@ -69,7 +66,7 @@ export function useTerminal(
   const shown = `${projectId ?? NO_PROJECT}::${worktreeDir ?? ""}`;
 
   return {
-    lines: byScope[shown] ?? [WELCOME],
+    lines: byScope[shown] ?? [],
     running,
     clear: () => setByScope((prev) => ({ ...prev, [shown]: [] })),
     run: async (command) => {
@@ -78,7 +75,7 @@ export function useTerminal(
       const append = (more: string[]) =>
         setByScope((prev) => ({
           ...prev,
-          [shown]: [...(prev[shown] ?? [WELCOME]), ...more].slice(-MAX_LINES),
+          [shown]: [...(prev[shown] ?? []), ...more].slice(-MAX_LINES),
         }));
       setRunning(true);
       append([`$ ${cmd}`]);
@@ -91,7 +88,7 @@ export function useTerminal(
         if (projectId !== null) {
           const dirCheck = verifyV2ResponseWorkDir(out, worktreeDir);
           if (!dirCheck.ok) {
-            append([`[工作树校验失败 (${dirCheck.returned})，已丢弃跨目录输出并同步会话]`]);
+            append(["目录校验不一致，已丢弃结果并重新同步"]);
             onWorkDirMismatch?.(dirCheck.returned);
             return false;
           }
@@ -112,14 +109,13 @@ export function useTerminal(
   };
 }
 
-/** What an entry is, by the prefix `useTerminal` gave it. */
 function lineKind(line: string): string | undefined {
   if (line.startsWith("$ ")) return "cmd";
   if (line.startsWith("[DENIED]")) return "denied";
   if (line.startsWith("[stderr]")) return "stderr";
   const exit = /^\[exit (-?\d+)\]$/.exec(line);
   if (exit) return exit[1] === "0" ? "exit-ok" : "exit-bad";
-  return line.startsWith("Wovra 工作区终端") ? "info" : undefined;
+  return undefined;
 }
 
 function readXtermTheme(host: HTMLElement) {
@@ -127,12 +123,13 @@ function readXtermTheme(host: HTMLElement) {
   const bg = cs.getPropertyValue("--terminal-bg").trim() || "#090c12";
   const fg = cs.getPropertyValue("--terminal-fg").trim() || "#e2ecf8";
   const accent = cs.getPropertyValue("--accent").trim() || "#4f7cff";
+  const ring = cs.getPropertyValue("--accent-ring").trim() || "rgba(79, 124, 255, 0.32)";
   return {
     background: bg,
     foreground: fg,
     cursor: accent,
     cursorAccent: bg,
-    selectionBackground: "rgba(79, 124, 255, 0.32)",
+    selectionBackground: ring,
     black: "#151b26",
     red: "#f87171",
     green: "#34d399",
@@ -163,24 +160,22 @@ export function TerminalPanel({
   terminal: TerminalState;
   ptys: PtyStore;
   workspaceDir: string;
-  /** Active session's worktree directory where read-only safe commands execute (P2 #5). */
   worktreeDir?: string | null;
   projectId: string | null;
   projectName: string | null;
 }) {
-  const [mode, setMode] = useState<"safe" | "pty">("safe");
+  const [fallbackSafe, setFallbackSafe] = useState(false);
+  const [ptyUnavailable, setPtyUnavailable] = useState(false);
   const [input, setInput] = useState("");
   const [ptyInput, setPtyInput] = useState("");
   const [ptyBusy, setPtyBusy] = useState(false);
-  const [ptyError, setPtyError] = useState<string | null>(null);
+  const [ptyError, setPtyError] = useState<{ summary: string; detail: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const ime = useIme();
   const ptyIme = useIme();
   const outRef = useRef<HTMLDivElement | null>(null);
   const xtermHostRef = useRef<HTMLDivElement | null>(null);
   const xtermRef = useRef<Terminal | null>(null);
-  const tabsRef = useRef<HTMLDivElement | null>(null);
-  const tabIndicator = useSlidingIndicator(tabsRef, mode);
 
   // Always the terminal of the project on screen. There is no way to reach another one's.
   const view = useSyncExternalStore(ptys.subscribe, () => ptys.view(projectId));
@@ -192,36 +187,38 @@ export function TerminalPanel({
   const ptyAlive = Boolean(pty?.alive);
   const ptyOutput = useMemo(() => plainText(raw), [raw]);
 
-  // Ref for live alive status ONLY (never swaps projectId/ptyId across instances!).
   const aliveRef = useRef(ptyAlive);
   aliveRef.current = ptyAlive;
 
-  // Snapshot of initial buffer at the moment a new `(projectId, activePtyId, activeResetGen)` mounts.
   const initialRawRef = useRef({ raw, totalChars });
   initialRawRef.current = { raw, totalChars };
 
-  // Tracks what has already been written into the currently mounted xterm instance.
   const writtenCharsRef = useRef(0);
 
-  // Half a command typed for one project must not be sent to another.
+  // Half a command typed for one project or worktree must not be sent to another.
   useEffect(() => {
     setInput("");
     setPtyInput("");
     setPtyError(null);
+    setPtyUnavailable(false);
+    setFallbackSafe(false);
   }, [projectId]);
 
-  // Safe mode auto-scroll
+  useEffect(() => {
+    setInput("");
+  }, [worktreeDir]);
+
   useLayoutEffect(() => {
-    if (mode === "safe" && outRef.current) {
+    if (fallbackSafe && outRef.current) {
       outRef.current.scrollTop = outRef.current.scrollHeight;
     }
-  }, [mode, terminal.lines]);
+  }, [fallbackSafe, terminal.lines]);
 
   // Strict `(projectId, activePtyId, activeResetGen)` xterm lifecycle:
   // switching projects, spawning a new PTY, or clearing ALWAYS disposes the old Terminal
   // and creates a fresh isolated instance with immutable `(boundProjectId, boundPtyId)`.
   useEffect(() => {
-    if (mode !== "pty") return;
+    if (fallbackSafe) return;
     const host = xtermHostRef.current;
     if (!host) return;
 
@@ -242,13 +239,12 @@ export function TerminalPanel({
         getComputedStyle(host).getPropertyValue("--font-term").trim() ||
         '"SF Mono", Menlo, Consolas, monospace',
       fontSize: 12.5,
-      lineHeight: 1.4,
+      lineHeight: 1.45,
       scrollback: 5000,
       theme: readXtermTheme(host),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    // Attach document's per-response CSP nonce ONLY while xterm creates its style tags.
     withScopedStyleNonce(() => {
       term.open(host);
     });
@@ -257,7 +253,6 @@ export function TerminalPanel({
     const sendResize = (cols: number, rows: number, attempt = 0, gen?: number) => {
       const myGen = gen ?? ++resizeGen;
       if (attempt === 0) {
-        // Cancel any pending stale retry whenever a newer size arrives (P2 #6).
         window.clearTimeout(retryTimer);
         retryTimer = 0;
       }
@@ -268,7 +263,6 @@ export function TerminalPanel({
       void window.wovra
         .v2PtyResize(boundPtyId, boundProjectId, clamped.cols, clamped.rows)
         .catch(() => {
-          // Drop late failures belonging to a superseded resize generation!
           if (!disposed && aliveRef.current && attempt < 1 && myGen === resizeGen) {
             window.clearTimeout(retryTimer);
             retryTimer = window.setTimeout(() => sendResize(cols, rows, attempt + 1, myGen), 180);
@@ -286,7 +280,6 @@ export function TerminalPanel({
       sendResize(term.cols, term.rows);
     };
 
-    // Replay initial scrollback for THIS `(boundProjectId, boundPtyId)` while suppressing onData echo.
     const snap = initialRawRef.current;
     writtenCharsRef.current = snap.totalChars;
     if (snap.raw) {
@@ -294,24 +287,16 @@ export function TerminalPanel({
       term.write(snap.raw, () => {
         replaying = false;
       });
-    } else if (boundPtyId && aliveRef.current) {
-      // Cleared while PTY is still alive: never mislead the user into thinking Shell stopped (P2 #12).
-      term.write("\x1b[2m屏幕已清空（Shell 仍在运行，直接键入即可继续）。\x1b[0m\r\n");
-    } else {
-      const hint =
-        boundProjectId === null
-          ? "\x1b[2m先在左侧选择一个项目。\x1b[0m"
-          : "\x1b[2m点击「启动 Shell」在这个项目的目录里打开交互式终端。切到别的项目时它会继续运行。\x1b[0m";
-      term.write(hint);
     }
 
-    // Input closure is immutably bound to `(boundProjectId, boundPtyId)` and suppressed during replay.
     const dataSub = term.onData((data) => {
       if (disposed || replaying || !aliveRef.current || !boundProjectId || !boundPtyId) return;
       void window.wovra
         .v2PtyWrite(boundPtyId, boundProjectId, encodeBase64(data))
         .catch((err) => {
-          if (!disposed) setPtyError(`没有写入：${errorText(err)}`);
+          if (!disposed) {
+            setPtyError({ summary: "输入未能写入终端", detail: errorText(err) });
+          }
         });
     });
 
@@ -333,11 +318,11 @@ export function TerminalPanel({
       if (xtermRef.current === term) xtermRef.current = null;
       host.replaceChildren();
     };
-  }, [mode, projectId, activePtyId, activeResetGen]);
+  }, [fallbackSafe, projectId, activePtyId, activeResetGen]);
 
   // Append only incremental deltas into the currently mounted `(projectId, activePtyId, activeResetGen)` instance.
   useEffect(() => {
-    if (mode !== "pty" || !activePtyId) return;
+    if (fallbackSafe || !activePtyId) return;
     const term = xtermRef.current;
     if (!term) return;
     const prevChars = writtenCharsRef.current;
@@ -347,13 +332,12 @@ export function TerminalPanel({
     if (delta <= raw.length) {
       term.write(raw.slice(raw.length - delta));
     } else {
-      // Burst exceeded store ring buffer: rewrite latest ring contents cleanly.
       term.clear();
       term.write(raw);
     }
-  }, [mode, activePtyId, raw, totalChars]);
+  }, [fallbackSafe, activePtyId, raw, totalChars]);
 
-  const submit = () => {
+  const submitSafe = () => {
     if (terminal.running || !input.trim()) return;
     void terminal.run(input);
     setInput("");
@@ -370,10 +354,13 @@ export function TerminalPanel({
         cols: sized.cols,
         rows: sized.rows,
       });
+      setPtyUnavailable(false);
+      setFallbackSafe(false);
       await ptys.opened(projectId, res.pty);
       requestAnimationFrame(() => xtermRef.current?.focus());
     } catch (err) {
-      setPtyError(`终端没有启动：${errorText(err)}`);
+      setPtyUnavailable(true);
+      setPtyError({ summary: "交互终端不可用，可重试或改用只读命令", detail: errorText(err) });
     } finally {
       setPtyBusy(false);
     }
@@ -387,7 +374,7 @@ export function TerminalPanel({
     try {
       await window.wovra.v2PtyWrite(pty.pty_id, projectId, encodeBase64(`${line}\n`));
     } catch (err) {
-      setPtyError(`没有写入：${errorText(err)}`);
+      setPtyError({ summary: "命令未能发送到终端", detail: errorText(err) });
     }
   };
 
@@ -398,7 +385,7 @@ export function TerminalPanel({
       await window.wovra.v2PtyKill(pty.pty_id, projectId);
       ptys.closed(projectId);
     } catch (err) {
-      setPtyError(`终端没有关闭：${errorText(err)}`);
+      setPtyError({ summary: "未能关闭终端", detail: errorText(err) });
     }
   };
 
@@ -433,60 +420,32 @@ export function TerminalPanel({
     }
   };
 
-  const safeDir = worktreeDir || workspaceDir;
-  const displayedCwd = mode === "safe" ? safeDir : (pty?.cwd || workspaceDir);
-
   return (
-    <div className="wv terminal-pane" data-terminal-engine="xterm">
+    <div
+      className="wv terminal-pane"
+      data-terminal-engine="xterm"
+      data-terminal-cwd={worktreeDir ?? workspaceDir}
+    >
       <div className="terminal-bar">
         <div className="wv-term-title">
-          <span className="wv-term-name" title={projectName ?? "工作区"}>
-            {projectName ?? "工作区"}
-          </span>
-          <span className="wv-tag wv-code" data-terminal-cwd={displayedCwd} title={displayedCwd}>
-            {displayedCwd}
-          </span>
+          <span className="wv-term-name">{projectName ?? "终端"}</span>
+          {fallbackSafe && <span className="wv-pill">只读命令</span>}
         </div>
         <div className="terminal-bar-controls">
-          <div className="v2-term-modes motion-segmented" role="tablist" aria-label="终端模式" ref={tabsRef}>
-            <span className="motion-indicator" style={tabIndicator} aria-hidden="true" />
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "safe"}
-              data-action="terminal-safe-tab"
-              onClick={() => setMode("safe")}
-            >
-              只读命令
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "pty"}
-              data-action="terminal-pty-tab"
-              onClick={() => setMode("pty")}
-            >
-              交互式终端 (PTY)
-            </button>
-          </div>
           <div className="wv-actions">
-            {mode === "safe" ? (
+            {fallbackSafe ? (
               <>
                 <button
                   type="button"
                   className="wv-btn wv-sm"
-                  disabled={terminal.running}
-                  onClick={() => void terminal.run("git status")}
+                  data-action="terminal-retry-pty"
+                  disabled={ptyBusy || projectId === null}
+                  onClick={() => {
+                    setFallbackSafe(false);
+                    void spawnPty();
+                  }}
                 >
-                  git status
-                </button>
-                <button
-                  type="button"
-                  className="wv-btn wv-sm wv-danger"
-                  disabled={terminal.running}
-                  onClick={() => void terminal.run("cat /etc/passwd")}
-                >
-                  测越权拒绝
+                  重试终端
                 </button>
                 <button type="button" className="wv-btn wv-sm" onClick={terminal.clear}>
                   清空
@@ -502,7 +461,7 @@ export function TerminalPanel({
                     disabled={ptyBusy || projectId === null}
                     onClick={() => void spawnPty()}
                   >
-                    {ptyBusy ? "启动中…" : "启动 Shell"}
+                    {ptyBusy ? "启动中" : "启动终端"}
                   </button>
                 ) : (
                   <button
@@ -521,11 +480,12 @@ export function TerminalPanel({
                   disabled={!raw}
                   onClick={copyAllPty}
                 >
-                  {copied ? "已复制" : "全选复制"}
+                  {copied ? "已复制" : "复制"}
                 </button>
                 <button
                   type="button"
                   className="wv-btn wv-sm"
+                  disabled={!raw}
                   onClick={() => projectId !== null && ptys.clear(projectId)}
                 >
                   清空
@@ -536,7 +496,7 @@ export function TerminalPanel({
         </div>
       </div>
 
-      {mode === "safe" ? (
+      {fallbackSafe ? (
         <>
           <div className="terminal-out wv-scrollable" ref={outRef}>
             {terminal.lines.map((line, i) => (
@@ -549,17 +509,17 @@ export function TerminalPanel({
             <span className="wv-prompt">$</span>
             <input
               data-input="terminal"
-              aria-label="终端命令"
+              aria-label="只读命令"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               {...ime.handlers}
               onKeyDown={(e) => {
-                if (ime.isSubmit(e)) submit();
+                if (ime.isSubmit(e)) submitSafe();
               }}
-              placeholder="输入工作区内命令，如 git status / ls"
+              placeholder="输入命令"
             />
-            <button type="button" className="wv-btn wv-sm" disabled={terminal.running} onClick={submit}>
-              {terminal.running ? "执行中…" : "执行"}
+            <button type="button" className="wv-btn wv-sm" disabled={terminal.running} onClick={submitSafe}>
+              {terminal.running ? "运行中" : "运行"}
             </button>
           </div>
         </>
@@ -571,8 +531,24 @@ export function TerminalPanel({
             </div>
           )}
           {ptyError && (
-            <div className="v2-warn-line" role="alert" data-pty-error="true">
-              {ptyError}
+            <div className="terminal-error-bar" role="alert" data-pty-error="true">
+              <div className="terminal-error-head">
+                <span>{ptyError.summary}</span>
+                {ptyUnavailable && (
+                  <button
+                    type="button"
+                    className="wv-btn wv-sm"
+                    data-action="terminal-fallback-safe"
+                    onClick={() => setFallbackSafe(true)}
+                  >
+                    改用只读命令
+                  </button>
+                )}
+              </div>
+              <details>
+                <summary>详情</summary>
+                <code>{ptyError.detail}</code>
+              </details>
             </div>
           )}
           <div
@@ -589,7 +565,7 @@ export function TerminalPanel({
             <span className="wv-prompt">&gt;</span>
             <input
               data-input="pty-terminal"
-              aria-label="PTY 输入"
+              aria-label="终端输入"
               disabled={!ptyAlive}
               value={ptyInput}
               onChange={(e) => setPtyInput(e.target.value)}
@@ -597,11 +573,7 @@ export function TerminalPanel({
               onKeyDown={(e) => {
                 if (ptyIme.isSubmit(e)) void sendPtyLine();
               }}
-              placeholder={
-                ptyAlive
-                  ? "可直接点击上方终端键入，或在此输入命令行回车发送…"
-                  : "请先启动 Shell"
-              }
+              placeholder={ptyAlive ? "输入命令" : "启动终端后输入"}
             />
             <button
               type="button"

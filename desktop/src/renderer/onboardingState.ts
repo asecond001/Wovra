@@ -383,7 +383,7 @@ export function deriveSidebarHomePill(params: {
   if (connectionError) {
     return {
       tone: "danger",
-      label: "Home 连接中断",
+      label: "连接中断",
       detail: connectionError,
       showAlertBadge: true,
     };
@@ -391,23 +391,23 @@ export function deriveSidebarHomePill(params: {
   if (!connected) {
     return {
       tone: "idle",
-      label: "正在连接 Home…",
-      detail: "正在等待本地 wovrad 响应",
+      label: "正在连接",
+      detail: "正在连接本地服务",
       showAlertBadge: false,
     };
   }
   if (m3ModeAlert) {
     return {
       tone: "warn",
-      label: fleet?.home_mode === "sealed" ? "Home 已封存" : "Home 恢复只读",
-      detail: "点击查看多机 Fleet 恢复状态",
+      label: fleet?.home_mode === "sealed" ? "已封存" : "只读模式",
+      detail: "查看设备恢复状态",
       showAlertBadge: true,
     };
   }
   if (homeStatusError) {
     return {
       tone: "warn",
-      label: "Home 状态读取失败",
+      label: "状态读取失败",
       detail: describeOnboardingError(homeStatusError),
       showAlertBadge: true,
     };
@@ -415,11 +415,8 @@ export function deriveSidebarHomePill(params: {
   if (!homeStatus) {
     return {
       tone: "idle",
-      label:
-        ping?.daemonRoleMode === "paired-remote"
-          ? "远端 Home · 读取中…"
-          : "正在读取 Home 状态…",
-      detail: "等待获取 Home 与盲中继实时状态",
+      label: ping?.daemonRoleMode === "paired-remote" ? "远程设备连接中" : "正在加载状态",
+      detail: "正在获取设备状态",
       showAlertBadge: false,
     };
   }
@@ -431,8 +428,8 @@ export function deriveSidebarHomePill(params: {
   if (activation === "revoked" || remoteLink === "revoked") {
     return {
       tone: "danger",
-      label: "远程 Home · 设备已吊销",
-      detail: "该设备已被远端 Home 撤销访问权限，需重新配对",
+      label: "设备已吊销",
+      detail: "此设备的访问权限已被撤销，需要重新配对",
       showAlertBadge: true,
     };
   }
@@ -447,91 +444,81 @@ export function deriveSidebarHomePill(params: {
     if (homeStatus.connection_state === "relay_connected") {
       return {
         tone: "ok",
-        label: "远程 Home · 盲中继",
-        detail: "通过零信任盲中继连接自有远程 Home",
+        label: "远程设备 · 已连接",
+        detail: "已通过中继连接远程设备",
         showAlertBadge: false,
       };
     }
     if (homeStatus.connection_state === "lan_ready") {
       return {
         tone: "ok",
-        label: "远程 Home · 局域网",
-        detail: "通过局域网直连自有远程 Home",
+        label: "远程设备 · 局域网",
+        detail: "已通过局域网连接远程设备",
         showAlertBadge: false,
       };
     }
     if (activation === "connecting" || remoteLink === "connecting") {
       return {
         tone: "warn",
-        label: "远程 Home · 连接中",
-        detail: "正在尝试局域网与盲中继路由",
+        label: "远程设备 · 连接中",
+        detail: "正在连接远程设备",
         showAlertBadge: false,
       };
     }
     if (activation === "needs_relaunch") {
       return {
         tone: "warn",
-        label: "远程 Home · 需重启模式",
-        detail: "需以 paired-remote 角色和独立状态目录重启后连接远端 Home",
+        label: "远程设备 · 需重启",
+        detail: "需要重启应用以启用远程连接",
         showAlertBadge: true,
       };
     }
     if (activation === "needs_pairing" || remoteLink === "pairing_required") {
       return {
         tone: "warn",
-        label: "远程 Home · 待配对",
-        detail: "请先完成 6 位数字配对确认",
+        label: "远程设备 · 待配对",
+        detail: "请先完成设备配对确认",
         showAlertBadge: true,
       };
     }
     if (homeStatus.connection_state === "relay_error" || remoteLink === "error") {
       return {
         tone: "danger",
-        label:
-          hasLanRoute && !hasRelayRoute ? "远程 Home · 局域网断线" : "远程 Home · 连接异常",
-        detail: remoteError ? describeOnboardingError(remoteError) : "无法连接远端 Home",
+        label: hasLanRoute && !hasRelayRoute ? "远程设备 · 局域网断线" : "远程设备 · 连接异常",
+        detail: remoteError ? describeOnboardingError(remoteError) : "无法连接远程设备",
         showAlertBadge: true,
       };
     }
     if (hasLanRoute && !hasRelayRoute) {
       return {
         tone: remoteError ? "danger" : "warn",
-        label: "远程 Home · 局域网未连",
-        detail: remoteError
-          ? describeOnboardingError(remoteError)
-          : "仅配置了局域网地址，当前未连上远端 Home",
+        label: "远程设备 · 局域网未连",
+        detail: remoteError ? describeOnboardingError(remoteError) : "当前未连上远程设备",
         showAlertBadge: Boolean(remoteError),
       };
     }
     return {
       tone: "warn",
-      label: "远程 Home · 未配置路由",
-      detail: "点击配置局域网地址或盲中继",
+      label: "远程设备 · 未配置",
+      detail: "前往设置配置远程连接",
       showAlertBadge: false,
     };
   }
 
-  // Local embedded / standalone Home
+  // Local device
   if (homeStatus.connection_state === "relay_connected") {
     return {
       tone: "ok",
-      label: "本机 Home · 盲中继已连",
-      detail: homeStatus.relay?.url
-        ? `盲中继已连接 (${homeStatus.relay.url})，中继不可读内容`
-        : "零信任盲中继已连接",
+      label: "远程同步已连",
+      detail: "已连接中继服务",
       showAlertBadge: false,
     };
   }
   if (homeStatus.connection_state === "lan_ready") {
     return {
       tone: "ok",
-      label:
-        onlineRunners > 0
-          ? `本机 Home · 局域网 (${onlineRunners} 节点)`
-          : "本机 Home · 局域网就绪",
-      detail: homeStatus.home.sync_addr
-        ? `局域网监听 ${homeStatus.home.sync_addr}`
-        : "局域网配对与同步已就绪",
+      label: onlineRunners > 0 ? `局域网 · ${onlineRunners} 台设备` : "局域网就绪",
+      detail: "局域网同步已就绪",
       showAlertBadge: false,
     };
   }
@@ -541,8 +528,8 @@ export function deriveSidebarHomePill(params: {
       homeStatus.relay?.link?.state === "connecting";
     return {
       tone: connecting ? "warn" : "danger",
-      label: connecting ? "本机 Home · 中继连接中" : "本机 Home · 中继异常",
-      detail: homeStatus.error ? describeOnboardingError(homeStatus.error) : "盲中继连接失败",
+      label: connecting ? "中继连接中" : "中继连接异常",
+      detail: homeStatus.error ? describeOnboardingError(homeStatus.error) : "中继连接失败",
       showAlertBadge: !connecting,
     };
   }
@@ -550,14 +537,14 @@ export function deriveSidebarHomePill(params: {
     return {
       tone: "ok",
       label: "仅本地离线",
-      detail: "离线工作模式，无外网账号与中继依赖",
+      detail: "离线模式",
       showAlertBadge: false,
     };
   }
   return {
-    tone: "warn",
-    label: "本机 Home · 未配中继",
-    detail: "仅本机可用；点击配置盲中继以跨网访问",
+    tone: "idle",
+    label: "本地模式",
+    detail: "仅本机可用",
     showAlertBadge: false,
   };
 }
@@ -1087,64 +1074,64 @@ export function classifyDeviceRevocationBadge(
 export function describeOnboardingError(err: unknown): string {
   const raw = errorText(err);
   if (raw.includes("ERR_ACCOUNT_CHANGED")) {
-    return `账号登录状态在操作期间已变更，请刷新后重试 (${raw})`;
+    return `账号登录状态已变更，请刷新后重试 (${raw})`;
   }
   if (raw.includes("ERR_DEVICE_KEY_CONFLICT")) {
-    return `该设备 ID 在 Home 与账号目录中对应不同的 Ed25519 公钥，请刷新列表并按明确公钥核对后再吊销 (${raw})`;
+    return `该设备在本地与账号目录中的密钥不一致，请刷新核对后再吊销 (${raw})`;
   }
   if (raw.includes("ERR_ACTIVE_TASKS_RUNNING")) {
-    return `当前仍有运行中的任务，无法立即重启或切换 Home/盲中继，请等待任务完成后再试 (${raw})`;
+    return `当前仍有运行中的任务，请等待完成后再试 (${raw})`;
   }
   if (raw.includes("ERR_RELAY_UNKNOWN")) {
-    return `存在未记录明确地址的旧中继票据，无法自动确认中继撤销状态 (${raw})`;
+    return `存在未记录地址的历史中继记录，暂无法确认撤销状态 (${raw})`;
   }
   if (raw.includes("ERR_RELAY_UNAVAILABLE")) {
-    return `盲中继当前不可达或未响应，请检查网络与中继地址 (${raw})`;
+    return `中继服务当前不可达，请检查网络和地址 (${raw})`;
   }
   if (raw.includes("ERR_RELAY_NOT_IN_USE")) {
-    return `该历史盲中继当前未启用，待重新连接该中继后会自动确认撤销 (${raw})`;
+    return `该历史中继当前未启用，重新连接后将自动确认撤销 (${raw})`;
   }
   if (raw.includes("ERR_RELAY_CA_INVALID")) {
-    return `CA 证书格式无效（仅允许 X.509 PEM 公钥证书，严禁粘贴私钥） (${raw})`;
+    return `CA 证书格式无效，请粘贴 PEM 公钥证书而非私钥 (${raw})`;
   }
   if (raw.includes("ERR_ENDPOINT_NOT_ALLOWED")) {
-    return `端点地址不满足安全策略（生产中继须为 wss://，仅勾选回环调试才允许本机 ws://） (${raw})`;
+    return `地址不符合安全要求，仅允许 wss 地址或已开启调试的本地回环地址 (${raw})`;
   }
   if (raw.includes("ERR_CLOUD_HOME_NOT_CONFIGURED")) {
-    return `当前版本尚未配置官方云端托管 Home 端点，请选择本机 Home 或自有远程 Home (${raw})`;
+    return `当前未配置云端托管服务 (${raw})`;
   }
   if (raw.includes("ERR_TRUST_BOUNDARY_NOT_ACCEPTED")) {
-    return `云端托管 Home 需要先勾选确认信任边界披露 (${raw})`;
+    return `请先确认云端托管说明 (${raw})`;
   }
   if (raw.includes("ERR_HOME_MODE_NEEDS_RELAUNCH")) {
-    return `已记录远程 Home 目标，需以 paired-remote 角色重启桌面端并配置独立状态目录后激活 (${raw})`;
+    return `已保存远程连接设置，重启应用后生效 (${raw})`;
   }
   if (raw.includes("ERR_REMOTE_HOME_FINGERPRINT")) {
-    return `远端 Home 证书指纹必须是 64 位 SHA-256 十六进制且与配对证书一致 (${raw})`;
+    return `远程设备证书指纹格式无效或与配对信息不一致 (${raw})`;
   }
   if (raw.includes("ERR_REMOTE_HOME_NOT_PAIRED") || raw.includes("ERR_REMOTE_HOME_PAIR_AGAIN")) {
-    return `本机尚未完成与该远端 Home 的配对（或原配对不含中继票据），请重新配对 (${raw})`;
+    return `尚未与该远程设备完成配对，请重新配对 (${raw})`;
   }
   if (raw.includes("ERR_CANNOT_REVOKE_SELF")) {
-    return `不能吊销当前本机设备；如需退出请使用重置引导/登出 (${raw})`;
+    return `不能吊销当前设备 (${raw})`;
   }
   if (raw.includes("ERR_ACCOUNT_SERVICE_NOT_CONFIGURED")) {
-    return `当前未配置远端账号服务，可直接跳过账号或纯离线使用 (${raw})`;
+    return `当前未配置账号服务，可跳过登录直接使用 (${raw})`;
   }
   if (raw.includes("ERR_ACCOUNT_SESSION_EXPIRED")) {
-    return `登录会话已过期，请重新登录 (${raw})`;
+    return `登录已过期，请重新登录 (${raw})`;
   }
   if (raw.includes("ERR_ALREADY_SIGNED_IN")) {
-    return `当前已处于账号登录状态，如需切回离线模式请先执行重置引导 (${raw})`;
+    return `当前已登录账号 (${raw})`;
   }
   if (raw.includes("ERR_SECURE_STORAGE_UNAVAILABLE")) {
-    return `系统安全存储（Keychain / 凭据管理器）不可用，拒绝以明文方式保存登录凭据 (${raw})`;
+    return `系统安全存储不可用，无法保存登录凭据 (${raw})`;
   }
   if (raw.includes("ERR_AUTH_ATTEMPT_INVALID") || raw.includes("ERR_AUTH_ATTEMPT_EXPIRED")) {
-    return `当前登录尝试已失效或已使用，请重新发起登录 (${raw})`;
+    return `登录请求已失效，请重新发起 (${raw})`;
   }
   if (raw.includes("ERR_AUTH_URL_INVALID")) {
-    return `授权页地址未通过安全源/路径校验，已拒绝打开 (${raw})`;
+    return `授权地址校验未通过，已拒绝打开 (${raw})`;
   }
   return raw;
 }

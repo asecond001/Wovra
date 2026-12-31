@@ -5,6 +5,7 @@ import {
   EditorView,
   lineNumbers,
   ViewPlugin,
+  WidgetType,
   type DecorationSet,
   type ViewUpdate,
 } from "@codemirror/view";
@@ -16,10 +17,12 @@ import {
   searchDiffIndex,
   sliceFileDiff,
   stepDiffMatch,
+  WORKSPACE_SECTION_STAGED,
+  WORKSPACE_SECTION_UNSTAGED,
   type DiffMatchRange,
   type DiffSearchResult,
 } from "./diffIndex";
-import { DIFF_NOT_READY, type DiffSource } from "./plugins";
+import type { DiffSource } from "./plugins";
 import "./panels.css";
 
 export interface Cm6RenderedProof {
@@ -85,6 +88,7 @@ const searchOverlayField = StateField.define<SearchOverlayState>({
 
 const LINE_DECOS = {
   file: Decoration.line({ attributes: { class: "diff-line diff-meta wv-diff-file" } }),
+  section: Decoration.line({ attributes: { class: "diff-line diff-meta diff-section-line" } }),
   meta: Decoration.line({ attributes: { class: "diff-line diff-meta" } }),
   hunk: Decoration.line({ attributes: { class: "diff-line diff-hunk" } }),
   add: Decoration.line({ attributes: { class: "diff-line diff-add" } }),
@@ -92,14 +96,37 @@ const LINE_DECOS = {
   plain: Decoration.line({ attributes: { class: "diff-line" } }),
 };
 
+class SectionHeaderWidget extends WidgetType {
+  constructor(readonly label: string) {
+    super();
+  }
+  eq(other: SectionHeaderWidget): boolean {
+    return other.label === this.label;
+  }
+  toDOM(): HTMLElement {
+    const el = document.createElement("span");
+    el.className = "diff-section-heading";
+    el.textContent = this.label;
+    return el;
+  }
+}
+
+const SECTION_REPLACE_UNSTAGED = Decoration.replace({
+  widget: new SectionHeaderWidget("未暂存"),
+});
+const SECTION_REPLACE_STAGED = Decoration.replace({
+  widget: new SectionHeaderWidget("已暂存"),
+});
+
 const MARK_HIT = Decoration.mark({ class: "cm-search-hit" });
 const MARK_CURRENT = Decoration.mark({ class: "cm-search-hit cm-search-current" });
 
-/** Computes diff line classes and exact `[from, to)` search marks ONLY for visible CM6 ranges. */
+/** Computes diff line classes, localized section labels, and exact `[from, to)` search marks ONLY for visible CM6 ranges. */
 function buildVisibleDecorations(view: EditorView): DecorationSet {
   const lineBuilder = new RangeSetBuilder<Decoration>();
   const doc = view.state.doc;
   const seenLines = new Set<number>();
+  const replacedRanges: { from: number; to: number; deco: Decoration }[] = [];
 
   for (const { from, to } of view.visibleRanges) {
     let pos = from;
@@ -109,7 +136,25 @@ function buildVisibleDecorations(view: EditorView): DecorationSet {
         seenLines.add(line.number);
         const text = line.text;
         let deco = LINE_DECOS.plain;
-        if (text.startsWith("diff --git")) deco = LINE_DECOS.file;
+        if (text === WORKSPACE_SECTION_UNSTAGED) {
+          deco = LINE_DECOS.section;
+          if (line.to > line.from) {
+            replacedRanges.push({
+              from: line.from,
+              to: line.to,
+              deco: SECTION_REPLACE_UNSTAGED,
+            });
+          }
+        } else if (text === WORKSPACE_SECTION_STAGED) {
+          deco = LINE_DECOS.section;
+          if (line.to > line.from) {
+            replacedRanges.push({
+              from: line.from,
+              to: line.to,
+              deco: SECTION_REPLACE_STAGED,
+            });
+          }
+        } else if (text.startsWith("diff --git")) deco = LINE_DECOS.file;
         else if (text.startsWith("+++") || text.startsWith("---")) deco = LINE_DECOS.meta;
         else if (text.startsWith("@@")) deco = LINE_DECOS.hunk;
         else if (text.startsWith("+")) deco = LINE_DECOS.add;
@@ -122,58 +167,60 @@ function buildVisibleDecorations(view: EditorView): DecorationSet {
   }
 
   const search = view.state.field(searchOverlayField);
-  if (search.froms.length === 0 && !search.activeRange) {
-    return lineBuilder.finish();
+  const inlineDecos: { from: number; to: number; deco: Decoration }[] = [...replacedRanges];
+  const overlapsReplaced = (f: number, t: number) =>
+    replacedRanges.some((r) => f < r.to && t > r.from);
+
+  if (search.froms.length > 0 || search.activeRange) {
+    const active = search.activeRange;
+    let activeAdded = false;
+
+    for (const { from, to } of view.visibleRanges) {
+      const startIdx = lowerBoundOffset(search.froms, Math.max(0, from - 64));
+      for (let i = startIdx; i < search.froms.length; i++) {
+        const mFrom = search.froms[i];
+        if (mFrom > to) break;
+        const mTo = Math.min(doc.length, search.tos[i]);
+        if (mTo <= from || mTo <= mFrom || overlapsReplaced(mFrom, mTo)) continue;
+        const isCurrent = active !== null && mFrom === active.from && mTo === active.to;
+        if (isCurrent) activeAdded = true;
+        inlineDecos.push({ from: mFrom, to: mTo, deco: isCurrent ? MARK_CURRENT : MARK_HIT });
+      }
+      if (
+        active &&
+        !activeAdded &&
+        active.from <= to &&
+        active.to >= from &&
+        active.to > active.from &&
+        !overlapsReplaced(active.from, Math.min(doc.length, active.to))
+      ) {
+        inlineDecos.push({
+          from: active.from,
+          to: Math.min(doc.length, active.to),
+          deco: MARK_CURRENT,
+        });
+        activeAdded = true;
+      }
+    }
   }
 
-  const marks: { from: number; to: number; deco: Decoration }[] = [];
-  const active = search.activeRange;
-  let activeAdded = false;
-
-  for (const { from, to } of view.visibleRanges) {
-    const startIdx = lowerBoundOffset(search.froms, Math.max(0, from - 64));
-    for (let i = startIdx; i < search.froms.length; i++) {
-      const mFrom = search.froms[i];
-      if (mFrom > to) break;
-      const mTo = Math.min(doc.length, search.tos[i]);
-      if (mTo <= from || mTo <= mFrom) continue;
-      const isCurrent = active !== null && mFrom === active.from && mTo === active.to;
-      if (isCurrent) activeAdded = true;
-      marks.push({ from: mFrom, to: mTo, deco: isCurrent ? MARK_CURRENT : MARK_HIT });
-    }
-    if (
-      active &&
-      !activeAdded &&
-      active.from <= to &&
-      active.to >= from &&
-      active.to > active.from
-    ) {
-      marks.push({
-        from: active.from,
-        to: Math.min(doc.length, active.to),
-        deco: MARK_CURRENT,
-      });
-      activeAdded = true;
-    }
-  }
-
-  if (marks.length === 0) return lineBuilder.finish();
-  marks.sort((a, b) => a.from - b.from || a.to - b.to);
+  if (inlineDecos.length === 0) return lineBuilder.finish();
+  inlineDecos.sort((a, b) => a.from - b.from || a.to - b.to);
 
   const merged = new RangeSetBuilder<Decoration>();
   const lineSet = lineBuilder.finish();
   const lineIter = lineSet.iter();
   let mi = 0;
 
-  while (lineIter.value !== null || mi < marks.length) {
+  while (lineIter.value !== null || mi < inlineDecos.length) {
     const takeLine =
       lineIter.value !== null &&
-      (mi >= marks.length || lineIter.from <= marks[mi].from);
+      (mi >= inlineDecos.length || lineIter.from <= inlineDecos[mi].from);
     if (takeLine) {
       merged.add(lineIter.from, lineIter.to, lineIter.value!);
       lineIter.next();
     } else {
-      const m = marks[mi++];
+      const m = inlineDecos[mi++];
       merged.add(m.from, m.to, m.deco);
     }
   }
@@ -203,13 +250,13 @@ const diffHighlightPlugin = ViewPlugin.fromClass(
  *
  * Satisfies ADR-002 G2 (10 MiB / 100k lines, search + jump p95 <= 100ms),
  * passes per-document CSP nonce (`EditorView.cspNonce`) for 0 CSP violations,
- * and supports per-file filtering and high-frequency (>50k) match navigation.
+ * and emits real DOM mount proof (`onEditorMountChange`) for merge approval safety.
  */
 export function CodeMirrorDiffViewer({
   title,
   diffText,
   state,
-  totalBytes,
+  totalBytes: _totalBytes,
   outdated = null,
   untrackedFiles = [],
   untrackedTotalCount = untrackedFiles.length,
@@ -221,19 +268,19 @@ export function CodeMirrorDiffViewer({
   renderToken = null,
   onEditorMountChange,
   onLoadFull,
-  onLoadSample,
+  onLoadSample: _onLoadSample,
   onRefreshWorkspaceDiff,
   loadingWorkspaceDiff = false,
 }: CodeMirrorDiffViewerProps) {
   const effectiveText = outdated || state === "not_ready" ? "" : diffText;
   const fullIndex = useMemo(() => buildDiffIndex(effectiveText), [effectiveText]);
 
-  // P2 #18: optional single-file filter view ("all" vs "file").
   const [filterMode, setFilterMode] = useState<"all" | "file">("all");
   const [selectedFileIdx, setSelectedFileIdx] = useState(0);
-
-  // Reset file filter, expanded untracked list, and scroll jumpLock whenever a brand-new diff arrives (P2 #9).
   const [untrackedExpanded, setUntrackedExpanded] = useState(false);
+
+  const jumpLockRef = useRef<{ lineIndex: number; scrollTop: number } | null>(null);
+
   useEffect(() => {
     setFilterMode("all");
     setSelectedFileIdx(0);
@@ -248,8 +295,6 @@ export function CodeMirrorDiffViewer({
     return fullIndex;
   }, [filterMode, fullIndex, selectedFileIdx]);
 
-  // CM6 doc text: uses normalized `\n` lines and trims only a single terminal LF so
-  // CM6 offsets and line numbers match `activeIndex` 1:1.
   const cmDocText = useMemo(
     () =>
       activeIndex.text.endsWith("\n")
@@ -270,7 +315,6 @@ export function CodeMirrorDiffViewer({
   const [activeMatchIdx, setActiveMatchIdx] = useState<number | null>(null);
   const [activeRange, setActiveRange] = useState<DiffMatchRange | null>(null);
   const [currentFileLine, setCurrentFileLine] = useState<number | undefined>(undefined);
-  const jumpLockRef = useRef<{ lineIndex: number; scrollTop: number } | null>(null);
 
   const syncFileForOffset = useCallback(
     (offset: number, view?: EditorView | null) => {
@@ -283,8 +327,6 @@ export function CodeMirrorDiffViewer({
         const idx = fullIndex.files.indexOf(hit);
         if (idx >= 0) setSelectedFileIdx(idx);
         if (view) {
-          // Lock the file highlight at the post-scroll position so `y: "center"` scrolling
-          // doesn't snap `currentFileLine` back to the tail of the previous file above the match (P2 #14).
           jumpLockRef.current = { lineIndex: hit.lineIndex, scrollTop: view.scrollDOM.scrollTop };
           requestAnimationFrame(() => {
             if (viewRef.current === view) {
@@ -335,10 +377,7 @@ export function CodeMirrorDiffViewer({
   onEditorMountChangeRef.current = onEditorMountChange;
   const [editorMountedSeq, setEditorMountedSeq] = useState(0);
 
-  // Mount / rebuild CodeMirror 6 view ONLY when `cmDocText` actually changes
-  // (clicking a file chip in "all" mode scrolls in place without tearing down the editor!).
   useEffect(() => {
-    // P2 #9: Always clear any previous document's jumpLock before mounting a new document.
     jumpLockRef.current = null;
     const host = hostRef.current;
     if (!host || !cmDocText) {
@@ -393,7 +432,7 @@ export function CodeMirrorDiffViewer({
     };
   }, [cmDocText]);
 
-  // P1 #1: Emit real CM6 mount proof ONLY after EditorView is genuinely mounted in the DOM for the
+  // Emit real CM6 mount proof ONLY after EditorView is genuinely mounted in the DOM for the
   // full document (`filterMode === "all"`), and synchronously revoke it on unmount/doc switch.
   useEffect(() => {
     const view = viewRef.current;
@@ -422,7 +461,6 @@ export function CodeMirrorDiffViewer({
     renderToken?.candidateKey,
   ]);
 
-  // Run flat-string index search synchronously (no artificial 50ms debounce so real input-to-paint stays <= 100ms, P1 #4).
   useEffect(() => {
     if (!query || activeIndex.lineCount === 0) {
       setSearchResult(null);
@@ -466,7 +504,6 @@ export function CodeMirrorDiffViewer({
     (direction: "next" | "prev") => {
       if (!searchResult || searchResult.totalMatches === 0) return;
       const view = viewRef.current;
-      // P2 #7: Step via `activeRange` adjacency without fabricating fake ordinals when `totalExact=false`.
       const next = stepDiffMatch(
         activeIndex,
         searchResult,
@@ -528,6 +565,41 @@ export function CodeMirrorDiffViewer({
     else if (c.right > s.right) strip.scrollLeft += c.right - s.right + 14;
   }, [currentFileLine]);
 
+  const showIncompleteBanner = !outdated && (Boolean(warning) || state !== "complete");
+  const bannerHasRetry =
+    showIncompleteBanner &&
+    ((Boolean(onLoadFull) && state !== "complete") ||
+      (!onLoadFull && Boolean(onRefreshWorkspaceDiff)));
+  const displayTitle = title.trim() || "变更";
+  const hasBothSections = useMemo(() => {
+    let staged = false;
+    let unstaged = false;
+    for (const f of fullIndex.files) {
+      if (f.section === "staged") staged = true;
+      else if (f.section === "unstaged") unstaged = true;
+      if (staged && unstaged) return true;
+    }
+    return false;
+  }, [fullIndex.files]);
+  const emptyLoadFailure =
+    !outdated &&
+    !loadingWorkspaceDiff &&
+    activeIndex.lineCount === 0 &&
+    trackedStatusShort.length === 0 &&
+    totalChangedCount <= untrackedTotalCount &&
+    untrackedFiles.length === 0 &&
+    (state !== "complete" || Boolean(warning));
+  const incompleteMessage =
+    state === "not_ready"
+      ? "尚无变更"
+      : state === "preview"
+        ? "当前仅显示部分变更，请加载全部后再审阅"
+        : untrackedTotalCount > untrackedFiles.length
+          ? `变更内容不完整：共 ${untrackedTotalCount} 个新文件，当前仅显示前 ${untrackedFiles.length} 个`
+          : state === "incomplete"
+            ? "变更内容不完整，当前未展示全部改动"
+            : "变更读取未完成，请重试";
+
   return (
     <div
       className="wv diff-shell cm-diff-shell"
@@ -549,22 +621,15 @@ export function CodeMirrorDiffViewer({
     >
       <div className="diff-header">
         <div className="wv-diff-title">
-          <strong>{title}</strong>
+          <strong>{displayTitle}</strong>
           {fullIndex.lineCount > 0 && (
-            <>
-              <span className="wv-pill" title="CodeMirror 6 虚拟化渲染 + 扁平索引检索">
-                {state === "complete" ? "" : "已加载 "}
-                {fullIndex.lineCount.toLocaleString()} 行
-              </span>
-              <span className="wv-pill">{(fullIndex.byteLength / 1024).toFixed(1)} KiB</span>
-              <span
-                className="wv-pill"
-                aria-label={`新增 ${fullIndex.added} 行，删除 ${fullIndex.removed} 行`}
-              >
-                <span className="wv-plus">+{fullIndex.added.toLocaleString()}</span>
-                <span className="wv-minus">-{fullIndex.removed.toLocaleString()}</span>
-              </span>
-            </>
+            <span
+              className="wv-diff-stats"
+              aria-label={`新增 ${fullIndex.added} 行，删除 ${fullIndex.removed} 行`}
+            >
+              <span className="wv-plus">+{fullIndex.added.toLocaleString()}</span>
+              <span className="wv-minus">-{fullIndex.removed.toLocaleString()}</span>
+            </span>
           )}
         </div>
         <div className="wv-actions">
@@ -574,10 +639,8 @@ export function CodeMirrorDiffViewer({
               className={`wv-btn wv-sm ${filterMode === "file" ? "wv-primary" : ""}`}
               data-action="diff-filter-file"
               aria-pressed={filterMode === "file"}
-              title="切换查看全部文件或仅查看当前高亮文件"
               onClick={() => {
                 if (filterMode === "all") {
-                  // P2 #14: Lock onto the file currently highlighted by scroll/search (`currentFileLine`).
                   const currentIdx = fullIndex.files.findIndex(
                     (f) => f.lineIndex === currentFileLine
                   );
@@ -588,10 +651,10 @@ export function CodeMirrorDiffViewer({
                 }
               }}
             >
-              {filterMode === "file" ? "显示全部文件" : "仅看当前文件"}
+              {filterMode === "file" ? "全部文件" : "仅看当前文件"}
             </button>
           )}
-          {onRefreshWorkspaceDiff && (
+          {onRefreshWorkspaceDiff && !bannerHasRetry && (
             <button
               type="button"
               className="wv-btn wv-sm"
@@ -599,17 +662,7 @@ export function CodeMirrorDiffViewer({
               disabled={loadingWorkspaceDiff}
               onClick={onRefreshWorkspaceDiff}
             >
-              {loadingWorkspaceDiff ? "读取中…" : "工作区 Diff"}
-            </button>
-          )}
-          {onLoadSample && (
-            <button
-              type="button"
-              className="wv-btn wv-sm"
-              data-action="load-sample-diff"
-              onClick={onLoadSample}
-            >
-              加载 4,000 行长 Diff 样本
+              {loadingWorkspaceDiff ? "刷新中" : "刷新"}
             </button>
           )}
         </div>
@@ -622,7 +675,7 @@ export function CodeMirrorDiffViewer({
             type="search"
             className="diff-search-input"
             data-input="diff-search"
-            aria-label="检索 Diff 内容"
+            aria-label="搜索变更"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -633,12 +686,13 @@ export function CodeMirrorDiffViewer({
                 setQuery("");
               }
             }}
-            placeholder="扁平索引检索 (⌘F)…"
+            placeholder="搜索"
           />
           <button
             type="button"
             className={`wv-btn wv-sm ${caseSensitive ? "wv-primary" : ""}`}
             aria-pressed={caseSensitive}
+            aria-label="区分大小写"
             title="区分大小写"
             data-action="diff-search-case"
             onClick={() => setCaseSensitive((v) => !v)}
@@ -652,6 +706,7 @@ export function CodeMirrorDiffViewer({
                 data-diff-search-count={searchResult.totalMatches}
                 data-diff-search-truncated={String(searchResult.truncated)}
                 data-diff-search-exact={String(searchResult.totalExact)}
+                data-diff-search-ms={searchResult.elapsedMs.toFixed(2)}
               >
                 {searchResult.totalMatches === 0
                   ? "0 / 0"
@@ -661,14 +716,7 @@ export function CodeMirrorDiffViewer({
                           ? searchResult.totalMatches.toLocaleString()
                           : `${searchResult.count.toLocaleString()}+`
                       }`
-                    : `>${searchResult.count.toLocaleString()} 处 · 偏移 #${(activeRange?.from ?? 0).toLocaleString()}`}
-              </span>
-              <span
-                className="diff-search-ms"
-                data-diff-search-ms={searchResult.elapsedMs.toFixed(2)}
-                title="扁平字符串索引检索耗时"
-              >
-                {searchResult.elapsedMs.toFixed(1)} ms
+                    : `超过 ${searchResult.count.toLocaleString()} 处`}
               </span>
               <button
                 type="button"
@@ -676,9 +724,12 @@ export function CodeMirrorDiffViewer({
                 data-action="diff-search-prev"
                 disabled={searchResult.totalMatches === 0}
                 onClick={() => stepMatch("prev")}
-                aria-label="上一处匹配"
+                aria-label="上一处"
+                title="上一处"
               >
-                ↑
+                <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                  <path d="M4.5 9.5 8 6l3.5 3.5" />
+                </svg>
               </button>
               <button
                 type="button"
@@ -686,9 +737,12 @@ export function CodeMirrorDiffViewer({
                 data-action="diff-search-next"
                 disabled={searchResult.totalMatches === 0}
                 onClick={() => stepMatch("next")}
-                aria-label="下一处匹配"
+                aria-label="下一处"
+                title="下一处"
               >
-                ↓
+                <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                  <path d="M4.5 6.5 8 10l3.5-3.5" />
+                </svg>
               </button>
             </>
           )}
@@ -701,20 +755,35 @@ export function CodeMirrorDiffViewer({
         </div>
       )}
       {!outdated && (warning || state !== "complete") && (
-        <div className="host-note" role="alert" data-diff-warning={warning ? "true" : undefined}>
-          {warning
-            ? state === "incomplete"
-              ? `Diff 不完整（不能仅据此完成审阅）：${warning}`
-              : warning
-            : state === "not_ready"
-              ? DIFF_NOT_READY
-              : state === "preview"
-                ? `这里只显示了开头部分，完整 Diff 共 ${(totalBytes / 1024).toFixed(1)} KiB。`
-                : "Diff 不完整：内容缺失或可能被截断，不能仅据此完成审阅。"}{" "}
-          {onLoadFull && state !== "complete" && (
-            <button data-action="load-full-diff" onClick={onLoadFull}>
-              {state === "preview" ? "加载完整 Diff" : "重新加载"}
-            </button>
+        <div
+          className="host-note"
+          role="alert"
+          data-diff-warning={warning ? "true" : undefined}
+          data-diff-incomplete-empty={emptyLoadFailure ? "true" : undefined}
+        >
+          <div className="diff-note-row">
+            <span>{incompleteMessage}</span>
+            {onLoadFull && state !== "complete" && (
+              <button type="button" data-action="load-full-diff" onClick={onLoadFull}>
+                {state === "preview" ? "加载全部" : "重试"}
+              </button>
+            )}
+            {!onLoadFull && onRefreshWorkspaceDiff && (
+              <button
+                type="button"
+                data-action="refresh-workspace-diff"
+                disabled={loadingWorkspaceDiff}
+                onClick={onRefreshWorkspaceDiff}
+              >
+                重试
+              </button>
+            )}
+          </div>
+          {warning && (
+            <details className="diff-warning-details">
+              <summary>详情</summary>
+              <div className="diff-warning-detail-body">{warning}</div>
+            </details>
           )}
         </div>
       )}
@@ -732,8 +801,13 @@ export function CodeMirrorDiffViewer({
               }
               onClick={() => jumpToFile(idx)}
             >
-              {f.section === "staged" ? "[已暂存] " : f.section === "unstaged" ? "[未暂存] " : ""}
-              {f.name}
+              {hasBothSections && f.section === "staged" && (
+                <span className="diff-section-tag">已暂存</span>
+              )}
+              {hasBothSections && f.section === "unstaged" && (
+                <span className="diff-section-tag">未暂存</span>
+              )}
+              <span>{f.name}</span>
               <span className="wv-plus">+{f.added}</span>
               <span className="wv-minus">-{f.removed}</span>
             </button>
@@ -744,9 +818,7 @@ export function CodeMirrorDiffViewer({
       {!outdated && activeIndex.lineCount > 0 && omittedTrackedStatusShort.length > 0 && (
         <div className="diff-untracked-inline" data-diff-omitted-tracked="true">
           <div className="diff-untracked-inline-head">
-            <strong>
-              另有 {omittedTrackedStatusShort.length} 项已跟踪变更未在 unified diff 中展示（如子模块或受限项）
-            </strong>
+            <strong>另有 {omittedTrackedStatusShort.length} 项变更未展示差异</strong>
           </div>
           <div className="diff-untracked-chips">
             {omittedTrackedStatusShort.map((line) => (
@@ -760,9 +832,9 @@ export function CodeMirrorDiffViewer({
         <div className="diff-untracked-inline" data-diff-untracked="true">
           <div className="diff-untracked-inline-head">
             <strong>
-              另有 {untrackedTotalCount} 个未跟踪新文件
+              另有 {untrackedTotalCount} 个新文件
               {untrackedTotalCount > untrackedFiles.length
-                ? `（后端已截断，仅返回前 ${untrackedFiles.length} 个，剩余 ${untrackedTotalCount - untrackedFiles.length} 个）`
+                ? `，当前显示前 ${untrackedFiles.length} 个`
                 : ""}
             </strong>
             {untrackedFiles.length > 12 && (
@@ -773,7 +845,7 @@ export function CodeMirrorDiffViewer({
                 aria-expanded={untrackedExpanded}
                 onClick={() => setUntrackedExpanded((v) => !v)}
               >
-                {untrackedExpanded ? "收起" : `展开全部 (${untrackedFiles.length})`}
+                {untrackedExpanded ? "收起" : "展开全部"}
               </button>
             )}
           </div>
@@ -782,9 +854,7 @@ export function CodeMirrorDiffViewer({
               <code key={f}>{f}</code>
             ))}
             {!untrackedExpanded && untrackedFiles.length > 12 && (
-              <span className="wv-muted">
-                …还有 {untrackedTotalCount - 12} 项未展开
-              </span>
+              <span className="wv-muted">还有 {untrackedTotalCount - 12} 项</span>
             )}
           </div>
         </div>
@@ -794,17 +864,15 @@ export function CodeMirrorDiffViewer({
         {outdated || state === "not_ready" ? null : activeIndex.lineCount === 0 ? (
           loadingWorkspaceDiff ? (
             <div className="wv-diff-empty" data-diff-loading="true">
-              <strong>正在读取工作区变更…</strong>
-              <span>正在校验 Git 状态指纹与工作区 Diff，请稍候。</span>
+              <span>正在加载变更</span>
             </div>
           ) : trackedStatusShort.length > 0 || totalChangedCount > untrackedTotalCount ? (
             <div className="wv-diff-empty" data-diff-tracked-summary="true">
               <strong>
-                存在 {Math.max(trackedStatusShort.length, totalChangedCount - untrackedTotalCount)} 项跟踪变更未在 unified diff 中展示
+                {showIncompleteBanner
+                  ? `变更文件（${Math.max(trackedStatusShort.length, totalChangedCount - untrackedTotalCount)}）`
+                  : `另有 ${Math.max(trackedStatusShort.length, totalChangedCount - untrackedTotalCount)} 项变更未展示差异`}
               </strong>
-              <span>
-                例如已修改的 Git 子模块、模式变更或二进制文件；以下为 `git status` 原始状态条目：
-              </span>
               <ul className="diff-untracked-list">
                 {trackedStatusShort.map((line) => (
                   <li key={line}>
@@ -815,11 +883,10 @@ export function CodeMirrorDiffViewer({
               {untrackedFiles.length > 0 && (
                 <>
                   <span>
-                    另有 {untrackedTotalCount} 个未跟踪新文件
+                    另有 {untrackedTotalCount} 个新文件
                     {untrackedTotalCount > untrackedFiles.length
-                      ? `（仅展示前 ${untrackedFiles.length} 个）`
+                      ? `，当前显示前 ${untrackedFiles.length} 个`
                       : ""}
-                    ：
                   </span>
                   <ul className="diff-untracked-list">
                     {untrackedFiles.map((f) => (
@@ -834,12 +901,11 @@ export function CodeMirrorDiffViewer({
           ) : untrackedFiles.length > 0 ? (
             <div className="wv-diff-empty" data-diff-untracked="true">
               <strong>
-                当前仅有 {untrackedTotalCount} 个未跟踪新文件
+                共 {untrackedTotalCount} 个新文件
                 {untrackedTotalCount > untrackedFiles.length
-                  ? `（仅展示前 ${untrackedFiles.length} 个，剩余 ${untrackedTotalCount - untrackedFiles.length} 个）`
+                  ? `，当前显示前 ${untrackedFiles.length} 个`
                   : ""}
               </strong>
-              <span>Git 未跟踪文件不直接输出 unified diff，以下为受控工作区探测到的新增文件：</span>
               <ul className="diff-untracked-list">
                 {untrackedFiles.map((f) => (
                   <li key={f}>
@@ -848,20 +914,13 @@ export function CodeMirrorDiffViewer({
                 ))}
               </ul>
             </div>
-          ) : state !== "complete" || warning ? (
-            <div className="wv-diff-empty" data-diff-incomplete-empty="true">
-              <strong>无法确认工作区是否干净</strong>
-              <span>{warning ?? "工作区 Diff 或 Git 状态读取不完整，请重试刷新。"}</span>
-            </div>
-          ) : cleanVerified ? (
+          ) : emptyLoadFailure ? null : cleanVerified ? (
             <div className="wv-diff-empty" data-diff-clean="true">
-              <strong>工作区当前干净</strong>
-              <span>未检测到未暂存、已暂存或未跟踪改动；可在任务图点「看 Diff」或加载长 Diff 样本。</span>
+              <span>没有变更</span>
             </div>
           ) : (
             <div className="wv-diff-empty" data-diff-idle="true">
-              <strong>还没有打开 Diff</strong>
-              <span>点击「工作区 Diff」读取当前工作区变更，或在 Worker 任务图里查看候选 Diff。</span>
+              <span>没有变更</span>
             </div>
           )
         ) : (

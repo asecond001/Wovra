@@ -40,32 +40,32 @@ export const hasCode = (err: unknown, code: string): boolean => errorText(err).i
 
 const PROBLEMS: Record<string, string> = {
   needs_project: "需要指定目标项目",
-  project_conflict: "归属冲突",
-  unsafe_path: "目录名疑似含凭据",
+  project_conflict: "项目归属冲突",
+  unsafe_path: "文件夹名称含敏感信息",
   not_found: "来源中已找不到",
-  import_outdated: "预览后有变化",
-  not_checked: "没有检查归属",
+  import_outdated: "内容已有变化",
+  not_checked: "尚未检查归属",
 };
 export const problemLabel = (code: string): string => PROBLEMS[code] ?? code;
 
 const HINTS: Record<string, string> = {
-  needs_project: "来源没有说明它在哪个目录工作，或这台电脑上没有那个目录。请指定目标项目或目录。",
-  project_conflict: "它会和安全级别更严的项目共用文件，或它已经在另一个项目里。请确认它属于哪个项目。",
-  unsafe_path: "它的目录名里像是有凭据，不能保存。请另外指定目标项目或目录。",
-  not_found: "来源里没有这个对话了，或没能完整读到它。请重新扫描。",
-  import_outdated: "来源内容、目标项目或安全级别和预览时不同，没有写入。请重新核对后再导入。",
+  needs_project: "请选择已有项目或指定文件夹",
+  project_conflict: "请确认要导入到的项目，或选择留在原项目",
+  unsafe_path: "请另外指定目标项目或文件夹",
+  not_found: "请返回重新扫描来源",
+  import_outdated: "来源内容或项目设置已变化，没有写入，请重新核对后再导入",
 };
-/** What to do about it. The reason wovrad gives says more, with the names of files in it. */
+/** What to do about it. */
 export const problemHint = (code: string): string | null => HINTS[code] ?? null;
 
 const FAILURES: Record<string, string> = {
-  ERR_SCAN_OUTDATED: "来源里的对话有增减或顺序改变，需要重新扫描",
-  ERR_IMPORT_OUTDATED: "导入期间项目、安全级别或对话刚被改过，请重新检查后再导入",
-  ERR_HISTORY_CHANGED: "导入历史已更新，需要从头读取",
-  ERR_ROLE_MODE_FORBIDDEN: "这台电脑是另一台 Home 的副本，不能在这里导入。请在 Home 上导入",
+  ERR_SCAN_OUTDATED: "来源中的对话已变化，请重新扫描",
+  ERR_IMPORT_OUTDATED: "导入期间项目或对话刚被修改，请重新检查后再导入",
+  ERR_HISTORY_CHANGED: "历史记录已更新，需要重新读取",
+  ERR_ROLE_MODE_FORBIDDEN: "当前远程设备不支持导入，请在主设备上操作",
   ERR_NOT_FOUND: "来源中已找不到这些对话，请重新扫描",
-  ERR_IPC_TIMEOUT: "等待超时，结果未知。重新扫描可看到实际写入的内容",
-  ERR_IPC_CLOSED: "与 wovrad 的连接中断，结果未知。重新扫描可看到实际写入的内容",
+  ERR_IPC_TIMEOUT: "等待超时，结果未知，重新扫描可查看实际导入状态",
+  ERR_IPC_CLOSED: "与本地服务连接中断，结果未知，重新扫描可查看实际导入状态",
 };
 export function importErrorText(err: unknown): string {
   const message = errorText(err);
