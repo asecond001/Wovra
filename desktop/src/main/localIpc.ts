@@ -23,6 +23,7 @@ import type {
 const MAX_LOCAL_FRAME = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT_MS = 5_000;
 const DEFAULT_TIMEOUT_MS = 10_000;
+const OUTDATED_EXIT_TIMEOUT_MS = 15_000;
 
 /** Transport-level failure with a stable code the UI and E2E can match on. */
 export class LocalIpcError extends Error {
@@ -33,6 +34,7 @@ export class LocalIpcError extends Error {
       | "ERR_IPC_FRAME"
       | "ERR_IPC_AUTH"
       | "ERR_DAEMON_MISMATCH"
+      | "ERR_DAEMON_OUTDATED"
       | "ERR_DAEMON_UNAVAILABLE",
     message: string
   ) {
@@ -45,6 +47,19 @@ export class LocalIpcError extends Error {
 export class DaemonInstanceChangedError extends LocalIpcError {
   constructor(socketPath: string) {
     super("ERR_DAEMON_MISMATCH", `${socketPath} 上的 wovrad 已重启，请重新连接`);
+  }
+}
+
+/**
+ * An earlier release of wovrad (v0.1.1 and before) that serves exactly what this window needs.
+ * It outlives the app that started it, so it is still there after the app has been updated.
+ */
+export class DaemonOutdatedError extends LocalIpcError {
+  constructor(
+    readonly pid: number,
+    detail: string
+  ) {
+    super("ERR_DAEMON_OUTDATED", `后台仍在运行旧版 wovrad（PID ${pid}），${detail}`);
   }
 }
 
@@ -726,7 +741,12 @@ export async function verifyDaemon(
   if (!raw) throw mismatch("缺少 Ping 响应");
   const ping = mapPing(pong);
   const role = ping.daemonRoleMode;
-  if (role !== opts.daemonRoleMode || (known && role !== known.daemonRoleMode)) {
+  const outdated =
+    known === null &&
+    !raw.daemonInstanceId &&
+    // Before roles were reported, every daemon ran its own Home.
+    (raw.daemonRoleMode ? role === opts.daemonRoleMode : opts.daemonRoleMode === "embedded-home");
+  if (!outdated && (role !== opts.daemonRoleMode || (known && role !== known.daemonRoleMode))) {
     throw mismatch(`daemonRoleMode: 守护进程为 ${role ?? "未知"}，本窗口需要 ${opts.daemonRoleMode}`);
   }
 
@@ -743,6 +763,12 @@ export async function verifyDaemon(
   same("db_path", ping.dbPath, opts.dbPath, true);
   same("workspace_dir", raw.workspaceDir, opts.workspaceDir, true);
   if (!Number.isInteger(ping.pid) || ping.pid <= 0) problems.push("pid 无效");
+  if (outdated) {
+    if (problems.length > 0) throw mismatch(problems.join("；"));
+    throw new DaemonOutdatedError(ping.pid, "需要先退出它才能连接");
+  }
+  // Checked above, unless the daemon is outdated.
+  if (role === null) throw mismatch("daemonRoleMode 缺失");
   const instanceId = raw.daemonInstanceId;
   if (typeof instanceId !== "string" || !instanceId.trim()) {
     throw mismatch("daemonInstanceId 缺失，请退出正在运行的守护进程并使用新版本");
@@ -801,6 +827,71 @@ export async function verifyDaemon(
     localDeviceId,
     repoIdentity,
   };
+}
+
+function processGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+  }
+}
+
+/**
+ * Asks an outdated daemon of this very workspace to exit, so the bundled one can take over.
+ * It checks for active tasks itself and refuses while there are any; it is never forced or killed.
+ */
+async function retireOutdatedDaemon(
+  opts: DaemonLaunchOptions,
+  pid: number,
+  resolveToken: (() => string | null) | undefined
+): Promise<void> {
+  const client = new LocalIpcClient(
+    opts.socketPath,
+    opts.protoPath,
+    async (call) => {
+      const found = await verifyDaemon(opts, call).then(
+        () => null,
+        (err: unknown) => err
+      );
+      if (found instanceof DaemonOutdatedError && found.pid === pid) return;
+      throw found ?? new DaemonInstanceChangedError(opts.socketPath);
+    },
+    resolveToken
+  );
+  try {
+    const status = (await client.m1Call("daemon.update.preflight", {})) as Record<string, unknown> | null;
+    const instanceId = status?.daemon_instance_id;
+    if (typeof instanceId !== "string" || !instanceId || status?.daemon_pid !== pid) {
+      throw new Error("daemon.update.preflight: 身份缺失或不一致");
+    }
+    const active = Array.isArray(status.active_tasks) ? status.active_tasks.length : 0;
+    if (status.can_install !== true || active > 0) {
+      throw new DaemonOutdatedError(pid, `且有 ${active} 个任务未结束；请等任务完成后重试`);
+    }
+    const reply = (await client.m1Call("daemon.shutdown", {
+      daemon_instance_id: instanceId,
+      force_with_active_tasks: false,
+    })) as Record<string, unknown> | null;
+    if (reply?.ok !== true || reply.shutting_down !== true) throw new Error("daemon.shutdown 被拒绝");
+  } catch (err) {
+    if (err instanceof LocalIpcError && err.code === "ERR_DAEMON_OUTDATED") throw err;
+    const reason = String((err as Error)?.message ?? err);
+    throw new DaemonOutdatedError(
+      pid,
+      `无法让它自动退出；请确认没有任务在运行，手动结束该进程后重试（${reason}）`
+    );
+  } finally {
+    client.close();
+  }
+  const deadline = Date.now() + OUTDATED_EXIT_TIMEOUT_MS;
+  while (!processGone(pid)) {
+    if (Date.now() > deadline) {
+      throw new DaemonOutdatedError(pid, "已请求它退出但尚未结束；请稍后重试，或手动结束该进程");
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
 }
 
 function nobodyListening(err: unknown): boolean {
@@ -872,7 +963,8 @@ function readAuthToken(
  * running after the Electron UI window closes.
  *
  * A new daemon is started only when nothing is listening. A daemon that answers but
- * belongs to another workspace, or is slow, is reported and never displaced.
+ * belongs to another workspace, or is slow, is reported and never displaced. Only an
+ * outdated one of the same workspace is asked to exit, if it is idle.
  */
 export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<DaemonSession> {
   let identity: DaemonIdentity | null = null;
@@ -970,7 +1062,11 @@ export async function connectOrLaunchDaemon(opts: DaemonLaunchOptions): Promise<
     await session.data.connect();
     return session;
   } catch (err) {
-    if (!nobodyListening(err)) throw err;
+    if (err instanceof DaemonOutdatedError && !opts.externalDaemon) {
+      await retireOutdatedDaemon(opts, err.pid, resolveToken);
+    } else if (!nobodyListening(err)) {
+      throw err;
+    }
   }
 
   if (opts.externalDaemon) {

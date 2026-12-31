@@ -36,6 +36,7 @@ sh scripts/package-mac.sh
 - **跨平台权威更新前检查与 IPC 优雅关闭**（`crates/wovrad/src/{lib,m2_rpc,m3_rpc,main}.rs`、`crates/wovra-m1/src/{engine,integrate}.rs`、`crates/wovra-net/src/server.rs`、`crates/wovra-core/src/home/lifecycle.rs`）：
   - `daemon.update.preflight` `{ pause_new_tasks?: bool }`：采用**先置位暂停 → 同步等待在途提交/派发临界区 → 全量复查**的无竞态顺序；全量 SQL 扫描所有 M1 图（不受 40 条概览分页截断，覆盖 `running`、`ReadyToIntegrate` 组合测试 `verifying`、`merging`）、**同一暂停锁下的在途 M1 候选合成/验证/合并 RAII 守卫与在途 M3 产物下载/CAS 发布 RAII 守卫**，以及全部 M3 存在活动尝试或处于活跃/过渡态的任务（`leased`/`claimed`/`running`/`verifying`/`reconciling`/`cancel_requested`/`pause_requested`），任一查询失败即报错并回滚暂停态；启用 `draining_for_update` 后同步覆盖本地 M1/M3 RPC、本地 Home 的手机 WSS `/v1/sync` 新 `Submit`、管理接口 `/v1/admin/tasks/submit` 与排队任务新租约派发（保留既有在跑任务的 `Chunk`/`Complete`/`VerifyReport`/`StopOrder`/`Cancel`/`Pause` 收尾）；暂停租约严格绑定 `owner_conn_id`（其他连接仅可只读查询 `{}`，发起 `pause_new_tasks: true/false` 均返回 `ERR_DRAIN_HELD_BY_OTHER_CLIENT`，且其他连接断开绝不清除持有者租约），并自带 60s 安全超时与持有者断开自动释放。
   - `daemon.shutdown` `{ daemon_instance_id, force_with_active_tasks }`：严格核对 `daemon_instance_id`，同样先置位暂停并同步临界区后再全量复查活跃任务，确认放行后锁存停机标志并触发内部优雅停机（macOS 与 Windows 统一走 IPC 优雅停服，彻底避免 Windows 上强杀进程）。
+  - 旧版守护进程接替（`desktop/src/main/localIpc.ts`）：`wovrad` 在应用退出后仍会运行，因此应用升级后可能连到不上报角色与实例标识的 v0.1.1 及更早进程。仅当其账号、工作区、数据库与目录全部一致且没有活跃任务时，桌面端才通过上述两个接口请它优雅退出并启动随包的新版本；否则报 `ERR_DAEMON_OUTDATED`，绝不强杀。`WOVRA_EXTERNAL_DAEMON=1` 时从不接替。
 
 ### 2. 文件隔离、句柄锁、进程树与适配器发现（`crates/wovra-m1/`、`crates/wovra-runner/`、`crates/wovra-net/`）
 - **私有目录与排他锁**（`wovra-m1/src/util.rs`, `workdir.rs`）：
