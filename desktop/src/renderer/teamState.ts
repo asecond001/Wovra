@@ -1531,7 +1531,7 @@ export function checkTeamIntegrationApproval(opts: {
     return {
       ready: false,
       binding: null,
-      blockReason: "请先点击「查看完整 Diff」加载并核对当前候选完整变更后再批准发布",
+      blockReason: "请先点击「查看变更」加载并核对当前候选完整变更后再批准发布",
       diffReviewed: false,
     };
   }

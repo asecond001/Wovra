@@ -127,11 +127,13 @@ import {
   type TeamDetailCoordinatorContext,
   type TeamIntegrationReviewedDiff,
   type WorkerMessagesStreamState,
+  isTeamActiveStatus,
 } from "./teamState";
 import { TerminalPanel, useTerminal } from "./TerminalPanel";
 import {
   BUILTIN_DARK,
   BUILTIN_LIGHT,
+  isLegacyBuiltinTheme,
   readStoredAppearance,
   resolveTheme,
   themeProblem,
@@ -174,9 +176,17 @@ type ActiveModal =
   | { kind: "landing"; canDismiss: boolean; initialStep?: 1 | 2 | 3 }
   | null;
 
+export type StatusLevel = "error" | "notice";
+
+export interface ClassifiedStatusNotice {
+  level: StatusLevel;
+  summary: string;
+  detail: string | null;
+}
+
 interface ErrorToast {
   id: number;
-  tone: "error" | "info";
+  tone: StatusLevel;
   summary: string;
   detail: string | null;
   /** Optional session & policy binding so stale runtime errors vanish on session/policy change (P2 #16). */
@@ -185,35 +195,79 @@ interface ErrorToast {
   runtimeVersion?: number | null;
 }
 
-const FAILURE_HINT_RE =
-  /失败|错误|异常|不能|无法|未成功|没有切换|没有生效|未保存|不可用|被拦截|被拒绝|已丢弃|内容刚刚变过|刚在别处改过|另一窗口已接管|已在别处撤回|持续变化|冲突|丢失|离线|超时|中断|尚未连接|未完整加载|尚未完成|请先|先选择模型|正在切换|ERR_/;
-
 /**
- * Classifies a status message into a transient user-facing error toast, or null when it is
- * a normal success / timing / progress notice that should stay quiet.
+ * Legacy fallback patterns for unmigrated components that still call `onStatus(text)` without
+ * an explicit level. Only suppresses clearly benign confirmations, timing, and progress notes;
+ * unknown messages default to shown so real failures or actionable warnings are never swallowed.
  */
-export function classifyStatusNotice(raw: string): { summary: string; detail: string | null } | null {
-  const text = raw.trim();
-  if (!text || !FAILURE_HINT_RE.test(text)) return null;
+const QUIET_FALLBACK_PATTERNS: RegExp[] = [
+  /^就绪$/,
+  /^引导步骤\s+\d+\/\d+/,
+  /^欢迎使用\s+Wovra/,
+  /^正在撤回$/,
+  /^当前这一批完成后停止导入$/,
+  /^历史导入完成[：:]/,
+  /^其他设备(?:现在可以连接|已断开)$/,
+  /^上一次发送其实已入队，已从草稿中去掉这部分$/,
+  /^另一窗口也改过这份草稿，已合并显示$/,
+  /^草稿已落盘(?:\s|\(|$)/,
+  /^待发气泡已落盘(?:\s|\(|$)/,
+  /\(\d+(?:\.\d+)?\s*ms\)\s*$/,
+];
 
-  const sepIdx = text.search(/[:：]/);
-  if (sepIdx > 0 && sepIdx < 32) {
-    const head = text.slice(0, sepIdx).trim();
-    const rest = text.slice(sepIdx + 1).trim();
-    if (rest && /失败|错误|异常|未保存|没有切换|没有生效|被拦截/.test(head)) {
-      return { summary: head, detail: rest };
+function isQuietFallback(text: string): boolean {
+  if (QUIET_FALLBACK_PATTERNS.some((re) => re.test(text))) return true;
+  // Past-tense confirmations starting with "已" stay quiet even when a user-supplied title
+  // contains words like "错误", "失败", or "离线", unless it is an expiry/invalidation message
+  // or warns of partial failure ("，但...").
+  if (text.startsWith("已")) {
+    if (/^已(?:失效|过期)/.test(text)) return false;
+    if (/^已[^「」]*，但/.test(text)) return false;
+    return true;
+  }
+  return false;
+}
+
+function splitStatusDetail(text: string, level: StatusLevel): ClassifiedStatusNotice {
+  if (level === "error") {
+    const sepIdx = text.search(/[:：]/);
+    if (sepIdx > 0 && sepIdx < 32) {
+      const head = text.slice(0, sepIdx).trim();
+      const rest = text.slice(sepIdx + 1).trim();
+      if (rest && /失败|错误|异常|未保存|没有切换|没有生效|被拦截/.test(head)) {
+        return { level, summary: head, detail: rest };
+      }
     }
   }
 
   const codeMatch = text.match(/（(ERR_[A-Z0-9_]+)）/);
   if (codeMatch) {
     return {
+      level,
       summary: text.replace(codeMatch[0], "").trim(),
       detail: text,
     };
   }
 
-  return { summary: text, detail: null };
+  return { level, summary: text, detail: null };
+}
+
+/**
+ * Classifies a status message into a transient user-facing toast, or null when it should stay quiet.
+ * Callers should pass an explicit `level` ("error" | "notice"); untagged calls use a conservative
+ * quiet-list fallback so failures and actionable warnings are never swallowed.
+ */
+export function classifyStatusNotice(
+  raw: string,
+  level?: StatusLevel
+): ClassifiedStatusNotice | null {
+  const text = raw.trim();
+  if (!text) return null;
+  if (level !== undefined) {
+    return splitStatusDetail(text, level);
+  }
+  if (isQuietFallback(text)) return null;
+  return splitStatusDetail(text, "error");
 }
 
 /** Survives a restart. One entry per account and workspace, so none opens another's session. */
@@ -257,24 +311,15 @@ export function App() {
   const [errorToast, setErrorToast] = useState<ErrorToast | null>(null);
   const [toastExpanded, setToastExpanded] = useState(false);
   const [toastHovered, setToastHovered] = useState(false);
-  const setStatus = useCallback((text: string) => {
-    const parsed = classifyStatusNotice(text);
+  const setStatus = useCallback((text: string, level?: StatusLevel) => {
+    const parsed = classifyStatusNotice(text, level);
     if (!parsed) return;
     setToastExpanded(false);
     setErrorToast({
       id: ++toastIdRef.current,
-      tone: "error",
+      tone: parsed.level,
       summary: parsed.summary,
       detail: parsed.detail,
-    });
-  }, []);
-  const showInfoToast = useCallback((summary: string) => {
-    setToastExpanded(false);
-    setErrorToast({
-      id: ++toastIdRef.current,
-      tone: "info",
-      summary,
-      detail: null,
     });
   }, []);
   const setScopedError = useCallback(
@@ -282,12 +327,12 @@ export function App() {
       text: string,
       scope: { sessionId: string; policyVersion: number | null; runtimeVersion: number | null }
     ) => {
-      const parsed = classifyStatusNotice(text);
+      const parsed = classifyStatusNotice(text, "error");
       if (!parsed) return;
       setToastExpanded(false);
       setErrorToast({
         id: ++toastIdRef.current,
-        tone: "error",
+        tone: parsed.level,
         summary: parsed.summary,
         detail: parsed.detail,
         ...scope,
@@ -970,14 +1015,18 @@ export function App() {
   );
 
   const openLandingIfCurrent = useCallback(
-    (expectedSessionId?: number) => {
+    (expectedSessionId?: number, step?: 1 | 2 | 3) => {
       if (
         expectedSessionId !== undefined &&
         modalInstanceIdRef.current !== expectedSessionId
       ) {
         return;
       }
-      openModal({ kind: "landing", canDismiss: true });
+      openModal({
+        kind: "landing",
+        canDismiss: true,
+        ...(step ? { initialStep: step } : {}),
+      });
     },
     [openModal]
   );
@@ -1183,7 +1232,7 @@ export function App() {
         }
       }
     } catch (err) {
-      setStatus(`读取待审批任务失败: ${errorText(err)}`);
+      setStatus(`读取待审批任务失败: ${errorText(err)}`, "error");
     }
   }, []);
 
@@ -1198,7 +1247,7 @@ export function App() {
           setV2Projects(view.projects);
           setV2Sessions(view.sessions);
         },
-        (err) => setStatus(`读取项目与对话失败: ${errorText(err)}`)
+        (err) => setStatus(`读取项目与对话失败: ${errorText(err)}`, "error")
       )
   );
   const readV2Workspace = useCallback(async (): Promise<V2Session[]> => {
@@ -1212,7 +1261,7 @@ export function App() {
     try {
       await readV2Workspace();
     } catch (err) {
-      setStatus(`读取项目与对话失败: ${errorText(err)}`);
+      setStatus(`读取项目与对话失败: ${errorText(err)}`, "error");
     }
   }, [readV2Workspace]);
   loadV2WorkspaceRef.current = loadV2Workspace;
@@ -1317,7 +1366,7 @@ export function App() {
         },
       }));
     } catch (err) {
-      setStatus(`读取这个对话的执行记录失败: ${errorText(err)}`);
+      setStatus(`读取这个对话的执行记录失败: ${errorText(err)}`, "error");
     }
   }, []);
 
@@ -1345,7 +1394,7 @@ export function App() {
         };
       });
     } catch (err) {
-      setStatus(`读取更早的执行记录失败: ${errorText(err)}`);
+      setStatus(`读取更早的执行记录失败: ${errorText(err)}`, "error");
     } finally {
       olderReads.current.delete(sid);
     }
@@ -1519,12 +1568,12 @@ export function App() {
       const next = await window.wovra.updaterCheck();
       setUpdaterState(next);
       if (next.phase === "not-available") {
-        showInfoToast("已是最新版本");
+        setStatus("已是最新版本", "notice");
       } else if (next.phase === "error") {
-        setStatus(`检查更新失败: ${next.error ?? ""}`);
+        setStatus(`检查更新失败: ${next.error ?? ""}`, "error");
       }
     } catch (err) {
-      setStatus(`检查更新失败: ${errorText(err)}`);
+      setStatus(`检查更新失败: ${errorText(err)}`, "error");
     } finally {
       setUpdaterBusy(false);
     }
@@ -1537,10 +1586,10 @@ export function App() {
       const next = await window.wovra.updaterDownload();
       setUpdaterState(next);
       if (next.phase === "error") {
-        setStatus(`下载更新失败: ${next.error ?? ""}`);
+        setStatus(`下载更新失败: ${next.error ?? ""}`, "error");
       }
     } catch (err) {
-      setStatus(`下载更新失败: ${errorText(err)}`);
+      setStatus(`下载更新失败: ${errorText(err)}`, "error");
     } finally {
       setUpdaterBusy(false);
     }
@@ -1554,9 +1603,9 @@ export function App() {
         forceWithActiveTasks ? { forceWithActiveTasks: true } : undefined
       );
       await refreshUpdater();
-      if (!res.ok) setStatus(`安装更新失败: ${res.message}`);
+      if (!res.ok && !res.blockedByActiveTasks) setStatus(`安装更新失败: ${res.message}`, "error");
     } catch (err) {
-      setStatus(`安装更新失败: ${errorText(err)}`);
+      setStatus(`安装更新失败: ${errorText(err)}`, "error");
     } finally {
       setUpdaterBusy(false);
     }
@@ -1611,7 +1660,7 @@ export function App() {
           setStreamLost(false);
           break;
         case "stream.gap":
-          setStatus("实时事件有缺失，已重新读取当前状态");
+          setStatus("实时事件有缺失，已重新读取当前状态", "notice");
           reloadAll();
           break;
         case "timeline.updated":
@@ -2089,7 +2138,7 @@ export function App() {
         await Promise.all([loadTimeline(), loadDraft(sid), loadRecords(sid)]);
       } catch (err) {
         if (left) return;
-        setStatus(`打开对话失败，稍后重试: ${errorText(err)}`);
+        setStatus(`打开对话失败，稍后重试: ${errorText(err)}`, "error");
         timer = window.setTimeout(open, POLL_IDLE_MS);
       }
     };
@@ -2131,7 +2180,7 @@ export function App() {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       if (![...draftsRef.current.values()].some((d) => d.dirty)) return;
       e.preventDefault();
-      flushAll().catch((err: unknown) => setStatus(`草稿保存失败: ${errorText(err)}`));
+      flushAll().catch((err: unknown) => setStatus(`草稿保存失败: ${errorText(err)}`, "error"));
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
@@ -2144,11 +2193,11 @@ export function App() {
     const sid = activeSessionId;
     if (sid === NO_SESSION) return;
     if (switchLock.current.has(sid)) {
-      setStatus("正在切换引擎，切换完成后再发送");
+      setStatus("正在切换引擎，切换完成后再发送", "notice");
       return;
     }
     if (needsRuntime(activeProjectMeta, activeSessionMeta)) {
-      setStatus(NEEDS_RUNTIME);
+      setStatus(NEEDS_RUNTIME, "error");
       return;
     }
     const activeDraft = getOrCreateDraft(sid);
@@ -2179,7 +2228,7 @@ export function App() {
         }
       );
       if (!attempt) {
-        setStatus("草稿刚在别处改过或已发送，请确认后再发送");
+        setStatus("草稿刚在别处改过或已发送，请确认后再发送", "error");
         return;
       }
       const { commandId, followUp } = attempt;
@@ -2187,11 +2236,11 @@ export function App() {
       const bubble = await transmit(sid, attempt, attempt.expectedDraftVersion);
       if (bubble.state === "withdrawn") {
         activeDraft.forgetSend(commandId, true);
-        setStatus("消息已在别处撤回，草稿已保留");
+        setStatus("消息已在别处撤回，草稿已保留", "notice");
         return;
       }
       activeDraft.confirmSend(commandId);
-      activeDraft.flush().catch((err: unknown) => setStatus(`草稿保存失败: ${errorText(err)}`));
+      activeDraft.flush().catch((err: unknown) => setStatus(`草稿保存失败: ${errorText(err)}`, "error"));
       setFollowUps((prev) => (prev[sid] === followUp ? { ...prev, [sid]: null } : prev));
       scrollMemory.current = null;
       void loadRecords(sid);
@@ -2199,11 +2248,11 @@ export function App() {
     } catch (err) {
       if (sent !== null && errorText(err).includes("ERR_COMMAND_SUPERSEDED")) {
         activeDraft.confirmSend(sent);
-        activeDraft.flush().catch((e: unknown) => setStatus(`草稿保存失败: ${errorText(e)}`));
-        setStatus("另一窗口已接管这条消息，未重复发送");
+        activeDraft.flush().catch((e: unknown) => setStatus(`草稿保存失败: ${errorText(e)}`, "error"));
+        setStatus("另一窗口已接管这条消息，未重复发送", "error");
         return;
       }
-      setStatus(`发送失败: ${refusalText(errorText(err))}`);
+      setStatus(`发送失败: ${refusalText(errorText(err))}`, "error");
     } finally {
       sendLock.current.delete(sid);
       setSendingIn((prev) => ({ ...prev, [sid]: false }));
@@ -2228,9 +2277,8 @@ export function App() {
       if (res.sessions[0]) {
         openNewSession(res.sessions[0]);
       }
-      setStatus(`已添加项目 ${res.project.name}`);
     } catch (err) {
-      setStatus(`添加项目失败: ${errorText(err)}`);
+      setStatus(`添加项目失败: ${errorText(err)}`, "error");
     }
   };
 
@@ -2239,9 +2287,8 @@ export function App() {
       const res = await window.wovra.v2CreateSession({ project_id: projectId });
       await loadV2Workspace();
       openNewSession(res.session);
-      setStatus(`已新建对话 ${res.session.title}`);
     } catch (err) {
-      setStatus(`新建对话失败: ${errorText(err)}`);
+      setStatus(`新建对话失败: ${errorText(err)}`, "error");
     }
   };
 
@@ -2256,9 +2303,109 @@ export function App() {
         expected_version: activeSessionMeta.version,
       });
       await loadV2Workspace();
-      setStatus(`已重命名对话为「${title}」`);
     } catch (err) {
-      setStatus(`重命名失败: ${refusalText(errorText(err))}`);
+      setStatus(`重命名失败: ${refusalText(errorText(err))}`, "error");
+    }
+  };
+
+  const renameProject = async (project: V2Project, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed || trimmed === project.name) return;
+    try {
+      await window.wovra.v2UpdateProject({
+        project_id: project.project_id,
+        name: trimmed,
+        expected_version: project.version,
+      });
+      await loadV2Workspace();
+    } catch (err) {
+      setStatus(`重命名项目失败: ${refusalText(errorText(err))}`, "error");
+    }
+  };
+
+  const archiveProject = async (project: V2Project) => {
+    try {
+      const { cancelled_messages } = await window.wovra.v2UpdateProject({
+        project_id: project.project_id,
+        archived: true,
+        expected_version: project.version,
+      });
+      await loadV2Workspace();
+      if (cancelled_messages > 0) {
+        setStatus(`已归档项目，已取消 ${cancelled_messages} 条未执行的消息`, "notice");
+      }
+    } catch (err) {
+      await loadV2Workspace();
+      setStatus(`归档项目失败: ${refusalText(errorText(err))}`, "error");
+    }
+  };
+
+  const renameSessionItem = async (session: V2Session, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed || trimmed === session.title) return;
+    try {
+      await window.wovra.v2UpdateSession({
+        session_id: session.session_id,
+        title: trimmed,
+        expected_version: session.version,
+      });
+      await loadV2Workspace();
+    } catch (err) {
+      setStatus(`重命名失败: ${refusalText(errorText(err))}`, "error");
+    }
+  };
+
+  const archiveSession = async (session: V2Session) => {
+    try {
+      await window.wovra.v2UpdateSession({
+        session_id: session.session_id,
+        archived: true,
+        expected_version: session.version,
+      });
+      await loadV2Workspace();
+    } catch (err) {
+      await loadV2Workspace();
+      setStatus(`归档对话失败: ${refusalText(errorText(err))}`, "error");
+    }
+  };
+
+  const loadArchivedItems = useCallback(async () => {
+    const [{ projects: allProjects }, { sessions: allSessions }] = await Promise.all([
+      window.wovra.v2ListProjects(true),
+      window.wovra.v2ListSessions(undefined, true),
+    ]);
+    const archivedProjects = allProjects.filter((p) => p.archived);
+    const archivedProjectIds = new Set(archivedProjects.map((p) => p.project_id));
+    const archivedSessions = allSessions.filter(
+      (s) => s.archived && !archivedProjectIds.has(s.project_id)
+    );
+    return { projects: archivedProjects, sessions: archivedSessions };
+  }, []);
+
+  const restoreProject = async (project: V2Project) => {
+    try {
+      await window.wovra.v2UpdateProject({
+        project_id: project.project_id,
+        archived: false,
+        expected_version: project.version,
+      });
+      await loadV2Workspace();
+    } catch (err) {
+      setStatus(`恢复项目失败: ${refusalText(errorText(err))}`, "error");
+    }
+  };
+
+  const restoreSession = async (session: V2Session) => {
+    try {
+      await window.wovra.v2UpdateSession({
+        session_id: session.session_id,
+        archived: false,
+        expected_version: session.version,
+      });
+      await loadV2Workspace();
+      setActiveSessionId(session.session_id);
+    } catch (err) {
+      setStatus(`恢复对话失败: ${refusalText(errorText(err))}`, "error");
     }
   };
 
@@ -2272,16 +2419,12 @@ export function App() {
         expected_version: project.version,
       });
       await loadV2Workspace();
-      setStatus(
-        next === "high_sensitivity"
-          ? `项目 ${project.name} 已切为高敏隔离：订阅连接已全部断开，之后每个任务都要先批准`
-          : `项目 ${project.name} 已切为标准模式（启用顺滑订阅租约）${
-              ended > 0 ? `。${ended} 条还没执行的消息已取消，需要的话请重新发送` : ""
-            }`
-      );
+      if (next === "standard" && ended > 0) {
+        setStatus(`${ended} 条未执行的消息已取消，需要时请重新发送`, "notice");
+      }
     } catch (err) {
       await loadV2Workspace();
-      setStatus(`更新项目安全级别失败: ${refusalText(errorText(err))}`);
+      setStatus(`更新项目安全级别失败: ${refusalText(errorText(err))}`, "error");
     }
   };
 
@@ -2333,9 +2476,8 @@ export function App() {
     setApprovalBusy(true);
     try {
       await window.wovra.v2DecideApproval(decision);
-      setStatus(decision.approve ? "已批准，任务开始执行" : "已拒绝，任务不会执行");
     } catch (err) {
-      setStatus(`审批没有生效: ${refusalText(errorText(err))}`);
+      setStatus(`审批没有生效: ${refusalText(errorText(err))}`, "error");
     } finally {
       await loadApprovals();
       approvalLock.current = false;
@@ -2399,6 +2541,14 @@ export function App() {
       }),
     [appearance, osPrefersDark, theme, themeError, daemonThemeChanged, localReduceMotion]
   );
+  const hostMode = useMemo<"light" | "dark">(() => {
+    if (appearance === "light") return "light";
+    if (appearance === "dark") return "dark";
+    const legacy = theme && !themeError ? isLegacyBuiltinTheme(theme) : null;
+    if (legacy === "light") return "light";
+    if (legacy === "dark" && (daemonThemeChanged || wasReloadedRef.current)) return "dark";
+    return osPrefersDark ? "dark" : "light";
+  }, [appearance, osPrefersDark, theme, themeError, daemonThemeChanged]);
   const reduceMotion = useReducedMotion(effectiveTheme.reduce_motion);
   const style = useMemo(
     () => themeStyle(effectiveTheme, reduceMotion),
@@ -2472,18 +2622,21 @@ export function App() {
   const summary = graphs.find((g) => g.id === selectedGraphId) ?? null;
 
   const graphLock = useRef(false);
-  const graphAction = async (label: string, action: () => Promise<string>): Promise<boolean> => {
+  const graphAction = async (
+    label: string,
+    action: () => Promise<{ text: string; level: StatusLevel } | null | void>
+  ): Promise<boolean> => {
     if (graphLock.current) return false;
     graphLock.current = true;
     setGraphBusy(true);
     try {
-      const done = await action();
+      const notice = await action();
       await refresh();
-      setStatus(done);
+      if (notice) setStatus(notice.text, notice.level);
       return true;
     } catch (err) {
       await refresh().catch(() => undefined);
-      setStatus(`${label}失败: ${refusalText(errorText(err))}`);
+      setStatus(`${label}失败: ${refusalText(errorText(err))}`, "error");
       return false;
     } finally {
       graphLock.current = false;
@@ -2497,14 +2650,14 @@ export function App() {
       setSelectedGraphId(graph_id);
       if (needs_approval) {
         await loadApprovals();
-        return "";
+        return null;
       }
       try {
         await window.wovra.m1StartGraph(graph_id);
       } catch (err) {
-        return `启动任务失败: ${refusalText(errorText(err))}`;
+        return { text: `启动任务失败: ${refusalText(errorText(err))}`, level: "error" };
       }
-      return "";
+      return null;
     });
 
   const integrate = (graphId: string, binding: ApprovalBinding | null) =>
@@ -2512,10 +2665,18 @@ export function App() {
       const outcome = binding
         ? await window.wovra.m1IntegrateGraph(graphId, true, binding)
         : await window.wovra.m1IntegrateGraph(graphId, false);
-      return `集成结果: ${describeOutcome(outcome.status).text}`;
+      const described = describeOutcome(outcome.status);
+      return described.tone === "error"
+        ? { text: `集成结果: ${described.text}`, level: "error" }
+        : null;
     });
 
-  const [fullDiff, setFullDiff] = useState<{ candidateId: string; complete: boolean } | null>(null);
+  const readApprovalBody = useCallback(
+    async (id: string) => (await window.wovra.v2GetApproval(id)).body,
+    []
+  );
+
+  const [fullDiff, setFullDiff] = useState<{ candidateId: string; complete: boolean; text: string } | null>(null);
   const diffGenRef = useRef(0);
 
   const openDiff = (source: DiffSource, origin: "explicit" | "sample" = "explicit") => {
@@ -2569,7 +2730,7 @@ export function App() {
     } catch (err) {
       if (generation !== diffGenRef.current) return;
       setDiffState((prev) => cancelWorkspaceDiffState(prev, ++diffGenRef.current));
-      setStatus(`加载样本失败: ${errorText(err)}`);
+      setStatus(`加载样本失败: ${errorText(err)}`, "error");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProjectId, activeWorktreeDir]);
@@ -2780,23 +2941,31 @@ export function App() {
           source: { ...source, text, totalBytes, state: complete ? "complete" : "incomplete" },
         })
       );
-      if ("candidateId" in target) setFullDiff({ candidateId: target.candidateId, complete });
+      if ("candidateId" in target) setFullDiff({ candidateId: target.candidateId, complete, text });
     } catch (err) {
       if (!superseded()) {
         setDiffState((prev) => cancelWorkspaceDiffState(prev, ++diffGenRef.current));
-        setStatus(`加载完整变更失败: ${errorText(err)}`);
+        setStatus(`加载完整变更失败: ${errorText(err)}`, "error");
       }
     }
   };
   const candidate = detail?.integration ?? null;
+  const candidateDiffText =
+    fullDiff && fullDiff.candidateId === candidate?.candidate_id
+      ? fullDiff.text
+      : (candidate?.diff ?? "");
   const review: DiffReview =
     fullDiff && fullDiff.candidateId === candidate?.candidate_id
-      ? fullDiff.complete
+      ? fullDiff.complete && (!candidate || candidate.diff_total_bytes === 0 || fullDiff.text.trim().length > 0)
         ? "complete"
         : "incomplete"
-      : candidate && !candidate.diff_truncated
-        ? "complete"
-        : "preview";
+      : !candidate
+        ? "incomplete"
+        : candidate.diff_truncated
+          ? "preview"
+          : candidate.diff_total_bytes > 0 && !candidate.diff.trim()
+            ? "incomplete"
+            : "complete";
   const diffOutdated = outdatedReason(diff, detail);
   const diffSurfaceAvailable = !pairedRemote;
   const diffPanelActiveInUi = drawerOpen && drawerTab === "diff";
@@ -2926,7 +3095,7 @@ export function App() {
           });
         } else {
           setTeamReviewedDiff(null);
-          setStatus("变更未完整加载，无法批准合并");
+          setStatus("变更未完整加载，无法批准发布", "error");
         }
       } catch (err) {
         if (generation !== diffGenRef.current || scopeEpoch !== teamScopeEpochRef.current) return;
@@ -2935,7 +3104,7 @@ export function App() {
         setDiffState((prev) => cancelWorkspaceDiffState(prev, ++diffGenRef.current));
         const msg = describeTeamError(err);
         setTeamIntegrationError(msg);
-        setStatus(`加载变更失败: ${msg}`);
+        setStatus(`加载变更失败: ${msg}`, "error");
       }
     },
     [openDrawerTo]
@@ -2979,17 +3148,15 @@ export function App() {
           setTeamPlanPreview(null);
           openDrawerTo("team");
         }
-        setStatus(
-          res.preflight_ok
-            ? `已启动多 Agent 协同 ${res.team.team_id}`
-            : `协同 ${res.team.team_id} 预检待处理（请先登录或指定有效模型）`
-        );
+        if (!res.preflight_ok) {
+          setStatus("协同预检待处理，请先登录或指定有效模型", "notice");
+        }
         return true;
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
           const msg = describeTeamError(err);
           setTeamError({ teamId: null, version: null, message: msg });
-          setStatus(`启动多 Agent 协同失败：${msg}`);
+          setStatus(`启动协同失败：${msg}`, "error");
         }
         return false;
       } finally {
@@ -3036,16 +3203,14 @@ export function App() {
         for (const seen of activeListSeenSetsRef.current) seen.add(res.team.team_id);
         dispatchTeamStore({ type: "TEAM_UPSERT", projectId: projId, team: res.team });
         if (selectedTeamIdRef.current === teamId) void loadTeamDetail(teamId);
-        setStatus(
-          res.preflight_ok
-            ? `协同 ${teamId} 已恢复执行`
-            : `协同 ${teamId} 仍缺少必要登录或模型绑定`
-        );
+        if (!res.preflight_ok) {
+          setStatus("协同仍缺少必要登录或模型绑定", "notice");
+        }
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
           const msg = describeTeamError(err);
           setTeamError({ teamId, version: targetVersion, message: msg });
-          setStatus(`恢复协同失败：${msg}`);
+          setStatus(`恢复协同失败：${msg}`, "error");
         }
       } finally {
         endTeamBusyScope(scopeKey);
@@ -3085,12 +3250,11 @@ export function App() {
         for (const seen of activeListSeenSetsRef.current) seen.add(res.team.team_id);
         dispatchTeamStore({ type: "TEAM_UPSERT", projectId: projId, team: res.team });
         if (selectedTeamIdRef.current === teamId) void loadTeamDetail(teamId);
-        setStatus(`已提交用户裁决 (${decision})：${teamId}`);
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
           const msg = describeTeamError(err);
           setTeamError({ teamId, version: targetVersion, message: msg });
-          setStatus(`裁决提交失败：${msg}`);
+          setStatus(`裁决提交失败：${msg}`, "error");
         }
       } finally {
         endTeamBusyScope(scopeKey);
@@ -3120,9 +3284,9 @@ export function App() {
         currentDiffGen: diffStateRef.current.generation,
       });
       if (!liveCheck.ready || !liveCheck.binding) {
-        const msg = liveCheck.blockReason ?? "审阅状态已失效，请重新查看完整变更后再批准合并";
+        const msg = liveCheck.blockReason ?? "审阅状态已失效，请重新查看完整变更后再批准发布";
         setTeamIntegrationError(msg);
-        setStatus(`批准发布被拦截：${msg}`);
+        setStatus(`批准发布被拦截：${msg}`, "error");
         return;
       }
 
@@ -3149,16 +3313,13 @@ export function App() {
           activeGitScopeRef.current.worktreeDir,
           activeGitScopeRef.current.sessionId
         );
-        setStatus(
-          `独立候选分支已发布到 ${res.publish_ref}（目标基线 ${res.target_branch} 与工作树保持不变，SHA ${res.merged_sha.slice(0, 10)}）`
-        );
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
           const msg = describeTeamError(err);
           setTeamIntegrationError(msg);
           setTeamReviewedDiff(null);
           setMountedCm6Proof(null);
-          setStatus(`批准发布失败：${msg}`);
+          setStatus(`批准发布失败：${msg}`, "error");
           if (selectedTeamIdRef.current === binding.team_id) void loadTeamDetail(binding.team_id);
         }
       } finally {
@@ -3193,12 +3354,11 @@ export function App() {
           setMountedCm6Proof(null);
         }
         if (selectedTeamIdRef.current === teamId) void loadTeamDetail(teamId);
-        setStatus(`已取消多 Agent 协同 ${teamId}`);
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
           const msg = describeTeamError(err);
           setTeamError({ teamId, version: targetVersion, message: msg });
-          setStatus(`取消协同失败：${msg}`);
+          setStatus(`取消协同失败：${msg}`, "error");
         }
       } finally {
         endTeamBusyScope(scopeKey);
@@ -3220,7 +3380,7 @@ export function App() {
       );
       if (!out.ok) return false;
       if (out.reapprovalTriggered) {
-        setStatus("指令已发送，需要重新批准");
+        setStatus("指令已发送，需要重新批准", "notice");
       }
       return true;
     },
@@ -3249,7 +3409,7 @@ export function App() {
         if (selectedTeamIdRef.current === res.worker.team_id) void loadTeamDetail(res.worker.team_id);
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
-          setStatus(`${resume ? "恢复" : "暂停"}失败: ${describeTeamError(err)}`);
+          setStatus(`${resume ? "恢复" : "暂停"}失败: ${describeTeamError(err)}`, "error");
         }
       } finally {
         endTeamBusyScope(scopeKey);
@@ -3282,7 +3442,7 @@ export function App() {
         if (selectedTeamIdRef.current === res.worker.team_id) void loadTeamDetail(res.worker.team_id);
       } catch (err) {
         if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projId) {
-          setStatus(`丢弃失败: ${describeTeamError(err)}`);
+          setStatus(`丢弃失败: ${describeTeamError(err)}`, "error");
         }
       } finally {
         endTeamBusyScope(scopeKey);
@@ -3312,7 +3472,7 @@ export function App() {
       if (scopeEpoch === teamScopeEpochRef.current && activeProjectIdRef.current === projectId) {
         if (selectedTemplateId === templateId) setSelectedTemplateId(null);
         await loadTeamTemplates(projectId);
-        setStatus(res.deleted ? `已删除协作模板 ${templateId}` : "模板未删除");
+        if (!res.deleted) setStatus("模板未删除", "error");
       }
       return res.deleted;
     },
@@ -3387,7 +3547,7 @@ export function App() {
 
   useEffect(() => {
     if (!visibleErrorToast || toastExpanded || toastHovered) return;
-    const delay = visibleErrorToast.tone === "info" ? INFO_TOAST_HIDE_MS : TOAST_AUTO_HIDE_MS;
+    const delay = visibleErrorToast.tone === "notice" ? INFO_TOAST_HIDE_MS : TOAST_AUTO_HIDE_MS;
     const timer = window.setTimeout(() => {
       setErrorToast((cur) => (cur?.id === visibleErrorToast.id ? null : cur));
     }, delay);
@@ -3652,19 +3812,19 @@ export function App() {
             onStart={(id) =>
               void graphAction("启动", async () => {
                 await window.wovra.m1StartGraph(id);
-                return "";
+                return null;
               })
             }
             onDiscard={(id, nodeId) =>
               void graphAction("丢弃", async () => {
                 await window.wovra.m1DiscardNode(id, nodeId);
-                return "";
+                return null;
               })
             }
             onRetry={(id, nodeId) =>
               void graphAction("重试", async () => {
                 await window.wovra.m1RetryNode(id, nodeId);
-                return "";
+                return null;
               })
             }
             onVerify={(id) => void integrate(id, null)}
@@ -3716,6 +3876,16 @@ export function App() {
       activeRecords.switches.items.length === 0 &&
       sessionTeams.length === 0);
 
+  const activeTeamSessionIds = useMemo(
+    () =>
+      new Set(
+        teams
+          .filter((t) => isTeamActiveStatus(t.status))
+          .map((t) => t.session_id)
+      ),
+    [teams]
+  );
+
   return (
     <div
       className="workbench cindy-workbench"
@@ -3725,9 +3895,17 @@ export function App() {
       data-reduce-motion={reduceMotion ? "true" : "false"}
       data-workbench-mode={pairedRemote ? "paired" : "cindy-3pane"}
     >
-      <div ref={hostStackRef} className="host-stack" data-host="stack">
+      <div
+        ref={hostStackRef}
+        className="host-stack"
+        data-host="stack"
+        data-host-mode={hostMode}
+      >
         <HostUpdateBar
           state={updaterState}
+          sessions={v2Sessions}
+          graphs={graphs}
+          teams={teams}
           busy={updaterBusy}
           onCheck={() => void checkForUpdates()}
           onDownload={() => void downloadUpdate()}
@@ -3811,8 +3989,9 @@ export function App() {
         <HostStrictApprovalBar
           approvals={approvals}
           projects={v2Projects}
+          teams={teams}
           busy={approvalBusy}
-          onRead={async (id) => (await window.wovra.v2GetApproval(id)).body}
+          onRead={readApprovalBody}
           onDecide={(d) => void decideApproval(d)}
         />
         <HostTeamIntegrationBar
@@ -3848,8 +4027,10 @@ export function App() {
               repoPath: activeProjectMeta?.repo_path ?? overview.workspace_dir,
             }}
             review={review}
+            diffText={candidateDiffText}
             busy={graphBusy}
             onApprove={(binding) => void integrate(summary.id, binding)}
+            onRecheck={() => void integrate(summary.id, null)}
             onInspect={() => {
               if (!candidate?.candidate_id) return;
               const source: DiffSource = {
@@ -3886,7 +4067,10 @@ export function App() {
         )}
       </div>
 
-      <div className="workbench-stage">
+      <div
+        className="workbench-stage"
+        data-right-drawer-open={!pairedRemote && drawerOpen ? "true" : "false"}
+      >
         <div ref={workspaceBgRef} className="workbench-stage-bg">
           <div className="cindy-shell">
             {!pairedRemote && sidebarRendered && (
@@ -3898,12 +4082,20 @@ export function App() {
                 sessions={v2Sessions}
                 activeSessionId={activeSessionId}
                 activeProjectId={activeProjectId}
+                activeTeamSessionIds={activeTeamSessionIds}
                 onboarding={v2Onboarding}
                 onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
                 onSelectSession={setActiveSessionId}
                 onAddProject={() => void addProjectFolder()}
                 onCreateSession={(pid) => void createSessionInProject(pid)}
                 onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
+                onRenameProject={(p, name) => renameProject(p, name)}
+                onArchiveProject={(p) => archiveProject(p)}
+                onRenameSession={(s, title) => renameSessionItem(s, title)}
+                onArchiveSession={(s) => archiveSession(s)}
+                onLoadArchived={loadArchivedItems}
+                onRestoreProject={(p) => restoreProject(p)}
+                onRestoreSession={(s) => restoreSession(s)}
                 onOpenPalette={() => openModal({ kind: "palette" })}
                 onOpenSettings={openSettingsTo}
               />
@@ -3960,7 +4152,7 @@ export function App() {
                         type="button"
                         className="topbar-session-title"
                         data-action="rename-session"
-                        title="点击改名"
+                        title={activeSessionMeta.title}
                         onClick={() => {
                           setRenameText(activeSessionMeta.title);
                           setRenamingSession(true);
@@ -4166,8 +4358,8 @@ export function App() {
 
         {visibleErrorToast && (
           <div
-            className={`error-toast motion-popover${visibleErrorToast.tone === "info" ? " info-toast" : ""}`}
-            role={visibleErrorToast.tone === "info" ? "status" : "alert"}
+            className={`error-toast motion-popover${visibleErrorToast.tone === "notice" ? " info-toast" : ""}`}
+            role={visibleErrorToast.tone === "notice" ? "status" : "alert"}
             data-toast={visibleErrorToast.tone}
             onMouseEnter={() => setToastHovered(true)}
             onMouseLeave={() => setToastHovered(false)}
@@ -4256,7 +4448,7 @@ function useGraphDetail(
   id: string | null,
   live: GraphSummary | undefined,
   overview: M1Overview | null,
-  onStatus: (text: string) => void
+  onStatus: (text: string, level?: StatusLevel) => void
 ): GraphDetail | null {
   const [detail, setDetail] = useState<GraphDetail | null>(null);
   const wanted = useRef<{ id: string; key: unknown } | null>(null);
@@ -4278,7 +4470,7 @@ function useGraphDetail(
           if (wanted.current?.id === want.id) setDetail(next);
         }
       } catch (err) {
-        onStatus(`加载任务详情失败: ${errorText(err)}`);
+        onStatus(`加载任务详情失败: ${errorText(err)}`, "error");
         window.setTimeout(() => setRetry((n) => n + 1), 3_000);
       } finally {
         running.current = false;

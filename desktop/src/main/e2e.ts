@@ -1328,6 +1328,7 @@ async function checkTaskChain(page: Page): Promise<void> {
   await page.until(`document.querySelector('[data-host="approve"]:not(:disabled)')`, "approval offered");
   equal("passing combo test: tests ran", passing.integration?.tests_run, true);
   const ov = await page.js<M1Overview>("window.wovra.m1Overview()");
+  await page.click('[data-host="approval-details"] summary');
   equal(
     "approval bar shows the real repository and reference",
     await page.js(
@@ -1335,11 +1336,12 @@ async function checkTaskChain(page: Page): Promise<void> {
     ),
     {
       repo_path: passing.repo_path,
+      target_ref: `refs/heads/wovra/${passing.id}`,
       repo_identity: ov.repo_identity,
       account_id: resolveConfig().account,
-      target_ref: `refs/heads/wovra/${passing.id}`,
     }
   );
+  await page.click('[data-host="approval-details"] summary');
   equal("own workspace needs no extra confirmation", await page.count('[data-host="foreign-repo"]'), 0);
   await page.click('[data-host="approve"]');
   await page.until(`document.querySelector('.host-ok [data-outcome="merged"]')`, "published", 60_000);
@@ -1616,10 +1618,21 @@ async function checkIntegration(page: Page, graphId: string): Promise<void> {
     expected_target_sha: row.pending_approval_expected_target_sha,
     test_digest: row.pending_approval_test_digest,
   };
+  // Main merge approval card shows changed files & +/- summary before expanding details.
+  const mergeDiffSummary = await page.text('[data-host="merge-diff-summary"]');
+  check(
+    "merge approval card summarizes changed files and line counts up front",
+    mergeDiffSummary.includes("共") && mergeDiffSummary.includes("+"),
+    mergeDiffSummary
+  );
+
+  // Technical binding hashes sit inside expandable 详情 and remain exact.
+  await page.click('[data-host="approval-details"] summary');
   const shown = await page.js<Record<string, string>>(
     `Object.fromEntries([...document.querySelectorAll("[data-binding]")].map((e) => [e.dataset.binding, e.innerText]))`
   );
   equal("approval bar shows the exact binding", shown, binding);
+  await page.click('[data-host="approval-details"] summary');
 
   // A hostile but valid theme must not change the approval control.
   const look = () =>
@@ -1638,20 +1651,52 @@ async function checkIntegration(page: Page, graphId: string): Promise<void> {
   );
   equal("theme cannot restyle the approval control", await look(), before);
   equal("approval control colors", before, [
+    "rgb(29, 78, 216)",
     "rgb(255, 255, 255)",
-    "rgb(11, 37, 69)",
-    "rgb(88, 166, 255)",
+    "rgb(37, 99, 235)",
   ]);
   testHooks.overview = undefined;
 
-  // A dirty target pauses the merge but leaves the approval open: both must be visible.
-  await showOutcome(page, "working_tree_dirty");
-  check(
-    "paused merge warns next to the open approval",
-    (await page.count('.host-warn [data-outcome="working_tree_dirty"]')) === 1 &&
-      (await page.count('[data-host="approve"]')) === 1,
-    undefined
+  // P0 #2: Missing diff information MUST block merge approval.
+  const savedGraphHook = testHooks.graph;
+  testHooks.overview = (o) => ({
+    ...o,
+    graphs: o.graphs.map((x) => ({ ...x, version: x.version + 700 })),
+    pending_graphs: o.pending_graphs.map((x) => ({ ...x, version: x.version + 700 })),
+  });
+  testHooks.graph = (x) => ({
+    ...x,
+    integration: x.integration
+      ? { ...x.integration, diff: "", diff_total_bytes: 128, diff_truncated: false }
+      : x.integration,
+  });
+  await page.until(`document.querySelector('[data-host="approve"]')?.disabled === true`, "missing diff blocks approve");
+  equal(
+    "approval: missing diff information disables merge approval",
+    [
+      await page.js<boolean>(`Boolean(document.querySelector('[data-host="approve"]')?.disabled)`),
+      (await page.text('[data-host="approval-block"]')).includes("不完整"),
+    ],
+    [true, true]
   );
+  testHooks.graph = savedGraphHook;
+  testHooks.overview = undefined;
+  await page.until(`document.querySelector('[data-host="approve"]:not(:disabled)')`, "diff restored");
+
+  // P0 #2: A dirty or checked-out target pauses the merge: MUST disable approve and offer recheck guidance.
+  for (const pausedStatus of ["working_tree_dirty", "target_checked_out"] as const) {
+    await showOutcome(page, pausedStatus);
+    equal(
+      `paused merge (${pausedStatus}) disables approve and shows guidance + recheck`,
+      [
+        await page.count(`.host-warn [data-outcome="${pausedStatus}"]`),
+        await page.count('[data-host="merge-pause-guide"]'),
+        await page.count('[data-host="recheck-merge"]'),
+        await page.js<boolean>(`Boolean(document.querySelector('[data-host="approve"]')?.disabled)`),
+      ],
+      [1, 1, 1, true]
+    );
+  }
   await showOutcome(page, null);
   await checkCandidateDiff(page, g);
 
@@ -4482,6 +4527,16 @@ async function checkAutoUpdater(): Promise<void> {
     await page.until(`document.querySelector('[data-action="update-install"]')`, "downloaded for install");
     await page.click('[data-action="update-install"]');
     await page.until(`document.querySelector('[data-host="update-active-tasks-guard"]')`, "guard visible");
+    equal(
+      "updater guard: single unified card with force-install gated by explicit confirmation",
+      [
+        await page.count('[data-host="update-bar"]'),
+        await page.js<boolean>(`Boolean(document.querySelector('[data-action="update-force-install"]')?.disabled)`),
+      ],
+      [0, true]
+    );
+    await page.click('[data-host="update-force-confirm"] input');
+    await page.until(`document.querySelector('[data-action="update-force-install"]:not(:disabled)')`, "force install unlocked");
     stepLog.length = 0;
     await page.click('[data-action="update-force-install"]');
     await page.until(
@@ -4955,6 +5010,36 @@ async function checkWorkbenchSessions(): Promise<void> {
   check("sidebar: adding a project opens its own session", sid !== "main", sid);
   equal("sessions: the new one shows no message of main", await page.count(".timeline [data-bubble]"), 0);
 
+  // Renaming a session to a title containing failure words ("错误") must stay quiet (no error toast).
+  await page.click('[data-action="rename-session"]');
+  await page.until(`document.querySelector('[data-input="rename-session"]')`, "rename input open");
+  await page.js(`(() => { const i = document.querySelector('[data-input="rename-session"]'); i.focus(); i.select(); })()`);
+  await page.type("修复登录错误");
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await page.until(
+    `document.querySelector('[data-action="rename-session"]')?.textContent?.trim() === "修复登录错误"`,
+    "session renamed to title containing 错误"
+  );
+  equal(
+    "sessions: renaming a session to a title containing '错误' shows no error toast",
+    await page.count('[data-toast="error"]'),
+    0
+  );
+
+  // P1 #7: Sidebar session archive and restore via 已归档 section.
+  await page.js(`document.querySelector('[data-action="session-menu-${sid}"]')?.click()`);
+  await page.until(`document.querySelector('[data-session-menu="${sid}"]')`, "session menu open");
+  await page.click(`[data-session-menu="${sid}"] [data-action="archive-session"]`);
+  await page.until(`!document.querySelector('[data-session-id="${sid}"]')`, "archived session hidden from list");
+  await page.click('[data-action="toggle-archived"]');
+  await page.until(`document.querySelector('[data-archived-session-id="${sid}"]')`, "archived session listed under 已归档");
+  await page.click(`[data-action="restore-session-${sid}"]`);
+  await page.until(`document.querySelector('[data-session-id="${sid}"]')`, "archived session restored");
+  await page.click('[data-action="toggle-archived"]');
+  check("sidebar (P1 #7): session archive and restore round-trip works cleanly", true);
+  await open(sid);
+
   // P1 #4: Dual worktrees inside the SAME project (different branch, files, `@file`, and workspace Diff)
   const sideWt = path.join(path.dirname(second), "second-side-wt");
   git("worktree", "add", "-q", "-b", "feat/side-wt", sideWt);
@@ -5358,19 +5443,39 @@ async function checkWorkbenchSessions(): Promise<void> {
   await page.click(`${bar} [data-host="strict-approve"]`);
   await answered(4);
   equal("approval: once approved it is answered", await page.count(bar), 0);
-  const long = `这条不要执行${"很长的说明，".repeat(60)}最后一句`;
+  // P0 #3: Long abridged task auto-loads full text and blocks Approve until scrolled to the end, while Reject stays usable.
+  const long = `这条不要执行\n${"很长的说明，包含多段细节与操作上下文，请完整阅读每一行后再做决定。\n".repeat(48)}最后一句`;
   await typeDraft(long);
   await page.enter();
-  await asks("这条不要执行");
-  check(
-    "approval: a long message is said to be cut off",
-    !(await page.text(bar)).includes("最后一句") &&
-      (await page.text(`${bar} [data-approval-abridged="true"]`)).includes(`${long.length} 字`),
-    await page.text(bar)
+  await page.until(
+    `document.querySelector('${bar} [data-approval-body]')?.textContent?.includes("最后一句")`,
+    "full long approval text auto-loaded"
   );
-  await page.click(`${bar} [data-host="strict-read"]`);
-  await page.until(`document.querySelector('${bar} [data-approval-body]')`, "the whole text");
-  equal("approval: all of it can be read before deciding", await page.text(`${bar} [data-approval-body]`), long);
+  // Wait past the 700ms anti-misclick window to prove scroll-to-end is what gates Approve.
+  await sleep(800);
+  const longGateBeforeScroll = await page.js<{
+    approveDisabled: boolean;
+    rejectDisabled: boolean;
+    hasReadHint: boolean;
+    fullTextMatches: boolean;
+  }>(`(() => ({
+    approveDisabled: Boolean(document.querySelector('${bar} [data-host="strict-approve"]')?.disabled),
+    rejectDisabled: Boolean(document.querySelector('${bar} [data-host="strict-reject"]')?.disabled),
+    hasReadHint: Boolean(document.querySelector('${bar} [data-host="strict-read-hint"]')?.textContent?.includes("看完全文后可批准")),
+    fullTextMatches: document.querySelector('${bar} [data-approval-body]')?.textContent === ${JSON.stringify(long)},
+  }))()`);
+  equal(
+    "approval (P0 #3): long task auto-loads full text and blocks approve until scrolled to end while reject stays enabled",
+    longGateBeforeScroll,
+    { approveDisabled: true, rejectDisabled: false, hasReadHint: true, fullTextMatches: true }
+  );
+  // Scroll the card container to the end -> Approve unlocks!
+  await page.js(`(() => { const s = document.querySelector(".host-stack"); if (s) s.scrollTop = s.scrollHeight; })()`);
+  await page.until(
+    `document.querySelector('${bar} [data-host="strict-approve"]:not(:disabled)')`,
+    "approve unlocked after reading to the end"
+  );
+  check("approval (P0 #3): scrolling to the end unlocks approve", true);
   await shot(page, "approval-full");
   await page.click(`${bar} [data-host="strict-reject"]`);
   await page.until(`document.querySelector('[data-turn-status="cancelled"]')`, "refused message");
@@ -5408,12 +5513,18 @@ async function checkWorkbenchSessions(): Promise<void> {
   check("approval: the oldest question comes first", true);
   await open(sid);
   await page.click('[data-turn-status="awaiting_approval"] [data-action="cancel-turn"]');
-  await asks("高敏任务");
+  await page.until(
+    `document.querySelector('${bar} [data-approval-body]')?.textContent?.includes("什么都不做")`,
+    "short worker task description shown"
+  );
   check("approval: a message cancelled on its card is not asked about any more", !(await page.text(bar)).includes("会被撤回的问题"));
   equal(
-    "approval: a task names the paths it may change, and its text can be read",
-    [await page.text(`${bar} [data-binding="allowed_paths"]`), await page.count(`${bar} [data-host="strict-read"]`)],
-    ["where.txt", 1]
+    "approval: a task names the paths it may change, and its text is shown cleanly",
+    [
+      await page.text(`${bar} [data-binding="allowed_paths"]`),
+      await page.text(`${bar} [data-approval-body]`),
+    ],
+    ["where.txt", "什么都不做"]
   );
   check("workers: approval is asked for exactly that model", (await page.text(bar)).includes("codex · gpt-e2e-listed"));
   const task = () => page.js<[boolean, string]>(`window.wovra.m1Overview().then(async (o) => {
@@ -7096,6 +7207,66 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       `window.wovra.v2TeamCancel(${JSON.stringify(authTeamRes.team.team_id)}, "e2e cancel verification")`
     );
     equal("phase6: v2.team.cancel cleanly cancels active team", cancelled.team.status, "cancelled");
+
+    // 7b. P0 #1: High-sensitivity read-only team approval displays goal, phase, and read-only scope (no sentinel/internal IDs on main surface).
+    await page.js(
+      `window.wovra.v2UpdateProject({ project_id: ${JSON.stringify(projectId)}, sensitivity: "high_sensitivity" })`
+    );
+    const strictTeamRes = await page.js<{ team: { team_id: string } }>(
+      `window.wovra.v2TeamCreate({
+        project_id: ${JSON.stringify(projectId)},
+        session_id: ${JSON.stringify(sessionId)},
+        goal: "审查文章列表分页边界",
+        role_bindings: {
+          lead: { alias: "e2e-astra" },
+          implementer: { alias: "e2e-astra" },
+          reviewer: { alias: "e2e-astra" },
+        },
+      })`
+    );
+    await page.until(
+      `document.querySelector('[data-host="strict-approval"] [data-binding="team_goal"]')`,
+      "high-sensitivity team strict approval visible"
+    );
+    const teamStrictAudit = await page.js<{
+      goal: string;
+      phase: string;
+      allowedPaths: string;
+      hidesSentinelAndInternal: boolean;
+      detailsHasIdAndBody: boolean;
+    }>(`(() => {
+      const card = document.querySelector('[data-host="strict-approval"]');
+      const details = card?.querySelector('[data-host="strict-details"]');
+      const visibleText = card?.innerText ?? "";
+      const goal = card?.querySelector('[data-binding="team_goal"]')?.textContent?.trim() ?? "";
+      const phase = card?.querySelector('[data-binding="team_phase"]')?.textContent?.trim() ?? "";
+      const allowedPaths = card?.querySelector('[data-binding="allowed_paths"]')?.textContent?.trim() ?? "";
+      const hidesSentinelAndInternal =
+        !visibleText.includes(".wovra-readonly-sentinel") &&
+        !visibleText.includes("WOVRA_TEAM_") &&
+        !visibleText.includes(${JSON.stringify(strictTeamRes.team.team_id)});
+      if (details) details.open = true;
+      const detailsHasIdAndBody =
+        Boolean(card?.querySelector('[data-binding="team_id"]')?.textContent?.includes(${JSON.stringify(strictTeamRes.team.team_id)})) &&
+        Boolean(card?.querySelector('[data-approval-body]')?.textContent?.includes("WOVRA_TEAM_"));
+      return { goal, phase, allowedPaths, hidesSentinelAndInternal, detailsHasIdAndBody };
+    })()`);
+    equal(
+      "phase6 (P0 #1): read-only team strict approval shows goal, phase, and read-only scope with internal IDs/prompt inside Details",
+      teamStrictAudit,
+      {
+        goal: "审查文章列表分页边界",
+        phase: "规划",
+        allowedPaths: "只读，不修改项目文件",
+        hidesSentinelAndInternal: true,
+        detailsHasIdAndBody: true,
+      }
+    );
+    await page.js(`window.wovra.v2TeamCancel(${JSON.stringify(strictTeamRes.team.team_id)}, "e2e strict team check done")`);
+    await page.js(
+      `window.wovra.v2UpdateProject({ project_id: ${JSON.stringify(projectId)}, sensitivity: "standard", subscription_mode: "smooth_attended" })`
+    );
+    await page.until(`!document.querySelector('[data-host="strict-approval"]')`, "strict team approval cleared");
 
     // 8. Test Landing Step 3 -> ImportWizardModal linkage (Requirement #6)
     await openSettings(page, "devices");

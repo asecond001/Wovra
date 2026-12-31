@@ -10,7 +10,15 @@ import {
   themeStyle,
 } from "../src/renderer/theme";
 import { classifyStatusNotice } from "../src/renderer/App";
-import type { ThemeConfig } from "../src/shared/types";
+import {
+  approvalBlock,
+  describeActiveTask,
+  formatAllowedPaths,
+  formatDiffStatSummary,
+  parseTeamStrictContext,
+  parseUnifiedDiffSummary,
+} from "../src/renderer/HostBar";
+import type { GraphDetail, GraphSummary, ThemeConfig, V2TeamRun } from "../src/shared/types";
 
 const LEGACY_MIDNIGHT: ThemeConfig = {
   ...BUILTIN_DARK,
@@ -107,22 +115,185 @@ test("resolveTheme upgrades legacy presets to neutral themes, follows system, an
   );
 });
 
-test("classifyStatusNotice suppresses normal success/timing messages and splits failure details", () => {
-  assert.equal(classifyStatusNotice("已添加项目 NewsHub"), null);
-  assert.equal(classifyStatusNotice("待发气泡已落盘 (2.41 ms)"), null);
-  assert.equal(classifyStatusNotice("引导步骤 1/3"), null);
-  assert.equal(classifyStatusNotice("就绪"), null);
-
-  assert.deepEqual(classifyStatusNotice("发送失败: ERR_E2E: reply lost"), {
+test("classifyStatusNotice honors explicit levels and never swallows actionable warnings or misclassifies success titles", () => {
+  // Explicit levels never rely on keyword guessing (even when text starts with "已").
+  assert.deepEqual(classifyStatusNotice("已是最新版本", "notice"), {
+    level: "notice",
+    summary: "已是最新版本",
+    detail: null,
+  });
+  assert.deepEqual(classifyStatusNotice("指令已发送，需要重新批准", "notice"), {
+    level: "notice",
+    summary: "指令已发送，需要重新批准",
+    detail: null,
+  });
+  assert.deepEqual(classifyStatusNotice("模板未删除", "error"), {
+    level: "error",
+    summary: "模板未删除",
+    detail: null,
+  });
+  assert.deepEqual(classifyStatusNotice("发送失败: ERR_E2E: reply lost", "error"), {
+    level: "error",
     summary: "发送失败",
     detail: "ERR_E2E: reply lost",
   });
-  assert.deepEqual(classifyStatusNotice("草稿刚在别处改过或已发送，请确认后再发送"), {
-    summary: "草稿刚在别处改过或已发送，请确认后再发送",
-    detail: null,
-  });
-  assert.deepEqual(classifyStatusNotice("项目安全级别已变化（ERR_POLICY_CHANGED）"), {
+  assert.deepEqual(classifyStatusNotice("项目安全级别已变化（ERR_POLICY_CHANGED）", "error"), {
+    level: "error",
     summary: "项目安全级别已变化",
     detail: "项目安全级别已变化（ERR_POLICY_CHANGED）",
   });
+
+  // Untagged fallback: success messages starting with "已" stay quiet even when user titles contain failure words.
+  for (const quiet of [
+    "已添加项目 NewsHub",
+    "已新建对话 修复登录错误",
+    "已重命名对话为「…失败…」",
+    "已重命名对话为「离线，但重试」",
+    "已添加项目 离线文档",
+    "已保存项目协作预设：错误修复",
+    "已移除 离线设备",
+    "待发气泡已落盘 (2.41 ms)",
+    "草稿已落盘 (0.85 ms)",
+    "上一次发送其实已入队，已从草稿中去掉这部分",
+    "引导步骤 1/3 · 登录账号",
+    "就绪",
+    "历史导入完成：新增 2 个对话，更新 1 个",
+  ]) {
+    assert.equal(classifyStatusNotice(quiet), null, `expected quiet: ${quiet}`);
+  }
+
+  // Untagged fallback: actionable notices and failures are NEVER swallowed.
+  for (const actionable of [
+    "更早的消息没有加载出来，请再试一次",
+    "上一次发送其实已入队；草稿已被改写，已保留当前全文，请确认后再发送",
+    "配对码已失效，请重新生成",
+    "输入框已有未发送草稿，请确认是否替换或保留草稿",
+    "指令已发送，需要重新批准",
+    "模板未删除",
+    "已保存新内容，但旧记忆没有删除，请手动删除",
+    "草稿刚在别处改过或已发送，请确认后再发送",
+  ]) {
+    assert.deepEqual(
+      classifyStatusNotice(actionable),
+      { level: "error", summary: actionable, detail: null },
+      `expected shown: ${actionable}`
+    );
+  }
+
+  // Untagged fallback also splits raw error details cleanly.
+  assert.deepEqual(classifyStatusNotice("发送失败: ERR_E2E: reply lost"), {
+    level: "error",
+    summary: "发送失败",
+    detail: "ERR_E2E: reply lost",
+  });
+});
+
+test("HostBar helpers format readonly sentinel, team context, diff summaries, paused merges, and active tasks honestly", () => {
+  // Read-only sentinel: only reports read-only when allowed_paths is strictly [.wovra-readonly-sentinel].
+  assert.equal(formatAllowedPaths([".wovra-readonly-sentinel"]), "只读，不修改项目文件");
+  assert.equal(formatAllowedPaths([".wovra-readonly-sentinel", "src/feed.ts"]), "src/feed.ts");
+  assert.equal(formatAllowedPaths([".wovra-readonly-sentinel", "."]), "工作目录里的所有文件");
+  assert.equal(formatAllowedPaths(["where.txt", "README.md"]), "where.txt、README.md");
+
+  // Team strict approval context extraction.
+  const prompt =
+    "[WOVRA_TEAM_ROLE=lead]\n[WOVRA_TEAM_PHASE=planning]\n[WOVRA_TEAM_ACTION=plan]\nGoal: 优化列表分页\n";
+  assert.deepEqual(parseTeamStrictContext({ title: "[lead] Lead (codex)", team_id: "team-1" }, prompt, []), {
+    goal: "优化列表分页",
+    phase: "规划",
+  });
+  const liveTeam = { team_id: "team-1", goal: "审查分页边界" } as unknown as V2TeamRun;
+  assert.deepEqual(
+    parseTeamStrictContext(
+      { title: "[reviewer] Reviewer", team_id: "team-1" },
+      "[WOVRA_TEAM_ROLE=reviewer]\n[WOVRA_TEAM_MODE=ReadOnlySnapshot]",
+      [liveTeam]
+    ),
+    { goal: "审查分页边界", phase: "审查" }
+  );
+
+  // Unified diff & git diff --stat Chinese summaries.
+  const unified = [
+    "diff --git a/feed.ts b/feed.ts",
+    "--- a/feed.ts",
+    "+++ b/feed.ts",
+    "@@ -1,2 +1,3 @@",
+    "-const page = 10;",
+    "+const page = 20;",
+    "+const max = 50;",
+  ].join("\n");
+  assert.deepEqual(parseUnifiedDiffSummary(unified), {
+    files: [{ path: "feed.ts", added: 2, removed: 1 }],
+    totalAdded: 2,
+    totalRemoved: 1,
+  });
+  assert.equal(
+    formatDiffStatSummary("feed.ts | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)"),
+    "共 1 个文件（+1 -1）"
+  );
+  assert.equal(
+    formatDiffStatSummary("30 files changed, 30 insertions(+), 30 deletions(-)"),
+    "共 30 个文件（+30 -30）"
+  );
+
+  // Merge approval gating: paused merges & incomplete diffs cannot be approved.
+  const baseSummary = {
+    id: "g1",
+    title: "合并测试",
+    workspace_bound: true,
+    repo_identity: "repo-1",
+    repo_path: "/tmp/repo",
+    target_ref: "refs/heads/wovra/g1",
+    target_branch: "main",
+    integration_status: "verified_candidate",
+    pending_approval_candidate_sha: "a".repeat(40),
+    pending_approval_expected_target_sha: "0".repeat(40),
+    pending_approval_test_digest: "b".repeat(64),
+  } as unknown as GraphSummary;
+  const baseDetail = {
+    ...baseSummary,
+    integration: {
+      status: "verified_candidate",
+      candidate_id: "cand-1",
+      tests_run: true,
+      published_ref: null,
+      candidate_sha: "a".repeat(40),
+      expected_target_sha: "0".repeat(40),
+      test_digest: "b".repeat(64),
+      message: "",
+      output: "",
+      diff: unified,
+      diff_total_bytes: unified.length,
+      diff_truncated: false,
+    },
+  } as unknown as GraphDetail;
+
+  assert.equal(approvalBlock(baseSummary, baseDetail, "complete"), null);
+  assert.ok(approvalBlock(baseSummary, baseDetail, "incomplete")?.includes("不完整"));
+  assert.ok(approvalBlock(baseSummary, baseDetail, "preview")?.includes("查看变更"));
+  assert.ok(
+    approvalBlock(
+      baseSummary,
+      { ...baseDetail, integration: { ...baseDetail.integration!, status: "working_tree_dirty" } },
+      "complete"
+    )?.includes("已暂停")
+  );
+  assert.ok(
+    approvalBlock(
+      baseSummary,
+      { ...baseDetail, integration: { ...baseDetail.integration!, status: "target_checked_out" } },
+      "complete"
+    )?.includes("已暂停")
+  );
+
+  // Update guard task label resolves human-readable title instead of raw turn UUIDs.
+  assert.equal(
+    describeActiveTask(
+      { kind: "m1_graph", id: "turn-56c9b1e8-21f2-43c1-bff4-419fbf2903ae", title: "turn-56c9b1e8-21f2-43c1-bff4-419fbf2903ae", state: "running" },
+      [{ session_id: "s1", title: "优化首页加载速度", status: "running" } as never],
+      [],
+      []
+    ),
+    "优化首页加载速度"
+  );
 });

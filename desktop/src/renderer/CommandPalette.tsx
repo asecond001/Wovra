@@ -215,13 +215,6 @@ export function CommandPalette({
         title: "通用设置",
         keywords: "general appearance theme light dark 通用 外观 主题 浅色 深色",
         run: () => onOpenSettings("general"),
-      },
-      {
-        id: "cmd:settings-fleet",
-        group: "操作",
-        title: "备份设置",
-        keywords: "backup fleet 备份",
-        run: () => onOpenSettings("fleet"),
       }
     );
 
