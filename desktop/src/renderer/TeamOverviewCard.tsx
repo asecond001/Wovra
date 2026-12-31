@@ -3,36 +3,46 @@ import type {
   V2PendingInputAction,
   V2RoleBindingInput,
   V2RuntimeCatalog,
+  V2TeamFeature,
+  V2TeamFeatureStatus,
   V2TeamRun,
+  V2TeamRunStatus,
   V2TeamUserDecisionKind,
-  V2TeamWorker,
 } from "../shared/types";
+import {
+  blockedRoles,
+  blockedSentence,
+  ClampedText,
+  effortLabel,
+  FailureNotice,
+  Icon,
+  Notice,
+  roleName,
+  runtimeLabel,
+} from "./conversationParts";
 import { useIme } from "./ime";
 import { canChoose } from "./runtime";
+import { featureNameUnder } from "./teamFeatures";
 import {
   availableUserDecisions,
   buildTeamResumePayload,
   countReviewFindings,
-  FEATURE_STATUS_META,
   featureRoundLabel,
   formatResolvedTargetKey,
   inspectRebindSelections,
   isPendingInputActionRequiredError,
   isTeamTerminalStatus,
-  loopPolicyLabel,
   parseWorkerReviewReport,
   planNeedsLoginAction,
   rebindComboKey,
-  roleLabel,
-  TEAM_STATUS_META,
   type ConfirmedRebindChoice,
   type ParsedReviewReport,
   type TeamSubstituteOption,
+  type UserDecisionOption,
 } from "./teamState";
 
 export interface TeamOverviewCardProps {
   team: V2TeamRun;
-  workers: V2TeamWorker[];
   catalog: V2RuntimeCatalog | null;
   strict: boolean;
   busy: boolean;
@@ -55,9 +65,68 @@ export interface TeamOverviewCardProps {
   onCancelTeam: (teamId: string, reason?: string) => Promise<void>;
 }
 
+const STATUS: Record<V2TeamRunStatus, string> = {
+  planning: "正在规划",
+  awaiting_auth: "需要处理",
+  awaiting_approval: "等待批准",
+  running: "进行中",
+  stopping: "正在停止",
+  awaiting_user: "等待你决定",
+  awaiting_integration: "等待批准发布",
+  completed: "已完成",
+  paused: "已暂停",
+  failed: "没有完成",
+  cancelled: "已停止",
+};
+
+type Tone = "ok" | "busy" | "warn" | "danger" | "idle";
+
+const FEATURE: Record<V2TeamFeatureStatus, { label: string; tone: Tone }> = {
+  pending: { label: "未开始", tone: "idle" },
+  implementing: { label: "实现中", tone: "busy" },
+  reviewing: { label: "审查中", tone: "busy" },
+  fixing: { label: "修改中", tone: "busy" },
+  passed: { label: "已通过", tone: "ok" },
+  awaiting_user: { label: "等待你决定", tone: "warn" },
+  failed: { label: "没有完成", tone: "danger" },
+  cancelled: { label: "已停止", tone: "idle" },
+};
+
+const SEVERITY: Record<string, string> = { P0: "严重", P1: "重要", P2: "建议" };
+
+const branchOf = (ref: string): string => ref.replace(/^refs\/heads\//, "");
+
+/** `git diff --stat` in the user's words, or null if it says something else. */
+function changeSize(stat: string): string | null {
+  const files = /(\d+) files? changed/.exec(stat)?.[1];
+  if (!files) return null;
+  const added = /(\d+) insertions?/.exec(stat)?.[1] ?? "0";
+  const removed = /(\d+) deletions?/.exec(stat)?.[1] ?? "0";
+  return `${files} 个文件，+${added} −${removed}`;
+}
+
+/** What a decision does, named by what it does it to. */
+function decisionLabel(d: UserDecisionOption, team: V2TeamRun): string {
+  const at = team.features.findIndex((f) => f.feature_id === d.featureId);
+  const name = at < 0 ? null : featureNameUnder(team.goal, team.features[at]!, at);
+  switch (d.decision) {
+    case "reconcile_publish":
+      return "核对发布结果";
+    case "select_candidate":
+      return `选用「${name ?? "这个方案"}」`;
+    case "continue_one_round":
+      return name ? `再修改一轮「${name}」` : team.planning_completed ? "继续规划" : "重新规划";
+    case "finish_orchestration":
+      return "结束规划，开始下一步";
+    case "accept_candidate":
+      return `不再审查，采用「${name ?? "当前结果"}」`;
+    default:
+      return d.label;
+  }
+}
+
 export function TeamOverviewCard({
   team,
-  workers,
   catalog,
   strict,
   busy,
@@ -70,12 +139,6 @@ export function TeamOverviewCard({
   onUserDecision,
   onCancelTeam,
 }: TeamOverviewCardProps) {
-  const statusMeta = TEAM_STATUS_META[team.status] ?? {
-    label: team.status,
-    tone: "idle" as const,
-    active: false,
-    terminal: false,
-  };
   const terminal = isTeamTerminalStatus(team.status);
 
   const [confirmCancel, setConfirmCancel] = useState(false);
@@ -88,11 +151,6 @@ export function TeamOverviewCard({
   }>({ action: "", comboKey: "" });
   const [localResumeError, setLocalResumeError] = useState<string | null>(null);
   const noteIme = useIme();
-
-  const teamWorkers = useMemo(
-    () => workers.filter((w) => w.team_id === team.team_id),
-    [workers, team.team_id]
-  );
 
   // Roles needing explicit rebind when in `awaiting_auth`
   const missingRoles = useMemo(() => {
@@ -111,7 +169,7 @@ export function TeamOverviewCard({
       const targetKey = formatResolvedTargetKey(a.harness, a.model_id, a.effort);
       items.push({
         value: `alias:${a.alias}`,
-        label: `@${a.alias} (${a.harness} · ${a.model_id}${a.effort ? ` · ${a.effort}` : ""})`,
+        label: `@${a.alias}（${runtimeLabel(catalog, { harness: a.harness, model: a.model_id, effort: a.effort })}）`,
         resolvedTargetKey: targetKey,
         // Pin concrete (harness, model, effort) so alias repointing mid-flight cannot silently swap targets!
         binding: {
@@ -127,7 +185,7 @@ export function TeamOverviewCard({
       const targetKey = formatResolvedTargetKey(m.harness, m.model_id, m.default_effort);
       items.push({
         value: `model:${m.harness}/${m.model_id}`,
-        label: `${m.harness} / ${m.display_name || m.model_id}`,
+        label: `${m.display_name || m.model_id}${m.default_effort ? ` · ${effortLabel(m.default_effort)}` : ""}`,
         resolvedTargetKey: targetKey,
         binding: {
           harness: m.harness,
@@ -189,305 +247,134 @@ export function TeamOverviewCard({
       requirePendingInputAction: pendingActionRequired,
     });
     if (!built.ok) {
-      setLocalResumeError(built.error);
+      setLocalResumeError(
+        rebindInspection.invalidRoles.length > 0
+          ? "所选的模型有变化，请重新确认"
+          : "先选择怎样处理还没执行的补充说明"
+      );
       return;
     }
     setLocalResumeError(null);
     await onResumeTeam(team.team_id, built.roleBindings, built.pendingInputAction);
   };
 
-  const roleEntries = Object.entries(team.role_bindings ?? {});
   const proposal = team.integration_proposal;
+  const passed = team.features.filter((f) => f.status === "passed").length;
+  const choices = decisions.filter((d) => d.decision !== "cancel");
+  const { blocked, accounts } = blockedRoles(catalog, team);
+  const targetName = (key: string | undefined) =>
+    substituteOptions.find((o) => o.resolvedTargetKey === key && o.value.startsWith("model:"))?.label ?? key;
+
+  const renderFeature = (feat: V2TeamFeature, index: number) => {
+    const state = FEATURE[feat.status] ?? { label: feat.status, tone: "idle" as const };
+    const review: ParsedReviewReport | null = feat.latest_review
+      ? (parseWorkerReviewReport(feat.latest_review) ?? feat.latest_review)
+      : null;
+    const counts = countReviewFindings(review);
+    const expanded = expandedReviewFeat === feat.feature_id;
+    return (
+      <li
+        key={feat.feature_id}
+        className="cv-feature"
+        data-team-feature={feat.feature_id}
+        data-feature-status={feat.status}
+        data-feature-round={featureRoundLabel(feat)}
+        data-feature-verdict={review?.verdict}
+      >
+        <div className="cv-feature-line">
+          <span className="cv-feature-mark" data-tone={state.tone} aria-hidden="true">
+            {state.tone === "ok" && <Icon name="check" />}
+          </span>
+          <span className="cv-feature-title">{featureNameUnder(team.goal, feat, index)}</span>
+          {review && review.findings.length > 0 && (
+            <button
+              type="button"
+              className="cv-quiet"
+              data-action={`toggle-findings-${feat.feature_id}`}
+              aria-expanded={expanded}
+              onClick={() => setExpandedReviewFeat(expanded ? null : feat.feature_id)}
+            >
+              {counts.total} 条审查意见
+            </button>
+          )}
+          <span className="cv-feature-state" data-tone={state.tone}>
+            {state.label}
+          </span>
+        </div>
+        {review && expanded && (
+          <div className="cv-findings" data-feature-findings={feat.feature_id}>
+            {review.findings.map((f, i) => (
+              <div key={i} className="cv-finding">
+                <div className="cv-step">
+                  <span className="cv-severity" data-severity={f.severity}>
+                    {SEVERITY[f.severity] ?? f.severity}
+                  </span>
+                  <code className="cv-ellipsis">
+                    {f.file}
+                    {f.line !== null && f.line !== undefined ? `:${f.line}` : ""}
+                  </code>
+                </div>
+                <div>{f.issue}</div>
+                {f.suggestion && <div className="cv-muted">建议：{f.suggestion}</div>}
+              </div>
+            ))}
+            {review.findings_truncated && <div className="cv-muted">其余意见在详情中</div>}
+          </div>
+        )}
+        {feat.error && <FailureNotice raw={feat.error} onLogin={onOpenAccountsSettings} />}
+      </li>
+    );
+  };
 
   return (
     <section
-      className="team-overview-card"
+      className="cv-team"
       data-team-overview={team.team_id}
       data-team-status={team.status}
-      aria-label={`多 Agent 协同总览 ${team.team_id}`}
+      aria-label={`协同：${team.goal}`}
     >
-      <div className="team-overview-head">
-        <div className="team-overview-title-row">
-          <span
-            className={`team-status-pill ${statusMeta.tone}`}
-            data-team-status-badge={team.status}
-          >
-            <span className="team-pulse-dot" aria-hidden="true" />
-            <span>{statusMeta.label}</span>
-          </span>
-          <span className="team-overview-goal">{team.goal}</span>
+      <div className="cv-team-head">
+        <div className="cv-team-goal">
+          <ClampedText text={team.goal} />
         </div>
-
-        <div className="team-overview-actions">
-          <button
-            type="button"
-            className="ghost v2-xs-btn"
-            data-action="team-open-workers"
-            onClick={() => onOpenWorkersDrawer(team.team_id)}
-          >
-            查看 Workers ({teamWorkers.length})
-          </button>
-          {!terminal &&
-            (confirmCancel ? (
-              <>
-                <button
-                  type="button"
-                  className="v2-mini-btn danger"
-                  data-action="team-confirm-cancel"
-                  disabled={busy}
-                  onClick={() => {
-                    setConfirmCancel(false);
-                    void onCancelTeam(team.team_id, "cancelled from overview card");
-                  }}
-                >
-                  确认取消
-                </button>
-                <button
-                  type="button"
-                  className="ghost v2-xs-btn"
-                  onClick={() => setConfirmCancel(false)}
-                >
-                  保留
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="ghost v2-xs-btn"
-                data-action="team-cancel"
-                disabled={busy}
-                onClick={() => setConfirmCancel(true)}
-              >
-                取消协同
-              </button>
-            ))}
-        </div>
+        <span className="cv-muted" data-team-status-badge={team.status}>
+          {STATUS[team.status] ?? team.status}
+          {!terminal && team.features.length > 0 && ` ${passed}/${team.features.length}`}
+        </span>
       </div>
 
-      <div className="team-overview-meta">
-        <code>{team.team_id}</code>
-        <span>策略：{loopPolicyLabel(team.loop_policy)}</span>
-        <span>目标分支：{team.target_branch}</span>
-        <span>修审上限：{team.max_review_rounds} 轮</span>
-        {team.template_id && <span>模板：{team.template_id}</span>}
-      </div>
-
-      {roleEntries.length > 0 && (
-        <div className="team-role-pills" data-team-role-bindings="true">
-          {roleEntries.map(([role, rb]) => (
-            <span key={role} className="team-role-pill" data-team-role={role}>
-              <strong>{roleLabel(role)}</strong>
-              <span>
-                {rb.alias ? `@${rb.alias} · ` : ""}
-                {rb.harness}/{rb.model}
-                {rb.effort ? ` (${rb.effort})` : ""}
-              </span>
-            </span>
-          ))}
+      {!terminal && team.features.length > 0 && (
+        <div
+          className="cv-progress"
+          role="progressbar"
+          aria-label="进度"
+          aria-valuemin={0}
+          aria-valuemax={team.features.length}
+          aria-valuenow={passed}
+        >
+          <span style={{ transform: `scaleX(${passed / team.features.length})` }} />
         </div>
       )}
 
-      {/* Per-Feature Pipeline Progress */}
       {team.features.length > 0 && (
-        <div className="team-feature-list" data-team-features="true">
-          {team.features.map((feat) => {
-            const fMeta = FEATURE_STATUS_META[feat.status] ?? {
-              label: feat.status,
-              tone: "idle" as const,
-            };
-            const review: ParsedReviewReport | null = feat.latest_review
-              ? (parseWorkerReviewReport(feat.latest_review) ?? feat.latest_review)
-              : null;
-            const counts = countReviewFindings(review);
-            const implRb = team.role_bindings[feat.role] ?? team.role_bindings.implementer;
-            const revRb = team.role_bindings.reviewer;
-            const implDone =
-              feat.status === "reviewing" ||
-              feat.status === "passed" ||
-              Boolean(feat.commit_sha);
-            const reviewExpanded = expandedReviewFeat === feat.feature_id;
-
-            return (
-              <div
-                key={feat.feature_id}
-                className="team-feature-row"
-                data-team-feature={feat.feature_id}
-                data-feature-status={feat.status}
-              >
-                <div className="team-feature-top">
-                  <div className="team-feature-title">
-                    <span>{feat.title}</span>
-                    <code className="v2-muted-note">{feat.feature_id}</code>
-                  </div>
-                  <div className="team-feature-badges">
-                    <span className={`team-status-pill ${fMeta.tone}`}>{fMeta.label}</span>
-                    <span className="v2-tag" data-feature-round={featureRoundLabel(feat)}>
-                      {featureRoundLabel(feat)}
-                    </span>
-                    {review && (
-                      <span
-                        className={`v2-tag ${review.verdict === "PASS" ? "ok" : ""}`}
-                        data-feature-verdict={review.verdict}
-                      >
-                        {review.verdict}
-                      </span>
-                    )}
-                    {review && counts.p0 > 0 && (
-                      <span className="team-severity-chip p0" data-severity="P0">
-                        P0×{counts.p0}
-                      </span>
-                    )}
-                    {review && counts.p1 > 0 && (
-                      <span className="team-severity-chip p1" data-severity="P1">
-                        P1×{counts.p1}
-                      </span>
-                    )}
-                    {review && counts.p2 > 0 && (
-                      <span className="team-severity-chip p2" data-severity="P2">
-                        P2×{counts.p2}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="team-pipeline-steps">
-                  <span
-                    className={`team-pipe-node ${
-                      feat.status === "implementing" || feat.status === "fixing"
-                        ? "active"
-                        : implDone
-                          ? "done"
-                          : ""
-                    }`}
-                  >
-                    实现：{implRb ? implRb.alias || implRb.model : roleLabel(feat.role)}
-                  </span>
-                  <span aria-hidden="true">→</span>
-                  <span
-                    className={`team-pipe-node ${
-                      feat.status === "reviewing"
-                        ? "active"
-                        : review?.verdict === "PASS"
-                          ? "done"
-                          : review?.verdict === "CHANGES_REQUESTED"
-                            ? "warn"
-                            : ""
-                    }`}
-                  >
-                    审查：{revRb ? revRb.alias || revRb.model : "Reviewer"}
-                  </span>
-                  {feat.commit_sha && (
-                    <span className="v2-muted-note">commit {feat.commit_sha.slice(0, 8)}</span>
-                  )}
-                  {feat.implementer_worker_id && (
-                    <button
-                      type="button"
-                      className="ghost v2-xs-btn"
-                      onClick={() =>
-                        onOpenWorkersDrawer(team.team_id, feat.implementer_worker_id ?? undefined)
-                      }
-                    >
-                      实现日志
-                    </button>
-                  )}
-                  {feat.reviewer_worker_id && (
-                    <button
-                      type="button"
-                      className="ghost v2-xs-btn"
-                      onClick={() =>
-                        onOpenWorkersDrawer(team.team_id, feat.reviewer_worker_id ?? undefined)
-                      }
-                    >
-                      审查日志
-                    </button>
-                  )}
-                  {review && review.findings.length > 0 && (
-                    <button
-                      type="button"
-                      className="ghost v2-xs-btn"
-                      data-action={`toggle-findings-${feat.feature_id}`}
-                      onClick={() =>
-                        setExpandedReviewFeat(reviewExpanded ? null : feat.feature_id)
-                      }
-                    >
-                      {reviewExpanded
-                        ? "收起发现"
-                        : `查看 ${counts.total} 项审查发现${review.findings_truncated ? "（已截断）" : ""}`}
-                    </button>
-                  )}
-                </div>
-
-                {review && (
-                  <div className="v2-muted-note" data-feature-review-summary={feat.feature_id}>
-                    {review.summary}
-                    {review.verdict_overridden ? "（存在 P0/P1，系统已强制判为 CHANGES_REQUESTED）" : ""}
-                    {review.findings_truncated
-                      ? `（共 ${review.total_findings_count} 项发现，仅展示优先排序后的前 ${review.findings.length} 项）`
-                      : ""}
-                  </div>
-                )}
-
-                {review && reviewExpanded && review.findings.length > 0 && (
-                  <div className="team-review-findings" data-feature-findings={feat.feature_id}>
-                    {review.findings.map((finding, idx) => (
-                      <div key={idx} className="team-finding-item">
-                        <div className="team-finding-head">
-                          <span
-                            className={`team-severity-chip ${finding.severity.toLowerCase()}`}
-                          >
-                            {finding.severity}
-                          </span>
-                          <span className="team-finding-loc">
-                            {finding.file}
-                            {finding.line !== null && finding.line !== undefined
-                              ? `:${finding.line}`
-                              : ""}
-                          </span>
-                        </div>
-                        <div>{finding.issue}</div>
-                        {finding.suggestion && (
-                          <div className="team-finding-suggestion">建议：{finding.suggestion}</div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {feat.error && (
-                  <div className="v2-warn-line" role="alert">
-                    {feat.error}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+        <ul className="cv-features" data-team-features="true">
+          {team.features.map(renderFeature)}
+        </ul>
       )}
 
-      {/* Status-specific guide: awaiting_auth */}
       {team.status === "awaiting_auth" && (
-        <div className="team-guide-box" data-team-guide="awaiting_auth">
-          <div className="team-guide-title">
-            模型/登录预检拦截（系统绝不静默替换模型）
-          </div>
-          {team.error && <div className="v2-muted-note">{team.error}</div>}
-          <ul className="team-preflight-issues">
-            {(team.unresolved_roles ?? []).map((u, idx) => (
-              <li key={`u-${idx}`}>
-                <strong>{roleLabel(u.role)}</strong>
-                {u.token ? ` (${u.token})` : ""}：{u.reason}
-              </li>
-            ))}
-            {team.missing_providers.map((m, idx) => (
-              <li key={`m-${idx}`}>
-                <strong>{roleLabel(m.role)}</strong> → {m.alias ?? `${m.harness}/${m.model}`}：
-                {m.reason}
+        <div className="cv-todo" data-team-guide="awaiting_auth">
+          <strong>{blockedSentence(accounts)}</strong>
+          <ul className="cv-blocked">
+            {blocked.map((b) => (
+              <li key={b.text}>
+                <span className="cv-role">{b.roles.map(roleName).join("、")}</span> {b.text}
               </li>
             ))}
           </ul>
 
           {missingRoles.length > 0 && (substituteOptions.length > 0 || rebindInspection.invalidRoles.length > 0) && (
-            <div className="team-rebind-grid" data-team-rebind="true">
+            <div className="cv-rebind" data-team-rebind="true">
               {missingRoles.map((role) => {
                 const chosen = rebindMap[role];
                 const invalid = rebindInspection.invalidRoles.find((x) => x.role === role);
@@ -496,13 +383,11 @@ export function TeamOverviewCard({
                     ? chosen.value
                     : "";
                 return (
-                  <div key={role} className="team-rebind-row">
-                    <label htmlFor={`rebind-${team.team_id}-${role}`}>
-                      {roleLabel(role)} 替补
-                    </label>
+                  <div key={role} className="cv-field">
+                    <label htmlFor={`rebind-${team.team_id}-${role}`}>{roleName(role)}</label>
                     <select
                       id={`rebind-${team.team_id}-${role}`}
-                      className="v2-compact-select"
+                      className="cv-select"
                       data-rebind-role={role}
                       value={selectVal}
                       onChange={(e) => {
@@ -517,7 +402,7 @@ export function TeamOverviewCard({
                         }));
                       }}
                     >
-                      <option value="">保持原绑定（登录后直接恢复）</option>
+                      <option value="">使用原来的模型</option>
                       {substituteOptions.map((opt) => (
                         <option key={opt.value} value={opt.value}>
                           {opt.label}
@@ -527,7 +412,7 @@ export function TeamOverviewCard({
                     {invalid && (
                       <button
                         type="button"
-                        className="ghost v2-xs-btn"
+                        className="cv-btn"
                         data-action={`rebind-reset-${role}`}
                         onClick={() =>
                           setRebindMap((prev) => ({
@@ -539,7 +424,7 @@ export function TeamOverviewCard({
                           }))
                         }
                       >
-                        {invalid.reason === "target_changed" ? "确认新目标" : "清除失效选择"}
+                        {invalid.reason === "target_changed" ? "确认新模型" : "清除选择"}
                       </button>
                     )}
                   </div>
@@ -549,25 +434,23 @@ export function TeamOverviewCard({
           )}
 
           {rebindInspection.invalidRoles.length > 0 && (
-            <div className="v2-warn-line" role="alert" data-team-rebind-invalid="true">
+            <Notice role="alert" data-team-rebind-invalid="true">
               {rebindInspection.invalidRoles
                 .map((item) =>
                   item.reason === "target_changed"
-                    ? `${roleLabel(item.role)} 已选替补 (${item.value}) 已指向新模型 ${item.newTarget}，请点击「确认新目标」或重选后再恢复`
-                    : `${roleLabel(item.role)} 已选替补 (${item.value}) 已在最新目录/安全策略中失效，请重新选择或清除后再恢复`
+                    ? `${roleName(item.role)}所选的 ${item.value.replace(/^alias:/, "@").replace(/^model:/, "")} 现在是 ${targetName(item.newTarget)}，请确认`
+                    : `${roleName(item.role)}所选的模型已不能使用，请重新选择`
                 )
                 .join("；")}
-            </div>
+            </Notice>
           )}
 
           {showPendingInputSelector && (
-            <div className="team-rebind-row">
-              <label htmlFor={`pending-action-${team.team_id}`}>
-                待处理输入策略{pendingActionRequired ? "（必选）" : ""}
-              </label>
+            <div className="cv-field">
+              <label htmlFor={`pending-action-${team.team_id}`}>还没执行的补充说明</label>
               <select
                 id={`pending-action-${team.team_id}`}
-                className="v2-compact-select"
+                className="cv-select"
                 data-select="pending-input-action"
                 value={displayedPendingAction}
                 onChange={(e) => {
@@ -578,101 +461,77 @@ export function TeamOverviewCard({
                   });
                 }}
               >
-                <option value="">
-                  {pendingActionRequired
-                    ? "请选择：迁移或丢弃未消费输入…"
-                    : "默认不提交策略（存在未消费输入时将提示确认）"}
-                </option>
-                <option value="migrate">migrate（将未消费输入迁移到新绑定）</option>
-                <option value="discard">discard（丢弃未消费旧输入）</option>
+                <option value="">请选择</option>
+                <option value="migrate">交给新模型</option>
+                <option value="discard">丢弃</option>
               </select>
             </div>
           )}
 
           {localResumeError && (
-            <div className="v2-warn-line" role="alert" data-team-resume-error="true">
+            <Notice role="alert" data-team-resume-error="true">
               {localResumeError}
-            </div>
+            </Notice>
           )}
 
-          <div className="team-preflight-actions">
-            {(planNeedsLoginAction(team.missing_providers) ||
-              team.missing_providers.length > 0) && (
+          <div className="cv-actions">
+            {(planNeedsLoginAction(team.missing_providers) || team.missing_providers.length > 0) && (
               <button
                 type="button"
-                className="ghost v2-xs-btn"
+                className="cv-btn"
                 data-action="team-open-accounts"
                 onClick={onOpenAccountsSettings}
               >
-                前往订阅账号登录
+                登录账号
               </button>
             )}
             <button
               type="button"
-              className="primary v2-xs-btn"
+              className="cv-btn"
               data-action="team-resume"
               disabled={busy}
               onClick={() => void handleResumeClick()}
             >
-              {busy ? "恢复中…" : "恢复执行 (v2.team.resume)"}
+              继续
             </button>
           </div>
         </div>
       )}
 
-      {/* Status-specific guide: awaiting_approval */}
       {team.status === "awaiting_approval" && (
-        <div className="team-guide-box" data-team-guide="awaiting_approval">
-          <div className="team-guide-title">高敏项目逐任务审批等待中</div>
-          <div className="v2-muted-note">
-            当前 Worker 任务正在等待顶部安全条（HostBar）中的逐任务审批确认。
-          </div>
-          <div className="team-preflight-actions">
-            <button
-              type="button"
-              className="primary v2-xs-btn"
-              data-action="team-jump-hostbar"
-              onClick={onJumpToHostBar}
-            >
-              定位顶部安全审批条 (F6)
+        <div className="cv-todo" data-team-guide="awaiting_approval">
+          <div className="cv-actions">
+            <strong>有任务要你批准后才执行</strong>
+            <span className="cv-spring" />
+            <button type="button" className="cv-btn" data-action="team-jump-hostbar" onClick={onJumpToHostBar}>
+              查看并批准
             </button>
           </div>
         </div>
       )}
 
-      {/* Status-specific guide: awaiting_user / paused */}
       {(team.status === "awaiting_user" || team.status === "paused") && decisions.length > 0 && (
-        <div className="team-guide-box" data-team-guide="awaiting_user">
-          <div className="team-guide-title">
-            {team.status === "paused"
-              ? "协同已暂停，等待你的决定"
-              : "达到修审/编排边界，等待用户拍板"}
-          </div>
-          {team.error && <div className="v2-muted-note">{team.error}</div>}
+        <div className="cv-todo" data-team-guide="awaiting_user">
+          <strong>{team.status === "paused" ? "协同已暂停，接下来怎么做" : "需要你决定接下来怎么做"}</strong>
+          {team.error && <FailureNotice raw={team.error} onLogin={onOpenAccountsSettings} />}
           <input
             type="text"
-            className="team-decision-note"
+            className="cv-input"
             data-input="team-decision-note"
-            placeholder="可选：附带补充说明或纠偏备注…"
+            aria-label="补充说明"
+            placeholder="补充说明"
             value={decisionNote}
             onChange={(e) => setDecisionNote(e.target.value)}
             {...noteIme.handlers}
           />
-          <div className="team-decision-bar">
-            {decisions.map((d) => (
+          <div className="cv-actions">
+            {choices.map((d) => (
               <button
                 key={`${d.decision}:${d.featureId ?? ""}`}
                 type="button"
-                className={
-                  d.tone === "primary"
-                    ? "primary v2-xs-btn"
-                    : d.tone === "danger"
-                      ? "v2-mini-btn danger"
-                      : "ghost v2-xs-btn"
-                }
+                className="cv-btn"
                 data-team-decision={d.decision}
                 data-team-decision-feature={d.featureId ?? undefined}
-                title={d.description}
                 disabled={busy}
                 onClick={() => {
                   const note = decisionNote.trim() || undefined;
@@ -680,92 +539,104 @@ export function TeamOverviewCard({
                   void onUserDecision(team.team_id, d.decision, d.featureId, note);
                 }}
               >
-                {d.label}
+                {decisionLabel(d, team)}
               </button>
             ))}
           </div>
         </div>
       )}
 
-      {/* Status-specific guide: awaiting_integration */}
       {team.status === "awaiting_integration" && proposal && (
-        <div className="team-guide-box integration" data-team-guide="awaiting_integration">
-          <div className="team-guide-title">
-            候选集成就绪，待通过顶部 HostBar CAS 审批发布独立候选分支（目标分支与工作树保持不变）
-          </div>
-          <div className="team-overview-meta">
-            <span>
-              基线 <code>{proposal.target_branch}</code>（不变） ← 候选{" "}
-              <code>{proposal.candidate_branch}</code>
-            </span>
-            <span>
-              候选 SHA：<code>{proposal.candidate_sha.slice(0, 12)}</code>
-            </span>
-            <span>
-              组合测试：
-              {proposal.tests_run && proposal.tests_passed ? "已通过" : "未通过"}
-              {proposal.test_digest ? ` (${proposal.test_digest.slice(0, 12)}…)` : ""}
-            </span>
-            {proposal.diff_stat && <span>变更：{proposal.diff_stat}</span>}
-          </div>
-          <div className="team-preflight-actions">
+        <div className="cv-todo" data-team-guide="awaiting_integration">
+          <strong>结果已就绪，等待你批准发布</strong>
+          <dl className="cv-facts">
+            <dt>发布到</dt>
+            <dd>
+              新分支 <code>{branchOf(proposal.candidate_branch)}</code>，{branchOf(proposal.target_branch)} 保持不变
+            </dd>
+            {changeSize(proposal.diff_stat) && (
+              <>
+                <dt>变更</dt>
+                <dd>{changeSize(proposal.diff_stat)}</dd>
+              </>
+            )}
+            <dt>测试</dt>
+            <dd>{proposal.tests_run ? (proposal.tests_passed ? "已通过" : "没有通过") : "没有运行"}</dd>
+          </dl>
+          <div className="cv-actions">
             <button
               type="button"
-              className="primary v2-xs-btn"
+              className="cv-btn"
               data-action="team-view-integration-diff"
               disabled={busy || !proposal.diff_complete}
               onClick={() => onInspectIntegrationDiff(team)}
             >
-              查看完整集成 Diff
+              查看变更
             </button>
-            <button
-              type="button"
-              className="ghost v2-xs-btn"
-              data-action="team-jump-hostbar"
-              onClick={onJumpToHostBar}
-            >
-              定位顶部审批条 (F6)
+            <button type="button" className="cv-btn" data-action="team-jump-hostbar" onClick={onJumpToHostBar}>
+              去批准
             </button>
           </div>
         </div>
       )}
 
-      {/* Completed publish receipt */}
       {team.status === "completed" && (team.publish_receipt || proposal?.publish_ref) && (
-        <div className="team-guide-box completed" data-team-guide="completed">
-          <div className="team-guide-title">
-            独立候选分支已发布完成（目标分支与工作树保持不变）
-          </div>
-          <div className="team-overview-meta">
-            <span>
-              发布引用：
-              <code>{team.publish_receipt?.publish_ref ?? proposal?.publish_ref}</code>
-            </span>
-            <span>
-              校验基线分支：
-              <code>{team.publish_receipt?.target_branch ?? proposal?.target_branch}</code>
-            </span>
-            <span>
-              提交：
-              <code>
-                {(team.publish_receipt?.candidate_sha ?? proposal?.merged_sha ?? "").slice(0, 12)}
-              </code>
-            </span>
-          </div>
+        <div className="cv-published" data-team-guide="completed">
+          已发布到新分支 <code>{branchOf(team.publish_receipt?.publish_ref ?? proposal?.publish_ref ?? "")}</code>
         </div>
       )}
 
       {team.status === "failed" && team.error && (
-        <div className="v2-warn-line" role="alert">
-          {team.error}
-        </div>
+        <FailureNotice raw={team.error} onLogin={onOpenAccountsSettings} />
+      )}
+      {error && (
+        <FailureNotice raw={error} fallback="操作没有成功" onLogin={onOpenAccountsSettings} data-team-error="true" />
       )}
 
-      {error && (
-        <div className="v2-warn-line" role="alert" data-team-error="true">
-          {error}
-        </div>
-      )}
+      <div className="cv-team-foot">
+        {confirmCancel ? (
+          <>
+            <span className="cv-notice-text">停止所有任务，并清除还没发布的改动？</span>
+            <button
+              type="button"
+              className="cv-btn cv-danger"
+              data-action="team-confirm-cancel"
+              disabled={busy}
+              onClick={() => {
+                setConfirmCancel(false);
+                void onCancelTeam(team.team_id, "cancelled from overview card");
+              }}
+            >
+              停止协同
+            </button>
+            <button type="button" className="cv-btn" onClick={() => setConfirmCancel(false)}>
+              继续进行
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="cv-quiet"
+              data-action="team-open-workers"
+              onClick={() => onOpenWorkersDrawer(team.team_id)}
+            >
+              查看详情
+            </button>
+            {!terminal && team.status !== "stopping" && (
+              <button
+                type="button"
+                className="cv-quiet"
+                data-action="team-cancel"
+                disabled={busy}
+                onClick={() => setConfirmCancel(true)}
+              >
+                停止
+              </button>
+            )}
+          </>
+        )}
+      </div>
     </section>
   );
 }

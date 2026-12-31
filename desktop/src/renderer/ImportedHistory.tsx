@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { V2Session } from "../shared/types";
+import { FailureNotice } from "./conversationParts";
 import { StepsDisclosure } from "./ExecutionSteps";
 import {
   clipText,
@@ -7,7 +8,6 @@ import {
   HistoryReader,
   importedRows,
   importSourceLabel,
-  stepsSummary,
   type HistoryState,
   type ImportedPart,
   type ImportedRow,
@@ -23,7 +23,6 @@ export interface ImportedView {
   /** Name of the tool the conversation comes from; null if it began here. */
   label: string | null;
   rows: ImportedRow[];
-  totalTurns: number;
   hasEarlier: boolean;
   loading: boolean;
   error: string | null;
@@ -68,7 +67,6 @@ export function useImportedHistory(
   return {
     label,
     rows,
-    totalTurns: history?.totalTurns ?? 0,
     hasEarlier: hasEarlier(history),
     loading: sessionId !== null && (shown?.loading ?? true),
     error: shown?.error ?? null,
@@ -79,38 +77,36 @@ export function useImportedHistory(
 
 /** Says where this part comes from, and gets what is before it. */
 export function ImportedHead({ view }: { view: ImportedView }) {
-  const turns = new Set(view.rows.map((r) => r.turn.ordinal)).size;
   return (
-    <div className="imported-head" data-imported-head="true">
-      <span className="state-pill info" data-imported-source={view.label}>
-        导入自 {view.label} · 已脱敏
-      </span>
-      <span className="v2-muted-note" data-imported-error={view.error ? "true" : undefined}>
-        {view.error
-          ? `导入历史读取失败：${view.error}`
-          : view.rows.length === 0
-            ? view.loading
-              ? "正在读取导入历史…"
-              : "没有可显示的导入内容"
-            : view.hasEarlier
-              ? `共 ${view.totalTurns} 轮，已显示最近 ${turns} 轮`
-              : `共 ${view.totalTurns} 轮，已到开头`}
-      </span>
-      {view.error && (
-        <button type="button" className="ghost v2-xs-btn" data-action="retry-imported" onClick={view.reload}>
-          重试
-        </button>
-      )}
-      {view.hasEarlier && (
+    <div
+      className="cv-imported-head"
+      data-imported-head="true"
+      data-at-start={!view.loading && !view.error && !view.hasEarlier ? "true" : undefined}
+    >
+      <span data-imported-source={view.label}>导入自 {view.label}</span>
+      {view.error ? (
+        <FailureNotice
+          raw={view.error}
+          fallback="导入的历史没有加载出来"
+          extra={
+            <button type="button" className="cv-btn" data-action="retry-imported" onClick={view.reload}>
+              重试
+            </button>
+          }
+          data-imported-error="true"
+        />
+      ) : view.hasEarlier ? (
         <button
           type="button"
-          className="v2-mini-btn"
+          className="cv-btn"
           data-action="load-earlier-imported"
           disabled={view.loading}
           onClick={view.loadEarlier}
         >
-          {view.loading ? "加载中…" : "加载更早历史"}
+          {view.loading ? "加载中" : "加载更早"}
         </button>
+      ) : (
+        view.loading && <span role="status">加载中</span>
       )}
     </div>
   );
@@ -118,9 +114,8 @@ export function ImportedHead({ view }: { view: ImportedView }) {
 
 export function ImportedTail() {
   return (
-    <div className="v2-switch-divider" data-imported-tail="true">
-      <span className="v2-switch-dot" aria-hidden="true" />
-      <span className="v2-switch-text">以上是导入的历史，从这里继续</span>
+    <div className="cv-divider" data-imported-tail="true">
+      <span>以上为导入内容</span>
     </div>
   );
 }
@@ -130,10 +125,10 @@ function ClippedText({ text, max, plain }: { text: string; max: number; plain?: 
   const { text: part, cut } = whole ? { text, cut: 0 } : clipText(text, max);
   return (
     <>
-      {plain ? <pre className="imported-pre">{part}</pre> : <MarkdownView text={part} />}
+      {plain ? <pre className="cv-output">{part}</pre> : <MarkdownView text={part} />}
       {cut > 0 && (
-        <button type="button" className="ghost v2-xs-btn" onClick={() => setWhole(true)}>
-          还有 {cut.toLocaleString("zh-CN")} 个字符，显示全部
+        <button type="button" className="cv-btn" onClick={() => setWhole(true)}>
+          显示全部
         </button>
       )}
     </>
@@ -143,17 +138,19 @@ function ClippedText({ text, max, plain }: { text: string; max: number; plain?: 
 function StepView({ step }: { step: ImportedStep }) {
   if (step.kind === "thinking") {
     return (
-      <div className="imported-step" data-step="thinking">
-        <span className="exec-step-label">思考摘要</span>
+      <div className="cv-imported-step" data-step="thinking">
+        <span className="cv-step-name">思考</span>
         <ClippedText text={step.text} max={STEP_CHARS} />
       </div>
     );
   }
   if (step.kind === "diff_summary") {
     return (
-      <div className="imported-step" data-step="diff">
-        <span className="exec-step-label">
-          文件变更 · {step.path} <span className="tok-diff-add">+{step.added}</span>{" "}
+      <div className="cv-imported-step" data-step="diff">
+        <span className="cv-step">
+          <span className="cv-step-name">编辑</span>
+          <code className="cv-ellipsis">{step.path}</code>
+          <span className="tok-diff-add">+{step.added}</span>
           <span className="tok-diff-del">−{step.removed}</span>
         </span>
         {step.excerpt && <ClippedText text={step.excerpt} max={STEP_CHARS} plain />}
@@ -161,10 +158,11 @@ function StepView({ step }: { step: ImportedStep }) {
     );
   }
   return (
-    <div className="imported-step" data-step="tool">
-      <span className="exec-step-label">
-        工具 · {step.tool}
-        {step.is_error && <span className="imported-step-error"> · 出错</span>}
+    <div className="cv-imported-step" data-step="tool">
+      <span className="cv-step">
+        <span className="cv-step-name">使用</span>
+        <code className="cv-ellipsis">{step.tool}</code>
+        {step.is_error && <span className="cv-step-failed">失败</span>}
       </span>
       {step.input && <ClippedText text={step.input} max={STEP_CHARS} plain />}
       {step.output && <ClippedText text={step.output} max={STEP_CHARS} plain />}
@@ -172,49 +170,45 @@ function StepView({ step }: { step: ImportedStep }) {
   );
 }
 
+/** What a group of steps did, in one line. */
+function stepsLine(steps: ImportedStep[]): string {
+  const files = new Set(steps.flatMap((s) => (s.kind === "diff_summary" ? [s.path] : []))).size;
+  const tools = steps.filter((s) => s.kind === "tool_call_summary").length;
+  const done = [
+    ...(files > 0 ? [`已编辑 ${files} 个文件`] : []),
+    ...(tools > 0 ? [`使用工具 ${tools} 次`] : []),
+  ];
+  return done.length > 0 ? done.join("，") : "思考过程";
+}
+
 /** One part of an imported turn, in the conversation as well as in the preview before. */
 export function ImportedPartView({
   id,
   part,
-  meta,
 }: {
   id: string;
   part: ImportedPart;
+  /** Not shown any more; accepted until the preview stops passing it. */
   meta?: string;
 }) {
   if (part.type === "steps") {
     return (
-      <StepsDisclosure id={id} tone="completed" summary={`执行过程 · ${stepsSummary(part.steps)}`}>
+      <StepsDisclosure id={id} summary={stepsLine(part.steps)}>
         {() => part.steps.map((s, i) => <StepView key={i} step={s} />)}
       </StepsDisclosure>
     );
   }
-  const isUser = part.type === "user";
   return (
-    <div className={`tl-row ${isUser ? "tl-own" : ""}`}>
-      <div className={`card block-card ${isUser ? "user" : "agent"}`}>
-        <div className="card-meta">
-          <strong>{isUser ? "你" : "助手"}</strong>
-          {meta && <span>{meta}</span>}
-        </div>
-        <div className="card-body">
-          <ClippedText text={part.text} max={TEXT_CHARS} />
-        </div>
-      </div>
+    <div className={part.type === "user" ? "cv-user" : "cv-answer"}>
+      <ClippedText text={part.text} max={TEXT_CHARS} />
     </div>
   );
 }
 
 export function ImportedRowView({ row }: { row: ImportedRow }) {
-  const { ordinal, model, created_at_ms: at } = row.turn;
-  const meta = [
-    `第 ${ordinal + 1} 轮`,
-    ...(row.part.type === "assistant" && model ? [model] : []),
-    ...(at ? [new Date(at).toLocaleString("zh-CN", { dateStyle: "short", timeStyle: "short" })] : []),
-  ].join(" · ");
   return (
-    <div className="imported-row" data-imported-turn={ordinal} data-imported-part={row.part.type}>
-      <ImportedPartView id={row.key} part={row.part} meta={meta} />
+    <div data-imported-turn={row.turn.ordinal} data-imported-part={row.part.type}>
+      <ImportedPartView id={row.key} part={row.part} />
     </div>
   );
 }
