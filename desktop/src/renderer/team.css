@@ -1,5 +1,4 @@
-/* Phase 6: Multi-Agent Team Orchestration (Cindy / Orca-style high-signal UI) */
-/* Strict zero-unsafe-inline, transform/opacity motion only, WCAG AA light/dark & 900x560 support */
+/* Multi-Agent Collaboration UI — uses theme.ts semantic variables only */
 
 .team-composer-bar {
   display: flex;
@@ -8,8 +7,7 @@
   padding: 10px 12px;
   margin-bottom: 8px;
   border-radius: 12px;
-  border: 1px solid var(--border-color);
-  background: color-mix(in srgb, var(--bg-elevated) 92%, var(--accent) 8%);
+  background: var(--surface-card);
 }
 
 .team-preset-row {
@@ -20,8 +18,8 @@
 }
 
 .team-preset-label {
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--fg-muted);
   margin-right: 2px;
   white-space: nowrap;
@@ -31,31 +29,31 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-panel);
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 8px;
+  border: 0;
+  background: var(--surface-subtle);
   color: var(--fg-primary);
   font-size: 12px;
-  line-height: 1.25;
+  line-height: 1.3;
   cursor: pointer;
   transition: transform var(--dur-micro, 120ms) var(--ease-out-expo, ease),
     opacity var(--dur-micro, 120ms) ease;
 }
 
 .team-preset-chip:hover {
-  border-color: var(--accent);
+  background: var(--surface-hover);
 }
 
 .team-preset-chip.active {
-  border-color: var(--accent);
-  background: var(--accent-soft, color-mix(in srgb, var(--accent) 16%, var(--bg-panel)));
-  color: var(--fg-primary);
+  background: var(--accent-soft);
+  color: var(--accent-text);
   font-weight: 600;
 }
 
 .team-preset-chip .team-chip-meta {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--fg-muted);
 }
 
@@ -64,20 +62,17 @@
   flex-direction: column;
   gap: 6px;
   padding: 8px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-panel);
+  border-radius: 8px;
+  background: var(--surface-subtle);
   font-size: 12px;
 }
 
 .team-preflight-box.ok {
-  border-color: var(--ok-line, color-mix(in srgb, var(--ok, #16a34a) 55%, var(--border-color)));
-  background: var(--ok-soft, color-mix(in srgb, var(--ok, #16a34a) 7%, var(--bg-panel)));
+  background: var(--ok-soft);
 }
 
 .team-preflight-box.blocked {
-  border-color: var(--warn-line, color-mix(in srgb, var(--warn, #d97706) 65%, var(--border-color)));
-  background: var(--warn-soft, color-mix(in srgb, var(--warn, #d97706) 9%, var(--bg-panel)));
+  background: var(--warn-soft);
 }
 
 .team-preflight-head {
@@ -100,15 +95,14 @@
   gap: 4px;
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-elevated);
-  font-size: 11px;
+  background: var(--surface-raised);
+  font-size: 11.5px;
   color: var(--fg-primary);
 }
 
 .team-role-pill.missing {
-  border-color: var(--danger-line, color-mix(in srgb, var(--danger, #dc2626) 60%, var(--border-color)));
-  color: var(--danger-text, #b91c1c);
+  background: var(--danger-soft);
+  color: var(--danger-text);
 }
 
 .team-preflight-issues {
@@ -118,7 +112,7 @@
   margin: 0;
   padding-left: 16px;
   color: var(--fg-primary);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .team-preflight-actions {
@@ -128,7 +122,7 @@
   flex-wrap: wrap;
 }
 
-/* Composer row safety: never let single-chat/team controls collide */
+/* Composer row safety */
 .composer-row {
   flex-wrap: wrap;
   row-gap: 6px;
@@ -145,7 +139,7 @@
   white-space: nowrap;
 }
 
-/* Main Timeline High-Signal Team Overview Card */
+/* Main Timeline Team Overview Card */
 
 .team-overview-card {
   display: flex;
@@ -153,10 +147,8 @@
   gap: 10px;
   padding: 14px 16px;
   margin: 10px 0 14px;
-  border-radius: 14px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-panel);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+  border-radius: 12px;
+  background: var(--surface-card);
   min-width: 0;
 }
 
@@ -180,42 +172,38 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 9px;
+  padding: 2px 9px;
   border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  border: 1px solid var(--border-color);
-  background: var(--bg-elevated);
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface-subtle);
   color: var(--fg-primary);
   white-space: nowrap;
 }
 
 .team-status-pill.running {
-  border-color: var(--accent-line, color-mix(in srgb, var(--accent) 55%, var(--border-color)));
-  color: var(--accent-text, var(--accent));
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .team-status-pill.ok {
-  border-color: var(--ok-line, color-mix(in srgb, var(--ok, #16a34a) 55%, var(--border-color)));
-  background: var(--ok-soft, var(--bg-elevated));
-  color: var(--ok-text, #15803d);
+  background: var(--ok-soft);
+  color: var(--ok-text);
 }
 
 .team-status-pill.warn {
-  border-color: var(--warn-line, color-mix(in srgb, var(--warn, #d97706) 60%, var(--border-color)));
-  background: var(--warn-soft, var(--bg-elevated));
-  color: var(--warn-text, #b45309);
+  background: var(--warn-soft);
+  color: var(--warn-text);
 }
 
 .team-status-pill.danger {
-  border-color: var(--danger-line, color-mix(in srgb, var(--danger, #dc2626) 60%, var(--border-color)));
-  background: var(--danger-soft, var(--bg-elevated));
-  color: var(--danger-text, #b91c1c);
+  background: var(--danger-soft);
+  color: var(--danger-text);
 }
 
 .team-pulse-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: currentColor;
   flex: none;
@@ -241,7 +229,7 @@
 }
 
 .team-overview-goal {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--fg-primary);
   word-break: break-word;
@@ -252,7 +240,7 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--fg-muted);
 }
 
@@ -277,8 +265,7 @@
   gap: 6px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-elevated);
+  background: var(--surface-subtle);
 }
 
 .team-feature-top {
@@ -293,7 +280,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--fg-primary);
   min-width: 0;
@@ -311,7 +298,7 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--fg-muted);
 }
 
@@ -321,59 +308,53 @@
   gap: 4px;
   padding: 2px 8px;
   border-radius: 6px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-panel);
+  background: var(--surface-canvas);
   color: var(--fg-primary);
 }
 
 .team-pipe-node.active {
-  border-color: var(--accent);
-  color: var(--accent-text, var(--accent));
+  background: var(--accent-soft);
+  color: var(--accent-text);
   font-weight: 600;
 }
 
 .team-pipe-node.done {
-  border-color: var(--ok-line, color-mix(in srgb, var(--ok, #16a34a) 55%, var(--border-color)));
-  background: var(--ok-soft, var(--bg-panel));
-  color: var(--ok-text, #15803d);
+  background: var(--ok-soft);
+  color: var(--ok-text);
   font-weight: 500;
 }
 
 .team-pipe-node.warn {
-  border-color: var(--warn-line, color-mix(in srgb, var(--warn, #d97706) 55%, var(--border-color)));
-  background: var(--warn-soft, var(--bg-panel));
-  color: var(--warn-text, #b45309);
+  background: var(--warn-soft);
+  color: var(--warn-text);
 }
 
 .team-severity-chip {
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
-  border-radius: 5px;
-  font-size: 10.5px;
-  font-weight: 700;
-  font-family: var(--font-mono, monospace);
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-code);
 }
 
 .team-severity-chip.p0 {
-  background: var(--danger-soft, color-mix(in srgb, var(--danger, #dc2626) 14%, var(--bg-panel)));
-  color: var(--danger-text, #b91c1c);
-  border: 1px solid var(--danger-line, color-mix(in srgb, var(--danger, #dc2626) 45%, transparent));
+  background: var(--danger-soft);
+  color: var(--danger-text);
 }
 
 .team-severity-chip.p1 {
-  background: var(--warn-soft, color-mix(in srgb, var(--warn, #d97706) 14%, var(--bg-panel)));
-  color: var(--warn-text, #b45309);
-  border: 1px solid var(--warn-line, color-mix(in srgb, var(--warn, #d97706) 45%, transparent));
+  background: var(--warn-soft);
+  color: var(--warn-text);
 }
 
 .team-severity-chip.p2 {
-  background: var(--accent-soft, color-mix(in srgb, var(--accent) 14%, var(--bg-panel)));
-  color: var(--accent-text, var(--accent));
-  border: 1px solid var(--accent-line, color-mix(in srgb, var(--accent) 40%, transparent));
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
-/* Action Guides (awaiting_auth / awaiting_user / awaiting_integration) */
+/* Action Guides */
 
 .team-guide-box {
   display: flex;
@@ -381,19 +362,16 @@
   gap: 8px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid var(--warn-line, color-mix(in srgb, var(--warn, #d97706) 55%, var(--border-color)));
-  background: var(--warn-soft, color-mix(in srgb, var(--warn, #d97706) 8%, var(--bg-panel)));
+  background: var(--warn-soft);
   font-size: 12px;
 }
 
 .team-guide-box.integration {
-  border-color: var(--accent-line, color-mix(in srgb, var(--accent) 55%, var(--border-color)));
-  background: var(--accent-soft, color-mix(in srgb, var(--accent) 8%, var(--bg-panel)));
+  background: var(--accent-soft);
 }
 
 .team-guide-box.completed {
-  border-color: var(--ok-line, color-mix(in srgb, var(--ok, #16a34a) 50%, var(--border-color)));
-  background: var(--ok-soft, color-mix(in srgb, var(--ok, #16a34a) 8%, var(--bg-panel)));
+  background: var(--ok-soft);
 }
 
 .team-guide-title {
@@ -417,7 +395,7 @@
 .team-rebind-row label {
   min-width: 78px;
   font-weight: 600;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .team-decision-bar {
@@ -429,15 +407,15 @@
 
 .team-decision-note {
   width: 100%;
-  padding: 6px 9px;
+  padding: 6px 10px;
   border-radius: 8px;
   border: 1px solid var(--border-color);
-  background: var(--bg-base);
+  background: var(--surface-input);
   color: var(--fg-primary);
-  font-size: 12px;
+  font-size: 12.5px;
 }
 
-/* Right Drawer Orca-Style Team Workers Panel */
+/* Right Drawer Team Panel */
 
 .team-drawer {
   display: flex;
@@ -445,15 +423,16 @@
   height: 100%;
   min-height: 0;
   min-width: 0;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 10px;
+  padding: 12px;
   overflow: hidden;
+  background: var(--surface-canvas);
 }
 
 .team-drawer-top {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   flex: none;
 }
 
@@ -467,16 +446,16 @@
 .team-drawer-select-row select {
   flex: 1;
   min-width: 0;
+  height: 30px;
 }
 
 .team-template-editor {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px;
-  border-radius: 10px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-elevated);
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--surface-card);
   font-size: 12px;
   max-height: 280px;
   overflow-y: auto;
@@ -491,10 +470,11 @@
 .team-template-field input,
 .team-template-field select {
   width: 100%;
-  padding: 5px 8px;
-  border-radius: 7px;
+  height: 30px;
+  padding: 4px 10px;
+  border-radius: 8px;
   border: 1px solid var(--border-color);
-  background: var(--bg-base);
+  background: var(--surface-input);
   color: var(--fg-primary);
   font-size: 12px;
 }
@@ -502,18 +482,17 @@
 .team-template-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
 }
 
 .team-template-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 6px 8px;
+  gap: 8px;
+  padding: 8px 10px;
   border-radius: 8px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-panel);
+  background: var(--surface-subtle);
 }
 
 .team-worker-strip {
@@ -528,12 +507,13 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-panel);
-  color: var(--fg-primary);
-  font-size: 11.5px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 0;
+  background: var(--surface-subtle);
+  color: var(--fg-muted);
+  font-size: 12px;
   white-space: nowrap;
   cursor: pointer;
   flex: none;
@@ -541,15 +521,20 @@
     opacity var(--dur-micro, 120ms) ease;
 }
 
+.team-worker-tab:hover {
+  background: var(--surface-hover);
+  color: var(--fg-primary);
+}
+
 .team-worker-tab.active {
-  border-color: var(--accent);
-  background: var(--accent-soft, color-mix(in srgb, var(--accent) 16%, var(--bg-panel)));
+  background: var(--accent-soft);
+  color: var(--accent-text);
   font-weight: 600;
 }
 
 .team-worker-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex: none;
 }
@@ -558,13 +543,13 @@
   background: var(--accent);
 }
 .team-worker-dot.ok {
-  background: var(--ok, #16a34a);
+  background: var(--ok);
 }
 .team-worker-dot.warn {
-  background: var(--warn, #d97706);
+  background: var(--warn);
 }
 .team-worker-dot.danger {
-  background: var(--danger, #dc2626);
+  background: var(--danger);
 }
 .team-worker-dot.idle {
   background: var(--fg-muted);
@@ -574,11 +559,10 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-elevated);
-  font-size: 11.5px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-card);
+  font-size: 12px;
   flex: none;
 }
 
@@ -596,7 +580,7 @@
   gap: 8px;
   flex-wrap: wrap;
   color: var(--fg-muted);
-  font-size: 11px;
+  font-size: 12px;
   word-break: break-all;
 }
 
@@ -607,7 +591,7 @@
 .team-worker-worktree-summary {
   cursor: pointer;
   color: var(--fg-muted);
-  font-size: 11px;
+  font-size: 12px;
   user-select: none;
   list-style: disclosure-closed inside;
 }
@@ -636,34 +620,31 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 4px 8px;
-  border-radius: 7px;
-  border: 1px dashed var(--border-color);
-  background: var(--bg-elevated);
-  font-size: 11px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  font-size: 12px;
 }
 
 .team-msg-card {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 9px 11px;
-  border-radius: 10px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-panel);
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-card);
   color: var(--fg-primary);
-  font-size: 12.5px;
+  font-size: 13px;
   min-width: 0;
 }
 
 .team-msg-card.steer {
-  border-color: var(--accent-line, color-mix(in srgb, var(--accent) 55%, var(--border-color)));
-  background: var(--accent-soft, color-mix(in srgb, var(--accent) 8%, var(--bg-panel)));
+  background: var(--accent-soft);
 }
 
 .team-msg-card.system {
-  background: var(--bg-elevated);
-  font-size: 11.5px;
+  background: var(--surface-subtle);
+  font-size: 12px;
   color: var(--fg-muted);
 }
 
@@ -672,7 +653,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--fg-muted);
 }
 
@@ -698,11 +679,10 @@
 .team-finding-item {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 7px 9px;
+  gap: 4px;
+  padding: 8px 10px;
   border-radius: 8px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-elevated);
+  background: var(--surface-subtle);
   font-size: 12px;
 }
 
@@ -714,14 +694,14 @@
 }
 
 .team-finding-loc {
-  font-family: var(--font-mono, monospace);
-  font-size: 11px;
+  font-family: var(--font-code);
+  font-size: 11.5px;
   color: var(--fg-muted);
   word-break: break-all;
 }
 
 .team-finding-suggestion {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--fg-muted);
 }
 
@@ -730,7 +710,7 @@
   flex-direction: column;
   gap: 6px;
   padding-top: 8px;
-  border-top: 1px solid var(--border-color);
+  border-top: 1px solid var(--border-soft);
   flex: none;
 }
 
@@ -744,12 +724,12 @@
   flex: 1;
   min-width: 0;
   resize: none;
-  padding: 6px 9px;
+  padding: 6px 10px;
   border-radius: 8px;
   border: 1px solid var(--border-color);
-  background: var(--bg-base);
+  background: var(--surface-input);
   color: var(--fg-primary);
-  font-size: 12px;
+  font-size: 12.5px;
   font-family: inherit;
 }
 
@@ -761,11 +741,7 @@
   flex-wrap: wrap;
 }
 
-/* P1 #11: Strict narrow/short viewport (900x560) guarantees:
- * - Zero control overlap or bottom-bar clipping in `.composer-row`
- * - HostBar actions stay visible on first screen without scrolling below the fold
- * - Main conversation timeline & RightDrawer worker messages both retain readable height
- */
+/* Narrow/short viewport (900x560) guarantees */
 @media (max-width: 960px), (max-height: 640px) {
   .host-stack {
     max-height: 158px;
@@ -812,9 +788,9 @@
     line-height: 1.3;
   }
   .team-composer-bar {
-    padding: 3px 7px;
-    gap: 3px;
-    margin-bottom: 2px;
+    padding: 4px 8px;
+    gap: 4px;
+    margin-bottom: 4px;
   }
   .team-composer-hint {
     display: none;
@@ -825,15 +801,16 @@
     padding-bottom: 1px;
   }
   .team-preset-chip {
+    min-height: 24px;
     padding: 2px 8px;
-    font-size: 11px;
+    font-size: 11.5px;
     white-space: nowrap;
     flex: none;
   }
   .team-preflight-box {
     padding: 5px 8px;
     gap: 4px;
-    font-size: 11px;
+    font-size: 11.5px;
     max-height: 72px;
     overflow-y: auto;
   }
@@ -842,59 +819,58 @@
   }
 
   .team-overview-card {
-    padding: 9px 11px;
+    padding: 10px 12px;
     gap: 6px;
     margin: 6px 0 8px;
   }
 
   .team-drawer {
-    padding: 5px 8px;
-    gap: 4px;
+    padding: 8px;
+    gap: 6px;
     overflow-y: auto;
   }
   .team-drawer-select-row .v2-compact-select,
   .team-drawer-select-row button {
-    min-height: 24px;
-    padding: 2px 7px;
-    font-size: 11px;
+    min-height: 26px;
+    height: 26px;
+    padding: 2px 8px;
+    font-size: 11.5px;
   }
   .team-worker-tab {
-    padding: 2px 7px;
-    font-size: 11px;
+    min-height: 24px;
+    padding: 2px 8px;
+    font-size: 11.5px;
   }
   .team-worker-detail-head {
-    padding: 4px 7px;
-    gap: 2px;
-    font-size: 11px;
+    padding: 6px 8px;
+    gap: 3px;
+    font-size: 11.5px;
   }
   .team-worker-worktree-summary {
-    font-size: 10.5px;
-    line-height: 1.25;
+    font-size: 11px;
+    line-height: 1.3;
   }
   .team-worker-messages {
     min-height: 86px;
-    gap: 5px;
+    gap: 6px;
   }
   .team-msg-card {
-    padding: 5px 8px;
-    font-size: 11.5px;
+    padding: 7px 10px;
+    font-size: 12px;
   }
   .team-worker-controls {
-    padding-top: 4px;
-    gap: 3px;
+    padding-top: 6px;
+    gap: 4px;
   }
   .team-worker-controls button {
-    min-height: 22px;
-    padding: 1px 7px;
-    font-size: 11px;
+    min-height: 24px;
+    padding: 2px 8px;
+    font-size: 11.5px;
   }
   .team-steer-row textarea {
     height: 28px;
     min-height: 28px;
-    padding: 3px 7px;
-    font-size: 11.5px;
-  }
-  .team-worker-id-label {
-    display: none;
+    padding: 3px 8px;
+    font-size: 12px;
   }
 }

@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSlidingIndicator } from "./motion";
 
 export type DrawerTab = "diff" | "team" | "workers" | "terminal" | "plugin";
 
 const DRAWER_TABS: { id: DrawerTab; label: string }[] = [
-  { id: "diff", label: "变更 Diff" },
-  { id: "team", label: "协同团队" },
-  { id: "workers", label: "单任务图" },
+  { id: "diff", label: "变更" },
   { id: "terminal", label: "终端" },
+  { id: "team", label: "协同" },
+  { id: "workers", label: "任务" },
   { id: "plugin", label: "扩展" },
 ];
 
@@ -43,16 +43,43 @@ export function RightDrawer({
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
 
-  // P2 #15: Mounted exit animation lifecycle (instant unmount when reduceMotion is true).
   const [rendered, setRendered] = useState(open);
   const [closing, setClosing] = useState(false);
+  const [allowIndicatorTransition, setAllowIndicatorTransition] = useState(false);
 
-  // P2 #10: Depend on `rendered`, `open`, `activeTab`, `widthPx`, and badge counts so
-  // reopening the drawer on a different tab ALWAYS re-measures and aligns the sliding pill.
+  const visibleTabs = useMemo(
+    () =>
+      DRAWER_TABS.filter((t) => {
+        if (t.id === "diff" || t.id === "terminal") return true;
+        if (t.id === "team") return teamCount > 0 || activeTab === "team";
+        if (t.id === "workers") return workerCount > 0 || activeTab === "workers";
+        return activeTab === "plugin";
+      }),
+    [activeTab, teamCount, workerCount]
+  );
+
+  const visibleTabIds = visibleTabs.map((t) => t.id).join(",");
   const indicator = useSlidingIndicator(
     tabsRef,
-    `${rendered}:${open}:${activeTab}:${widthPx}:${diffCount}:${teamCount}:${workerCount}`
+    `${rendered}:${open}:${activeTab}:${widthPx}:${diffCount}:${teamCount}:${workerCount}:${visibleTabIds}`
   );
+
+  useEffect(() => {
+    if (!rendered) {
+      setAllowIndicatorTransition(false);
+      return;
+    }
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        setAllowIndicatorTransition(true);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, [rendered]);
 
   useEffect(() => {
     if (open) {
@@ -108,13 +135,13 @@ export function RightDrawer({
       data-overlay={overlay ? "true" : "false"}
       data-closing={closing ? "true" : "false"}
       style={{ width: `${clampedWidth}px` }}
-      aria-label="右侧上下文抽屉"
+      aria-label="右侧面板"
     >
       <div
         className="drawer-resize-handle"
         role="separator"
         aria-orientation="vertical"
-        aria-label="调整右侧抽屉宽度"
+        aria-label="调整面板宽度"
         onMouseDown={() => {
           draggingRef.current = true;
           document.body.style.userSelect = "none";
@@ -122,9 +149,13 @@ export function RightDrawer({
         }}
       />
       <div className="drawer-header">
-        <div className="drawer-tabs motion-segmented" role="tablist" aria-label="右侧抽屉视图" ref={tabsRef}>
-          <span className="motion-indicator" style={indicator} aria-hidden="true" />
-          {DRAWER_TABS.map((t) => {
+        <div className="drawer-tabs motion-segmented" role="tablist" aria-label="面板标签" ref={tabsRef}>
+          <span
+            className="motion-indicator"
+            style={allowIndicatorTransition ? indicator : { ...indicator, transition: "none" }}
+            aria-hidden="true"
+          />
+          {visibleTabs.map((t) => {
             const active = activeTab === t.id;
             const badge =
               t.id === "diff" && diffCount > 0
@@ -154,12 +185,12 @@ export function RightDrawer({
           type="button"
           className="ghost drawer-close-btn"
           data-action="close-right-drawer"
-          aria-label="收起右侧抽屉"
-          title="收起抽屉"
+          aria-label="关闭面板"
+          title="关闭面板"
           onClick={onClose}
         >
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="m4.75 4.75 6.5 6.5m0-6.5-6.5 6.5" />
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+            <path d="m4.5 4.5 7 7m0-7-7 7" />
           </svg>
         </button>
       </div>

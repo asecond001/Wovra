@@ -9,37 +9,31 @@
  */
 
 .wv {
-  --wv-fg: var(--fg-primary, #ecf2fa);
-  --wv-muted: var(--fg-muted, #9ba9bf);
-  --wv-accent: var(--accent, #4f7cff);
-  /* Solid controls. Their ink follows the fill: white wherever white reaches 4.5:1 on it. */
-  --wv-solid: var(--accent-solid, #3b64e0);
-  --wv-solid-hover: var(--accent-solid-hover, #2e56ce);
-  --wv-on-solid: color(
-    from var(--wv-solid) xyz-d65 calc(clamp(0, (y - 0.1834) * 100000, 1) * -0.9505 + 0.9505)
-      calc(1 - clamp(0, (y - 0.1834) * 100000, 1))
-      calc(clamp(0, (y - 0.1834) * 100000, 1) * -1.0891 + 1.0891)
-  );
-  --wv-panel: var(--bg-panel, #151b26);
-  --wv-line: var(--border-color, #283347);
-  --wv-line-soft: color-mix(in srgb, var(--wv-line) 62%, transparent);
-  --wv-card: color-mix(in srgb, var(--bg-elevated, #1c2434) 58%, var(--wv-panel));
-  --wv-raised: var(--bg-elevated, #1c2434);
-  --wv-well: color-mix(in srgb, var(--bg-base, #0e121a) 62%, var(--wv-panel));
-  --wv-hover: color-mix(in srgb, var(--wv-fg) 7%, transparent);
-  --wv-ui: var(--font-ui, system-ui, sans-serif);
-  --wv-code: var(--font-code, ui-monospace, Menlo, monospace);
+  --wv-fg: var(--fg-primary);
+  --wv-muted: var(--fg-muted);
+  --wv-accent: var(--accent);
+  --wv-solid: var(--accent-solid);
+  --wv-solid-hover: var(--accent-solid-hover);
+  --wv-on-solid: var(--on-accent);
+  --wv-panel: var(--surface-canvas);
+  --wv-line: var(--border-color);
+  --wv-line-soft: var(--border-soft);
+  --wv-card: var(--surface-card);
+  --wv-raised: var(--surface-raised);
+  --wv-well: var(--surface-input);
+  --wv-hover: var(--surface-hover);
+  --wv-ui: var(--font-ui);
+  --wv-code: var(--font-code);
 
-  /* State text is the hue mixed with the text colour, so it stays readable in light and dark. */
-  --wv-ok: color-mix(in srgb, #10b981 56%, var(--wv-fg));
-  --wv-warn: color-mix(in srgb, #f59e0b 54%, var(--wv-fg));
-  --wv-err: color-mix(in srgb, #ef4444 62%, var(--wv-fg));
-  --wv-run: color-mix(in srgb, var(--wv-accent) 62%, var(--wv-fg));
+  --wv-ok: var(--ok-text);
+  --wv-warn: var(--warn-text);
+  --wv-err: var(--danger-text);
+  --wv-run: var(--accent-text);
 
   container: wv / inline-size;
   color: var(--wv-fg);
   font-family: var(--wv-ui);
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
 }
 
@@ -97,15 +91,15 @@
 }
 
 .wv .wv-count[data-tone="warn"] {
-  background: color-mix(in srgb, #f59e0b 18%, transparent);
+  background: var(--warn-soft);
   color: var(--wv-warn);
 }
 
 .wv .wv-card {
-  margin: 0 0 8px;
-  padding: 12px;
-  border: 1px solid var(--wv-line-soft);
-  border-radius: 10px;
+  margin: 0 0 10px;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 12px;
   background: var(--wv-card);
 }
 
@@ -185,8 +179,8 @@
 }
 
 .wv .wv-empty {
-  padding: 16px 14px;
-  border: 1px dashed var(--wv-line);
+  padding: 20px 14px;
+  border: 0;
   border-radius: 10px;
   color: var(--wv-muted);
   font-size: 12px;
@@ -204,20 +198,20 @@
 }
 
 .wv .wv-dot[data-tone="ok"] {
-  background: #10b981;
+  background: var(--ok);
 }
 
 .wv .wv-dot[data-tone="warn"] {
-  background: #f59e0b;
+  background: var(--warn);
 }
 
 .wv .wv-dot[data-tone="err"] {
-  background: #ef4444;
+  background: var(--danger);
 }
 
 .wv .wv-dot[data-tone="run"] {
   background: var(--wv-accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--wv-accent) 24%, transparent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
 .wv .wv-pill {
@@ -228,32 +222,32 @@
   min-height: 20px;
   padding: 0 8px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--wv-muted) 15%, transparent);
+  background: var(--surface-subtle);
   color: var(--wv-muted);
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: 20px;
   white-space: nowrap;
 }
 
 .wv .wv-pill[data-tone="ok"] {
-  background: color-mix(in srgb, #10b981 16%, transparent);
+  background: var(--ok-soft);
   color: var(--wv-ok);
 }
 
 .wv .wv-pill[data-tone="warn"] {
-  background: color-mix(in srgb, #f59e0b 17%, transparent);
+  background: var(--warn-soft);
   color: var(--wv-warn);
 }
 
 .wv .wv-pill[data-tone="err"] {
-  background: color-mix(in srgb, #ef4444 16%, transparent);
+  background: var(--danger-soft);
   color: var(--wv-err);
 }
 
 .wv .wv-pill[data-tone="run"] {
-  background: color-mix(in srgb, var(--wv-accent) 17%, transparent);
+  background: var(--accent-soft);
   color: var(--wv-run);
 }
 
@@ -335,10 +329,10 @@
   gap: 5px;
   max-width: 100%;
   min-height: 28px;
-  padding: 3px 11px;
-  border: 1px solid var(--wv-line);
-  border-radius: 7px;
-  background: var(--wv-panel);
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--surface-subtle);
   color: var(--wv-fg);
   font: 500 12px/1.4 var(--wv-ui);
   box-shadow: none;
@@ -347,38 +341,34 @@
 }
 
 .wv .wv-btn:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--wv-muted) 60%, var(--wv-line));
-  background: color-mix(in srgb, var(--wv-fg) 6%, var(--wv-panel));
+  background: var(--surface-hover);
 }
 
 .wv .wv-btn.wv-primary {
-  border-color: var(--wv-solid);
   background: var(--wv-solid);
   color: var(--wv-on-solid);
   font-weight: 600;
 }
 
 .wv .wv-btn.wv-primary:hover:not(:disabled) {
-  border-color: var(--wv-solid-hover);
   background: var(--wv-solid-hover);
 }
 
 .wv .wv-btn.wv-danger {
-  border-color: color-mix(in srgb, #ef4444 42%, transparent);
-  background: transparent;
+  background: var(--danger-soft);
   color: var(--wv-err);
 }
 
 .wv .wv-btn.wv-danger:hover:not(:disabled) {
-  border-color: color-mix(in srgb, #ef4444 65%, transparent);
-  background: color-mix(in srgb, #ef4444 13%, transparent);
+  background: var(--danger-soft);
+  box-shadow: inset 0 0 0 1px var(--danger-line);
 }
 
 .wv .wv-btn.wv-sm {
-  min-height: 24px;
+  min-height: 28px;
   padding: 2px 9px;
-  border-radius: 6px;
-  font-size: 11.5px;
+  border-radius: 8px;
+  font-size: 12px;
 }
 
 .wv .wv-btn.wv-wide {
@@ -768,32 +758,50 @@
   background: var(--wv-panel);
 }
 
+.wv .wv-diff-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--wv-code);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wv .diff-section-tag {
+  font-family: var(--wv-ui);
+  font-size: 11px;
+  color: var(--wv-muted);
+}
+
+.wv .diff-warning-details {
+  margin-top: 4px;
+  font-size: 11.5px;
+}
+
 .wv .wv-chip {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  min-height: 24px;
-  padding: 0 9px;
-  border: 1px solid var(--wv-line-soft);
-  border-radius: 999px;
-  background: transparent;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--surface-subtle);
   color: var(--wv-muted);
-  font: 400 11.5px/1.4 var(--wv-code);
+  font: 400 12px/1.4 var(--wv-code);
   white-space: nowrap;
   cursor: pointer;
 }
 
 .wv .wv-chip:hover {
-  border-color: var(--wv-line);
   background: var(--wv-hover);
   color: var(--wv-fg);
 }
 
 .wv .wv-chip[aria-current="true"] {
-  border-color: color-mix(in srgb, var(--wv-accent) 70%, transparent);
-  background: color-mix(in srgb, var(--wv-accent) 15%, transparent);
-  color: var(--wv-fg);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .wv .wv-plus {
@@ -853,21 +861,21 @@
 }
 
 .wv .diff-add {
-  --wv-line-bg: color-mix(in srgb, #10b981 15%, var(--wv-editor));
+  --wv-line-bg: color-mix(in srgb, var(--ok) 14%, var(--wv-editor));
 
-  color: color-mix(in srgb, #10b981 34%, var(--wv-fg));
+  color: var(--ok-text);
 }
 
 .wv .diff-del {
-  --wv-line-bg: color-mix(in srgb, #ef4444 14%, var(--wv-editor));
+  --wv-line-bg: color-mix(in srgb, var(--danger) 14%, var(--wv-editor));
 
-  color: color-mix(in srgb, #ef4444 38%, var(--wv-fg));
+  color: var(--danger-text);
 }
 
 .wv .diff-hunk {
-  --wv-line-bg: color-mix(in srgb, #6366f1 15%, var(--wv-editor));
+  --wv-line-bg: color-mix(in srgb, var(--info) 14%, var(--wv-editor));
 
-  color: color-mix(in srgb, #6366f1 48%, var(--wv-fg));
+  color: var(--info-text);
 }
 
 .wv .diff-meta {
@@ -1203,9 +1211,9 @@
 /* ------------------------------------------------------------------ Terminal */
 
 .wv.terminal-pane {
-  --wv-term-bg: var(--terminal-bg, #090c12);
-  --wv-term-fg: var(--terminal-fg, #e2ecf8);
-  --wv-term: var(--font-term, ui-monospace, Menlo, monospace);
+  --wv-term-bg: var(--terminal-bg);
+  --wv-term-fg: var(--terminal-fg);
+  --wv-term: var(--font-term);
 
   flex: 1;
   display: flex;
@@ -1224,15 +1232,32 @@
   justify-content: space-between;
   row-gap: 6px;
   column-gap: 10px;
-  padding: 7px 12px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--wv-line-soft);
   background: var(--wv-panel);
   color: var(--wv-fg);
-  font: 600 12px/1.4 var(--wv-ui);
+  font: 600 13px/1.4 var(--wv-ui);
+}
+
+.wv .terminal-error-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 10px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+}
+
+.wv .terminal-error-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .wv .wv-term-title {
-  flex: 1 1 220px;
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1244,7 +1269,7 @@
 .wv .wv-term-name {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 150px;
+  max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1260,12 +1285,12 @@
 }
 
 .wv .terminal-bar-controls {
-  flex: 1 1 280px;
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px 10px;
+  justify-content: flex-end;
+  gap: 6px;
   min-width: 0;
 }
 

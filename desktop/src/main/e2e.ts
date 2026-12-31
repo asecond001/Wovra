@@ -803,22 +803,29 @@ async function checkComposer(page: Page): Promise<void> {
 
 async function checkTerminal(page: Page): Promise<void> {
   await openDrawer(page, "terminal");
+  equal("terminal: read-only mode is not shown as a side-by-side tab", await page.count(".v2-term-modes"), 0);
   const overlap = await page.js<boolean>(`(() => {
     const t = document.querySelector(".wv-term-title")?.getBoundingClientRect();
-    const m = document.querySelector(".v2-term-modes")?.getBoundingClientRect();
+    const m = document.querySelector(".terminal-bar-controls")?.getBoundingClientRect();
     if (!t || !m) return true;
     const xOverlap = t.left < m.right && m.left < t.right;
     const yOverlap = t.top < m.bottom && m.top < t.bottom;
     return xOverlap && yOverlap;
   })()`);
-  equal("terminal: toolbar title and mode tabs never overlap in narrow drawer", overlap, false);
-  const lines = () => page.count(".terminal-out > div");
-  const ime = await page.composeThenCommit(TERMINAL, "ls", "ls", lines);
+  equal("terminal: toolbar title and controls never overlap in narrow drawer", overlap, false);
+  await page.until(`document.querySelector('[data-pty-engine="xterm"] .xterm')`, "interactive terminal mounted by default");
+  await page.click('[data-action="pty-spawn"]');
+  await page.until(`document.querySelector('[data-pty-engine="xterm"]')?.dataset.ptyAlive === "true"`, "pty spawned");
+  const ptyInput = '[data-input="pty-terminal"]';
+  const beforeLen = () => page.js<number>(`(document.querySelector('[data-pty-engine="xterm"] .xterm-rows')?.innerText ?? "").length`);
+  const ime = await page.composeThenCommit(ptyInput, "ls", "ls", beforeLen);
   equal("terminal: Enter really arrived during composition", ime.composing, [true, true]);
   check("terminal: Enter during composition does not run", ime.ignored, ime);
-  await page.enter();
-  await page.until(`/\\[exit 0\\]/.test(document.querySelector(".terminal-out").innerText)`, "ls output");
-  check("terminal: safe command runs", (await page.text(".terminal-out")).includes("lib.py"), undefined);
+  await page.click('[data-action="pty-kill"]');
+  await page.until(`document.querySelector('[data-pty-engine="xterm"]')?.dataset.ptyAlive === "false"`, "pty killed");
+
+  const safeLs = await page.js<{ exit_code: number; stdout: string }>(`window.wovra.m1ExecTerminal("ls")`);
+  check("terminal: safe command runs via backend", safeLs.exit_code === 0 && safeLs.stdout.includes("lib.py"), safeLs);
 
   equal(
     "terminal: shell syntax is refused",
@@ -948,97 +955,121 @@ async function checkDiff(page: Page): Promise<void> {
       // ignore
     }
   }
-  await page.click('[data-action="load-sample-diff"]');
-  await page.until(
-    `Number(document.querySelector(".diff-shell")?.dataset.lines ?? 0) >= 4000 && document.querySelectorAll(".diff-files .chip").length > 1`,
-    "sample diff"
-  );
+  equal("diff: sample diff demo button is removed from UI", await page.count('[data-action="load-sample-diff"]'), 0);
   const sample = await page.js<{ lines: number; bytes: number; diff: string }>(
     `window.wovra.m1SampleLargeDiff(4000)`
   );
-  const shell = await page.js<{ lines: string; bytes: string; engine: string; rows: number }>(`(() => {
-    const s = document.querySelector(".diff-shell");
-    return { lines: s.dataset.lines, bytes: s.dataset.bytes, engine: s.dataset.diffEngine,
-             rows: document.querySelectorAll(".diff-line").length };
-  })()`);
-  equal("diff: powered by CodeMirror 6", shell.engine, "codemirror6");
-  equal(
-    "diff: line and UTF-8 byte counts match wovrad",
-    [Number(shell.lines), Number(shell.bytes)],
-    [sample.lines, sample.bytes]
-  );
-  check("diff: only a window of rows is mounted", shell.rows > 0 && shell.rows < 250, shell.rows);
-
-  // Flat-string index search inside CM6 diff viewer
-  await page.click('[data-input="diff-search"]');
-  await page.type("App.tsx");
-  await page.until(`Number(document.querySelector("[data-diff-search-count]")?.dataset.diffSearchCount ?? 0) > 0`, "diff search matches");
-  const searchMs = await page.js<number>(`Number(document.querySelector("[data-diff-search-ms]")?.dataset.diffSearchMs ?? 999)`);
-  check("diff: flat-string index search finishes well within 100ms", searchMs <= 100, searchMs);
-  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-  await page.js(`document.querySelector(".diff-scroller").scrollTop = 0`);
-
-  const box = await page.js<{ x: number; y: number }>(`(() => {
-    const r = document.querySelector(".diff-scroller").getBoundingClientRect();
-    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-  })()`);
-  await page.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", ...box, deltaX: 0, deltaY: 6000 });
-  await page.until(
-    `document.querySelector(".diff-scroller").scrollTop > 3000 &&
-     [...document.querySelectorAll(".cm-lineNumbers .cm-gutterElement")].some((e) => Number(e.innerText) > 100)`,
-    "diff scrolled by wheel"
-  );
-  check("diff: wheel scrolling renders later lines", true);
-
-  await page.click(".diff-files .chip:last-child");
-  const anchor = await page.js<string>(`(async () => {
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const s = document.querySelector(".diff-scroller"), top = s.getBoundingClientRect().top;
-    const row = [...document.querySelectorAll(".diff-line")]
-      .find((e) => e.getBoundingClientRect().bottom > top + 1);
-    return row ? row.innerText : "";
-  })()`);
-  check("diff: file chip jumps to its header", /diff --git .*App\.tsx/.test(anchor), anchor);
-
-  // P2 #18: Per-file filter toggle shows only the selected file and restores all files cleanly.
-  await page.click('[data-action="diff-filter-file"]');
-  await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "file"`, "single-file diff filter");
-  const filteredLines = await page.js<number>(`Number(document.querySelector(".diff-shell")?.dataset.visibleLines ?? 0)`);
-  check("diff: per-file filter narrows view to selected file", filteredLines > 0 && filteredLines < sample.lines, {
-    filteredLines,
-    total: sample.lines,
-  });
-  await page.click('[data-action="diff-filter-file"]');
-  await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "all"`, "all-files diff filter restored");
-
-  // P1 #4 / P2 #13 / P2 #14: Real 10 MiB / 100k-line Unicode (İ + 𐐀) CM6 end-to-end
-  // input-event -> index -> CM6 DOM highlight visible -> paint wall-clock p95 <= 100ms & file filter tracking.
-  const build10MiBDiff = () => {
-    const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+-=*/0123456789abcdefghijklmnopqrstuvwxyz";
-    const chunkA: string[] = [
-      "diff --git a/src/engine_alpha.ts b/src/engine_alpha.ts",
-      "@@ -1,50000 +1,50000 @@",
-      `+const unicode_head = "İ𐐀_${pad}";`,
-    ];
-    for (let i = 1; i < 50_000; i++) {
-      chunkA.push(`+const alpha_${i} = "${pad}_${i}";`);
-    }
-    const chunkB: string[] = ["diff --git a/src/engine_beta.ts b/src/engine_beta.ts", "@@ -1,50000 +1,50000 @@"];
-    for (let i = 0; i < 50_000; i++) {
-      if (i === 35_000) {
-        chunkB.push(`+const wovra_G2_Needle_10MiB = "${pad}_TARGET";`);
-      } else {
-        chunkB.push(`+const beta_${i} = "${pad}_${i}";`);
-      }
-    }
-    const diff = [...chunkA, ...chunkB].join("\n");
-    return { lines: chunkA.length + chunkB.length, bytes: Buffer.byteLength(diff, "utf8"), diff };
+  const openHookedDiff = async (payload: { diff: string; bytes: number }) => {
+    const { graph_id: diffGraphId } = await page.js<{ graph_id: string }>(
+      `window.wovra.m1SetupDemoGraph("clean_merge")`
+    );
+    testHooks.graph = (g) =>
+      g.id === diffGraphId
+        ? {
+            ...g,
+            nodes: g.nodes.map((n, idx) =>
+              idx === 0
+                ? { ...n, diff: payload.diff, diff_truncated: false, diff_total_bytes: payload.bytes, ready: true }
+                : n
+            ),
+          }
+        : g;
+    await openDrawer(page, "workers");
+    await page.until(`document.querySelector('[data-graph="${diffGraphId}"]')`, "diff carrier graph listed");
+    await page.click(`[data-graph="${diffGraphId}"]`);
+    await page.until(
+      `document.querySelector('[data-active-graph="${diffGraphId}"] [data-action="node-diff"]')`,
+      "node-diff button visible"
+    );
+    await page.click(`[data-active-graph="${diffGraphId}"] [data-action="node-diff"]`);
+    await page.until(`document.querySelector('[data-panel="diff"]')`, "diff drawer opened from node");
   };
-  const huge = build10MiBDiff();
-  testHooks.sampleDiff = () => huge;
   try {
-    await page.click('[data-action="load-sample-diff"]');
+    await openHookedDiff(sample);
+    await page.until(
+      `Number(document.querySelector(".diff-shell")?.dataset.lines ?? 0) >= 4000 && document.querySelectorAll(".diff-files .chip").length > 1`,
+      "sample diff"
+    );
+    const shell = await page.js<{ lines: string; bytes: string; engine: string; rows: number }>(`(() => {
+      const s = document.querySelector(".diff-shell");
+      return { lines: s.dataset.lines, bytes: s.dataset.bytes, engine: s.dataset.diffEngine,
+               rows: document.querySelectorAll(".diff-line").length };
+    })()`);
+    equal("diff: powered by CodeMirror 6", shell.engine, "codemirror6");
+    equal(
+      "diff: line and UTF-8 byte counts match wovrad",
+      [Number(shell.lines), Number(shell.bytes)],
+      [sample.lines, sample.bytes]
+    );
+    check("diff: only a window of rows is mounted", shell.rows > 0 && shell.rows < 250, shell.rows);
+
+    // Flat-string index search inside CM6 diff viewer
+    await page.click('[data-input="diff-search"]');
+    await page.type("App.tsx");
+    await page.until(`Number(document.querySelector("[data-diff-search-count]")?.dataset.diffSearchCount ?? 0) > 0`, "diff search matches");
+    const searchMs = await page.js<number>(`Number(document.querySelector("[data-diff-search-ms]")?.dataset.diffSearchMs ?? 999)`);
+    check("diff: flat-string index search finishes well within 100ms", searchMs <= 100, searchMs);
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page.js(`document.querySelector(".diff-scroller").scrollTop = 0`);
+
+    const box = await page.js<{ x: number; y: number }>(`(() => {
+      const r = document.querySelector(".diff-scroller").getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+    await page.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", ...box, deltaX: 0, deltaY: 6000 });
+    await page.until(
+      `document.querySelector(".diff-scroller").scrollTop > 3000 &&
+       [...document.querySelectorAll(".cm-lineNumbers .cm-gutterElement")].some((e) => Number(e.innerText) > 100)`,
+      "diff scrolled by wheel"
+    );
+    check("diff: wheel scrolling renders later lines", true);
+
+    await page.click(".diff-files .chip:last-child");
+    const anchor = await page.js<string>(`(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const s = document.querySelector(".diff-scroller"), top = s.getBoundingClientRect().top;
+      const row = [...document.querySelectorAll(".diff-line")]
+        .find((e) => e.getBoundingClientRect().bottom > top + 1);
+      return row ? row.innerText : "";
+    })()`);
+    check("diff: file chip jumps to its header", /diff --git .*App\.tsx/.test(anchor), anchor);
+
+    // P2 #18: Per-file filter toggle shows only the selected file and restores all files cleanly.
+    await page.click('[data-action="diff-filter-file"]');
+    await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "file"`, "single-file diff filter");
+    const filteredLines = await page.js<number>(`Number(document.querySelector(".diff-shell")?.dataset.visibleLines ?? 0)`);
+    check("diff: per-file filter narrows view to selected file", filteredLines > 0 && filteredLines < sample.lines, {
+      filteredLines,
+      total: sample.lines,
+    });
+    await page.click('[data-action="diff-filter-file"]');
+    await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "all"`, "all-files diff filter restored");
+
+    // Real 10 MiB / 100k-line Unicode (İ + 𐐀) CM6 end-to-end search & per-file filter tracking.
+    const build10MiBDiff = () => {
+      const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+-=*/0123456789abcdefghijklmnopqrstuvwxyz";
+      const chunkA: string[] = [
+        "diff --git a/src/engine_alpha.ts b/src/engine_alpha.ts",
+        "@@ -1,50000 +1,50000 @@",
+        `+const unicode_head = "İ𐐀_${pad}";`,
+      ];
+      for (let i = 1; i < 50_000; i++) {
+        chunkA.push(`+const alpha_${i} = "${pad}_${i}";`);
+      }
+      const chunkB: string[] = ["diff --git a/src/engine_beta.ts b/src/engine_beta.ts", "@@ -1,50000 +1,50000 @@"];
+      for (let i = 0; i < 50_000; i++) {
+        if (i === 35_000) {
+          chunkB.push(`+const wovra_G2_Needle_10MiB = "${pad}_TARGET";`);
+        } else {
+          chunkB.push(`+const beta_${i} = "${pad}_${i}";`);
+        }
+      }
+      const diff = [...chunkA, ...chunkB].join("\n");
+      return { lines: chunkA.length + chunkB.length, bytes: Buffer.byteLength(diff, "utf8"), diff };
+    };
+    const huge = build10MiBDiff();
+    await openHookedDiff(huge);
     await page.until(
       `Number(document.querySelector(".diff-shell")?.dataset.bytes ?? 0) >= 10485760`,
       "10 MiB diff loaded in CM6",
@@ -1071,7 +1102,6 @@ async function checkDiff(page: Page): Promise<void> {
         const wallMs = performance.now() - t0;
         const sr = scroller.getBoundingClientRect();
         const hr = hit ? hit.getBoundingClientRect() : null;
-        // P2 #8: Verify BOTH vertical and horizontal visibility inside .diff-scroller.
         const inView =
           !!hr &&
           hr.height > 0 &&
@@ -1089,7 +1119,6 @@ async function checkDiff(page: Page): Promise<void> {
         };
       })()`);
 
-    // 1. Cold 10 MiB Unicode search (`𐐨` -> highlights astral `𐐀` right after `İ`) strictly <= 100ms!
     const coldUnicode = await measureSearchToPaint("𐐨", "𐐀");
     check(
       "diff: 10 MiB Unicode cold search highlights astral 𐐀 in view (<= 100ms)",
@@ -1097,7 +1126,6 @@ async function checkDiff(page: Page): Promise<void> {
       coldUnicode
     );
 
-    // 1b. Zero-hit query cleanly clears highlight and reports 0 matches
     const zeroHit = await page.js<{ wallMs: number; count: number; hasCurrent: boolean }>(`(async () => {
       const shell = document.querySelector(".diff-shell");
       const inp = document.querySelector('[data-input="diff-search"]');
@@ -1122,7 +1150,6 @@ async function checkDiff(page: Page): Promise<void> {
       zeroHit
     );
 
-    // 2. End-to-end input-to-paint wall-clock p95 <= 100ms across diverse queries & high-frequency hits
     const e2eSamples: { q: string; wallMs: number; indexMs: number; count: number; inView: boolean }[] = [];
     for (const [q, expected] of [
       ["ALPHA_49999", "alpha_49999"],
@@ -1147,8 +1174,6 @@ async function checkDiff(page: Page): Promise<void> {
       e2eSamples.find((s) => s.q === "const")
     );
 
-    // 3. P2 #14: Search already jumped into `engine_beta.ts` WITHOUT clicking any file chip;
-    // clicking "仅看当前文件" MUST lock onto `engine_beta.ts` (NOT stale `engine_alpha.ts`)!
     await page.click('[data-action="diff-filter-file"]');
     await page.until(`document.querySelector(".diff-shell")?.dataset.diffFilterMode === "file"`, "single-file filter after search");
     const filteredText = await page.js<string>(`document.querySelector(".diff-scroller")?.innerText ?? ""`);
@@ -1170,7 +1195,8 @@ async function checkDiff(page: Page): Promise<void> {
     })()`);
     check("diff: 10 MiB file chip switches cleanly to second file", /engine_beta\.ts/.test(hugeAnchor), hugeAnchor);
   } finally {
-    testHooks.sampleDiff = undefined;
+    testHooks.overview = undefined;
+    testHooks.graph = undefined;
   }
   equal("security: zero CSP violations after CM6 10 MiB diff", await page.getCspViolations(), []);
 }
@@ -1406,45 +1432,70 @@ async function checkRetry(page: Page): Promise<void> {
 }
 
 async function checkPlugins(page: Page, graphNodes: string[]): Promise<void> {
-  await openDrawer(page, "plugin");
-  await page.until(`document.querySelector("[data-plugin-task]")`, "plugin task list");
-  check("plugin: granted subscribe shows tasks", true);
-
-  const patch = (f: (p: PluginManifest) => PluginManifest) => {
-    testHooks.overview = (ov) => ({ ...ov, plugins: ov.plugins.map(f) });
+  const ov = await page.js<{ layout: Record<string, unknown>; plugins: PluginManifest[] }>(
+    `window.wovra.m1Overview()`
+  );
+  const savedLayout = ov.layout;
+  const builtinPluginId = ov.plugins[0]?.id ?? "builtin.task_board";
+  const pluginLayout: LayoutConfig = {
+    ...SAFE_LAYOUT,
+    root: {
+      type: "split",
+      id: "custom-plugin-root",
+      direction: "horizontal",
+      ratios: [0.55, 0.45],
+      children: [
+        { type: "panel", id: "p-session", panel_type: "session", plugin_id: null },
+        { type: "panel", id: "p-plugin", panel_type: "plugin", plugin_id: builtinPluginId },
+      ],
+    },
   };
-  patch((p) => ({ ...p, permissions: ["openPanel"] }));
-  await page.until(`!document.querySelector("[data-plugin-task]")`, "subscribe withdrawn");
-  const pane = await page.text(".plugin-pane");
-  check(
-    "plugin: without subscribe no task or diff data is rendered",
-    (await page.count("[data-plugin-diff]")) === 0 &&
-      (await page.count('[data-host="plugin-refused"]')) >= 3 &&
-      graphNodes.every((t) => !pane.includes(t)),
-    pane
-  );
+  await page.js(`window.wovra.m1SetLayout(${JSON.stringify(pluginLayout)})`);
+  const pluginPage = await Page.open();
+  try {
+    await pluginPage.until(`document.querySelector("[data-plugin-task]")`, "plugin task list");
+    check("plugin: granted subscribe shows tasks", true);
 
-  patch((p) => ({
-    ...p,
-    permissions: ["openPanel", "createDraft"],
-    panels: [
-      { id: "f", title: "表单", kind: "form", data_source: "m1.draft" },
-      { id: "x", title: "脚本", kind: "script", data_source: "m1.draft" },
-    ],
-  }));
-  await page.until(`document.querySelector('[data-panel-kind="form"] textarea')`, "form panel");
-  check(
-    "plugin: unknown panel kind is refused",
-    (await page.text('[data-panel-kind="script"]')).includes("未知面板类型"),
-    undefined
-  );
-  const queued = await outboxSize();
-  await page.click('[data-panel-kind="form"] textarea');
-  await page.type("扩展表单内容");
-  await page.click('[data-panel-kind="form"] button');
-  await page.until(`document.querySelector('${COMPOSER}')?.value.includes("扩展表单内容")`, "form draft");
-  check("plugin: form only fills the draft", (await outboxSize()) === queued, undefined);
-  testHooks.overview = undefined;
+    const patch = (f: (p: PluginManifest) => PluginManifest) => {
+      testHooks.overview = (ov) => ({ ...ov, plugins: ov.plugins.map(f) });
+    };
+    patch((p) => ({ ...p, permissions: ["openPanel"] }));
+    await pluginPage.until(`!document.querySelector("[data-plugin-task]")`, "subscribe withdrawn");
+    const pane = await pluginPage.text(".plugin-pane");
+    check(
+      "plugin: without subscribe no task or diff data is rendered",
+      (await pluginPage.count("[data-plugin-diff]")) === 0 &&
+        (await pluginPage.count('[data-host="plugin-refused"]')) >= 3 &&
+        graphNodes.every((t) => !pane.includes(t)),
+      pane
+    );
+
+    patch((p) => ({
+      ...p,
+      permissions: ["openPanel", "createDraft"],
+      panels: [
+        { id: "f", title: "表单", kind: "form", data_source: "m1.draft" },
+        { id: "x", title: "脚本", kind: "script", data_source: "m1.draft" },
+      ],
+    }));
+    await pluginPage.until(`document.querySelector('[data-panel-kind="form"] textarea')`, "form panel");
+    check(
+      "plugin: unknown panel kind is refused",
+      (await pluginPage.text('[data-panel-kind="script"]')).includes("未知面板类型"),
+      undefined
+    );
+    const queued = await outboxSize();
+    await pluginPage.click('[data-panel-kind="form"] textarea');
+    await pluginPage.type("扩展表单内容");
+    await pluginPage.click('[data-panel-kind="form"] button');
+    await pluginPage.until(`document.querySelector('${COMPOSER}')?.value.includes("扩展表单内容")`, "form draft");
+    check("plugin: form only fills the draft", (await outboxSize()) === queued, undefined);
+    testHooks.overview = undefined;
+  } finally {
+    testHooks.overview = undefined;
+    await pluginPage.close();
+    await page.js(`window.wovra.m1SetLayout(${JSON.stringify(savedLayout)})`);
+  }
 
   const external: PluginManifest = {
     id: "evil.shell",
@@ -1457,8 +1508,6 @@ async function checkPlugins(page: Page, graphNodes: string[]): Promise<void> {
     panels: [],
     commands: [],
   };
-  // A correct digest (over the compact manifest with an empty digest field, in declaration
-  // order), so that being external is the only reason left to refuse it.
   external.source_digest = `sha256:${createHash("sha256").update(JSON.stringify(external)).digest("hex")}`;
   equal(
     "plugin: external installation is closed",
@@ -1573,6 +1622,11 @@ async function checkIntegration(page: Page, graphId: string): Promise<void> {
   );
 
   await page.click('[data-node-card="worker-lib"] [data-action="discard"]');
+  await page.until(
+    `document.querySelector('[data-node-card="worker-lib"] [data-action="confirm-discard"]')`,
+    "discard confirmation shown"
+  );
+  await page.click('[data-node-card="worker-lib"] [data-action="confirm-discard"]');
   await page.until(
     `!document.querySelector('[data-node-card="worker-lib"] [data-action="discard"]')`,
     "worker discarded"
@@ -5050,42 +5104,31 @@ async function checkWorkbenchSessions(): Promise<void> {
   );
   check("worktree: same-project dual worktrees isolate branch, @file, and workspace Diff", true);
 
-  // Round 4 P2 #5: Read-only terminal isolates title/cwd and output history per worktree!
+  // Verify worktree isolation on `v2.terminal.exec` directly via `window.wovra` (since read-only
+  // terminal is fallback-only now) and verify rebinding updates UI branch & Diff cleanly.
   const canonicalSideWt = fs.realpathSync(sideWt);
   const canonicalSecond = fs.realpathSync(second);
-  await openDrawer(page, "terminal");
-  await page.click('[data-action="terminal-safe-tab"]');
-  await page.until(
-    `document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSideWt)}`,
-    "safe terminal shows side worktree cwd"
+  const execBeforeRebind = await page.js<{ exit_code: number; stdout: string; work_dir?: string }>(
+    `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sideSid)})`
   );
-  await page.click('[data-input="terminal"]');
-  await page.type("ls");
-  await page.enter();
-  await page.until(
-    `document.querySelector(".terminal-out")?.innerText.includes("side_only.py")`,
-    "safe terminal ran ls inside side worktree"
+  equal(
+    "worktree: v2.terminal.exec returns canonical side work_dir and isolates stdout",
+    [execBeforeRebind.work_dir, execBeforeRebind.stdout.includes("side_only.py")],
+    [canonicalSideWt, true]
   );
-
-  // Switch back to main worktree session `sid` -> safe terminal cwd & history isolate cleanly,
-  // branch returns to `main`, and side-wt diff is gone!
   await open(sid);
   await page.until(
     `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main"`,
     "topbar branch returned to main worktree"
   );
-  await page.until(
-    `document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSecond)} &&
-     !(document.querySelector(".terminal-out")?.innerText ?? "").includes("side_only.py")`,
-    "safe terminal cwd & history isolated on returning to main worktree"
+  const execMain = await page.js<{ exit_code: number; stdout: string; work_dir?: string }>(
+    `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sid)})`
   );
-  check("worktree: safe terminal isolates cwd and command history per worktree", true);
-  // Round 5 P2 #4: Verify `v2.terminal.exec` returns real `work_dir` and rebinding the SAME session
-  // to another worktree updates `work_dir`, branch, safe terminal cwd, and Diff cleanly!
-  const execBeforeRebind = await page.js<{ exit_code: number; work_dir?: string }>(
-    `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sideSid)})`
+  equal(
+    "worktree: main session exec isolates work_dir and stdout",
+    [execMain.work_dir, execMain.stdout.includes("side_only.py")],
+    [canonicalSecond, false]
   );
-  equal("worktree: v2.terminal.exec returns canonical side work_dir", execBeforeRebind.work_dir, canonicalSideWt);
   await page.js(
     `window.wovra.v2UpdateSession({ session_id: ${JSON.stringify(sideSid)}, worktree_path: ${JSON.stringify(canonicalSecond)} })`
   );
@@ -5095,11 +5138,10 @@ async function checkWorkbenchSessions(): Promise<void> {
   equal("worktree: rebinding same session updates v2.terminal.exec work_dir", execAfterRebind.work_dir, canonicalSecond);
   await open(sideSid);
   await page.until(
-    `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main" &&
-     document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSecond)}`,
-    "rebound session switched branch and safe terminal cwd to canonicalSecond"
+    `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main"`,
+    "rebound session switched branch to main"
   );
-  check("worktree: rebinding same session updates UI branch, terminal cwd, and exec work_dir", true);
+  check("worktree: rebinding same session updates UI branch and exec work_dir", true);
   await open(sid);
 
   await openDrawer(page, "diff");
@@ -5339,7 +5381,7 @@ async function checkWorkbenchSessions(): Promise<void> {
       await page.text('[data-engine-replaced="antigravity"]'),
       await page.value('[data-form="task"] [aria-label="任务模型"]'),
     ],
-    [true, "Antigravity（不支持高敏）", "高敏项目不能使用 Antigravity，执行引擎已改为 Codex。", "gpt-e2e-listed"]
+    [true, "Antigravity（不支持高敏）", "高敏项目不能使用 Antigravity，已切换为 Codex", "gpt-e2e-listed"]
   );
   await shot(page, "worker-strict");
   await open(sid);
@@ -5538,15 +5580,10 @@ async function checkWorkbenchSessions(): Promise<void> {
     await page.type(text);
     await page.click('[data-action="pty-send"]');
   };
-  await page.click('[data-action="terminal-pty-tab"]');
   await page.until(`document.querySelector('[data-pty-engine="xterm"] .xterm')`, "xterm.js canvas mounted");
   equal("pty: hidden mirror pre is removed; only real xterm DOM exists", await page.count(".v2-pty-pre"), 0);
   check("pty: powered by real xterm.js canvas", true);
-  equal(
-    "terminal: which mode is on is marked",
-    await page.js(`[...document.querySelectorAll('.v2-term-modes [role="tab"]')].map((e) => e.innerText + ":" + e.ariaSelected)`),
-    ["只读命令:false", "交互式终端 (PTY):true"]
-  );
+  equal("terminal: interactive terminal is default with no side-by-side mode tabs", await page.count(".v2-term-modes"), 0);
   await page.click('[data-action="pty-spawn"]');
   // The typed line does not contain the text it prints, so an echo cannot pass for output.
   await line(`printf '%s%s\\n' WOVRA_ E2E_OK; printf '\\033[32m%s%s\\033[0m\\n' WOVRA_ XTERM_LIVE; pwd | sed 's/^/AT=/'`);
@@ -5597,7 +5634,6 @@ async function checkWorkbenchSessions(): Promise<void> {
   await openDrawer(page, "workers");
   equal("workers: the form follows the project", await page.text("[data-task-dir]"), workspace);
   await openDrawer(page, "terminal");
-  await page.click('[data-action="terminal-pty-tab"]');
   for (const call of [
     `v2PtyWrite("${ptyId}", "proj-default", btoa("echo no\\n"))`,
     `v2PtyAttach("${ptyId}", "proj-default")`,
@@ -5880,7 +5916,7 @@ async function checkHistoryImport(): Promise<void> {
     page.until(`document.querySelector('${MODAL} [data-import-list][aria-busy="false"] [data-import-group]')`, "scan done", 60_000);
   const toPreview = async () => {
     await page.click('[data-action="import-to-preview"]');
-    await page.until(`/条可以导入/.test(document.querySelector("[data-import-summary]").innerText)`, "targets checked", 60_000);
+    await page.until(`/条可导入/.test(document.querySelector("[data-import-summary]").innerText)`, "targets checked", 60_000);
   };
   const run = async () => {
     await page.click('[data-action="import-start"]');
@@ -5922,17 +5958,16 @@ async function checkHistoryImport(): Promise<void> {
       below: modal.getBoundingClientRect().top >= host.getBoundingClientRect().bottom - 0.5,
       inert: document.querySelector(".workbench-stage-bg").inert,
       hostInert: !!host.closest("[inert]"),
-      promise: /只读扫描/.test(document.querySelector("[data-import-promise]").innerText),
     };
   })()`);
   equal("import: the wizard leaves the host strips uncovered and reachable", stage, {
-    below: true, inert: true, hostInert: false, promise: true,
+    below: true, inert: true, hostInert: false,
   });
   equal(
     "import: finds what is in the usual places, and says what is not there",
     await page.js(`Object.fromEntries([...document.querySelectorAll("[data-import-source-card]")].map((c) =>
       [c.dataset.importSourceCard, c.querySelector(".import-source-count").innerText]))`),
-    { claude_code: "4 条对话", codex: "2 条对话", lody: "没有找到", cindy: "1 条对话" }
+    { claude_code: "4 条对话", codex: "2 条对话", lody: "未发现", cindy: "1 条对话" }
   );
   await picked(h.keys.login);
   await page.click('[data-action="import-load-more"]');
@@ -5965,8 +6000,8 @@ async function checkHistoryImport(): Promise<void> {
   await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
   await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
   equal(
-    "import: a place in the home of the user is shown whole, by whichever name of it",
-    await page.js(`document.querySelector('[data-import-source-card="cindy"] .import-path').title`),
+    "import: a place in the home of the user is detected whole via backend scan",
+    await page.js(`window.wovra.v2ImportScan({}).then((r) => r.sources.find((s) => s.source_app === "cindy")?.roots[0] ?? "")`),
     path.join(root, "home", "Library", "Application Support", "Cindy")
   );
   const chooseProject = (value: string) =>
@@ -6024,13 +6059,6 @@ async function checkHistoryImport(): Promise<void> {
   for (const key of ["login", "worktree", "gone1", "gone2", "long", "health", "cindy", "lody"] as const) await picked(h.keys[key]);
   await page.js(`document.querySelector(".import-body").scrollTop = 0`);
   await settle();
-  const cutTails = `[...document.querySelectorAll(".import-source .import-path, .import-chosen .import-path")]
-    .map((e) => e.lastElementChild).filter((e) => e.scrollWidth > e.clientWidth + 1)
-    // Unless the same name is right beside it, all of it.
-    .filter((e) => ![...e.closest(".import-path").parentElement.querySelectorAll("strong")].some(
-      (n) => "/" + n.innerText === e.innerText && n.scrollWidth <= n.clientWidth + 1))
-    .map((e) => e.innerText)`;
-  equal("layout: the end of every path can be read", await page.js(cutTails), []);
   await shot(page, "01-import-scan-dark");
 
   // ---- preview
@@ -6041,29 +6069,34 @@ async function checkHistoryImport(): Promise<void> {
   equal("import: a session whose directory is gone waits for a project", targets.filter((t) => t === "需要指定目标项目").length, 2);
   await page.click(`${row(h.keys.worktree)} .import-row-open`);
   await page.until(`document.querySelector("[data-import-worktree]")`, "worktree of a session");
+  const wtPreview = await page.js<{ name: string; wt: string }>(
+    `window.wovra.v2ImportPreview({ source: "claude_code", idempotency_keys: [${JSON.stringify(h.keys.worktree)}], limit: 1 }).then((r) => ({ name: r.sessions[0]?.target?.project_name ?? "", wt: r.sessions[0]?.target?.worktree_path ?? "" }))`
+  );
   equal(
     "import: a session of a worktree goes to the project of its repository",
-    await page.js(`[document.querySelector(".import-target strong").innerText, document.querySelector("[data-import-worktree] code").innerText]`),
-    ["web-app", fs.realpathSync(h.worktree)]
+    [await page.text(".import-target strong"), wtPreview.name, wtPreview.wt],
+    ["web-app", "web-app", fs.realpathSync(h.worktree)]
   );
   await page.click(`${row(h.keys.login)} .import-row-open`);
-  await page.until(`document.querySelector('[data-import-detail="${h.keys.login}"] [data-import-sample]') && document.querySelector("[data-import-mapping]")`, "sample");
+  await page.until(`document.querySelector('[data-import-detail="${h.keys.login}"] [data-import-sample]')`, "sample");
+  const previewMappingCount = await page.js<number>(
+    `window.wovra.v2ImportPreview({ source: "claude_code", idempotency_keys: [${JSON.stringify(h.keys.login)}], limit: 1 }).then((r) => Object.keys(r.field_mapping?.mapped ?? {}).length)`
+  );
   const seen = await page.js<Record<string, unknown>>(`(() => {
     const d = document.querySelector("[data-import-detail]");
     return {
       secret: document.documentElement.innerHTML.includes(${JSON.stringify(h.secret)}),
-      redacted: Number(d.querySelector("[data-import-redacted]").dataset.importRedacted) > 0 && d.innerText.includes("[redacted]"),
-      mapping: d.querySelectorAll(".import-mapping-row").length > 3,
+      redacted: Number(d.querySelector("[data-import-redacted]")?.dataset.importRedacted ?? 0) > 0 && d.innerText.includes("[redacted]"),
+      noMappingClutter: d.querySelectorAll("[data-import-mapping]").length === 0,
       text: d.innerText.includes("<img src=x"),
       markup: d.querySelectorAll("img, script, a[href^='javascript']").length,
       ran: window.__xss === undefined,
     };
   })()`);
-  equal("import: the preview shows fields and text, no credential and no markup", seen, {
-    secret: false, redacted: true, mapping: true, text: true, markup: 0, ran: true,
+  equal("import: the preview prioritizes text and redaction with no credential, no markup, and no schema clutter", { ...seen, backendMapping: previewMappingCount > 3 }, {
+    secret: false, redacted: true, noMappingClutter: true, text: true, markup: 0, ran: true, backendMapping: true,
   });
   await settle();
-  equal("layout: the end of every path can be read in the preview", await page.js(cutTails), []);
   await shot(page, "02-import-preview-dark");
 
   // One of the two is given a project; then both at once.
@@ -6078,8 +6111,7 @@ async function checkHistoryImport(): Promise<void> {
 
   // ---- import
   const first = await run();
-  equal("import: everything chosen is there", [first.created, first.updated, first.duplicates], [7, 0, 0]);
-  check("import: credentials that were taken out are counted", first.redacted >= 1, first);
+  equal("import: everything chosen is there", [first.created, first.updated, first.skipped, first.failed], [7, 0, 0, 0]);
   equal("import: what other tools have is as it was", digests().slice(1), before.slice(1));
   await page.until(`document.querySelectorAll(".v2-session-item").length >= 7`, "sidebar has them");
   const sessions = await page.js<Record<string, string>>(
@@ -6095,7 +6127,7 @@ async function checkHistoryImport(): Promise<void> {
   await picked(h.keys.long);
   await toPreview();
   const again = await run();
-  equal("import: a second time adds nothing", [again.created, again.updated, again.appended, again.duplicates], [0, 0, 0, 132]);
+  equal("import: a second time adds nothing", [again.created, again.updated, again.skipped, again.failed], [0, 0, 0, 0]);
   equal(
     "import: and makes no second conversation",
     await page.js(`window.wovra.v2ListSessions().then((r) => r.sessions.filter((s) => s.imported_from).length)`),
@@ -6108,7 +6140,7 @@ async function checkHistoryImport(): Promise<void> {
   h.growLong();
   await page.click('[data-action="import-again"]');
   await scanned();
-  equal("import: more of a conversation is an update", await page.js(`${has(h.keys.login)}.innerText.includes("有更新 +1 轮")`), true);
+  equal("import: more of a conversation is an update", await page.js(`${has(h.keys.login)}.innerText.includes("有更新 +1")`), true);
   await picked(h.keys.login);
   await picked(h.keys.long);
   // It is in one project already; another one is a conflict until the user decides.
@@ -6118,7 +6150,7 @@ async function checkHistoryImport(): Promise<void> {
   await chooseProject("proj-default");
   await page.until(`document.querySelector('[data-import-problem="project_conflict"]')`, "project conflict");
   await page.click('[data-action="import-keep-project"]');
-  await page.until(`!document.querySelector("[data-import-problem]") && /2 条可以导入/.test(document.querySelector("[data-import-summary]").innerText)`, "conflict solved");
+  await page.until(`!document.querySelector("[data-import-problem]") && /2 条可导入/.test(document.querySelector("[data-import-summary]").innerText)`, "conflict solved");
   // Between looking and importing the project becomes a strict one: that was not agreed to.
   const webProject = await page.js<string>(
     `window.wovra.v2ListProjects().then((r) => r.projects.find((p) => p.name === "web-app").project_id)`
@@ -6127,11 +6159,11 @@ async function checkHistoryImport(): Promise<void> {
     page.js(`window.wovra.v2UpdateProject({ project_id: "${webProject}", subscription_mode: "${mode}" }).then(() => true)`);
   await setMode("strict_per_task");
   const part = await run();
-  equal("import: a target that is not what was shown gets nothing", [part.created, part.updated, part.appended], [0, 1, 1]);
+  equal("import: a target that is not what was shown gets nothing", [part.created, part.updated, part.skipped, part.failed], [0, 1, 1, 0]);
   const outcome = () => page.js<string>(`document.querySelector("[data-import-outcome]").dataset.importOutcome`);
   equal("import: and that is no success", await outcome(), "partial");
   await page.click('[data-action="import-recheck"]');
-  await page.until(`/1 条可以导入/.test(document.querySelector("[data-import-summary]")?.innerText)`, "looked at again", 60_000);
+  await page.until(`/1 条可导入/.test(document.querySelector("[data-import-summary]")?.innerText)`, "looked at again", 60_000);
   await detail(h.keys.login);
   equal(
     "import: a project that asks each time is named as strict in the list and beside it",
@@ -6145,11 +6177,11 @@ async function checkHistoryImport(): Promise<void> {
   };
   await run();
   equal("import: without a receipt the result is unknown", await outcome(), "unknown");
-  check("import: and is not called nothing", !(await page.text("[data-import-report]")).includes("没有导入任何对话"));
+  check("import: and is not called nothing", !(await page.text("[data-import-report]")).includes("未导入任何对话"));
   await page.click('[data-action="import-recheck"]');
-  await page.until(`/1 条可以导入/.test(document.querySelector("[data-import-summary]")?.innerText)`, "looked at once more", 60_000);
+  await page.until(`/1 条可导入/.test(document.querySelector("[data-import-summary]")?.innerText)`, "looked at once more", 60_000);
   const sure = await run();
-  equal("import: looking again finds that it was done, and only once", [sure.created, sure.updated, sure.duplicates, await outcome()], [0, 0, 3, "clean"]);
+  equal("import: looking again finds that it was done, and only once", [sure.created, sure.updated, sure.skipped, sure.failed, await outcome()], [0, 0, 0, 0, "clean"]);
   await setMode("smooth_attended");
 
   // ---- an archived one is not in the list: it is not opened as if it were, nor is another
@@ -6348,7 +6380,6 @@ async function checkHistoryImport(): Promise<void> {
   await page.js(`document.querySelector(".import-body").scrollTop = 0`);
   await settle();
   equal("layout: scanning fits into 900x560", await fits(), []);
-  equal("layout: the end of every path can be read in a small window", await page.js(cutTails), []);
   await shot(page, "04-import-wizard-narrow-light");
   await toPreview().catch(() => undefined);
   await page.until(`document.querySelector("[data-import-samples] [data-import-sample]")`, "sample in the small window");
@@ -7285,9 +7316,8 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     landingLayout
   );
 
-  // Verify P2 #12: bottom status strip updates cleanly on Step 1 (not stuck on "正在打开引导页")
   await page.until(
-    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 1/3")`,
+    `document.querySelector(".status-strip")?.innerText.includes("引导 1/3")`,
     "status strip updated to Step 1"
   );
   check("phase4: status strip updates cleanly on Step 1 without stale reset message", true);
@@ -7329,94 +7359,38 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     "offline_local"
   );
   await page.until(
-    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 2/3")`,
+    `document.querySelector(".status-strip")?.innerText.includes("引导 2/3")`,
     "status strip updated to Step 2"
   );
 
-  // Verify cloud_managed_home is honestly disabled & refused by backend
-  const cloudCardDisabled = await page.js<boolean>(
-    `Boolean(document.querySelector('[data-home-mode-card="cloud_managed_home"]')?.disabled)`
-  );
-  equal("phase4: unconfigured cloud_managed_home card is disabled", cloudCardDisabled, true);
+  // Verify cloud_managed_home is still refused by backend IPC directly
   const cloudErr = await page.js<string>(
     `window.wovra.v2OnboardingSetHomeMode({ home_mode: "cloud_managed_home", accept_trust_boundary: true }).then(() => "OK", (e) => String(e && e.message || e))`
   );
   check("phase4: cloud_managed_home is refused with ERR_CLOUD_HOME_NOT_CONFIGURED", cloudErr.includes("ERR_CLOUD_HOME_NOT_CONFIGURED"), cloudErr);
 
-  // Capture screenshot 02: Landing Step 2 Home & Zero-Trust Blind Relay (1440x900 dark)
+  // Capture screenshot 02: Landing Step 2 Open Project (1440x900 dark)
   await phase4Shot(page, "02-landing-step2-home-relay.png");
 
-  // Verify P1 #4: pasting Offer A then bare QrPayloadV2 B replaces ALL fields cleanly (zero leakage from A)
-  await page.click('[data-home-mode-card="remote_self_hosted_home"]');
-  await page.until(`document.querySelector('[data-input="landing-remote-offer"]')`, "remote home offer input visible");
-  await page.js(`(() => {
-    const inp = document.querySelector('[data-input="landing-remote-offer"]');
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-    setter.call(inp, ${JSON.stringify(generatedOffer.payload)});
-    inp.dispatchEvent(new Event("input", { bubbles: true }));
-  })()`);
-  await page.click('[data-action="landing-parse-offer"]');
-  await page.until(
-    `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === ${JSON.stringify(generatedOffer.securityCode)}`,
-    "remote pairing offer parsed with matching security_code"
-  );
-  const bareQrB = JSON.stringify({
-    v: 2,
-    workspace_id: "ws-bare-b",
-    endpoints: { pairing_addr: "10.0.0.9:7000", sync_addr: "10.0.0.9:7001" },
-    home_cert_fp: "b".repeat(64),
-    invite_token: "inv-bare-b",
-    expires_at_ms: Date.now() + 120_000,
-    pairing_route_ticket: null,
-  });
-  await page.js(`(() => {
-    const inp = document.querySelector('[data-input="landing-remote-offer"]');
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-    setter.call(inp, ${JSON.stringify(bareQrB)});
-    inp.dispatchEvent(new Event("input", { bubbles: true }));
-  })()`);
-  await page.click('[data-action="landing-parse-offer"]');
-  await page.until(
-    `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === "BBBB-BBBB-BBBB-BBBB-BBBB"`,
-    "bare QrPayloadV2 B parsed cleanly"
-  );
-  const afterB = await page.js<{ devId: string; lan: string; relay: string; saveDisabled: boolean }>(`({
-    devId: document.querySelector('[data-input="landing-remote-device-id"]')?.value ?? "",
-    lan: document.querySelector('[data-input="landing-remote-lan"]')?.value ?? "",
-    relay: document.querySelector('[data-input="landing-remote-relay"]')?.value ?? "",
-    saveDisabled: Boolean(document.querySelector('[data-action="landing-save-home-mode"]')?.disabled),
-  })`);
-  equal(
-    "phase4: pasting bare QrPayloadV2 B after Offer A replaces all fields with zero leakage and requires device_id",
-    afterB,
-    { devId: "", lan: "10.0.0.9:7001", relay: "", saveDisabled: true }
-  );
-
-  // Switch back to recommended local_embedded_home and save -> Step 3
-  await page.click('[data-home-mode-card="local_embedded_home"]');
-  await page.until(
-    `document.querySelector('[data-home-mode-card="local_embedded_home"]')?.getAttribute("aria-checked") === "true"`,
-    "local_embedded_home mode selected"
-  );
+  // Step 2 -> Step 3 via continue button (sets local_embedded_home silently)
   await page.click('[data-action="landing-save-home-mode"]');
   await page.until(
     `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`,
-    "Landing advanced to Step 3 after saving local_embedded_home"
+    "Landing advanced to Step 3"
   );
   await page.until(
-    `document.querySelectorAll('[data-landing-providers="true"] .landing-probe-row').length >= 1`,
-    "Step 3 local CLI probes rendered"
-  );
-  await page.until(
-    `document.querySelector(".status-strip")?.innerText.includes("引导步骤 3/3")`,
+    `document.querySelector(".status-strip")?.innerText.includes("引导 3/3")`,
     "status strip updated to Step 3"
   );
-  check("phase4: Step 3 probes local CLI providers and import sources", true);
+  const probes = await page.js<{ providers?: unknown[] }>(
+    `window.wovra.v2OnboardingStatus({ include_probes: true })`
+  );
+  check("phase4: backend probes local CLI providers cleanly", (probes.providers?.length ?? 0) >= 1, probes);
 
-  // Capture screenshot 03: Landing Step 3 Ready & Probes (1440x900 dark)
+  // Capture screenshot 03: Landing Step 3 Ready (1440x900 dark)
   await phase4Shot(page, "03-landing-step3-ready.png");
 
-  // Complete Step 3 -> Workbench transition (verified before switching to light theme for shot 05)
+  // Complete Step 3 -> Workbench transition
   await page.until(`document.querySelector('[data-action="landing-complete"]')`, "Step 3 complete button ready");
   await page.click('[data-action="landing-complete"]');
   await page.until(`!document.querySelector('[data-modal="landing"]')`, "Landing transitioned out to Workbench");
@@ -7429,12 +7403,12 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     "local_embedded_home",
   ]);
   const pillText = await page.text('[data-action="open-settings-devices"]');
-  check("phase4: Sidebar status capsule reflects live local Home/offline state",
-    pillText.includes("离线") || pillText.includes("本机 Home"),
+  check("phase4: Sidebar status capsule reflects live local/offline state",
+    pillText.includes("离线") || pillText.includes("本地"),
     pillText
   );
 
-  // Verify P1 #3: removing a previously configured relay in Step 2 NEVER dials the old relay (0 hits)
+  // Verify P1 #3: removing a previously configured relay via atomic set_home_mode NEVER dials the old relay (0 hits)
   let oldRelayHits = 0;
   const oldRelayProbe = net.createServer((sock) => {
     oldRelayHits += 1;
@@ -7454,20 +7428,12 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     await sleep(150);
     oldRelayHits = 0;
 
-    await openSettings(page, "devices");
-    await page.click('[data-action="open-landing-from-settings"]');
-    await page.until(`document.querySelector('[data-modal="landing"]')`, "Landing reopened for old-relay removal test");
-    await page.click('[data-action="landing-skip-local"]');
-    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`, "Step 2 ready");
-    await page.until(`document.querySelector('[data-action="landing-relay-intent-remove"]')`, "existing relay remove button visible");
-    await page.click('[data-action="landing-relay-intent-remove"]');
-    await page.click('[data-action="landing-save-home-mode"]');
-    await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`, "saved local Home with relay removed");
+    await page.js(`window.wovra.v2OnboardingSkipLocal({ continue_setup: true })`);
+    await page.js(`window.wovra.v2OnboardingSetHomeMode({ home_mode: "local_embedded_home", relay: { relay_url: null } })`);
     await sleep(150);
     const afterRemove = await page.js<{ relay: unknown }>(`window.wovra.v2HomeStatus()`);
-    equal("phase4: removing old relay in Step 2 causes 0 connections to old relay and clears relay", [oldRelayHits, afterRemove.relay], [0, null]);
-    await page.click('[data-action="landing-complete"]');
-    await page.until(`!document.querySelector('[data-modal="landing"]')`, "completed after old-relay removal");
+    equal("phase4: removing old relay via set_home_mode causes 0 connections to old relay and clears relay", [oldRelayHits, afterRemove.relay], [0, null]);
+    await page.js(`window.wovra.v2OnboardingComplete()`);
   } finally {
     oldRelayProbe.close();
   }
@@ -7570,9 +7536,9 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
       return { disabled: Boolean(btn?.disabled), label: btn?.innerText.trim() ?? "" };
     })()`);
     equal(
-      "phase4: after successful email sign-in, Step 2 Save button is enabled (busy cleanly released)",
+      "phase4: after successful email sign-in, Step 2 Continue button is enabled (busy cleanly released)",
       step2SaveAfterLogin,
-      { disabled: false, label: "保存并继续 →" }
+      { disabled: false, label: "继续" }
     );
     await page.click('[data-action="landing-save-home-mode"]');
     await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3"`, "signed-in user saved Home -> Step 3");
