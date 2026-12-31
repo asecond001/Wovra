@@ -56,7 +56,6 @@ export interface CodeMirrorDiffViewerProps {
   renderToken?: Cm6RenderedProof | null;
   onEditorMountChange?: (mounted: Cm6RenderedProof | null) => void;
   onLoadFull?: () => void;
-  onLoadSample?: () => void;
   onRefreshWorkspaceDiff?: () => void;
   loadingWorkspaceDiff?: boolean;
 }
@@ -268,7 +267,6 @@ export function CodeMirrorDiffViewer({
   renderToken = null,
   onEditorMountChange,
   onLoadFull,
-  onLoadSample: _onLoadSample,
   onRefreshWorkspaceDiff,
   loadingWorkspaceDiff = false,
 }: CodeMirrorDiffViewerProps) {

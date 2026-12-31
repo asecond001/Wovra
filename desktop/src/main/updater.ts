@@ -263,7 +263,7 @@ function formatReleaseNotes(notes: UpdateInfo["releaseNotes"]): string | null {
 }
 
 const MAC_UNSIGNED_REASON =
-  "本地未签名构建，请使用经 Apple 签名的正式发布包启用自动更新";
+  "当前安装包未签名，请下载正式版后再更新";
 
 /**
  * Parses combined `stdout + stderr` from `codesign -dv --verbose=4 <App.app>`.
@@ -453,7 +453,7 @@ class UpdaterService {
     if (!app?.isPackaged) {
       this.state.supported = false;
       this.state.unsupportedReason =
-        "开发模式未打包，应用内自动更新仅在签名发布版启用";
+        "开发版本不支持应用内更新";
       return;
     }
     if (this.cachedSignature === null) {
@@ -834,7 +834,7 @@ class UpdaterService {
         blockedByActiveTasks: false,
         activeTasks: [],
         daemonStopped: false,
-        message: `无法确认后台活跃任务状态，已安全阻止更新安装：${clean}`,
+        message: `无法确认是否有任务正在运行，更新未安装：${clean}`,
       };
     }
 
@@ -850,7 +850,7 @@ class UpdaterService {
         blockedByActiveTasks: true,
         activeTasks: preflight.active_tasks,
         daemonStopped: false,
-        message: `检测到 ${preflight.active_tasks.length} 个正在运行/验证的任务，已阻止自动重启安装；请等待完成或二次确认强制安装`,
+        message: `有 ${preflight.active_tasks.length} 个任务正在运行，更新未安装`,
       };
     }
 
@@ -894,13 +894,13 @@ class UpdaterService {
         ? await updaterTestHooks.onFlushDrafts()
         : await flushAllOpenWindows();
     if (!flushRes.ok) {
-      await rollback("未能确认全部窗口草稿已落盘，已中止更新安装", "ERR_UPDATE_DRAFT_FLUSH_FAILED");
+      await rollback("草稿未能保存，更新未安装", "ERR_UPDATE_DRAFT_FLUSH_FAILED");
       return {
         ok: false,
         blockedByActiveTasks: false,
         activeTasks: [],
         daemonStopped: false,
-        message: "存在未能落盘的未保存草稿，已中止更新安装以防数据丢失",
+        message: "草稿未能保存，更新未安装",
       };
     }
 
@@ -928,7 +928,7 @@ class UpdaterService {
             blockedByActiveTasks: true,
             activeTasks: drainCheck.active_tasks,
             daemonStopped: false,
-            message: `草稿保存期间检测到新的活跃任务（${drainCheck.active_tasks.length} 个），已取消暂停并阻止重启安装`,
+            message: `有 ${drainCheck.active_tasks.length} 个任务刚开始运行，更新未安装`,
           };
         }
       } catch (err) {
@@ -938,7 +938,7 @@ class UpdaterService {
           blockedByActiveTasks: false,
           activeTasks: [],
           daemonStopped: false,
-          message: `暂停新任务失败，已安全中止更新安装：${sanitizeUpdateError(err)}`,
+          message: `无法暂停新任务，更新未安装：${sanitizeUpdateError(err)}`,
         };
       }
     }
@@ -963,7 +963,7 @@ class UpdaterService {
           blockedByActiveTasks: false,
           activeTasks: [],
           daemonStopped: false,
-          message: `旧版 wovrad 未能确认优雅退出，已中止更新安装并恢复连接：${sanitizeUpdateError(stopRes.error ?? "timeout")}`,
+          message: `后台服务未能停止，更新未安装：${sanitizeUpdateError(stopRes.error ?? "timeout")}`,
         };
       }
       daemonStopped = stopRes.stopped;
@@ -984,7 +984,7 @@ class UpdaterService {
     // Arm rollback for async `autoUpdater` errors or cancelled quits after `quitAndInstall`!
     this.installRollback = (reason) => rollback(reason, "ERR_UPDATE_INSTALL_FAILED");
     onQuitCancelled(() => {
-      void this.installRollback?.("更新重启已取消，已恢复与 wovrad 的连接");
+      void this.installRollback?.("更新已取消");
     });
 
     // Step 5: Invoke `quitAndInstall(false, true)`; sync errors immediately trigger unified rollback.
@@ -1002,7 +1002,7 @@ class UpdaterService {
         blockedByActiveTasks: false,
         activeTasks: [],
         daemonStopped: false,
-        message: `启动更新安装失败，已恢复守护进程连接：${sanitizeUpdateError(err)}`,
+        message: `无法启动安装程序，更新未安装：${sanitizeUpdateError(err)}`,
       };
     }
 
@@ -1011,9 +1011,7 @@ class UpdaterService {
       blockedByActiveTasks: false,
       activeTasks: [],
       daemonStopped,
-      message: daemonStopped
-        ? "草稿已落盘且本机 wovrad 已优雅退出，正在重启并安装更新…"
-        : "草稿已落盘，正在重启并安装更新（外部或复用的 wovrad 保持正常运行，请在重启后同步升级）…",
+      message: "正在重启并安装更新",
     };
   }
 }
