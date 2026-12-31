@@ -7,10 +7,17 @@ import type {
   M2PendingApproval,
   M2PendingPairing,
   M2SessionAccess,
+  V2Project,
   V2Session,
 } from "../shared/types";
+import {
+  describeChoice,
+  groupConversations,
+  type AccessDraft,
+  type ConversationGroup,
+} from "./deviceChoice";
 import { errorText } from "./errors";
-import { Notice, Row, Section, Switch } from "./settingsUi";
+import { Confirm, Notice, Row, Section, Switch } from "./settingsUi";
 
 const POLL_MS = 2_000;
 
@@ -23,12 +30,6 @@ const ROLE_OPTIONS: readonly { role: M2DeviceRole; label: string }[] = [
 ];
 
 const roleLabel = (role: M2DeviceRole) => ROLE_OPTIONS.find((o) => o.role === role)?.label ?? role;
-
-interface AccessDraft {
-  all: boolean;
-  sessions: string[];
-  confirmAll: boolean;
-}
 
 interface PairingDraft extends AccessDraft {
   shortCode: string;
@@ -69,20 +70,48 @@ function describeApprovalError(raw: string): string {
   return "处理失败，请重试";
 }
 
+/** Stays in view next to the decision, whatever part of a long form is. */
+function Decision({
+  name,
+  roles,
+  choice,
+  children,
+}: {
+  name: string;
+  roles: M2DeviceRole[];
+  choice: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="set-decision" data-m2="decision">
+      <strong data-m2="decision-device">{name}</strong>
+      <div className="set-decision-text">
+        <span data-m2="decision-roles">
+          {roles.length > 0
+            ? `可以${ROLE_OPTIONS.filter((o) => roles.includes(o.role))
+                .map((o) => o.label)
+                .join("、")}`
+            : "没有选择权限"}
+        </span>
+        <span data-m2="decision-access">{choice}</span>
+      </div>
+      <div className="set-actions">{children}</div>
+    </div>
+  );
+}
+
 /** Which conversations a device may see. All of them, future ones included, is confirmed apart. */
 function AccessEditor({
   name,
   draft,
-  sessions,
+  groups,
   onChange,
 }: {
   name: string;
   draft: AccessDraft;
-  sessions: V2Session[];
+  groups: ConversationGroup[];
   onChange: (patch: Partial<AccessDraft>) => void;
 }) {
-  const titles = new Map(sessions.map((s) => [s.session_id, s.title]));
-  const ids = [...new Set([...sessions.map((s) => s.session_id), ...draft.sessions])];
   return (
     <div className="set-field" data-m2="access-editor">
       <span>可以访问的对话</span>
@@ -119,23 +148,34 @@ function AccessEditor({
       ) : (
         <>
           <div className="set-list">
-            {ids.map((id) => (
-              <label key={id} className="set-check">
-                <input
-                  type="checkbox"
-                  data-m2-session={id}
-                  checked={draft.sessions.includes(id)}
-                  onChange={(e) =>
-                    onChange({
-                      sessions: e.target.checked
-                        ? [...draft.sessions, id]
-                        : draft.sessions.filter((s) => s !== id),
-                    })
-                  }
-                />
-                <span>{titles.get(id) || (id === "main" ? "主对话" : id)}</span>
-              </label>
-            ))}
+            {groups.map((g) => {
+              const chosen = g.items.filter((i) => draft.sessions.includes(i.id)).length;
+              return (
+                <div key={g.id} role="group" aria-label={g.name} data-m2-project={g.id}>
+                  <div className="set-list-head">
+                    <span>{g.name}</span>
+                    {chosen > 0 && <span>已选 {chosen} 个</span>}
+                  </div>
+                  {g.items.map(({ id, label }) => (
+                    <label key={id} className="set-check">
+                      <input
+                        type="checkbox"
+                        data-m2-session={id}
+                        checked={draft.sessions.includes(id)}
+                        onChange={(e) =>
+                          onChange({
+                            sessions: e.target.checked
+                              ? [...draft.sessions, id]
+                              : draft.sessions.filter((s) => s !== id),
+                          })
+                        }
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
+              );
+            })}
           </div>
           {draft.sessions.length === 0 && (
             <div className="set-note" data-tone="warn" data-m2="empty-sessions-note">
@@ -153,7 +193,11 @@ export interface DeviceDirectory {
   /** The way to remove a device everywhere, or null if it is only known here. */
   removal: (deviceId: string) => { button: ReactNode; confirm: ReactNode; warning: ReactNode } | null;
   /** The devices that are not among `shown`; this computer only if `withSelf`. */
-  others: (shown: ReadonlySet<string>, withSelf: boolean) => ReactNode[];
+  others: (
+    shown: ReadonlySet<string>,
+    paired: ReadonlySet<string>,
+    withSelf: boolean
+  ) => ReactNode[];
   /** Below the list. */
   after?: ReactNode;
 }
@@ -178,6 +222,7 @@ export function DevicesPairingPanel({
   const [busy, setBusy] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [sessions, setSessions] = useState<V2Session[]>([]);
+  const [projects, setProjects] = useState<V2Project[]>([]);
 
   // Per-pairing approval inputs
   const [pairingDrafts, setPairingDrafts] = useState<Record<string, PairingDraft>>({});
@@ -241,6 +286,12 @@ export function DevicesPairingPanel({
         if (!stale) setSessions(r.sessions);
       },
       () => undefined // what is already allowed stays listed
+    );
+    window.wovra.v2ListProjects().then(
+      (r) => {
+        if (!stale) setProjects(r.projects);
+      },
+      () => undefined // the conversations stay grouped, under a general name
     );
     return () => {
       stale = true;
@@ -380,6 +431,10 @@ export function DevicesPairingPanel({
       (err) => setApprovalError(errorText(err))
     );
 
+  // What a device was once allowed stays listed when it is unticked, or it could not come back.
+  const groupsFor = (draft: AccessDraft, listed: string[]) =>
+    groupConversations(sessions, projects, [...new Set([...listed, ...draft.sessions])]);
+
   const describeAccess = (access: M2SessionAccess) =>
     access.mode === "all"
       ? "全部对话"
@@ -390,7 +445,7 @@ export function DevicesPairingPanel({
   const localOperators = (home?.devices ?? []).filter((d) => d.is_local_operator);
   const paired = (home?.devices ?? []).filter((d) => !d.is_local_operator && !d.revoked);
   const shown = new Set((home?.devices ?? []).map((d) => d.device_id));
-  const others = directory?.others(shown, localOperators.length === 0) ?? [];
+  const others = directory?.others(shown, new Set(paired.map((d) => d.device_id)), !manageable) ?? [];
   const loopbackOnly =
     home?.running === true &&
     (isLoopbackAddr(home.pairing_addr) || isLoopbackAddr(home.sync_addr));
@@ -408,6 +463,7 @@ export function DevicesPairingPanel({
           {pairings.map((p) => {
             const d = draftForPairing(p);
             const left = timeLeft(p.expires_at_ms, nowMs);
+            const groups = groupsFor(d, ["main"]);
             return (
               <Row
                 key={p.pairing_id}
@@ -446,10 +502,14 @@ export function DevicesPairingPanel({
                     <AccessEditor
                       name={p.device_name}
                       draft={d}
-                      sessions={sessions}
+                      groups={groups}
                       onChange={(patch) => updatePairingDraft(p, patch)}
                     />
-                    <div className="set-actions">
+                    <Decision
+                      name={p.device_name}
+                      roles={d.roles}
+                      choice={describeChoice(d, groups)}
+                    >
                       <button
                         type="button"
                         className="set-btn"
@@ -475,7 +535,7 @@ export function DevicesPairingPanel({
                       >
                         允许配对
                       </button>
-                    </div>
+                    </Decision>
                   </div>
                 }
               >
@@ -570,128 +630,141 @@ export function DevicesPairingPanel({
         </Section>
       )}
 
-      <Section title="已配对的设备">
-        {localOperators.map((dev) => (
-          <Row
-            key={dev.device_id}
-            label="这台电脑"
-            data-m2-local-operator={dev.device_id}
-          />
-        ))}
-        {paired.map((dev) => {
-          const everywhere = directory?.removal(dev.device_id) ?? null;
-          const draft = editing?.deviceId === dev.device_id ? editing.draft : null;
-          const confirming = confirmRevokeId === dev.device_id;
-          return (
+      {(manageable || paired.length > 0) && (
+        <Section title="已配对的设备">
+          {localOperators.map((dev) => (
             <Row
               key={dev.device_id}
-              label={
-                <>
-                  {dev.name}
-                  <span className="set-tag" data-m2="device-state">
-                    {dev.connected ? "在线" : "离线"}
+              label="这台电脑"
+              data-m2-local-operator={dev.device_id}
+            />
+          ))}
+          {paired.map((dev) => {
+            const everywhere = directory?.removal(dev.device_id) ?? null;
+            const draft = editing?.deviceId === dev.device_id ? editing.draft : null;
+            const groups = draft
+              ? groupsFor(
+                  draft,
+                  dev.session_access.mode === "only" ? dev.session_access.sessions : []
+                )
+              : [];
+            const confirming = confirmRevokeId === dev.device_id;
+            return (
+              <Row
+                key={dev.device_id}
+                label={
+                  <>
+                    {dev.name}
+                    <span className="set-tag" data-m2="device-state">
+                      {dev.connected ? "在线" : "离线"}
+                    </span>
+                  </>
+                }
+                note={
+                  <span data-m2="device-scope">
+                    {[dev.roles.map(roleLabel).join("、"), describeAccess(dev.session_access)]
+                      .filter(Boolean)
+                      .join(" · ")}
                   </span>
-                </>
-              }
-              note={
-                <span data-m2="device-scope">
-                  {[dev.roles.map(roleLabel).join("、"), describeAccess(dev.session_access)]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </span>
-              }
-              data-m2-device={dev.device_id}
-              below={
-                <>
-                  {everywhere?.warning}
-                  {draft && (
-                    <div className="set-form">
-                      <AccessEditor
-                        name={dev.name}
-                        draft={draft}
-                        sessions={sessions}
-                        onChange={(patch) =>
-                          setEditing({ deviceId: dev.device_id, draft: { ...draft, ...patch } })
+                }
+                data-m2-device={dev.device_id}
+                below={
+                  <>
+                    {everywhere?.warning}
+                    {draft && (
+                      <div className="set-form">
+                        <AccessEditor
+                          name={dev.name}
+                          draft={draft}
+                          groups={groups}
+                          onChange={(patch) =>
+                            setEditing({ deviceId: dev.device_id, draft: { ...draft, ...patch } })
+                          }
+                        />
+                        <Decision
+                          name={dev.name}
+                          roles={dev.roles}
+                          choice={describeChoice(draft, groups)}
+                        >
+                          <button type="button" className="set-btn" onClick={() => setEditing(null)}>
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="set-btn"
+                            data-kind="primary"
+                            data-action="m2-save-sessions"
+                            disabled={busy || (draft.all && !draft.confirmAll)}
+                            onClick={() => void saveAccess(dev, draft)}
+                          >
+                            保存
+                          </button>
+                        </Decision>
+                      </div>
+                    )}
+                    {everywhere?.confirm}
+                    {!everywhere && confirming && (
+                      <Confirm
+                        data-host="m2-revoke-confirm"
+                        onCancel={() => setConfirmRevokeId(null)}
+                        action={
+                          <button
+                            type="button"
+                            className="set-btn"
+                            data-kind="danger"
+                            data-action="m2-confirm-revoke"
+                            disabled={busy}
+                            onClick={() => void revokeDevice(dev)}
+                          >
+                            移除
+                          </button>
                         }
-                      />
-                      <div className="set-actions">
-                        <button type="button" className="set-btn" onClick={() => setEditing(null)}>
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          className="set-btn"
-                          data-kind="primary"
-                          data-action="m2-save-sessions"
-                          disabled={busy || (draft.all && !draft.confirmAll)}
-                          onClick={() => void saveAccess(dev, draft)}
-                        >
-                          保存
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {everywhere?.confirm}
-                  {!everywhere && confirming && (
-                    <div className="set-confirm" data-host="m2-revoke-confirm" role="alert">
-                      <span>移除 {dev.name}？它会立即断开，再次使用需要重新配对。</span>
-                      <div className="set-actions">
-                        <button
-                          type="button"
-                          className="set-btn"
-                          onClick={() => setConfirmRevokeId(null)}
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          className="set-btn"
-                          data-kind="danger"
-                          data-action="m2-confirm-revoke"
-                          disabled={busy}
-                          onClick={() => void revokeDevice(dev)}
-                        >
-                          移除
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </>
-              }
-            >
-              {!draft && (
-                <button
-                  type="button"
-                  className="set-btn"
-                  data-action="m2-edit-access"
-                  disabled={busy}
-                  onClick={() => editAccess(dev)}
-                >
-                  对话权限
-                </button>
-              )}
-              {everywhere
-                ? everywhere.button
-                : !confirming && (
-                    <button
-                      type="button"
-                      className="set-btn"
-                      data-action="m2-revoke-device"
-                      disabled={busy}
-                      onClick={() => setConfirmRevokeId(dev.device_id)}
-                    >
-                      移除
-                    </button>
-                  )}
-            </Row>
-          );
-        })}
-        {others}
-        {localOperators.length + paired.length + others.length === 0 && (
-          <div className="set-empty">还没有配对的设备</div>
-        )}
-        {directory?.after}
-      </Section>
+                      >
+                        移除 {dev.name}？它会立即断开，再次使用需要重新配对。
+                      </Confirm>
+                    )}
+                  </>
+                }
+              >
+                {!draft && (
+                  <button
+                    type="button"
+                    className="set-btn"
+                    data-action="m2-edit-access"
+                    disabled={busy}
+                    onClick={() => editAccess(dev)}
+                  >
+                    对话权限
+                  </button>
+                )}
+                {everywhere
+                  ? everywhere.button
+                  : !confirming && (
+                      <button
+                        type="button"
+                        className="set-btn"
+                        data-action="m2-revoke-device"
+                        disabled={busy}
+                        onClick={() => setConfirmRevokeId(dev.device_id)}
+                      >
+                        移除
+                      </button>
+                    )}
+              </Row>
+            );
+          })}
+          {localOperators.length + paired.length === 0 && (
+            <div className="set-empty">还没有配对的设备</div>
+          )}
+        </Section>
+      )}
+      {/* Known to the account, which says nothing about who may read the conversations here. */}
+      {(others.length > 0 || directory?.after) && (
+        <Section title={manageable ? "账号中的其他设备" : "账号中的设备"}>
+          {others}
+          {directory?.after}
+        </Section>
+      )}
     </div>
   );
 }

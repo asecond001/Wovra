@@ -401,12 +401,6 @@
   font-size: 12px;
 }
 
-.set-inline {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .set-actions {
   display: flex;
   flex-wrap: wrap;
@@ -422,14 +416,72 @@
 }
 
 .set-list {
-  max-height: 168px;
+  max-height: 200px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 10px;
   padding: 8px 10px;
   border: 1px solid var(--border-soft);
   border-radius: 8px;
+}
+
+.set-list > div {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.set-list-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+/* Ends the row, so it takes the padding of the row with it. */
+.set-decision {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  column-gap: 16px;
+  margin: 0 -14px -14px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-soft);
+  border-radius: 0 0 12px 12px;
+  background:
+    linear-gradient(var(--surface-subtle), var(--surface-subtle)), var(--surface-canvas);
+}
+
+.set-decision-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Never shortened: names may differ in their last characters only. */
+.set-decision > strong {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+
+.set-decision-text > span {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.set-decision > .set-actions {
+  flex-wrap: nowrap;
+}
+
+.set-confirm,
+.set-notice {
+  scroll-margin: 16px;
 }
 
 .set-confirm {
