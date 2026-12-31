@@ -2,6 +2,21 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefO
 
 const GAP = 8;
 
+export interface Placement {
+  side: "above" | "below";
+  room: number;
+}
+
+/** Where a list next to `anchor` stays inside the conversation, and how tall it may be there. */
+export function placeBeside(anchor: HTMLElement, preferred: number): Placement {
+  const around = anchor.closest(".session-col")?.getBoundingClientRect();
+  const at = anchor.getBoundingClientRect();
+  const above = at.top - (around?.top ?? 0) - GAP * 2;
+  const below = (around?.bottom ?? window.innerHeight) - at.bottom - GAP * 2;
+  const side = above >= Math.min(preferred, below) ? "above" : "below";
+  return { side, room: Math.max(0, side === "above" ? above : below) };
+}
+
 /**
  * A menu that hangs on the button that opened it. It opens to the side with more room and never
  * grows past it. Arrow keys move through its items, Escape closes it and returns to the button.
@@ -22,7 +37,7 @@ export function ComposerMenu({
   [data: `data-${string}`]: string | undefined;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
-  const [place, setPlace] = useState<{ side: "above" | "below"; room: number }>({ side: "above", room: 320 });
+  const [place, setPlace] = useState<Placement>({ side: "above", room: 320 });
   const close = useRef(onClose);
   close.current = onClose;
 
@@ -30,12 +45,8 @@ export function ComposerMenu({
     const fit = () => {
       const anchor = anchorRef.current;
       if (!anchor) return;
-      const around = anchor.closest(".session-col")?.getBoundingClientRect();
-      const at = anchor.getBoundingClientRect();
-      const above = at.top - (around?.top ?? 0) - GAP * 2;
-      const below = (around?.bottom ?? window.innerHeight) - at.bottom - GAP * 2;
-      const side = above >= Math.min(320, below) ? "above" : "below";
-      setPlace({ side, room: Math.max(96, Math.min(360, side === "above" ? above : below)) });
+      const { side, room } = placeBeside(anchor, 320);
+      setPlace({ side, room: Math.max(96, Math.min(360, room)) });
     };
     fit();
     window.addEventListener("resize", fit);

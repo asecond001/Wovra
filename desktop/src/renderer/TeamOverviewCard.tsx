@@ -9,10 +9,20 @@ import type {
   V2TeamRunStatus,
   V2TeamUserDecisionKind,
 } from "../shared/types";
-import { effortLabel, FailureNotice, Icon, modelName, Notice, roleName, runtimeLabel } from "./conversationParts";
-import { describeFailure } from "./failures";
+import {
+  blockedRoles,
+  blockedSentence,
+  ClampedText,
+  effortLabel,
+  FailureNotice,
+  Icon,
+  Notice,
+  roleName,
+  runtimeLabel,
+} from "./conversationParts";
 import { useIme } from "./ime";
 import { canChoose } from "./runtime";
+import { featureNameUnder } from "./teamFeatures";
 import {
   availableUserDecisions,
   buildTeamResumePayload,
@@ -97,18 +107,19 @@ function changeSize(stat: string): string | null {
 
 /** What a decision does, named by what it does it to. */
 function decisionLabel(d: UserDecisionOption, team: V2TeamRun): string {
-  const feature = team.features.find((f) => f.feature_id === d.featureId);
+  const at = team.features.findIndex((f) => f.feature_id === d.featureId);
+  const name = at < 0 ? null : featureNameUnder(team.goal, team.features[at]!, at);
   switch (d.decision) {
     case "reconcile_publish":
       return "核对发布结果";
     case "select_candidate":
-      return `选用「${feature?.title ?? "这个方案"}」`;
+      return `选用「${name ?? "这个方案"}」`;
     case "continue_one_round":
-      return feature ? `再修改一轮「${feature.title}」` : team.planning_completed ? "继续规划" : "重新规划";
+      return name ? `再修改一轮「${name}」` : team.planning_completed ? "继续规划" : "重新规划";
     case "finish_orchestration":
       return "结束规划，开始下一步";
     case "accept_candidate":
-      return `不再审查，采用「${feature?.title ?? "当前结果"}」`;
+      return `不再审查，采用「${name ?? "当前结果"}」`;
     default:
       return d.label;
   }
@@ -250,20 +261,11 @@ export function TeamOverviewCard({
   const proposal = team.integration_proposal;
   const passed = team.features.filter((f) => f.status === "passed").length;
   const choices = decisions.filter((d) => d.decision !== "cancel");
-  const blockedRoles = [
-    ...(team.unresolved_roles ?? []).map((u) => ({ role: u.role, name: u.token ?? null, reason: u.reason })),
-    ...team.missing_providers
-      .filter((m) => !(team.unresolved_roles ?? []).some((u) => u.role === m.role))
-      .map((m) => ({
-        role: m.role,
-        name: m.model ? modelName(catalog, m.harness, m.model) : null,
-        reason: m.reason,
-      })),
-  ];
+  const { blocked, accounts } = blockedRoles(catalog, team);
   const targetName = (key: string | undefined) =>
     substituteOptions.find((o) => o.resolvedTargetKey === key && o.value.startsWith("model:"))?.label ?? key;
 
-  const renderFeature = (feat: V2TeamFeature) => {
+  const renderFeature = (feat: V2TeamFeature, index: number) => {
     const state = FEATURE[feat.status] ?? { label: feat.status, tone: "idle" as const };
     const review: ParsedReviewReport | null = feat.latest_review
       ? (parseWorkerReviewReport(feat.latest_review) ?? feat.latest_review)
@@ -283,7 +285,7 @@ export function TeamOverviewCard({
           <span className="cv-feature-mark" data-tone={state.tone} aria-hidden="true">
             {state.tone === "ok" && <Icon name="check" />}
           </span>
-          <span className="cv-feature-title">{feat.title}</span>
+          <span className="cv-feature-title">{featureNameUnder(team.goal, feat, index)}</span>
           {review && review.findings.length > 0 && (
             <button
               type="button"
@@ -332,7 +334,9 @@ export function TeamOverviewCard({
       aria-label={`协同：${team.goal}`}
     >
       <div className="cv-team-head">
-        <span className="cv-team-goal">{team.goal}</span>
+        <div className="cv-team-goal">
+          <ClampedText text={team.goal} />
+        </div>
         <span className="cv-muted" data-team-status-badge={team.status}>
           {STATUS[team.status] ?? team.status}
           {!terminal && team.features.length > 0 && ` ${passed}/${team.features.length}`}
@@ -360,12 +364,11 @@ export function TeamOverviewCard({
 
       {team.status === "awaiting_auth" && (
         <div className="cv-todo" data-team-guide="awaiting_auth">
-          <strong>有模型不能使用，不会自动换成别的模型</strong>
+          <strong>{blockedSentence(accounts)}</strong>
           <ul className="cv-blocked">
-            {blockedRoles.map((b) => (
-              <li key={b.role}>
-                <span className="cv-role">{roleName(b.role)}</span> {b.name ? `${b.name}，` : ""}
-                {describeFailure(b.reason, "不能使用").text}
+            {blocked.map((b) => (
+              <li key={b.text}>
+                <span className="cv-role">{b.roles.map(roleName).join("、")}</span> {b.text}
               </li>
             ))}
           </ul>

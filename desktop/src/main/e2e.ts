@@ -4899,6 +4899,52 @@ async function checkWorkbenchSessions(): Promise<void> {
   })()`);
   check("phase3: @file autocomplete resolves clean workspace files", true);
 
+  // Under a long draft in the smallest window the list stays inside the conversation, and
+  // whatever is selected in it can be seen.
+  const sizeBeforeMention = page.win.getSize() as [number, number];
+  page.win.setSize(900, 560);
+  await page.until(`window.innerWidth <= 920`, "smallest window for the list");
+  await page.click(COMPOSER);
+  await page.js(`(() => {
+    const el = document.querySelector('${COMPOSER}');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "很长的说明\\n\\n".repeat(12));
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.setSelectionRange(el.value.length, el.value.length);
+  })()`);
+  await page.type("@");
+  await page.until(`document.querySelectorAll('[data-mention-popover="true"] [role="option"]').length > 1`, "list under a long draft");
+  const options = await page.count('[data-mention-popover="true"] [role="option"]');
+  const outOfSight: unknown[] = [];
+  for (let n = 0; n <= options; n++) {
+    await sleep(60);
+    const seen = await page.js<{ ok: boolean; at: number[] }>(`(() => {
+      const box = (el) => el.getBoundingClientRect();
+      const list = document.querySelector('[data-mention-popover="true"]');
+      const active = list.querySelector('[aria-selected="true"]');
+      const col = box(document.querySelector(".session-col")), l = box(list), a = box(active);
+      const top = document.elementFromPoint(a.x + a.width / 2, a.y + a.height / 2);
+      return {
+        ok: l.top >= col.top && l.bottom <= col.bottom && a.top >= l.top && a.bottom <= l.bottom && active.contains(top),
+        at: [col.top, col.bottom, l.top, l.bottom, a.top, a.bottom].map(Math.round),
+      };
+    })()`);
+    if (!seen.ok) outOfSight.push([n, seen.at]);
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
+    await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
+  }
+  equal("composer: the selected suggestion is always in sight at 900x560", outOfSight, []);
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.js(`(() => {
+    const el = document.querySelector('${COMPOSER}');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(el, "");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  page.win.setSize(...sizeBeforeMention);
+  await page.until(`window.innerWidth >= ${sizeBeforeMention[0] - 20}`, "window size after the list");
+
   // P1 #11 & P2 #10: Narrow window (900x560) keeps center canvas >= 380px, Send + Close Drawer clickable,
   // and reopening RightDrawer on a different tab aligns the sliding pill.
   page.win.setSize(900, 560);
@@ -6660,6 +6706,92 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
         (await page.count('[data-action="preflight-open-accounts"]')) === 1,
       blockedText
     );
+    equal(
+      "phase6: why roles cannot work is told once, for all roles it holds for",
+      [
+        blockedText.split("不能使用这个模型").length - 1,
+        blockedText.split("登录账号").length - 1,
+        blockedText.includes("引擎"),
+        blockedText.includes("没有找到「ghost-nonexistent」"),
+      ],
+      [1, 1, false, true]
+    );
+
+    // What several models are about to do can be read in full before they start, with the models,
+    // the scope and the limits beside it, also in the smallest window.
+    const setGoal = (goal: string) =>
+      page.js(`(() => {
+        const ta = document.querySelector('${COMPOSER}');
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+        setter.call(ta, ${JSON.stringify(goal)});
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+        // Asked at once, before anything had time to fetch the plan for the new text.
+        return new Promise((r) => queueMicrotask(() => r(document.querySelector('[data-action="send"]').disabled)));
+      })()`);
+    /** The plan in the smallest window: which of its parts are cut off or covered. */
+    const hiddenParts = () =>
+      page.js<string[]>(`(() => {
+        const col = document.querySelector(".session-col").getBoundingClientRect();
+        const parts = {
+          content: "[data-plan-content]", models: "[data-preflight-role]", scope: "[data-plan-scope]",
+          limit: "[data-plan-limit]", send: '[data-action="send"]', branch: "[data-composer-branch]",
+        };
+        return Object.entries(parts).filter(([, sel]) => {
+          const el = document.querySelector(sel);
+          if (!el) return true;
+          const r = el.getBoundingClientRect();
+          if (r.top < col.top || r.bottom > col.bottom + 1) return true;
+          return [r.top + 3, r.bottom - 3].some((y) => {
+            const top = document.elementFromPoint(r.x + Math.min(20, r.width / 2), y);
+            return !(top && (el.contains(top) || top.contains(el)));
+          });
+        }).map(([name]) => name);
+      })()`);
+    const planSize = page.win.getSize() as [number, number];
+    page.win.setSize(900, 560);
+    await page.until(`window.innerWidth <= 920`, "smallest window for the plan");
+    const planned = (text: string) =>
+      page.until(
+        `document.querySelector('[data-team-preflight="ok"] [data-plan-content]')?.textContent.includes(${JSON.stringify(text)})`,
+        `plan with ${text}`
+      );
+    const LAST = "最后总结修改和测试结果";
+    await setGoal(`用 e2e-neon 实现，用 e2e-astra 审查。${"覆盖首次加载、向下滚动、空列表和重试。".repeat(12)}\n\n${LAST}`);
+    await planned(LAST);
+    await page.click('[data-plan-content] [data-action="toggle-full-text"]');
+    const wholePlan = await page.js<{ whole: boolean; reached: boolean }>(`(() => {
+      const list = document.querySelector("[data-plan-content]");
+      const text = list.querySelector(".cv-clamped-text");
+      list.scrollTop = list.scrollHeight;
+      const l = list.getBoundingClientRect(), t = text.getBoundingClientRect();
+      return {
+        whole: text.scrollHeight <= text.clientHeight + 1 && text.innerText.trim().endsWith(${JSON.stringify(LAST)}),
+        reached: t.bottom <= l.bottom + 1,
+      };
+    })()`);
+    equal("phase6: a long plan can be read to its end before it starts", wholePlan, { whole: true, reached: true });
+    equal("phase6: beside a long plan nothing is cut off at 900x560", await hiddenParts(), []);
+
+    const steps = ["首次加载", "分页触发", "空列表", "连续触底", "断网重试", "切换订阅源", "缓存失效", "切换主题"];
+    equal(
+      "phase6: a goal whose plan is not on screen yet cannot be started",
+      await setGoal(`用 e2e-neon 实现以下任务，用 e2e-astra 审查。\n${steps.map((s) => `- 覆盖${s}的测试`).join("\n")}`),
+      true
+    );
+    await planned(steps[7]!);
+    equal("phase6: beside eight tasks nothing is cut off at 900x560", await hiddenParts(), []);
+
+    const counted = "用 e2e-neon 实现 3 个功能，用 e2e-astra 审查";
+    await setGoal(counted);
+    await planned("第 3 项");
+    const countedText = await page.js<string>(`document.querySelector("[data-plan-content]").textContent`);
+    equal(
+      "phase6: numbered tasks are named in the user's language and the goal is told once",
+      [countedText.includes("Feature"), countedText.split(counted).length - 1],
+      [false, 1]
+    );
+    page.win.setSize(...planSize);
+    await page.until(`window.innerWidth >= ${planSize[0] - 20}`, "window size after the plan");
 
     // Now select our saved valid template chip and type a real team goal -> preflight passes!
     await page.click('[data-action="team-template-menu"]');

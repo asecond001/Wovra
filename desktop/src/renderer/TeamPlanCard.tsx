@@ -1,6 +1,14 @@
 import type { V2ParsedTeamPlan, V2RuntimeCatalog } from "../shared/types";
-import { FailureNotice, Notice, roleName, runtimeLabel } from "./conversationParts";
-import { describeFailure } from "./failures";
+import {
+  blockedRoles,
+  blockedSentence,
+  ClampedText,
+  FailureNotice,
+  Notice,
+  roleName,
+  runtimeLabel,
+} from "./conversationParts";
+import { featureText, sharedGoal } from "./teamFeatures";
 
 /** Before several models start working: what they will do, which ones, and what they can change. */
 export function TeamPlanCard({
@@ -47,16 +55,9 @@ export function TeamPlanCard({
     );
   }
 
-  const unresolved = plan?.unresolved_roles ?? [];
-  const missing = plan?.missing_providers ?? [];
-  // A role nobody could be found for is listed in both.
-  const blocked = [
-    ...unresolved.map((u) => ({ role: u.role, name: u.token ?? null, reason: u.reason })),
-    ...missing
-      .filter((m) => !unresolved.some((u) => u.role === m.role))
-      .map((m) => ({ role: m.role, name: m.model ? runtimeLabel(catalog, m) : null, reason: m.reason })),
-  ];
-  const isBlocked = (role: string) => blocked.some((b) => b.role === role);
+  const { blocked, accounts, canSignIn } = blockedRoles(catalog, plan ?? {});
+  const goal = sharedGoal(plan?.features ?? []);
+  const isBlocked = (role: string) => blocked.some((b) => b.roles.includes(role));
 
   if (!createError && !error && !plan && !loading) return null;
   return (
@@ -91,7 +92,7 @@ export function TeamPlanCard({
             <Notice
               role="alert"
               actions={
-                missing.length > 0 &&
+                canSignIn &&
                 onOpenAccounts && (
                   <button
                     type="button"
@@ -104,22 +105,32 @@ export function TeamPlanCard({
                 )
               }
             >
-              有模型不能使用，不会换成别的模型
+              {blockedSentence(accounts)}
             </Notice>
           )}
+          {plan.features.length > 0 && (
+            <div className="cv-plan-content">
+              <div className="cv-role">
+                内容
+                {plan.features.length > 1 && <div>{plan.features.length} 项</div>}
+              </div>
+              <div className="cv-plan-scroll" data-plan-content="true" role="group" aria-label="内容" tabIndex={0}>
+                {goal && <ClampedText text={goal} />}
+                <ol className="cv-plan-items" data-numbered={goal ? "true" : undefined}>
+                  {plan.features.map((f, i) => {
+                    const { name, full, isCut } = featureText(f);
+                    return (
+                      <li key={i}>
+                        {!isCut && name}
+                        {full && <ClampedText text={full} />}
+                      </li>
+                    );
+                  })}
+                </ol>
+              </div>
+            </div>
+          )}
           <dl className="cv-facts">
-            {plan.features.length > 0 && (
-              <>
-                <dt>内容</dt>
-                <dd>
-                  <ol className="cv-plan-items">
-                    {plan.features.map((f, i) => (
-                      <li key={i}>{f.title}</li>
-                    ))}
-                  </ol>
-                </dd>
-              </>
-            )}
             <dt>模型</dt>
             <dd className="cv-roles">
               {Object.entries(plan.role_bindings)
@@ -130,9 +141,8 @@ export function TeamPlanCard({
                   </span>
                 ))}
               {blocked.map((b) => (
-                <span key={`blocked:${b.role}`} className="cv-role-blocked" data-preflight-unresolved={b.role}>
-                  <span className="cv-role">{roleName(b.role)}</span> {b.name ? `${b.name}，` : ""}
-                  {describeFailure(b.reason, "不能使用").text}
+                <span key={`blocked:${b.text}`} className="cv-role-blocked" data-preflight-unresolved={b.roles.join(" ")}>
+                  <span className="cv-role">{b.roles.map(roleName).join("、")}</span> {b.text}
                 </span>
               ))}
             </dd>
@@ -143,7 +153,7 @@ export function TeamPlanCard({
               {plan.requires_approval ? "每个任务和最后的发布都要你批准。" : "发布前要你批准。"}
             </dd>
             <dt>上限</dt>
-            <dd>
+            <dd data-plan-limit="true">
               每项最多审查 {plan.max_review_rounds} 轮，每个任务 ${plan.budget_cap_usd}
             </dd>
           </dl>

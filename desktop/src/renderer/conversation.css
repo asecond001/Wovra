@@ -414,7 +414,10 @@
 
 .cv-composer {
   position: relative;
-  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 1;
+  min-height: 0;
   padding: 0 var(--cv-gutter) 8px;
 }
 
@@ -423,11 +426,19 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  width: 100%;
+  min-height: 0;
   max-width: var(--cv-width);
   margin: 0 auto;
 }
 
+/* When room runs out only the plan gives way, and in it only its content. */
+.cv-composer-inner > :not(.cv-plan) {
+  flex-shrink: 0;
+}
+
 .cv-box {
+  position: relative;
   background: var(--surface-raised);
   border: 1px solid var(--border-color);
   border-radius: 16px;
@@ -576,9 +587,15 @@
 
 .cv-mentions {
   right: 0;
-  bottom: calc(100% + 8px);
   left: 0;
-  max-height: min(264px, 34vh);
+}
+
+.cv-mentions[data-side="above"] {
+  bottom: calc(100% + 8px);
+}
+
+.cv-mentions[data-side="below"] {
+  top: calc(100% + 8px);
 }
 
 .cv-menu-item {
@@ -683,14 +700,19 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 40cqh;
-  overflow-y: auto;
+  min-height: 0;
+}
+
+.cv-plan > :not(.cv-plan-body) {
+  flex-shrink: 0;
 }
 
 .cv-plan-body {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
+  min-height: 0;
+  overflow-y: auto;
   padding: 12px;
   background: var(--surface-subtle);
   border-radius: 12px;
@@ -733,9 +755,70 @@
   color: var(--danger-text);
 }
 
+.cv-plan-body > * {
+  flex-shrink: 0;
+}
+
+.cv-plan-body > .cv-plan-content {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-columns: max-content minmax(0, 1fr);
+  flex-shrink: 1;
+  gap: 12px;
+  min-height: 20px;
+  max-height: 32cqh;
+  font-size: 13px;
+}
+
+.cv-plan-content:has(li + li, .cv-clamped) {
+  min-height: 44px;
+}
+
+.cv-plan-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
 .cv-plan-items {
   margin: 0;
   padding-left: 18px;
+}
+
+.cv-plan-items[data-numbered="true"] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  padding: 0;
+  color: var(--fg-muted);
+  list-style: none;
+}
+
+.cv-clamped-text {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.cv-clamped-text[data-open="false"] {
+  display: -webkit-box;
+  overflow: hidden;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.cv-more {
+  min-height: 24px;
+  padding: 0;
+  background: transparent;
+  border-color: transparent;
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.cv-more:hover {
+  text-decoration: underline;
 }
 
 .cv-team {
@@ -756,15 +839,10 @@
 }
 
 .cv-team-goal {
-  display: -webkit-box;
   flex: 1;
   min-width: 0;
-  overflow: hidden;
   font-size: 14px;
   font-weight: 500;
-  overflow-wrap: anywhere;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
 }
 
 .cv-team-head > .cv-muted {
@@ -1128,6 +1206,17 @@
   .cv-tag {
     max-width: 120px;
     padding: 0 4px;
+  }
+}
+
+/* The plan has to be read before it is started, so the greeting and the draft make room for it. */
+@container session (max-height: 560px) {
+  .session-col[data-empty="true"]:has(.cv-plan-body) > .timeline {
+    display: none;
+  }
+
+  .cv-plan ~ .cv-box > textarea[data-input="composer"] {
+    max-height: 96px;
   }
 }
 
