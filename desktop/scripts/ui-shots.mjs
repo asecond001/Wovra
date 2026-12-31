@@ -74,6 +74,28 @@ function fixtures(dir, vars) {
   write(path.join(vars.CLAUDE_CONFIG_DIR, "projects/web/summary.jsonl"), rows.map((row) => json(row)).join("\n") + "\n");
   const email = Buffer.from(json({ email: "qa@wovra.invalid" })).toString("base64url");
   write(path.join(vars.CODEX_HOME, "auth.json"), json({ tokens: { id_token: "qa." + email + ".qa" } }));
+  // Local CLI fixture for one deliberately long reply and one failed turn.
+  const details = Array.from({ length: 10 }, (_, i) =>
+    "### 第 " + (i + 1) + " 组\n\n检查列表缓存、分页与加载状态的边界条件。").join("\n\n");
+  const sample = [
+    "## 回归测试清单", details, "### 断网重试", "文件 `docs/" + "pagination-recovery-".repeat(10) + "guide.md`",
+    "```ts", "const url = '/feed?q=" + "case-".repeat(38) + "';",
+    "for (let page = 1; page <= 12; page++) {", "  await retry(url, page);", "}", "```",
+    "", "最后检查刷新后是否保留阅读位置。",
+  ].join("\n");
+  const standIn = fs.readFileSync(vars.WOVRA_CODEX_BIN, "utf8").replace("case \"$prompt\" in", [
+    'case "$prompt" in',
+    '  *模拟网络中断*) echo "connection failed" >&2; exit 1 ;;',
+    '  *输出完整回归清单*)',
+    `    echo '{"type":"turn.started"}'`,
+    `    cat >"$last_message" <<'REPLY'`,
+    sample,
+    'REPLY',
+    `    echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":800}}'`,
+    '    exit 0 ;;',
+  ].join("\n"));
+  vars.WOVRA_CODEX_BIN = dir + "/codex-fixture";
+  write(vars.WOVRA_CODEX_BIN, standIn, { mode: 0o700 });
   write(path.join(vars.CODEX_HOME, "models_cache.json"), json({
     identity: vars.WOVRA_ACCOUNT, fetched_at: new Date().toISOString(),
     models: ["gpt-5.4", "gpt-5.4-mini"].map((slug) => ({
@@ -263,7 +285,17 @@ async function capture(app) {
         const png = image.toPNG();
         if (png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height) throw new Error("Wrong image size");
         write(path.join(env.SHOTS_OUTPUT, file), png);
-        result.shots.push({ ...info, file });
+        const layout = await js(`(() => {
+          const positions = {};
+          for (const sel of ['.session-col','.timeline-inner','.cv-box','.cv-plan','[data-plan-scope]','[data-team-preflight]', '[data-action="send"]','.cv-mentions','[role="menu"]','.md-code-pre']) {
+            const el = document.querySelector(sel);
+            if (!el) continue;
+            const { x,y,width,height } = el.getBoundingClientRect();
+            positions[sel] = [x,y,width,height,el.scrollWidth,el.scrollHeight].map(Math.round);
+          }
+          return positions;
+        })()`);
+        result.shots.push({ ...info, file, layout });
       } catch (err) {
         result.missing.push({ ...info, reason: String(err) });
         console.warn(mode, name, width, String(err));
@@ -307,9 +339,15 @@ async function capture(app) {
   await scene("landing-1", async () => {
     if (!await has(landing)) {
       await showSettings();
-      await click(tab("appearance"));
-      await click(action("appearance-open-landing"));
+      await click(tab("general") + "," + tab("appearance"));
+      // The new settings put the entry point under Devices.
+      const reopen = action("appearance-open-landing") + "," + action("open-landing-from-settings");
+      if (!await has(reopen)) await click(tab("devices"));
+      await click(reopen);
     }
+    // A resumed setup can open on the last completed step.
+    await see(landing);
+    if (!await has(step(1))) await click('[data-landing-step-tab="1"]');
   }, () => see(step(1)));
   await scene("landing-2", () => click(action("landing-skip-local") + "," + action("landing-go-offline")), () => see(step(2)));
   await scene("landing-3", async () => {
@@ -358,6 +396,9 @@ async function capture(app) {
     await api("v2CreateSession", {
       project_id: news, session_id: blank, title: "新对话", harness: "codex", model: "gpt-5.4", effort: "medium",
     });
+    await api("v2CreateSession", {
+      project_id: news, session_id: "news-team", title: "优化首页加载速度", harness: "codex", model: "gpt-5.4",
+    });
     for (const [name, title, another] of [
       ["CityGuide", "整理周末步行路线", "检查地图标记在不同缩放级别和深色主题下的显示效果"],
       ["PaperTrail", "导出阅读清单", "修复搜索框的中文输入"],
@@ -401,32 +442,81 @@ async function capture(app) {
   ].join("\n\n");
   await scene("long-draft", () => type(longText),
     () => wait(element(composer) + "?.value === " + json(longText), "complete draft"));
+  await scene("long-mention", async () => {}, async () => {
+    await type(longText + "\n@");
+    await see('[data-mention-popover]');
+    await sleep(300);
+  });
+  await safe(() => key("Escape", 27));
   await safe(() => type(""));
 
   for (const [name, text, trigger] of [
-    ["composer-menu", "@", '[data-action="composer-menu"],[data-action="composer-more"]'],
+    ["composer-menu", "@", '[data-action="composer-menu"],[data-action="composer-more"],[data-action="composer-add"]'],
+    ["mention", "@", null],
+    ["file-mention", "@feed", null],
     ["model", "/model ", 'button[data-select="model"],[data-action="select-model"],[data-action="model-picker"]'],
   ]) {
     const menu = '[data-mention-popover],[role="listbox"],[role="menu"],[data-model-picker],[data-composer-menu]';
     await scene(name, async () => {
-      if (await has(trigger)) await click(trigger);
+      if (trigger && await has(trigger)) await click(trigger);
       else await type(text);
     }, () => see(menu));
     await safe(() => key("Escape", 27));
     await safe(() => type(""));
   }
+  await scene("long-reply", async () => {
+    await type("输出完整回归清单，附上重试示例。");
+    await key("Enter", 13);
+    await see('[data-turn-status="completed"] [data-code-lang]', 13000);
+  }, async () => {
+    await js(element('[data-turn-status="completed"] [data-code-lang]') + '.scrollIntoView({block:"end"})');
+    await sleep(160);
+  });
+  await scene("send-failed", async () => {
+    await type("模拟网络中断并验证重试逻辑。");
+    await key("Enter", 13);
+    await see('[data-turn-status="failed"]', 12000);
+  }, () => see('[data-turn-status="failed"] [data-action="resend-turn"]'));
+  await safe(() => select("news-team"));
   const palette = '[data-modal="command-palette"]';
   await scene("search", () => click(action("open-command-palette") + "," + action("open-command-palette-bar")), () => see(palette));
   await safe(() => dismiss("close-command-palette", palette));
 
   const teamMode = '[data-work-mode="team"]';
-  await scene("team-composer", () => click(teamMode),
+  const enableTeam = async () => {
+    if (!await has(teamMode)) await click(action("composer-add"));
+    await click(teamMode);
+  };
+  await scene("team-composer", enableTeam,
     () => see('[data-team-composer-bar],' + teamMode + '[aria-pressed="true"]'));
-  if (await has('[data-work-mode="auto_code"]')) await safe(() => click('[data-work-mode="auto_code"]'));
+  await scene("team-templates", () => click(action("team-template-menu")), () => see('[data-team-template]'));
+  await safe(() => key("Escape", 27));
+  async function plan(text, state = "ok") {
+    await type(text);
+    await sleep(520);
+    await see('[data-team-preflight="' + state + '"]', 4500);
+  }
+  await scene("team-blocked", () => plan("用 ghost-nonexistent 实现分页加载，再用 claude/claude-opus-4-6 审查", "blocked"));
+  await scene("team-plan", () => plan("用 neon 实现文章列表的分页加载，完成后用 codex 审查"));
+  await scene("team-long", () => plan("用 neon 实现以下任务，完成后用 codex 审查。\n" + longText));
+  const steps = ["首次加载", "分页触发", "空列表", "连续触底", "断网重试", "切换订阅源", "缓存失效", "切换主题"];
+  await scene("team-list", () => plan("用 neon 实现以下任务，完成后用 codex 审查。\n" +
+    steps.map((s) => "- 覆盖" + s + "的测试").join("\n")));
+  await scene("team-list-scope", async () => {
+    await js(element("[data-plan-scope]") + '.scrollIntoView({block:"center"})');
+  }, async () => {
+    await js(element("[data-plan-scope]") + '.scrollIntoView({block:"center"})');
+    await sleep(200);
+  });
+  await safe(() => type(""));
+  await safe(() => click(action("team-mode-off") + ',[data-work-mode="auto_code"]'));
   if (storyId) await safe(() => select(storyId));
   for (const id of ["diff", "terminal", "team", "workers"]) {
     await scene(id, async () => {
-      await click(action("toggle-drawer-" + id) + ',[data-tab="' + id + '"]');
+      const trigger = action("toggle-drawer-" + id) + ',[data-tab="' + id + '"]';
+      // Some tabs are only reachable from inside the drawer.
+      if (!await has(trigger) && !await has(drawer)) await click(action("toggle-drawer-diff"));
+      await click(trigger);
       if (id === "diff") {
         await wait(element('[data-panel="diff"],[data-drawer-tab="diff"]') +
           '?.innerText.includes("feed.ts")', "tracked changes", 6000);
@@ -453,12 +543,33 @@ async function capture(app) {
   await scene("approval", async () => {
     await select(blank);
     await api("v2UpdateProject", { project_id: news, sensitivity: "high_sensitivity" });
-    await sleep(350);
+    await sleep(550);
     await type("请检查 feed.ts 中的分页逻辑，补上最后一页的测试。");
     await key("Enter", 13);
     await see(approval, 8000);
-  }, () => see(approval));
+  }, async () => {
+    await see('[data-host="turn-approval-hint"]');
+    await js(element('[data-host="turn-approval-hint"]') + '.scrollIntoView({block:"center"})');
+    await sleep(180);
+  });
   if (await has(approval)) await safe(() => click(action("cancel-turn")));
+  await scene("strict-model", () => click(action("model-picker")), () => see('[data-model-menu]'));
+  await safe(() => key("Escape", 27));
+  await scene("strict-plan", async () => {
+    await enableTeam();
+    await plan("用 codex 实现文章列表的分页加载，完成后用 codex 审查");
+  });
+  await scene("team-approval", async () => {
+    await see('[data-team-preflight="ok"]');
+    await click(action("send"));
+    await see('[data-team-overview]', 6000);
+    await dismiss("close-right-drawer", drawer);
+    await see('[data-team-guide="awaiting_approval"]', 6000);
+  }, () => see('[data-team-guide="awaiting_approval"]'));
+  await safe(async () => {
+    const id = await js('document.querySelector("[data-team-overview]")?.dataset.teamOverview');
+    if (id) await api("v2TeamCancel", id, "Visual review complete");
+  });
   await scene("disconnected", async () => {
     session.setDaemonReconnectPaused(true);
     session.dropEventConnection();
