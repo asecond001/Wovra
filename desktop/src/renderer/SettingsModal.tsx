@@ -16,7 +16,8 @@ import { MemoryPanel, type MemoryForm } from "./MemoryPanel";
 import { Row, Section, Switch } from "./settingsUi";
 import "./settings.css";
 
-/** `appearance` is the former name of `general` and still opens it. `fleet` is the backup page. */
+/** `appearance` is the former name of `general` and still opens it. `fleet` is there only
+ * while shared conversations are read-only here, and opens `devices` otherwise. */
 export type SettingsTab = "general" | "accounts" | "devices" | "memory" | "fleet" | "appearance";
 
 export type Appearance = "light" | "dark" | "system";
@@ -26,7 +27,7 @@ const SETTINGS_NAV: { id: Exclude<SettingsTab, "appearance">; label: string }[] 
   { id: "accounts", label: "账号" },
   { id: "devices", label: "设备" },
   { id: "memory", label: "记忆" },
-  { id: "fleet", label: "备份" },
+  { id: "fleet", label: "共用对话" },
 ];
 
 const APPEARANCES: { id: Appearance; label: string }[] = [
@@ -148,6 +149,26 @@ export function SettingsModal({
     }, 150);
   };
 
+  const readOnly = fleet?.home_mode === "restored_read_only" || fleet?.home_mode === "sealed";
+  const tab =
+    activeTab === "appearance"
+      ? "general"
+      : activeTab === "fleet" && !readOnly
+        ? "devices"
+        : activeTab;
+
+  // Settle on the page shown instead, so that a later change of state does not take it away again.
+  const fellBack = open && fleet !== null && activeTab === "fleet" && !readOnly;
+  useEffect(() => {
+    if (!fellBack) return;
+    onSelectTab("devices");
+    // The entry that had the focus is gone.
+    if (document.activeElement === document.body) {
+      dialogRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fellBack]);
+
   useEffect(() => {
     if (!open) {
       window.clearTimeout(closeTimerRef.current);
@@ -192,15 +213,6 @@ export function SettingsModal({
 
   if (!open) return null;
 
-  const tab = activeTab === "appearance" ? "general" : activeTab;
-  const readOnly = fleet?.home_mode === "restored_read_only" || fleet?.home_mode === "sealed";
-  // Backups hold what is shared between devices, so there is no such page before that is used. It
-  // stays listed while it is open: the banner at the top leads there whatever the state.
-  const showBackup =
-    tab === "fleet" ||
-    readOnly ||
-    (fleet !== null &&
-      (fleet.backup_supported || fleet.home_scope === "remote" || fleet.backups.length > 0));
   const badges: Partial<Record<SettingsTab, number | string>> = {
     devices: deviceRequests ?? homeStatus?.home.pending_pairings.length ?? 0,
     memory: pendingProposals,
@@ -350,7 +362,7 @@ export function SettingsModal({
       >
         <nav className="settings-nav" role="tablist" aria-label="设置分类" aria-orientation="vertical">
           <div className="settings-nav-title">设置</div>
-          {SETTINGS_NAV.filter((item) => item.id !== "fleet" || showBackup).map((item) => (
+          {SETTINGS_NAV.filter((item) => item.id !== "fleet" || readOnly).map((item) => (
             <button
               type="button"
               key={item.id}

@@ -401,12 +401,6 @@
   font-size: 12px;
 }
 
-.set-inline {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .set-actions {
   display: flex;
   flex-wrap: wrap;

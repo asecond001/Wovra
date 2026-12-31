@@ -1719,7 +1719,7 @@ async function closeSettings(page: Page): Promise<void> {
 
 async function openSettings(
   page: Page,
-  tab: "general" | "accounts" | "devices" | "fleet" | "memory"
+  tab: "general" | "accounts" | "devices" | "memory"
 ): Promise<void> {
   if ((await page.count('[data-modal="settings"]')) === 0) {
     await page.click('[data-action="topbar-settings"]');
@@ -3222,7 +3222,7 @@ async function checkM2DevicesAndApprovals(): Promise<void> {
  * 2) Full deterministic UI workflow: Runner fleet (online/stale>30s/offline), multi-engine
  *    adapter capabilities & degradations, offline pinned_runner warning, multi-machine dispatch
  *    showing `routing_reason`, `restored_read_only` host safety banner + ConfirmIsolation,
- *    password-only backup/restore with immediate clear & zero leak, and 6-drill summary.
+ *    backup calls that never return or echo a passphrase, and 6-drill summary.
  */
 async function checkM3FleetAndBackup(): Promise<void> {
   const daemonSupportsM3 = await withDaemon((s) => s.m1.m1Call("m3.fleet.status")).then(
@@ -3232,11 +3232,18 @@ async function checkM3FleetAndBackup(): Promise<void> {
   check("m3 live: wovrad implements m3.fleet.status", daemonSupportsM3);
 
   const page = await Page.open();
-  await openSettings(page, "fleet");
-  await page.until(`document.querySelector('[data-panel="fleet"]')`, "M3 fleet panel open");
+  await openSettings(page, "devices");
+  await page.until(`document.querySelector('[data-panel="devices-pairing"]')`, "devices page open");
 
   if (daemonSupportsM3) {
-    await page.until(`document.querySelector('[data-m3="backup"]')`, "M3 live backup page rendered");
+    equal(
+      "m3 ui: settings offer neither backups nor shared conversations while nothing is wrong",
+      [
+        await page.count('[data-settings-tab="fleet"]'),
+        (await page.text('[data-modal="settings"]')).includes("备份"),
+      ],
+      [0, false]
+    );
     const liveAdapters = await page.js<{ adapters: { id: string }[] }>(`window.wovra.m3ListAdapters()`);
     check("m3 live: m3.adapters.list returns adapters", liveAdapters.adapters.length >= 1, liveAdapters);
 
@@ -3248,6 +3255,22 @@ async function checkM3FleetAndBackup(): Promise<void> {
       `window.wovra.m3VerifyRestore(${JSON.stringify(liveBackup.path)}, "LiveBackupPass#2026")`
     );
     equal("m3 live: m3.backup.verify_restore passes cleanly", [liveVerify.ok, liveVerify.tampered_objects], [true, 0]);
+
+    const wrongPass = "WrongLivePass#7731";
+    const refused = await page.js<string>(
+      `window.wovra.m3VerifyRestore(${JSON.stringify(liveBackup.path)}, "${wrongPass}").then((r) => "RESOLVED:" + JSON.stringify(r), (e) => String(e && e.message || e))`
+    );
+    check(
+      "m3 live: a wrong passphrase opens no backup and is not echoed",
+      !refused.startsWith("RESOLVED") && refused.length > 0 && !refused.includes(wrongPass),
+      refused
+    );
+    const liveListed = await page.js<string>(`window.wovra.m3FleetStatus().then((f) => JSON.stringify(f.backups))`);
+    check(
+      "m3 live: the backup is listed without its passphrase",
+      liveListed.includes(liveBackup.backup_id) && !liveListed.includes("LiveBackupPass#2026"),
+      liveListed
+    );
 
     const liveDrills = await page.js<{ ok: boolean; total_iterations: number; drills: { name: string }[] }>(
       `window.wovra.m3RunDrills(2)`
@@ -3278,6 +3301,8 @@ async function checkM3FleetAndBackup(): Promise<void> {
   const bundleSha2 = "6".repeat(64);
   const mergeCalls: Record<string, unknown>[] = [];
   const isolationCalls: Record<string, unknown>[] = [];
+  const backupCalls: Record<string, unknown>[] = [];
+  let failBackup = "";
   const sim = {
     home_mode: "restored_read_only" as "active" | "restored_read_only" | "sealed",
     home_scope: "remote" as "local" | "remote",
@@ -3457,6 +3482,7 @@ async function checkM3FleetAndBackup(): Promise<void> {
       case "m3.task.list":
         return { tasks: sim.tasks };
       case "m3.backup.create": {
+        backupCalls.push({ ...params });
         const b = {
           backup_id: "bak-e2e-01",
           path: "/tmp/wovra-e2e-backup.wvbak",
@@ -3469,6 +3495,8 @@ async function checkM3FleetAndBackup(): Promise<void> {
         return b;
       }
       case "m3.backup.verify_restore":
+        if (failBackup) throw new Error(failBackup);
+        backupCalls.push({ ...params });
         return {
           ok: true,
           home_mode: "restored_read_only",
@@ -3529,6 +3557,11 @@ async function checkM3FleetAndBackup(): Promise<void> {
     );
     await globalRo.click('[data-action="m3-open-fleet"]');
     await globalRo.until(`document.querySelector('[data-panel="fleet"]')`, "open-fleet button switches to fleet");
+    equal(
+      "m3 ui: shared conversations are listed under their own name while read-only",
+      await globalRo.text('[data-settings-tab="fleet"] > span:first-child'),
+      "共用对话"
+    );
     await globalRo.close();
 
     sim.home_mode = "sealed";
@@ -3545,9 +3578,25 @@ async function checkM3FleetAndBackup(): Promise<void> {
       ],
       [0, 1]
     );
+    await globalSealed.click('[data-action="m3-open-fleet"]');
+    await globalSealed.until(
+      `document.querySelector('[data-host="m3-home-mode-alert"][data-m3-home-mode="sealed"]')`,
+      "sealed page"
+    );
+    const sealedText = await globalSealed.text('[data-host="m3-home-mode-alert"]');
+    check(
+      "m3 ui: a sealed copy says another device took over and that it is read-only",
+      ["另一台设备接管", "只能查看"].every((t) => sealedText.includes(t)),
+      sealedText
+    );
+    await globalSealed.click('[data-action="m3-change-home"]');
+    await globalSealed.until(`document.querySelector('[data-modal="landing"]')`, "choice of where conversations are kept");
+    check("m3 ui: a sealed copy leads to the choice of another device", true);
     await globalSealed.close();
     sim.home_mode = "restored_read_only";
 
+    await page.until(`document.querySelector('[data-settings-tab="fleet"]')`, "shared conversations listed");
+    await page.click('[data-settings-tab="fleet"]');
     await page.until(
       `document.querySelector('[data-host="m3-home-mode-alert"][data-m3-home-mode="restored_read_only"]')`,
       "M3 restored_read_only host alert"
@@ -3559,7 +3608,7 @@ async function checkM3FleetAndBackup(): Promise<void> {
       [
         (await page.text('[data-m3="origin-home-id"]')).trim(),
         (await page.text('[data-host="m3-home-mode-alert"]')).includes("只能查看"),
-        await page.count('[data-panel="fleet"] pre, [data-panel="fleet"] [data-action="copy-reactivation-commands"]'),
+        await page.count('[data-panel="fleet"] pre, [data-panel="fleet"] button, [data-panel="fleet"] input'),
       ],
       ["home-old-mac", true, 0]
     );
@@ -3663,93 +3712,56 @@ async function checkM3FleetAndBackup(): Promise<void> {
       (await merge("task-m3-2", candSha2, targetSha2, bundleSha2)).includes("ERR_CAS_CONFLICT")
     );
 
-    // 6. P1-8: Remote Home (`backup_supported: false`) disables desktop backup & shows CLI/VPS guidance
-    await page.until(`document.querySelector('[data-m3="backup-unsupported"]')`, "remote backup unsupported notice");
+    // 6. With the copy usable again, the open page gives way to the devices and stays away.
+    await page.until(
+      `document.querySelector('[data-panel="devices-pairing"]') && !document.querySelector('[data-settings-tab="fleet"]')`,
+      "devices instead of shared conversations"
+    );
     equal(
-      "m3 ui: a remote Home offers no backup here and says where to make one",
+      "m3 ui: shared conversations open the devices page once nothing is read-only, and keep the focus in settings",
       [
-        await page.count('[data-action="m3-create-backup"]'),
-        await page.count('[data-m3-input="backup-passphrase"]'),
-        (await page.text('[data-m3="backup-unsupported"]')).includes("请在那台设备上备份"),
+        await page.count('[data-panel="fleet"]'),
+        await page.js<boolean>(`document.querySelector('[data-settings-tab="devices"]')?.getAttribute("aria-selected") === "true"`),
+        await page.js<boolean>(`Boolean(document.activeElement?.closest('[data-modal="settings"]'))`),
       ],
-      [0, 0, true]
+      [0, true, true]
     );
 
-    // Switch to local Home (`backup_supported: true`) -> encrypted backup & restore works cleanly
+    // Backups have no page; the calls behind them stay as careful with passphrases as before.
     sim.home_scope = "local";
     sim.backup_supported = true;
-    await page.until(
-      `!document.querySelector('[data-m3="backup-unsupported"]') && document.querySelector('[data-m3-input="backup-passphrase"]')?.disabled === false`,
-      "local backup enabled"
+    const secret = "IpcBackupPass#8842";
+    backupCalls.length = 0;
+    const made = await page.js<string>(`window.wovra.m3CreateBackup(${JSON.stringify(secret)}).then((r) => JSON.stringify(r))`);
+    const tested = await page.js<string>(
+      `window.wovra.m3VerifyRestore("/tmp/wovra-e2e-backup.wvbak", ${JSON.stringify(secret)}).then((r) => JSON.stringify(r))`
     );
-
-    // Encrypted backup & restore verification (password fields, immediate clear, zero leak)
     equal(
-      "m3 ui: backup and restore passphrase inputs are type=password",
-      await page.js<string[]>(`[
-        document.querySelector('[data-m3-input="backup-passphrase"]').type,
-        document.querySelector('[data-m3-input="restore-passphrase"]').type
-      ]`),
-      ["password", "password"]
-    );
-    const uiSecret = "UiBackupPass#8842";
-    await page.click('[data-m3-input="backup-passphrase"]');
-    await page.type(uiSecret);
-    await page.click('[data-action="m3-create-backup"]');
-    await page.until(`document.querySelector('[data-m3-backup="bak-e2e-01"]')`, "backup listed");
-    equal(
-      "m3 ui: backup passphrase is cleared immediately and never leaked to DOM",
+      "m3 ipc: backup and check hand the passphrase to wovrad only and never return it",
       [
-        await page.value('[data-m3-input="backup-passphrase"]'),
-        await page.js<boolean>(`document.body.innerText.includes(${JSON.stringify(uiSecret)})`),
+        backupCalls,
+        made.includes("bak-e2e-01"),
+        JSON.parse(tested).ok,
+        (made + tested).includes(secret),
+        await page.js<boolean>(`document.documentElement.outerHTML.includes(${JSON.stringify(secret)})`),
       ],
-      ["", false]
-    );
-
-    await page.click('[data-m3-backup="bak-e2e-01"] [data-action="m3-use-backup-path"]');
-    await page.click('[data-m3-input="restore-passphrase"]');
-    await page.type(uiSecret);
-    await page.click('[data-action="m3-verify-restore"]');
-    await page.until(`document.querySelector('[data-m3="restore-verify-result"][data-ok="true"]')`, "restore verify result");
-    equal(
-      "m3 ui: restore passphrase cleared and the result shown",
       [
-        await page.value('[data-m3-input="restore-passphrase"]'),
-        (await page.text('[data-m3="restore-verify-result"]')).includes("备份完整"),
-        await page.js<boolean>(`document.body.innerText.includes(${JSON.stringify(uiSecret)})`),
-      ],
-      ["", true, false]
+        [{ passphrase: secret }, { backup_path: "/tmp/wovra-e2e-backup.wvbak", passphrase: secret }],
+        true,
+        true,
+        false,
+        false,
+      ]
     );
-
-    // The page is listed only once conversations are shared between devices, but opens regardless.
-    const listed = `document.querySelector('[data-settings-tab="fleet"]')`;
-    sim.home_mode = "active";
-    sim.backup_supported = false;
-    sim.backups = [];
-    await page.until(`document.querySelector('[data-m3="backup-unsupported"]')`, "nothing to back up yet");
-    equal(
-      "m3 ui: the open backup page stays usable and listed before devices are connected",
-      [
-        await page.text('[data-m3="backup-unsupported"]'),
-        await page.js<boolean>(`${listed}?.getAttribute("aria-selected") === "true"`),
-      ],
-      ["配对其他设备后才能备份", true]
+    failBackup = `ERR_BACKUP_FAILED: cannot open with ${secret}`;
+    const scrubbed = await page.js<string>(
+      `window.wovra.m3VerifyRestore("/tmp/wovra-e2e-backup.wvbak", ${JSON.stringify(secret)}).then(() => "RESOLVED", (e) => String(e && e.message || e))`
     );
-    await page.click('[data-settings-tab="general"]');
-    await page.until(`document.querySelector('[data-panel="general"]') && !${listed}`, "backup page not listed");
-    check("m3 ui: settings do not list backups before devices are connected", true);
-    for (const [name, change] of [
-      ["a local copy that can be backed up", { backup_supported: true }],
-      ["conversations kept on another device", { home_scope: "remote" }],
-      ["a restored copy", { home_mode: "restored_read_only" }],
-      ["a sealed copy", { home_mode: "sealed" }],
-    ] as [string, Partial<typeof sim>][]) {
-      Object.assign(sim, { home_mode: "active", home_scope: "local", backup_supported: false });
-      await page.until(`!${listed}`, "backup page not listed");
-      Object.assign(sim, change);
-      await page.until(listed, `backup page listed for ${name}`);
-      check(`m3 ui: settings list backups for ${name}`, true);
-    }
+    check(
+      "m3 ipc: a failed check does not echo the passphrase",
+      scrubbed.includes("[REDACTED]") && !scrubbed.includes(secret),
+      scrubbed
+    );
 
     // 5. 6 failure drills summary
     equal(
