@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   CreateTaskInput,
   DemoMode,
@@ -22,6 +22,9 @@ import {
   taskRuntime,
   VERIFICATIONS,
 } from "./runtime";
+import { collectTeamGraphIds, isTeamManagedGraph } from "./teamState";
+
+export { collectTeamGraphIds, isTeamManagedGraph };
 
 const EFFORT_LABELS: Record<string, string> = {
   none: "无",
@@ -134,6 +137,7 @@ export function WorkersPanel({
   project,
   catalog,
   form,
+  teamGraphIds,
   onForm,
   onSelect,
   onCreate,
@@ -156,6 +160,8 @@ export function WorkersPanel({
   project: V2Project | null;
   catalog: V2RuntimeCatalog | null;
   form: TaskForm;
+  /** Graph IDs owned by multi-agent teams, excluded from standalone tasks. */
+  teamGraphIds?: ReadonlySet<string>;
   onForm: (form: TaskForm) => void;
   onSelect: (graphId: string) => void;
   onCreate: (input: CreateTaskInput) => Promise<boolean>;
@@ -167,10 +173,68 @@ export function WorkersPanel({
   onInspectDiff: (diff: DiffSource) => void;
 }) {
   const [showCreateForm, setShowCreateForm] = useState(false);
-  const shown = summary && detail?.id === summary.id ? detail : null;
-  const notStarted = !!shown && !shown.started && summary?.status === "running";
-  const graphTitle = summary?.title || "未命名任务";
-  const hasTasks = graphs.length > 0 || pending.length > 0 || overview.pending_graph_total > 0;
+  const [discoveredTeamGraphIds, setDiscoveredTeamGraphIds] = useState<Set<string>>(() => new Set());
+  const projectId = project?.project_id ?? null;
+  const graphSignature = useMemo(
+    () => `${graphs.map((g) => g.id).join(",")}|${pending.map((g) => g.id).join(",")}`,
+    [graphs, pending]
+  );
+
+  // When host does not supply `teamGraphIds`, discover team-owned graph IDs from team workers
+  // and pending team approvals for the current project (never guessing by title prefix).
+  useEffect(() => {
+    if (teamGraphIds !== undefined || !projectId) return;
+    let cancelled = false;
+    const discover = async () => {
+      try {
+        const [teamsRes, approvalsRes] = await Promise.all([
+          window.wovra.v2TeamList({ project_id: projectId, limit: 20 }).catch(() => null),
+          window.wovra.v2ListApprovals(false).catch(() => null),
+        ]);
+        if (cancelled) return;
+        const activeTeams = (teamsRes?.teams ?? []).slice(0, 12);
+        const detailResults = await Promise.all(
+          activeTeams.map((t) => window.wovra.v2TeamGet(t.team_id).catch(() => null))
+        );
+        if (cancelled) return;
+        const workers = detailResults.flatMap((r) => r?.workers ?? []);
+        const approvals = approvalsRes?.approvals ?? [];
+        setDiscoveredTeamGraphIds((prev) => {
+          const next = collectTeamGraphIds({ workers, approvals, previous: prev });
+          if (next.size === prev.size) return prev;
+          return next;
+        });
+      } catch {
+        // Ignore unavailable team endpoints (e.g. paired-remote mode).
+      }
+    };
+    void discover();
+    return () => {
+      cancelled = true;
+    };
+  }, [teamGraphIds, projectId, graphSignature]);
+
+  const effectiveTeamGraphIds = teamGraphIds ?? discoveredTeamGraphIds;
+  const visibleGraphs = useMemo(
+    () => graphs.filter((g) => !isTeamManagedGraph(g, effectiveTeamGraphIds)),
+    [graphs, effectiveTeamGraphIds]
+  );
+  const visiblePending = useMemo(
+    () => pending.filter((g) => !isTeamManagedGraph(g, effectiveTeamGraphIds)),
+    [pending, effectiveTeamGraphIds]
+  );
+  const hiddenPendingCount = pending.length - visiblePending.length;
+  const visiblePendingTotal = Math.max(
+    visiblePending.length,
+    overview.pending_graph_total - hiddenPendingCount
+  );
+  const visibleSummary =
+    summary && !isTeamManagedGraph(summary, effectiveTeamGraphIds) ? summary : null;
+  const shown = visibleSummary && detail?.id === visibleSummary.id ? detail : null;
+  const notStarted = !!shown && !shown.started && visibleSummary?.status === "running";
+  const graphTitle = visibleSummary?.title || "未命名任务";
+  const hasTasks =
+    visibleGraphs.length > 0 || visiblePending.length > 0 || visiblePendingTotal > 0;
 
   const handleCreateTask = async (input: CreateTaskInput): Promise<boolean> => {
     const ok = await onCreate(input);
@@ -193,26 +257,26 @@ export function WorkersPanel({
         />
       )}
 
-      {overview.pending_graph_total > 0 && (
+      {visiblePendingTotal > 0 && (
         <>
           <div className="wv-sec">
             <h3>待处理</h3>
             <span className="wv-count" data-tone="warn">
-              {overview.pending_graph_total}
+              {visiblePendingTotal}
             </span>
           </div>
           <div className="wv-list wv-scrollable" role="listbox" aria-label="待处理任务">
-            {pending.map((g) => (
+            {visiblePending.map((g) => (
               <GraphRow
                 key={g.id}
                 graph={g}
                 pending
-                selected={g.id === summary?.id}
+                selected={g.id === visibleSummary?.id}
                 onSelect={onSelect}
               />
             ))}
           </div>
-          {pending.length < overview.pending_graph_total && !morePending.done && (
+          {visiblePending.length < visiblePendingTotal && !morePending.done && (
             <button
               type="button"
               className="wv-btn wv-wide"
@@ -231,8 +295,8 @@ export function WorkersPanel({
           <div className="wv-sec">
             <h3>任务列表</h3>
             <span className="wv-count">
-              {graphs.length}
-              {graphs.length > 0 && !more.done ? "+" : ""}
+              {visibleGraphs.length}
+              {visibleGraphs.length > 0 && !more.done ? "+" : ""}
             </span>
             <button
               type="button"
@@ -257,11 +321,16 @@ export function WorkersPanel({
             />
           )}
           <div className="wv-list wv-scrollable" role="listbox" aria-label="任务列表">
-            {graphs.map((g) => (
-              <GraphRow key={g.id} graph={g} selected={g.id === summary?.id} onSelect={onSelect} />
+            {visibleGraphs.map((g) => (
+              <GraphRow
+                key={g.id}
+                graph={g}
+                selected={g.id === visibleSummary?.id}
+                onSelect={onSelect}
+              />
             ))}
           </div>
-          {graphs.length > 0 && !more.done && (
+          {visibleGraphs.length > 0 && !more.done && (
             <button
               type="button"
               className="wv-btn wv-wide"
@@ -275,22 +344,22 @@ export function WorkersPanel({
         </>
       )}
 
-      {summary && (
+      {visibleSummary && (
         <>
           <div className="wv-sec">
             <h3>任务详情</h3>
           </div>
-          <div className="wv-card wv-stack" data-active-graph={summary.id}>
+          <div className="wv-card wv-stack" data-active-graph={visibleSummary.id}>
             <div className="wv-card-head">
               <div className="wv-title">{graphTitle}</div>
-              <StatusPill status={notStarted ? "not_started" : summary.status} />
+              <StatusPill status={notStarted ? "not_started" : visibleSummary.status} />
             </div>
-            {(summary.target_ref || shown?.combo_test_cmd) && (
+            {(visibleSummary.target_ref || shown?.combo_test_cmd) && (
               <dl className="wv-kv">
-                {summary.target_ref && (
+                {visibleSummary.target_ref && (
                   <>
                     <dt>目标分支</dt>
-                    <dd className="wv-mono">{summary.target_ref}</dd>
+                    <dd className="wv-mono">{visibleSummary.target_ref}</dd>
                   </>
                 )}
                 {shown && (
@@ -304,9 +373,9 @@ export function WorkersPanel({
               </dl>
             )}
 
-            {!summary.workspace_bound && (
+            {!visibleSummary.workspace_bound && (
               <div className="host-note" data-host="unbound">
-                此任务属于目录 {summary.repo_path ?? "未知"}，当前仅可查看
+                此任务属于目录 {visibleSummary.repo_path ?? "未知"}，当前仅可查看
               </div>
             )}
             {!shown && <div className="wv-note">正在加载详情</div>}
@@ -320,7 +389,7 @@ export function WorkersPanel({
             )}
             {shown?.nodes.map((n) => (
               <NodeCard
-                key={`${summary.id}/${n.id}`}
+                key={`${visibleSummary.id}/${n.id}`}
                 graph={shown}
                 node={n}
                 busy={busy}
@@ -331,12 +400,12 @@ export function WorkersPanel({
             ))}
 
             <div className="wv-actions">
-              {notStarted && summary.workspace_bound && (
+              {notStarted && visibleSummary.workspace_bound && (
                 <button
                   type="button"
                   className="wv-btn wv-primary"
                   disabled={busy}
-                  onClick={() => onStart(summary.id)}
+                  onClick={() => onStart(visibleSummary.id)}
                 >
                   启动 {graphTitle}
                 </button>
@@ -346,9 +415,12 @@ export function WorkersPanel({
                 className="wv-btn"
                 data-action="verify"
                 disabled={
-                  busy || !summary.workspace_bound || isActive(summary) || isPublished(summary)
+                  busy ||
+                  !visibleSummary.workspace_bound ||
+                  isActive(visibleSummary) ||
+                  isPublished(visibleSummary)
                 }
-                onClick={() => onVerify(summary.id)}
+                onClick={() => onVerify(visibleSummary.id)}
               >
                 {shown && !shown.combo_test_cmd
                   ? `生成「${graphTitle}」候选`

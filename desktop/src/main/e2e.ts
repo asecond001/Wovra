@@ -7095,8 +7095,8 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
     );
     check("phase6: real multi-agent review loop (R1 CHANGES_REQUESTED -> R2 PASS) reached awaiting_integration", true);
 
-    // P1 #5: TeamWorkersDrawer shows overall team status separately from member status,
-    // provides actionable inspect/jump buttons, never embeds an approval button, and jumps to HostBar.
+    // P1 #1 & P2 #4: TeamWorkersDrawer displays overall team status as "等待你批准发布" separately
+    // from member status, hides "查看批准" when onViewApproval is omitted, and never embeds approve buttons.
     const drawerOverallAudit = await page.js<{
       overallStatus: string | null;
       overallText: string;
@@ -7114,17 +7114,14 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       };
     })()`);
     check(
-      "phase6 (P1 #5): TeamWorkersDrawer displays overall team status separately with jump-to-approval and zero in-drawer approve buttons",
+      "phase6 (P1 #1 & P2 #4): TeamWorkersDrawer shows 等待你批准发布, omits 查看批准 without callback, and embeds zero approve buttons",
       drawerOverallAudit.overallStatus === "awaiting_integration" &&
-        drawerOverallAudit.overallText.includes("待合并") &&
+        drawerOverallAudit.overallText.includes("等待你批准发布") &&
         drawerOverallAudit.hasInspectBtn &&
-        drawerOverallAudit.hasJumpApprovalBtn &&
+        !drawerOverallAudit.hasJumpApprovalBtn &&
         drawerOverallAudit.approveButtonsInsideDrawer === 0,
       drawerOverallAudit
     );
-    await page.click('[data-team-drawer] [data-action="team-drawer-jump-approval"]');
-    const jumpedToHostBar = await page.js<boolean>(`Boolean(document.activeElement?.closest(".host-stack"))`);
-    equal("phase6 (P1 #5): clicking 查看批准 in TeamWorkersDrawer focuses HostBar", jumpedToHostBar, true);
 
     // Select Reviewer worker tab in right drawer so structured Review JSON (verdict + P1/P2 findings) renders!
     await page.until(
@@ -7487,6 +7484,63 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       `document.querySelector('[data-team-overview="${authTeamRes.team.team_id}"] [data-team-guide="awaiting_auth"]')`,
       "awaiting_auth guide rendered on overview card"
     );
+
+    // P1 #2: "去对话处理" focuses the card when the team is in the current conversation,
+    // and hides when viewing another conversation without onOpenTeamConversation callback.
+    if (await page.js<boolean>(`Boolean(document.querySelector('[data-right-drawer="true"] [data-tab="team"]'))`)) {
+      await page.click('[data-right-drawer="true"] [data-tab="team"]');
+    } else {
+      await page.click('[data-action="toggle-drawer-team"]');
+    }
+    await page.until(`document.querySelector('[data-team-drawer="true"]')`, "team drawer opened");
+    await page.js(`(() => {
+      const sel = document.querySelector('[data-select="team-run"]');
+      if (!sel) return;
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;
+      setter.call(sel, ${JSON.stringify(authTeamRes.team.team_id)});
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await page.until(
+      `document.querySelector('[data-team-drawer] [data-team-overall-status="awaiting_auth"]')`,
+      "drawer selected awaiting_auth team"
+    );
+    await page.until(
+      `document.querySelector('[data-team-drawer] [data-action="team-drawer-focus-overview"]')`,
+      "去对话处理 button shown in same conversation"
+    );
+    await page.click('[data-team-drawer] [data-action="team-drawer-focus-overview"]');
+    const focusedOverviewInSame = await page.js<boolean>(
+      `Boolean(document.activeElement?.closest('[data-team-overview="${authTeamRes.team.team_id}"]'))`
+    );
+    equal(
+      "phase6 (P1 #2): clicking 去对话处理 in same conversation focuses TeamOverviewCard",
+      focusedOverviewInSame,
+      true
+    );
+    if (!(await page.js<boolean>(`Boolean(document.querySelector('[data-action="sidebar-new-chat"]'))`))) {
+      await page.click('[data-action="toggle-sidebar"]');
+      await page.until(`document.querySelector('[data-action="sidebar-new-chat"]')`, "sidebar opened");
+    }
+    await page.click('[data-action="sidebar-new-chat"]');
+    await page.until(
+      `document.querySelector('[data-active-session]')?.dataset.activeSession !== ${JSON.stringify(sessionId)}`,
+      "switched to other conversation"
+    );
+    await page.until(
+      `!document.querySelector('[data-team-drawer] [data-action="team-drawer-focus-overview"]')`,
+      "去对话处理 hidden across conversations when callback omitted"
+    );
+    equal(
+      "phase6 (P1 #2): 去对话处理 hides in another conversation when onOpenTeamConversation is omitted",
+      await page.count('[data-team-drawer] [data-action="team-drawer-focus-overview"]'),
+      0
+    );
+    await page.click(`[data-session-id="${sessionId}"]`);
+    await page.until(
+      `document.querySelector('[data-active-session="${sessionId}"]') && Boolean(document.querySelector('[data-team-drawer] [data-action="team-drawer-focus-overview"]'))`,
+      "returned to team conversation and 去对话处理 restored"
+    );
+
     const resumed = await page.js<{ preflight_ok: boolean; team: { status: string } }>(
       `window.wovra.v2TeamResume({
         team_id: ${JSON.stringify(authTeamRes.team.team_id)},
@@ -7494,6 +7548,36 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       })`
     );
     equal("phase6: explicit role rebind via v2.team.resume passes preflight", resumed.preflight_ok, true);
+
+    // P1 #3: Team-managed graph (identified via worker.active_graph_id) must NOT appear in Tasks panel.
+    let activeTeamGraphId = "";
+    await eventually(
+      "resumed team worker active_graph_id",
+      async () => {
+        const res = await page.js<{ workers: { active_graph_id: string | null }[] }>(
+          `window.wovra.v2TeamGet(${JSON.stringify(authTeamRes.team.team_id)})`
+        );
+        activeTeamGraphId = res.workers.find((w) => w.active_graph_id)?.active_graph_id ?? "";
+        return activeTeamGraphId !== "";
+      },
+      10_000
+    ).catch(() => undefined);
+    if (activeTeamGraphId) {
+      await openDrawer(page, "workers");
+      await page.until(
+        `!document.querySelector('[data-graph="${activeTeamGraphId}"]') && !document.querySelector('[data-pending-graph="${activeTeamGraphId}"]')`,
+        "team-managed graph hidden from Tasks panel"
+      );
+      equal(
+        "phase6 (P1 #3): team-managed graph is excluded from Tasks list and pending tasks",
+        [
+          await page.count(`[data-graph="${activeTeamGraphId}"]`),
+          await page.count(`[data-pending-graph="${activeTeamGraphId}"]`),
+        ],
+        [0, 0]
+      );
+    }
+
     const cancelled = await page.js<{ team: { status: string } }>(
       `window.wovra.v2TeamCancel(${JSON.stringify(authTeamRes.team.team_id)}, "e2e cancel verification")`
     );

@@ -21,6 +21,7 @@ import {
   classifyWorkerMessage,
   clearSteerDraftIfVersion,
   clearTemplateDraftIfMatching,
+  collectTeamGraphIds,
   computeWorkerMessagesFetchStart,
   countActiveTeamWorkers,
   countReviewFindings,
@@ -36,6 +37,7 @@ import {
   inspectRebindSelections,
   isPendingInputActionRequiredError,
   isScopedResponseFresh,
+  isTeamManagedGraph,
   isWorkerEventForActiveProject,
   listTeamsWithFrameFallback,
   MAX_REVIEW_FINDINGS_DISPLAY,
@@ -50,6 +52,7 @@ import {
   rebindComboKey,
   resolveSelectedTeamId,
   sha256HexBytes,
+  TEAM_STATUS_META,
   teamIntegrationCandidateKey,
   teamStoreReducer,
   upsertTeamInList,
@@ -1942,4 +1945,39 @@ test("teamState guards paired-remote, validates templates & IPC args, and maps u
     missing_providers: [],
   });
   assert.match(summary ?? "", /不会自动替换模型/);
+});
+
+test("isTeamManagedGraph & collectTeamGraphIds identify team-owned graphs without guessing by title", () => {
+  assert.equal(TEAM_STATUS_META.awaiting_integration.label, "等待你批准发布");
+
+  const wActive = mockWorker({ worker_id: "w-a", active_graph_id: "graph-team-1" });
+  const wCleared = mockWorker({ worker_id: "w-a", active_graph_id: null });
+  const teamIds1 = collectTeamGraphIds({
+    workers: [wActive],
+    approvals: [
+      { graph_id: "graph-team-2", team_id: "team-1" },
+      { graph_id: "graph-user-1", team_id: null },
+    ],
+  });
+  assert.equal(isTeamManagedGraph({ id: "graph-team-1" }, teamIds1), true);
+  assert.equal(isTeamManagedGraph({ id: "graph-team-2" }, teamIds1), true);
+  assert.equal(isTeamManagedGraph({ id: "graph-user-1" }, teamIds1), false);
+
+  // Monotonic cache remembers observed team graph IDs even after active_graph_id clears to null.
+  const teamIds2 = collectTeamGraphIds({ workers: [wCleared], previous: teamIds1 });
+  assert.equal(isTeamManagedGraph({ id: "graph-team-1" }, teamIds2), true);
+
+  // Backend owner.team_id or direct team_id is authoritative even with an empty set.
+  assert.equal(
+    isTeamManagedGraph({ id: "graph-backend-owned", owner: { team_id: "team-9" } }),
+    true
+  );
+  assert.equal(
+    isTeamManagedGraph({ id: "graph-backend-direct", team_id: "team-10" }),
+    true
+  );
+  assert.equal(
+    isTeamManagedGraph({ id: "graph-user-with-lead-title", owner: { team_id: null } }, teamIds2),
+    false
+  );
 });

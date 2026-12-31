@@ -69,8 +69,14 @@ export interface TeamWorkersDrawerProps {
   onDeleteTemplate: (templateId: string, projectId: string) => Promise<boolean>;
   onInspectIntegrationDiff: (team: V2TeamRun) => void;
   onInspectWorkspaceDiff: () => void;
-  onJumpToHostBar?: () => void;
+  onViewApproval?: (teamId: string, kind: "strict" | "integration") => void;
+  onOpenTeamConversation?: (teamId: string) => void;
   onStatus: (text: string) => void;
+}
+
+function findTeamOverviewCard(teamId: string): HTMLElement | null {
+  const cards = Array.from(document.querySelectorAll<HTMLElement>("[data-team-overview]"));
+  return cards.find((el) => el.dataset.teamOverview === teamId) ?? null;
 }
 
 export function TeamWorkersDrawer({
@@ -106,7 +112,8 @@ export function TeamWorkersDrawer({
   onDeleteTemplate,
   onInspectIntegrationDiff,
   onInspectWorkspaceDiff,
-  onJumpToHostBar,
+  onViewApproval,
+  onOpenTeamConversation,
   onStatus,
 }: TeamWorkersDrawerProps) {
   const [steerDrafts, setSteerDrafts] = useState<Record<string, VersionedSteerDraft>>({});
@@ -257,27 +264,41 @@ export function TeamWorkersDrawer({
     return featureNameUnder(activeTeam.goal, activeTeam.features[idx], idx);
   }, [activeTeam, activeWorker?.feature_id]);
 
-  const jumpToHostBar = () => {
-    if (onJumpToHostBar) {
-      onJumpToHostBar();
+  const [teamInCurrentConversation, setTeamInCurrentConversation] = useState(false);
+
+  useEffect(() => {
+    const teamId = activeTeam?.team_id ?? null;
+    if (!teamId) {
+      setTeamInCurrentConversation(false);
       return;
     }
-    const target =
-      document.querySelector<HTMLElement>(".host-stack button:not(:disabled)") ??
-      document.querySelector<HTMLElement>(".host-stack [tabindex]") ??
-      document.querySelector<HTMLElement>(".host-stack");
-    target?.scrollIntoView({ block: "nearest" });
-    target?.focus();
+    const check = () => {
+      setTeamInCurrentConversation(Boolean(findTeamOverviewCard(teamId)));
+    };
+    check();
+    const root = document.querySelector(".workbench-canvas") ?? document.body;
+    const observer = new MutationObserver(check);
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-active-session", "data-team-overview"],
+    });
+    return () => observer.disconnect();
+  }, [activeTeam?.team_id]);
+
+  const handleOpenTeamConversation = (teamId: string) => {
+    const card = findTeamOverviewCard(teamId);
+    if (card) {
+      card.scrollIntoView({ block: "center", behavior: "auto" });
+      const btn = card.querySelector<HTMLElement>("button:not(:disabled)");
+      (btn ?? card).focus();
+      return;
+    }
+    onOpenTeamConversation?.(teamId);
   };
 
-  const focusTeamOverview = (teamId: string) => {
-    const cards = Array.from(document.querySelectorAll<HTMLElement>("[data-team-overview]"));
-    const card = cards.find((el) => el.dataset.teamOverview === teamId);
-    if (!card) return;
-    card.scrollIntoView({ block: "center", behavior: "auto" });
-    const btn = card.querySelector<HTMLElement>("button:not(:disabled)");
-    (btn ?? card).focus();
-  };
+  const canOpenTeamConversation = teamInCurrentConversation || Boolean(onOpenTeamConversation);
 
   const canSteer = Boolean(
     activeWorker &&
@@ -452,63 +473,71 @@ export function TeamWorkersDrawer({
             {activeTeam.status === "awaiting_approval" && (
               <div className="team-overall-action">
                 <span>需在顶部批准后继续</span>
-                <button
-                  type="button"
-                  className="primary v2-xs-btn"
-                  data-action="team-drawer-jump-approval"
-                  onClick={jumpToHostBar}
-                >
-                  查看批准
-                </button>
+                {onViewApproval && (
+                  <button
+                    type="button"
+                    className="primary v2-xs-btn"
+                    data-action="team-drawer-jump-approval"
+                    onClick={() => onViewApproval(activeTeam.team_id, "strict")}
+                  >
+                    查看批准
+                  </button>
+                )}
               </div>
             )}
             {activeTeam.status === "awaiting_integration" && (
               <div className="team-overall-action">
-                <span>候选变更已就绪，请审阅并在顶部批准</span>
+                <span>结果已就绪，请先查看变更</span>
                 <div className="team-overview-actions">
                   <button
                     type="button"
-                    className="ghost v2-xs-btn"
+                    className={onViewApproval ? "ghost v2-xs-btn" : "primary v2-xs-btn"}
                     data-action="team-drawer-inspect-integration"
                     onClick={() => onInspectIntegrationDiff(activeTeam)}
                   >
                     查看变更
                   </button>
-                  <button
-                    type="button"
-                    className="primary v2-xs-btn"
-                    data-action="team-drawer-jump-approval"
-                    onClick={jumpToHostBar}
-                  >
-                    查看批准
-                  </button>
+                  {onViewApproval && (
+                    <button
+                      type="button"
+                      className="primary v2-xs-btn"
+                      data-action="team-drawer-jump-approval"
+                      onClick={() => onViewApproval(activeTeam.team_id, "integration")}
+                    >
+                      查看批准
+                    </button>
+                  )}
                 </div>
               </div>
             )}
             {activeTeam.status === "awaiting_user" && (
               <div className="team-overall-action">
                 <span>等待你在对话中确认</span>
-                <button
-                  type="button"
-                  className="primary v2-xs-btn"
-                  data-action="team-drawer-focus-overview"
-                  onClick={() => focusTeamOverview(activeTeam.team_id)}
-                >
-                  去对话处理
-                </button>
+                {canOpenTeamConversation && (
+                  <button
+                    type="button"
+                    className="primary v2-xs-btn"
+                    data-action="team-drawer-focus-overview"
+                    onClick={() => handleOpenTeamConversation(activeTeam.team_id)}
+                  >
+                    去对话处理
+                  </button>
+                )}
               </div>
             )}
             {activeTeam.status === "awaiting_auth" && (
               <div className="team-overall-action">
                 <span>部分成员需要登录或更换账号</span>
-                <button
-                  type="button"
-                  className="primary v2-xs-btn"
-                  data-action="team-drawer-focus-overview"
-                  onClick={() => focusTeamOverview(activeTeam.team_id)}
-                >
-                  去对话处理
-                </button>
+                {canOpenTeamConversation && (
+                  <button
+                    type="button"
+                    className="primary v2-xs-btn"
+                    data-action="team-drawer-focus-overview"
+                    onClick={() => handleOpenTeamConversation(activeTeam.team_id)}
+                  >
+                    去对话处理
+                  </button>
+                )}
               </div>
             )}
           </div>

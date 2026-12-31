@@ -1,4 +1,6 @@
 import type {
+  GraphSummary,
+  V2Approval,
   V2MissingProviderDetail,
   V2ParsedTeamPlan,
   V2PendingInputAction,
@@ -45,7 +47,7 @@ export const TEAM_STATUS_META: Record<
   running: { label: "运行中", tone: "running", active: true, terminal: false },
   stopping: { label: "停止中", tone: "warn", active: false, terminal: false },
   awaiting_user: { label: "待确认", tone: "warn", active: false, terminal: false },
-  awaiting_integration: { label: "待合并", tone: "warn", active: false, terminal: false },
+  awaiting_integration: { label: "等待你批准发布", tone: "warn", active: false, terminal: false },
   completed: { label: "已完成", tone: "ok", active: false, terminal: true },
   paused: { label: "已暂停", tone: "idle", active: false, terminal: false },
   failed: { label: "失败", tone: "danger", active: false, terminal: true },
@@ -2068,6 +2070,60 @@ export function describeTeamError(err: unknown): string {
     return `存在未识别的模型配置，请明确指定可用模型 (${raw})`;
   }
   return raw;
+}
+
+export type TeamOwnedGraphCandidate = Pick<GraphSummary, "id"> & {
+  owner?: { team_id?: string | null } | null;
+  team_id?: string | null;
+};
+
+/**
+ * Collects graph IDs owned by multi-agent teams from backend worker & approval records.
+ * Passing `previous` preserves observed IDs across completion/cancellation when `wovrad`
+ * clears `worker.active_graph_id` to `null`.
+ */
+export function collectTeamGraphIds(opts: {
+  workers?: readonly Pick<V2TeamWorker, "active_graph_id">[];
+  approvals?: readonly Pick<V2Approval, "graph_id" | "team_id">[];
+  previous?: ReadonlySet<string>;
+}): Set<string> {
+  const ids = new Set<string>(opts.previous ?? []);
+  for (const w of opts.workers ?? []) {
+    if (typeof w.active_graph_id === "string" && w.active_graph_id.trim().length > 0) {
+      ids.add(w.active_graph_id.trim());
+    }
+  }
+  for (const a of opts.approvals ?? []) {
+    if (
+      typeof a.team_id === "string" &&
+      a.team_id.trim().length > 0 &&
+      typeof a.graph_id === "string" &&
+      a.graph_id.trim().length > 0
+    ) {
+      ids.add(a.graph_id.trim());
+    }
+  }
+  return ids;
+}
+
+/**
+ * Returns true when a task graph is owned/managed by a multi-agent team rather than
+ * a standalone user task. Checks backend ownership fields first (`owner.team_id` / `team_id`)
+ * and falls back to `teamGraphIds` collected from team worker & approval records.
+ * Never guesses by title prefix.
+ */
+export function isTeamManagedGraph(
+  graph: TeamOwnedGraphCandidate | null | undefined,
+  teamGraphIds?: ReadonlySet<string>
+): boolean {
+  if (!graph) return false;
+  if (typeof graph.team_id === "string" && graph.team_id.trim().length > 0) {
+    return true;
+  }
+  if (typeof graph.owner?.team_id === "string" && graph.owner.team_id.trim().length > 0) {
+    return true;
+  }
+  return Boolean(teamGraphIds?.has(graph.id));
 }
 
 /**

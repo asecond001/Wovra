@@ -245,12 +245,12 @@ const diffHighlightPlugin = ViewPlugin.fromClass(
   { decorations: (v) => v.decorations }
 );
 
-function normalizeDiffTitle(raw: string): string {
-  const cleaned = raw
+function normalizeDiffTitle(raw: string, stripStatusSuffix = false): string {
+  let cleaned = raw
     .trim()
     .replace(/[（(]\s*读取不完整\s*[）)]/g, "")
-    .replace(/[（(]\s*跟踪变更未在\s*unified\s*diff\s*展示\s*[）)]/gi, "（部分变更未显示）")
-    .replace(/跟踪变更未在\s*unified\s*diff\s*展示/gi, "部分变更未显示")
+    .replace(/[（(]\s*跟踪变更未在\s*unified\s*diff\s*展示\s*[）)]/gi, stripStatusSuffix ? "" : "（部分变更未显示）")
+    .replace(/跟踪变更未在\s*unified\s*diff\s*展示/gi, stripStatusSuffix ? "" : "部分变更未显示")
     .replace(/^变更\s*Diff\s*查看器$/i, "变更")
     .replace(/变更\s*Diff\s*查看器/gi, "变更")
     .replace(/工作区\s*Diff/gi, "项目变更")
@@ -259,6 +259,9 @@ function normalizeDiffTitle(raw: string): string {
     .replace(/变更\s*Diff/gi, "变更")
     .replace(/\s*Diff$/i, "变更")
     .trim();
+  if (stripStatusSuffix) {
+    cleaned = cleaned.replace(/[（(]\s*部分变更未显示\s*[）)]/g, "").trim();
+  }
   if (!cleaned || cleaned === "Diff") {
     return "变更";
   }
@@ -597,8 +600,13 @@ export function CodeMirrorDiffViewer({
     else if (c.right > s.right) strip.scrollLeft += c.right - s.right + 14;
   }, [currentFileLine]);
 
-  const displayTitle = normalizeDiffTitle(title);
   const displayOutdated = outdated ? normalizeOutdatedText(outdated) : null;
+  const showIncompleteBanner = !displayOutdated && (Boolean(warning) || state !== "complete");
+  const bannerHasRetry =
+    showIncompleteBanner &&
+    ((Boolean(onLoadFull) && state !== "complete") ||
+      (!onLoadFull && Boolean(onRefreshWorkspaceDiff)));
+  const displayTitle = normalizeDiffTitle(title, showIncompleteBanner);
   const hasBothSections = useMemo(() => {
     let staged = false;
     let unstaged = false;
@@ -682,7 +690,7 @@ export function CodeMirrorDiffViewer({
               {filterMode === "file" ? "全部文件" : "仅看当前文件"}
             </button>
           )}
-          {onRefreshWorkspaceDiff && (
+          {onRefreshWorkspaceDiff && !bannerHasRetry && (
             <button
               type="button"
               className="wv-btn wv-sm"
@@ -897,8 +905,9 @@ export function CodeMirrorDiffViewer({
           ) : trackedStatusShort.length > 0 || totalChangedCount > untrackedTotalCount ? (
             <div className="wv-diff-empty" data-diff-tracked-summary="true">
               <strong>
-                另有 {Math.max(trackedStatusShort.length, totalChangedCount - untrackedTotalCount)}{" "}
-                项变更未展示差异
+                {showIncompleteBanner
+                  ? `变更文件（${Math.max(trackedStatusShort.length, totalChangedCount - untrackedTotalCount)}）`
+                  : `另有 ${Math.max(trackedStatusShort.length, totalChangedCount - untrackedTotalCount)} 项变更未展示差异`}
               </strong>
               <ul className="diff-untracked-list">
                 {trackedStatusShort.map((line) => (
