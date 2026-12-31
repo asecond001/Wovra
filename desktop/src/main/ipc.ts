@@ -66,6 +66,8 @@ export const testHooks: {
   m3Call?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
   /** Gets the checked sign-in address instead of the browser. */
   openLoginPage?: (url: string) => void;
+  /** Optional override for `v2.pty.spawn`, e.g. simulating PTY unavailability in fallback E2E. */
+  ptySpawn?: (input: unknown) => Promise<unknown>;
 } = {};
 
 /** Every channel checks its sender and argument count before the handler sees anything. */
@@ -691,9 +693,11 @@ export function registerIpcHandlers(): void {
   );
 
   handle("wovra:v2:presenceStatus", 0, () => callV2("v2.presence.status"));
-  handle("wovra:v2:ptySpawn", 1, (input) =>
-    withDaemon((s) => s.exec.m1Call("v2.pty.spawn", v.v2PtySpawn(input), MINUTE))
-  );
+  handle("wovra:v2:ptySpawn", 1, async (input) => {
+    const validated = v.v2PtySpawn(input);
+    if (testHooks.ptySpawn) return testHooks.ptySpawn(validated);
+    return withDaemon((s) => s.exec.m1Call("v2.pty.spawn", validated, MINUTE));
+  });
   handle("wovra:v2:ptyAttach", 2, (ptyId, projectId) =>
     withDaemon((s) =>
       s.exec.m1Call("v2.pty.attach", {

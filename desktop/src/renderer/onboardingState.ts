@@ -1106,6 +1106,9 @@ export function describeOnboardingError(err: unknown): string {
   if (raw.includes("ERR_HOME_MODE_NEEDS_RELAUNCH")) {
     return `已保存远程连接设置，重启应用后生效 (${raw})`;
   }
+  if (raw.includes("ERR_ROLE_MODE_CONFLICT")) {
+    return `当前目录已启用本机同步服务，无法直接切换为连接另一台设备 (${raw})`;
+  }
   if (raw.includes("ERR_REMOTE_HOME_FINGERPRINT")) {
     return `远程设备证书指纹格式无效或与配对信息不一致 (${raw})`;
   }

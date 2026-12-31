@@ -152,8 +152,8 @@ function readXtermTheme(host: HTMLElement) {
 export function TerminalPanel({
   terminal,
   ptys,
-  workspaceDir: _workspaceDir,
-  worktreeDir: _worktreeDir,
+  workspaceDir,
+  worktreeDir,
   projectId,
   projectName,
 }: {
@@ -195,7 +195,7 @@ export function TerminalPanel({
 
   const writtenCharsRef = useRef(0);
 
-  // Half a command typed for one project must not be sent to another.
+  // Half a command typed for one project or worktree must not be sent to another.
   useEffect(() => {
     setInput("");
     setPtyInput("");
@@ -203,6 +203,10 @@ export function TerminalPanel({
     setPtyUnavailable(false);
     setFallbackSafe(false);
   }, [projectId]);
+
+  useEffect(() => {
+    setInput("");
+  }, [worktreeDir]);
 
   useLayoutEffect(() => {
     if (fallbackSafe && outRef.current) {
@@ -417,7 +421,11 @@ export function TerminalPanel({
   };
 
   return (
-    <div className="wv terminal-pane" data-terminal-engine="xterm">
+    <div
+      className="wv terminal-pane"
+      data-terminal-engine="xterm"
+      data-terminal-cwd={worktreeDir ?? workspaceDir}
+    >
       <div className="terminal-bar">
         <div className="wv-term-title">
           <span className="wv-term-name">{projectName ?? "终端"}</span>

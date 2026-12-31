@@ -5,7 +5,15 @@ import type {
   V2OnboardingStatus,
 } from "../shared/types";
 import { useIme } from "./ime";
-import { describeOnboardingError } from "./onboardingState";
+import {
+  applyParsedRemoteOffer,
+  describeOnboardingError,
+  formatSecurityCode,
+  parsePairingOfferPayload,
+  planLocalHomeSave,
+  type ParsedPairingOfferDraft,
+  type RemoteTargetFormValues,
+} from "./onboardingState";
 
 export interface LandingFlowProps {
   open: boolean;
@@ -14,6 +22,13 @@ export interface LandingFlowProps {
   canDismiss: boolean;
   /** Optional explicit starting step when returning to Landing (e.g. from Import Wizard). */
   initialStep?: 1 | 2 | 3;
+  /**
+   * Optional explicit entry mode:
+   * - `"onboarding"`: 3-step first-run flow.
+   * - `"storage"`: direct "对话保存在哪里" switcher (used when opened from Settings → 设备 → 更改).
+   * When omitted, completed dismissible sessions without an explicit `initialStep` default to `"storage"`.
+   */
+  mode?: "onboarding" | "storage";
   onboarding: V2OnboardingStatus | null;
   homeStatus: V2HomeStatus | null;
   reduceMotion: boolean;
@@ -53,6 +68,7 @@ export function LandingFlow({
   modalSessionId,
   canDismiss,
   initialStep,
+  mode,
   onboarding,
   homeStatus,
   reduceMotion,
@@ -69,6 +85,10 @@ export function LandingFlow({
   onDismiss,
   onStatus,
 }: LandingFlowProps) {
+  const [viewMode, setViewMode] = useState<"onboarding" | "storage">(() => {
+    if (mode) return mode;
+    return onboarding?.completed && canDismiss && !initialStep ? "storage" : "onboarding";
+  });
   const [step, setStep] = useState<1 | 2 | 3>(() => {
     if (initialStep) return initialStep;
     const raw = onboarding?.current_step ?? 1;
@@ -92,6 +112,24 @@ export function LandingFlow({
   const [emailCode, setEmailCode] = useState("");
   const [callbackUrl, setCallbackUrl] = useState("");
 
+  // Step 2 secondary remote pairing & Settings "storage" bidirectional switch
+  const currentHomeMode = homeStatus?.home_mode ?? onboarding?.home_mode ?? null;
+  const isPairedRemote = homeStatus?.daemon_role_mode === "paired-remote";
+  const isCurrentlyRemote = currentHomeMode === "remote_self_hosted_home" || isPairedRemote;
+  const localChoice = (onboarding?.home_modes ?? []).find(
+    (c) => c.home_mode === "local_embedded_home"
+  );
+  const localUnavailable = isPairedRemote || (localChoice !== undefined && !localChoice.available);
+
+  const [remoteOpen, setRemoteOpen] = useState(false);
+  const [storageChoice, setStorageChoice] = useState<"local_embedded_home" | "remote_self_hosted_home">(
+    () => (isCurrentlyRemote ? "remote_self_hosted_home" : "local_embedded_home")
+  );
+  const storageDirtyRef = useRef(false);
+  const [pairingOfferPaste, setPairingOfferPaste] = useState("");
+  const [parsedOffer, setParsedOffer] = useState<ParsedPairingOfferDraft | null>(null);
+  const [remoteTarget, setRemoteTarget] = useState<RemoteTargetFormValues | null>(null);
+
   const ime = useIme();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeTimerRef = useRef(0);
@@ -113,6 +151,12 @@ export function LandingFlow({
     if (mountedRef.current && busyOpRef.current === op) {
       setBusy(false);
     }
+  }, []);
+
+  const clearRemoteDraft = useCallback(() => {
+    setPairingOfferPaste("");
+    setParsedOffer(null);
+    setRemoteTarget(null);
   }, []);
 
   const clearStep1Sensitive = useCallback(
@@ -140,6 +184,22 @@ export function LandingFlow({
   }, []);
 
   useEffect(() => {
+    if (mode) {
+      setViewMode(mode);
+      return;
+    }
+    if (onboarding?.auth_mode === "uninitialized") {
+      setViewMode("onboarding");
+      setStep(1);
+    }
+  }, [mode, onboarding?.auth_mode]);
+
+  useEffect(() => {
+    if (!open || storageDirtyRef.current) return;
+    setStorageChoice(isCurrentlyRemote ? "remote_self_hosted_home" : "local_embedded_home");
+  }, [open, isCurrentlyRemote]);
+
+  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -151,11 +211,15 @@ export function LandingFlow({
 
   useEffect(() => {
     if (!open) return;
+    if (viewMode === "storage") {
+      onStatusRef.current("对话保存在哪里");
+      return;
+    }
     const meta = STEP_META.find((m) => m.step === step);
     if (meta) {
       onStatusRef.current(`引导 ${meta.step}/3 · ${meta.label}`);
     }
-  }, [open, step]);
+  }, [open, step, viewMode]);
 
   const finishWithMotion = useCallback(
     (cb: (sessionId: number) => void) => {
@@ -392,10 +456,141 @@ export function LandingFlow({
     try {
       const current = await ensureLocalReady();
       if (!mountedRef.current || !current) return;
+      setRemoteOpen(false);
+      clearRemoteDraft();
       setStep(3);
     } catch (err) {
       if (!mountedRef.current) return;
       reportError("无法继续", err);
+    } finally {
+      endBusyOp(op);
+    }
+  };
+
+  const handleParsePairingOffer = () => {
+    setError(null);
+    setNotice(null);
+    const parsed = parsePairingOfferPayload(pairingOfferPaste);
+    if (!parsed.ok) {
+      setParsedOffer(null);
+      setRemoteTarget(null);
+      setError({ summary: "配对码无法识别", detail: parsed.error });
+      return;
+    }
+    storageDirtyRef.current = true;
+    const replaced = applyParsedRemoteOffer(parsed.data, homeStatus?.remote?.target);
+    setParsedOffer(parsed.data);
+    setRemoteTarget(replaced);
+  };
+
+  const canConnectRemote = Boolean(
+    parsedOffer &&
+      remoteTarget &&
+      !parsedOffer.requiresDeviceId &&
+      remoteTarget.deviceId.trim().length > 0 &&
+      remoteTarget.homeCertFp.trim().length > 0
+  );
+
+  const handleConnectRemote = async () => {
+    if (!canConnectRemote || !remoteTarget) return;
+    const op = beginBusyOp();
+    setError(null);
+    setNotice(null);
+    try {
+      if (!onboarding || onboarding.auth_mode === "uninitialized") {
+        const skipped = await window.wovra.v2OnboardingSkipLocal({ continue_setup: true });
+        if (!mountedRef.current) return;
+        onOnboardingChange(skipped);
+      }
+      const trimmedDeviceId = remoteTarget.deviceId.trim();
+      const trimmedFp = remoteTarget.homeCertFp.trim().toLowerCase();
+      const trimmedRelay = remoteTarget.relayUrl.trim();
+      const trimmedCa = remoteTarget.relayCaPem.trim();
+      const nextOb = await window.wovra.v2OnboardingSetHomeMode({
+        home_mode: "remote_self_hosted_home",
+        remote: {
+          device_id: trimmedDeviceId,
+          ...(remoteTarget.displayName.trim()
+            ? { display_name: remoteTarget.displayName.trim() }
+            : {}),
+          ...(remoteTarget.lanAddr.trim() ? { lan_addr: remoteTarget.lanAddr.trim() } : {}),
+          ...(trimmedRelay ? { relay_url: trimmedRelay } : {}),
+          ...(trimmedCa ? { relay_ca_pem: trimmedCa } : {}),
+          allow_insecure_loopback: remoteTarget.allowInsecureLoopback,
+          home_cert_fp: trimmedFp,
+        },
+      });
+      if (!mountedRef.current) return;
+      onOnboardingChange(nextOb);
+      const refreshedHome = await onRefreshHome();
+      if (!mountedRef.current) return;
+      const targetName = remoteTarget.displayName.trim() || "另一台设备";
+      clearRemoteDraft();
+      storageDirtyRef.current = false;
+      const needsRelaunch = refreshedHome?.home_activation.state === "needs_relaunch";
+      if (viewMode === "onboarding") {
+        setRemoteOpen(false);
+        if (needsRelaunch) {
+          setNotice(`已连接「${targetName}」，重启应用后生效`);
+        }
+        setStep(3);
+      } else {
+        setStorageChoice("remote_self_hosted_home");
+        setNotice(
+          needsRelaunch
+            ? `已切换到「${targetName}」，重启应用后生效`
+            : `已切换到「${targetName}」`
+        );
+        onStatus(`已切换到「${targetName}」`);
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      reportError("连接另一台设备失败", err);
+    } finally {
+      endBusyOp(op);
+    }
+  };
+
+  const handleSwitchToLocal = async () => {
+    if (localUnavailable) return;
+    const op = beginBusyOp();
+    setError(null);
+    setNotice(null);
+    try {
+      if (!onboarding || onboarding.auth_mode === "uninitialized") {
+        const skipped = await window.wovra.v2OnboardingSkipLocal({ continue_setup: true });
+        if (!mountedRef.current) return;
+        onOnboardingChange(skipped);
+      }
+      // Preserve existing relay settings untouched (`relayIntent: "unchanged"`).
+      const plan = planLocalHomeSave({
+        currentHomeStatus: homeStatus,
+        lanAccess: homeStatus?.lan_access ?? false,
+        relayIntent: "unchanged",
+        relayUrl: homeStatus?.relay?.url ?? "",
+        relayCaPem: "",
+        relayLoopback: homeStatus?.relay?.allow_insecure_loopback ?? false,
+        relayAutostart: homeStatus?.autostart ?? false,
+      });
+      const nextOb = await window.wovra.v2OnboardingSetHomeMode(plan.setModeInput);
+      if (!mountedRef.current) return;
+      if (viewMode === "storage" && !nextOb.completed) {
+        const completedOb = await window.wovra.v2OnboardingComplete();
+        if (!mountedRef.current) return;
+        onOnboardingChange(completedOb);
+      } else {
+        onOnboardingChange(nextOb);
+      }
+      await onRefreshHome();
+      if (!mountedRef.current) return;
+      clearRemoteDraft();
+      storageDirtyRef.current = false;
+      setStorageChoice("local_embedded_home");
+      setNotice("已切回这台电脑");
+      onStatus("已切回这台电脑");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      reportError("切回这台电脑失败", err);
     } finally {
       endBusyOp(op);
     }
@@ -426,15 +621,105 @@ export function LandingFlow({
 
   const accountExpired = onboarding?.account?.session === "expired";
   const showSignInControls = !onboarding?.account || accountExpired || reloginRequested;
+  const savedRemoteTarget = homeStatus?.remote?.target ?? null;
+  const savedRemoteCode = savedRemoteTarget
+    ? formatSecurityCode(savedRemoteTarget.home_cert_fp)
+    : "";
+
+  const renderRemotePairingBox = (consequencePrefix: string) => (
+    <div className="landing-remote-box" data-landing-remote="true">
+      <div className="landing-remote-input-row">
+        <textarea
+          rows={3}
+          className="landing-remote-textarea"
+          data-input="landing-remote-offer"
+          aria-label="配对码"
+          placeholder="粘贴另一台设备生成的配对码"
+          value={pairingOfferPaste}
+          onChange={(e) => {
+            setPairingOfferPaste(e.target.value);
+            if (parsedOffer || remoteTarget) {
+              setParsedOffer(null);
+              setRemoteTarget(null);
+            }
+          }}
+          {...ime.handlers}
+        />
+        <div className="landing-inline-actions">
+          <button
+            type="button"
+            data-action="landing-parse-offer"
+            disabled={busy || !pairingOfferPaste.trim()}
+            onClick={handleParsePairingOffer}
+          >
+            识别配对码
+          </button>
+        </div>
+      </div>
+
+      {parsedOffer && remoteTarget && (
+        <div
+          className="landing-remote-preview"
+          data-remote-preview="true"
+          data-remote-target-device={remoteTarget.deviceId}
+          data-remote-target-lan={remoteTarget.lanAddr}
+          data-remote-target-relay={remoteTarget.relayUrl}
+        >
+          {parsedOffer.requiresDeviceId ? (
+            <>
+              <div className="landing-remote-meta-row">
+                <span className="v2-muted-note">核对码</span>
+                <code
+                  className="landing-security-code"
+                  data-remote-security-code={parsedOffer.securityCode}
+                >
+                  {parsedOffer.securityCode}
+                </code>
+              </div>
+              <div
+                className="landing-banner warn"
+                role="alert"
+                data-remote-missing-device="true"
+              >
+                请在另一台设备上重新生成配对码
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="landing-remote-meta-row">
+                <span className="v2-muted-note">设备名称</span>
+                <strong data-remote-device-name="true">
+                  {remoteTarget.displayName || "另一台设备"}
+                </strong>
+              </div>
+              <div className="landing-remote-meta-row">
+                <span className="v2-muted-note">核对码</span>
+                <code
+                  className="landing-security-code"
+                  data-remote-security-code={parsedOffer.securityCode}
+                >
+                  {parsedOffer.securityCode}
+                </code>
+              </div>
+              <div className="v2-muted-note" data-remote-consequence="true">
+                {consequencePrefix}「{remoteTarget.displayName || "另一台设备"}」上的项目和对话，这台电脑上的记录不会被删除。请确认核对码与另一台设备一致。
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div
       className={`landing-overlay ${closing ? "is-closing" : ""}`}
       data-modal="landing"
-      data-landing-step={step}
+      data-landing-view={viewMode}
+      data-landing-step={viewMode === "onboarding" ? step : undefined}
       role="dialog"
       aria-modal="true"
-      aria-label="首次使用引导"
+      aria-label={viewMode === "storage" ? "对话保存在哪里" : "首次使用引导"}
     >
       <div ref={dialogRef} className="landing-card" tabIndex={-1}>
         <header className="landing-head">
@@ -446,29 +731,35 @@ export function LandingFlow({
             <strong>Wovra</strong>
           </div>
 
-          <nav className="landing-stepper" aria-label="引导步骤">
-            {STEP_META.map((item) => {
-              const active = step === item.step;
-              const done = step > item.step;
-              return (
-                <button
-                  key={item.step}
-                  type="button"
-                  className={`landing-step-pill ${active ? "active" : ""} ${done ? "done" : ""}`}
-                  data-landing-step-tab={item.step}
-                  aria-current={active ? "step" : undefined}
-                  onClick={() => {
-                    setError(null);
-                    setNotice(null);
-                    setStep(item.step);
-                  }}
-                >
-                  <span className="landing-step-num">{done ? "✓" : item.step}</span>
-                  <span className="landing-step-label">{item.label}</span>
-                </button>
-              );
-            })}
-          </nav>
+          {viewMode === "onboarding" && (
+            <nav className="landing-stepper" aria-label="引导步骤">
+              {STEP_META.map((item) => {
+                const active = step === item.step;
+                const done = step > item.step;
+                return (
+                  <button
+                    key={item.step}
+                    type="button"
+                    className={`landing-step-pill ${active ? "active" : ""} ${done ? "done" : ""}`}
+                    data-landing-step-tab={item.step}
+                    aria-current={active ? "step" : undefined}
+                    onClick={() => {
+                      setError(null);
+                      setNotice(null);
+                      if (item.step !== 2) {
+                        setRemoteOpen(false);
+                        clearRemoteDraft();
+                      }
+                      setStep(item.step);
+                    }}
+                  >
+                    <span className="landing-step-num">{done ? "✓" : item.step}</span>
+                    <span className="landing-step-label">{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          )}
 
           <div className="landing-head-actions">
             {hasHostApproval && onJumpToHostBar && (
@@ -486,8 +777,8 @@ export function LandingFlow({
                 type="button"
                 className="icon-button"
                 data-action="close-landing"
-                aria-label="关闭引导"
-                title="关闭引导"
+                aria-label="关闭"
+                title="关闭"
                 onClick={() => finishWithMotion(onDismiss)}
               >
                 <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
@@ -545,8 +836,97 @@ export function LandingFlow({
             </div>
           )}
 
+          {/* Direct storage switch view (opened from Settings -> Devices -> 更改 after onboarding) */}
+          {viewMode === "storage" && (
+            <section className="landing-section" data-storage-switcher="true">
+              <div className="landing-hero">
+                <h1>对话保存在哪里</h1>
+              </div>
+
+              <div
+                className="landing-storage-grid"
+                role="radiogroup"
+                aria-label="对话保存位置"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={storageChoice === "local_embedded_home"}
+                  data-home-mode-card="local_embedded_home"
+                  disabled={busy || localUnavailable}
+                  className={`landing-storage-card ${
+                    storageChoice === "local_embedded_home" ? "active" : ""
+                  }`}
+                  onClick={() => {
+                    storageDirtyRef.current = true;
+                    setError(null);
+                    setNotice(null);
+                    setStorageChoice("local_embedded_home");
+                  }}
+                >
+                  <div className="landing-storage-card-head">
+                    <strong>这台电脑</strong>
+                    {!isCurrentlyRemote && (
+                      <span className="state-pill ok" data-current-home="true">
+                        当前使用
+                      </span>
+                    )}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={storageChoice === "remote_self_hosted_home"}
+                  data-home-mode-card="remote_self_hosted_home"
+                  disabled={busy}
+                  className={`landing-storage-card ${
+                    storageChoice === "remote_self_hosted_home" ? "active" : ""
+                  }`}
+                  onClick={() => {
+                    storageDirtyRef.current = true;
+                    setError(null);
+                    setNotice(null);
+                    setStorageChoice("remote_self_hosted_home");
+                  }}
+                >
+                  <div className="landing-storage-card-head">
+                    <strong>另一台设备</strong>
+                    {isCurrentlyRemote && (
+                      <span className="state-pill ok" data-current-home="true">
+                        当前使用
+                      </span>
+                    )}
+                  </div>
+                  {isCurrentlyRemote && savedRemoteTarget && (
+                    <div className="landing-storage-card-meta">
+                      <span>{savedRemoteTarget.display_name || "已连接设备"}</span>
+                      {savedRemoteCode && (
+                        <code className="landing-security-code">{savedRemoteCode}</code>
+                      )}
+                    </div>
+                  )}
+                </button>
+              </div>
+
+              {storageChoice === "local_embedded_home" && isCurrentlyRemote && (
+                <div className="landing-panel-card" data-switch-local-consequence="true">
+                  <div className="v2-muted-note">
+                    切回这台电脑后，将改用本机保存的项目和对话，另一台设备上的记录不会被删除。
+                  </div>
+                </div>
+              )}
+
+              {storageChoice === "remote_self_hosted_home" && (
+                <div className="landing-panel-card">
+                  {renderRemotePairingBox("切换后将连接")}
+                </div>
+              )}
+            </section>
+          )}
+
           {/* Step 1: Sign in */}
-          {step === 1 && (
+          {viewMode === "onboarding" && step === 1 && (
             <section className="landing-section" data-step-content="1">
               <div className="landing-hero">
                 <h1>登录一个账号</h1>
@@ -777,41 +1157,72 @@ export function LandingFlow({
             </section>
           )}
 
-          {/* Step 2: Open a project */}
-          {step === 2 && (
+          {/* Step 2: Open a project (with secondary entry to connect another device) */}
+          {viewMode === "onboarding" && step === 2 && (
             <section className="landing-section" data-step-content="2">
-              <div className="landing-hero">
-                <h1>打开一个项目</h1>
-              </div>
+              {!remoteOpen ? (
+                <>
+                  <div className="landing-hero">
+                    <h1>打开一个项目</h1>
+                  </div>
 
-              <div className="landing-panel-card landing-action-card">
-                <div className="landing-quickstart-actions">
-                  <button
-                    type="button"
-                    className="primary"
-                    data-action="landing-open-project"
-                    disabled={busy}
-                    onClick={() => void onAddProject()}
-                  >
-                    打开项目
-                  </button>
-                  {onOpenImportWizard && (
+                  <div className="landing-panel-card landing-action-card">
+                    <div className="landing-quickstart-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        data-action="landing-open-project"
+                        disabled={busy}
+                        onClick={() => void onAddProject()}
+                      >
+                        打开项目
+                      </button>
+                      {onOpenImportWizard && (
+                        <button
+                          type="button"
+                          data-action="landing-open-import"
+                          disabled={busy}
+                          onClick={() => onOpenImportWizard()}
+                        >
+                          导入历史对话
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="landing-secondary-link-row">
                     <button
                       type="button"
-                      data-action="landing-open-import"
+                      className="ghost"
+                      data-action="landing-open-remote"
                       disabled={busy}
-                      onClick={() => onOpenImportWizard()}
+                      onClick={() => {
+                        setError(null);
+                        setNotice(null);
+                        clearRemoteDraft();
+                        setRemoteOpen(true);
+                      }}
                     >
-                      导入历史对话
+                      使用另一台设备上的对话
                     </button>
-                  )}
-                </div>
-              </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="landing-hero">
+                    <h1>连接另一台设备</h1>
+                  </div>
+
+                  <div className="landing-panel-card">
+                    {renderRemotePairingBox("连接后将使用")}
+                  </div>
+                </>
+              )}
             </section>
           )}
 
           {/* Step 3: Start */}
-          {step === 3 && (
+          {viewMode === "onboarding" && step === 3 && (
             <section className="landing-section" data-step-content="3">
               <div className="landing-hero">
                 <h1>准备就绪</h1>
@@ -845,7 +1256,38 @@ export function LandingFlow({
 
         <footer className="landing-foot">
           <div className="landing-foot-right">
-            {step === 1 && (
+            {viewMode === "storage" && storageChoice === "local_embedded_home" && isCurrentlyRemote && (
+              <button
+                type="button"
+                className="primary"
+                data-action="landing-switch-local"
+                disabled={busy || localUnavailable}
+                onClick={() => void handleSwitchToLocal()}
+              >
+                {busy ? "切换中" : "切回这台电脑"}
+              </button>
+            )}
+            {viewMode === "storage" && storageChoice === "local_embedded_home" && !isCurrentlyRemote && (
+              <button
+                type="button"
+                className="primary"
+                onClick={() => finishWithMotion(onDismiss)}
+              >
+                完成
+              </button>
+            )}
+            {viewMode === "storage" && storageChoice === "remote_self_hosted_home" && (
+              <button
+                type="button"
+                className="primary"
+                data-action="landing-connect-remote"
+                disabled={busy || !canConnectRemote}
+                onClick={() => void handleConnectRemote()}
+              >
+                {busy ? "连接中" : "连接"}
+              </button>
+            )}
+            {viewMode === "onboarding" && step === 1 && (
               <button
                 type="button"
                 className={canSignIn ? "ghost" : "primary"}
@@ -856,7 +1298,7 @@ export function LandingFlow({
                 跳过登录
               </button>
             )}
-            {step === 2 && (
+            {viewMode === "onboarding" && step === 2 && !remoteOpen && (
               <button
                 type="button"
                 className="ghost"
@@ -867,7 +1309,18 @@ export function LandingFlow({
                 {busy ? "处理中" : "继续"}
               </button>
             )}
-            {step === 3 && (
+            {viewMode === "onboarding" && step === 2 && remoteOpen && (
+              <button
+                type="button"
+                className="primary"
+                data-action="landing-connect-remote"
+                disabled={busy || !canConnectRemote}
+                onClick={() => void handleConnectRemote()}
+              >
+                {busy ? "连接中" : "连接"}
+              </button>
+            )}
+            {viewMode === "onboarding" && step === 3 && (
               <button
                 type="button"
                 className="primary"
@@ -880,7 +1333,17 @@ export function LandingFlow({
             )}
           </div>
           <div className="landing-foot-left">
-            {step === 1 && (
+            {viewMode === "storage" && (
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy}
+                onClick={() => finishWithMotion(onDismiss)}
+              >
+                取消
+              </button>
+            )}
+            {viewMode === "onboarding" && step === 1 && (
               <button
                 type="button"
                 className="ghost"
@@ -891,7 +1354,23 @@ export function LandingFlow({
                 跳过引导
               </button>
             )}
-            {step > 1 && (
+            {viewMode === "onboarding" && step === 2 && remoteOpen && (
+              <button
+                type="button"
+                className="ghost"
+                data-action="landing-cancel-remote"
+                disabled={busy}
+                onClick={() => {
+                  setError(null);
+                  setNotice(null);
+                  clearRemoteDraft();
+                  setRemoteOpen(false);
+                }}
+              >
+                返回
+              </button>
+            )}
+            {viewMode === "onboarding" && ((step === 2 && !remoteOpen) || step === 3) && (
               <button
                 type="button"
                 className="ghost"

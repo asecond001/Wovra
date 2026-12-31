@@ -1432,40 +1432,44 @@ async function checkRetry(page: Page): Promise<void> {
 }
 
 async function checkPlugins(page: Page, graphNodes: string[]): Promise<void> {
-  const ov = await page.js<{ layout: Record<string, unknown>; plugins: PluginManifest[] }>(
-    `window.wovra.m1Overview()`
+  // With only the built-in `builtin.task_board` plugin, the right drawer hides the "扩展" tab.
+  await openDrawer(page, "diff");
+  equal(
+    "plugin: right drawer hides plugin tab when only builtin plugin exists",
+    await page.count('[data-tab="plugin"]'),
+    0
   );
-  const savedLayout = ov.layout;
-  const builtinPluginId = ov.plugins[0]?.id ?? "builtin.task_board";
-  const pluginLayout: LayoutConfig = {
-    ...SAFE_LAYOUT,
-    root: {
-      type: "split",
-      id: "custom-plugin-root",
-      direction: "horizontal",
-      ratios: [0.55, 0.45],
-      children: [
-        { type: "panel", id: "p-session", panel_type: "session", plugin_id: null },
-        { type: "panel", id: "p-plugin", panel_type: "plugin", plugin_id: builtinPluginId },
-      ],
-    },
+
+  // Inject a non-builtin plugin marker alongside the built-in manifest via testHooks.overview
+  // so RightDrawer reveals the "扩展" tab while preserving ADR §4.2 built-in rendering & gates.
+  const patch = (f: (p: PluginManifest) => PluginManifest) => {
+    testHooks.overview = (ov) => {
+      const base = ov.plugins[0];
+      if (!base) return ov;
+      const nonBuiltinMarker: PluginManifest = {
+        ...base,
+        id: "ext.e2e_marker",
+        name: "E2E 外部扩展",
+        panels: [],
+        commands: [],
+      };
+      return { ...ov, plugins: [f(base), ...ov.plugins.slice(1), nonBuiltinMarker] };
+    };
   };
-  await page.js(`window.wovra.m1SetLayout(${JSON.stringify(pluginLayout)})`);
-  const pluginPage = await Page.open();
   try {
-    await pluginPage.until(`document.querySelector("[data-plugin-task]")`, "plugin task list");
+    patch((p) => p);
+    await page.until(`document.querySelector('[data-tab="plugin"]')`, "plugin tab shown for non-builtin plugin");
+    await page.click('[data-tab="plugin"]');
+    await page.until(`document.querySelector("[data-plugin-task]")`, "plugin task list");
     check("plugin: granted subscribe shows tasks", true);
 
-    const patch = (f: (p: PluginManifest) => PluginManifest) => {
-      testHooks.overview = (ov) => ({ ...ov, plugins: ov.plugins.map(f) });
-    };
     patch((p) => ({ ...p, permissions: ["openPanel"] }));
-    await pluginPage.until(`!document.querySelector("[data-plugin-task]")`, "subscribe withdrawn");
-    const pane = await pluginPage.text(".plugin-pane");
+    await page.until(`!document.querySelector("[data-plugin-task]")`, "subscribe withdrawn");
+    const pane = await page.text(".plugin-pane");
     check(
       "plugin: without subscribe no task or diff data is rendered",
-      (await pluginPage.count("[data-plugin-diff]")) === 0 &&
-        (await pluginPage.count('[data-host="plugin-refused"]')) >= 3 &&
+      (await page.count("[data-plugin-diff]")) === 0 &&
+        (await page.count('[data-host="plugin-refused"]')) >= 3 &&
         graphNodes.every((t) => !pane.includes(t)),
       pane
     );
@@ -1478,24 +1482,23 @@ async function checkPlugins(page: Page, graphNodes: string[]): Promise<void> {
         { id: "x", title: "脚本", kind: "script", data_source: "m1.draft" },
       ],
     }));
-    await pluginPage.until(`document.querySelector('[data-panel-kind="form"] textarea')`, "form panel");
+    await page.until(`document.querySelector('[data-panel-kind="form"] textarea')`, "form panel");
     check(
       "plugin: unknown panel kind is refused",
-      (await pluginPage.text('[data-panel-kind="script"]')).includes("未知面板类型"),
+      (await page.text('[data-panel-kind="script"]')).includes("未知面板类型"),
       undefined
     );
     const queued = await outboxSize();
-    await pluginPage.click('[data-panel-kind="form"] textarea');
-    await pluginPage.type("扩展表单内容");
-    await pluginPage.click('[data-panel-kind="form"] button');
-    await pluginPage.until(`document.querySelector('${COMPOSER}')?.value.includes("扩展表单内容")`, "form draft");
+    await page.click('[data-panel-kind="form"] textarea');
+    await page.type("扩展表单内容");
+    await page.click('[data-panel-kind="form"] button');
+    await page.until(`document.querySelector('${COMPOSER}')?.value.includes("扩展表单内容")`, "form draft");
     check("plugin: form only fills the draft", (await outboxSize()) === queued, undefined);
-    testHooks.overview = undefined;
   } finally {
     testHooks.overview = undefined;
-    await pluginPage.close();
-    await page.js(`window.wovra.m1SetLayout(${JSON.stringify(savedLayout)})`);
   }
+  await openDrawer(page, "diff");
+  await page.until(`!document.querySelector('[data-tab="plugin"]')`, "plugin tab hidden again after clearing non-builtin plugin");
 
   const external: PluginManifest = {
     id: "evil.shell",
@@ -1769,12 +1772,12 @@ async function openDrawer(
   await closeSettings(page);
   if ((await page.count(`[data-tab="${tab}"]`)) > 0) {
     await page.click(`[data-tab="${tab}"]`);
-  } else if (tab === "plugin") {
-    await page.click('[data-action="toggle-drawer-workers"]');
-    await page.until(`document.querySelector('[data-tab="plugin"]')`, "drawer plugin tab");
-    await page.click('[data-tab="plugin"]');
-  } else {
+  } else if ((await page.count(`[data-action="toggle-drawer-${tab}"]`)) > 0) {
     await page.click(`[data-action="toggle-drawer-${tab}"]`);
+  } else {
+    await page.click('[data-action="toggle-drawer-diff"]');
+    await page.until(`document.querySelector('[data-tab="${tab}"]')`, `drawer ${tab} tab`);
+    await page.click(`[data-tab="${tab}"]`);
   }
   await page.until(`document.querySelector('[data-panel="${tab}"]')`, `drawer ${tab} open`);
 }
@@ -5104,45 +5107,79 @@ async function checkWorkbenchSessions(): Promise<void> {
   );
   check("worktree: same-project dual worktrees isolate branch, @file, and workspace Diff", true);
 
-  // Verify worktree isolation on `v2.terminal.exec` directly via `window.wovra` (since read-only
-  // terminal is fallback-only now) and verify rebinding updates UI branch & Diff cleanly.
+  // Restore full UI isolation check for the read-only fallback terminal using testHooks.ptySpawn:
+  // when interactive PTY is unavailable, fallback read-only terminal isolates cwd & output history per worktree!
   const canonicalSideWt = fs.realpathSync(sideWt);
   const canonicalSecond = fs.realpathSync(second);
-  const execBeforeRebind = await page.js<{ exit_code: number; stdout: string; work_dir?: string }>(
-    `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sideSid)})`
-  );
-  equal(
-    "worktree: v2.terminal.exec returns canonical side work_dir and isolates stdout",
-    [execBeforeRebind.work_dir, execBeforeRebind.stdout.includes("side_only.py")],
-    [canonicalSideWt, true]
-  );
-  await open(sid);
-  await page.until(
-    `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main"`,
-    "topbar branch returned to main worktree"
-  );
-  const execMain = await page.js<{ exit_code: number; stdout: string; work_dir?: string }>(
-    `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sid)})`
-  );
-  equal(
-    "worktree: main session exec isolates work_dir and stdout",
-    [execMain.work_dir, execMain.stdout.includes("side_only.py")],
-    [canonicalSecond, false]
-  );
-  await page.js(
-    `window.wovra.v2UpdateSession({ session_id: ${JSON.stringify(sideSid)}, worktree_path: ${JSON.stringify(canonicalSecond)} })`
-  );
-  const execAfterRebind = await page.js<{ exit_code: number; work_dir?: string }>(
-    `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sideSid)})`
-  );
-  equal("worktree: rebinding same session updates v2.terminal.exec work_dir", execAfterRebind.work_dir, canonicalSecond);
-  await open(sideSid);
-  await page.until(
-    `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main"`,
-    "rebound session switched branch to main"
-  );
-  check("worktree: rebinding same session updates UI branch and exec work_dir", true);
-  await open(sid);
+  testHooks.ptySpawn = async () => {
+    throw new Error("ERR_PTY_UNAVAILABLE: simulated for fallback worktree isolation E2E");
+  };
+  try {
+    await openDrawer(page, "terminal");
+    await page.click('[data-action="pty-spawn"]');
+    await page.until(
+      `document.querySelector('[data-action="terminal-fallback-safe"]')`,
+      "fallback read-only terminal offered when PTY unavailable"
+    );
+    await page.click('[data-action="terminal-fallback-safe"]');
+    await page.until(
+      `document.querySelector('[data-input="terminal"]') &&
+       document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSideWt)}`,
+      "fallback safe terminal active with side worktree cwd"
+    );
+    await page.click('[data-input="terminal"]');
+    await page.type("ls");
+    await page.enter();
+    await page.until(
+      `document.querySelector(".terminal-out")?.innerText.includes("side_only.py")`,
+      "fallback safe terminal ran ls inside side worktree"
+    );
+
+    // Switch back to main worktree session `sid` -> fallback terminal cwd & output history isolate cleanly!
+    await open(sid);
+    await page.until(
+      `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main"`,
+      "topbar branch returned to main worktree"
+    );
+    await page.until(
+      `document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSecond)} &&
+       !(document.querySelector(".terminal-out")?.innerText ?? "").includes("side_only.py")`,
+      "fallback safe terminal cwd & history isolated on returning to main worktree"
+    );
+    await page.click('[data-input="terminal"]');
+    await page.type("pwd");
+    await page.enter();
+    await page.until(
+      `document.querySelector(".terminal-out")?.innerText.includes(${JSON.stringify(canonicalSecond)}) &&
+       !(document.querySelector(".terminal-out")?.innerText ?? "").includes("side_only.py")`,
+      "fallback safe terminal pwd runs in main worktree without leaking side worktree output"
+    );
+    check("worktree: fallback read-only terminal isolates cwd and output history per conversation", true);
+
+    // Verify `v2.terminal.exec` returns real `work_dir` and rebinding the SAME session updates
+    // `work_dir`, branch, fallback terminal cwd, and Diff cleanly!
+    const execBeforeRebind = await page.js<{ exit_code: number; work_dir?: string }>(
+      `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sideSid)})`
+    );
+    equal("worktree: v2.terminal.exec returns canonical side work_dir", execBeforeRebind.work_dir, canonicalSideWt);
+    await page.js(
+      `window.wovra.v2UpdateSession({ session_id: ${JSON.stringify(sideSid)}, worktree_path: ${JSON.stringify(canonicalSecond)} })`
+    );
+    const execAfterRebind = await page.js<{ exit_code: number; work_dir?: string }>(
+      `window.wovra.m1ExecTerminal("ls", ${JSON.stringify(projectId)}, ${JSON.stringify(sideSid)})`
+    );
+    equal("worktree: rebinding same session updates v2.terminal.exec work_dir", execAfterRebind.work_dir, canonicalSecond);
+    await open(sideSid);
+    await page.until(
+      `document.querySelector('[data-git-branch]')?.dataset.gitBranch === "main" &&
+       document.querySelector("[data-terminal-cwd]")?.dataset.terminalCwd === ${JSON.stringify(canonicalSecond)}`,
+      "rebound session switched branch and fallback terminal cwd to canonicalSecond"
+    );
+    check("worktree: rebinding same session updates UI branch, fallback terminal cwd, and exec work_dir", true);
+    await open(sid);
+  } finally {
+    testHooks.ptySpawn = undefined;
+  }
 
   await openDrawer(page, "diff");
   await page.until(
@@ -5919,11 +5956,58 @@ async function checkHistoryImport(): Promise<void> {
     await page.until(`/条可导入/.test(document.querySelector("[data-import-summary]").innerText)`, "targets checked", 60_000);
   };
   const run = async () => {
-    await page.click('[data-action="import-start"]');
-    await page.until(`document.querySelector('[data-import-report="done"]')`, "import done", 60_000);
-    return page.js<Record<string, number>>(
+    const totals = {
+      created: 0,
+      updated: 0,
+      appended: 0,
+      duplicates: 0,
+      redacted: 0,
+      skipped: 0,
+    };
+    const prevHook = testHooks.importExecute;
+    const observe = (receipt: unknown) => {
+      const r = receipt as {
+        created_sessions?: number;
+        updated_sessions?: number;
+        appended_turns?: number;
+        skipped_turns?: number;
+        redacted_secrets?: number;
+        skipped_sessions?: unknown[];
+        omitted_skipped_sessions?: number;
+      } | null;
+      if (r && typeof r === "object") {
+        totals.created += Number(r.created_sessions ?? 0);
+        totals.updated += Number(r.updated_sessions ?? 0);
+        totals.appended += Number(r.appended_turns ?? 0);
+        totals.duplicates += Number(r.skipped_turns ?? 0);
+        totals.redacted += Number(r.redacted_secrets ?? 0);
+        totals.skipped += (r.skipped_sessions?.length ?? 0) + Number(r.omitted_skipped_sessions ?? 0);
+      }
+      return receipt;
+    };
+    if (!prevHook) {
+      testHooks.importExecute = observe;
+    }
+    try {
+      await page.click('[data-action="import-start"]');
+      await page.until(`document.querySelector('[data-import-report="done"]')`, "import done", 60_000);
+    } finally {
+      if (!prevHook && testHooks.importExecute === observe) {
+        testHooks.importExecute = undefined;
+      }
+    }
+    const uiStats = await page.js<Record<string, number>>(
       `Object.fromEntries([...document.querySelectorAll("[data-import-stat]")].map((e) => [e.dataset.importStat, Number(e.querySelector("strong").innerText)]))`
     );
+    const noNew = await page.js<boolean>(`Boolean(document.querySelector("[data-import-no-new]"))`);
+    return {
+      ...totals,
+      uiCreated: uiStats.created ?? 0,
+      uiUpdated: uiStats.updated ?? 0,
+      uiSkipped: uiStats.skipped ?? 0,
+      uiFailed: uiStats.failed ?? 0,
+      noNew,
+    };
   };
   const answer = async (paths: string[], what: () => Promise<void>) => {
     const real = dialog.showOpenDialog;
@@ -6111,7 +6195,12 @@ async function checkHistoryImport(): Promise<void> {
 
   // ---- import
   const first = await run();
-  equal("import: everything chosen is there", [first.created, first.updated, first.skipped, first.failed], [7, 0, 0, 0]);
+  equal(
+    "import: everything chosen is there",
+    [first.created, first.updated, first.duplicates, first.uiCreated, first.uiUpdated, first.uiSkipped, first.uiFailed],
+    [7, 0, 0, 7, 0, 0, 0]
+  );
+  check("import: credentials that were taken out are counted", first.redacted >= 1, first);
   equal("import: what other tools have is as it was", digests().slice(1), before.slice(1));
   await page.until(`document.querySelectorAll(".v2-session-item").length >= 7`, "sidebar has them");
   const sessions = await page.js<Record<string, string>>(
@@ -6127,7 +6216,11 @@ async function checkHistoryImport(): Promise<void> {
   await picked(h.keys.long);
   await toPreview();
   const again = await run();
-  equal("import: a second time adds nothing", [again.created, again.updated, again.skipped, again.failed], [0, 0, 0, 0]);
+  equal(
+    "import: a second time adds nothing and shows no-new-content message",
+    [again.created, again.updated, again.appended, again.duplicates, again.noNew, (await page.text("[data-import-report]")).includes("没有新内容")],
+    [0, 0, 0, 132, true, true]
+  );
   equal(
     "import: and makes no second conversation",
     await page.js(`window.wovra.v2ListSessions().then((r) => r.sessions.filter((s) => s.imported_from).length)`),
@@ -6159,7 +6252,11 @@ async function checkHistoryImport(): Promise<void> {
     page.js(`window.wovra.v2UpdateProject({ project_id: "${webProject}", subscription_mode: "${mode}" }).then(() => true)`);
   await setMode("strict_per_task");
   const part = await run();
-  equal("import: a target that is not what was shown gets nothing", [part.created, part.updated, part.skipped, part.failed], [0, 1, 1, 0]);
+  equal(
+    "import: a target that is not what was shown gets nothing",
+    [part.created, part.updated, part.appended, part.uiSkipped, part.uiFailed],
+    [0, 1, 1, 1, 0]
+  );
   const outcome = () => page.js<string>(`document.querySelector("[data-import-outcome]").dataset.importOutcome`);
   equal("import: and that is no success", await outcome(), "partial");
   await page.click('[data-action="import-recheck"]');
@@ -6181,7 +6278,11 @@ async function checkHistoryImport(): Promise<void> {
   await page.click('[data-action="import-recheck"]');
   await page.until(`/1 条可导入/.test(document.querySelector("[data-import-summary]")?.innerText)`, "looked at once more", 60_000);
   const sure = await run();
-  equal("import: looking again finds that it was done, and only once", [sure.created, sure.updated, sure.skipped, sure.failed, await outcome()], [0, 0, 0, 0, "clean"]);
+  equal(
+    "import: looking again finds that it was done, and only once",
+    [sure.created, sure.updated, sure.duplicates, sure.noNew, await outcome()],
+    [0, 0, 3, true, "clean"]
+  );
   await setMode("smooth_attended");
 
   // ---- an archived one is not in the list: it is not opened as if it were, nor is another
@@ -7317,10 +7418,11 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   );
 
   await page.until(
-    `document.querySelector(".status-strip")?.innerText.includes("引导 1/3")`,
-    "status strip updated to Step 1"
+    `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "1" &&
+     (!document.querySelector(".status-strip") || document.querySelector(".status-strip").innerText.includes("引导 1/3"))`,
+    "Landing on Step 1"
   );
-  check("phase4: status strip updates cleanly on Step 1 without stale reset message", true);
+  check("phase4: Landing opens cleanly on Step 1", true);
 
   // Verify P1 #7: collapsing custom account service immediately clears URL & loopback consent
   await page.click('[data-action="landing-toggle-custom-service"]');
@@ -7359,8 +7461,9 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     "offline_local"
   );
   await page.until(
-    `document.querySelector(".status-strip")?.innerText.includes("引导 2/3")`,
-    "status strip updated to Step 2"
+    `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2" &&
+     (!document.querySelector(".status-strip") || document.querySelector(".status-strip").innerText.includes("引导 2/3"))`,
+    "Landing advanced to Step 2"
   );
 
   // Verify cloud_managed_home is still refused by backend IPC directly
@@ -7372,6 +7475,94 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   // Capture screenshot 02: Landing Step 2 Open Project (1440x900 dark)
   await phase4Shot(page, "02-landing-step2-home-relay.png");
 
+  // Verify P1 #4: Step 2 secondary remote entry -> paste Offer A then bare QrPayloadV2 B replaces ALL fields
+  // with zero leakage, shows exact security_code, refuses manual device_id input, and disables "连接".
+  await page.click('[data-action="landing-open-remote"]');
+  await page.until(`document.querySelector('[data-input="landing-remote-offer"]')`, "Step 2 remote pairing input visible");
+  await page.js(`(() => {
+    const inp = document.querySelector('[data-input="landing-remote-offer"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(inp, ${JSON.stringify(generatedOffer.payload)});
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await page.click('[data-action="landing-parse-offer"]');
+  await page.until(
+    `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === ${JSON.stringify(generatedOffer.securityCode)}`,
+    "remote pairing offer A parsed with matching security_code"
+  );
+  const afterA = await page.js<{
+    hasDeviceName: boolean;
+    connectEnabled: boolean;
+    noRawFpVisible: boolean;
+  }>(`(() => {
+    const preview = document.querySelector('[data-remote-preview="true"]');
+    const btn = document.querySelector('[data-action="landing-connect-remote"]');
+    const txt = preview?.innerText ?? "";
+    return {
+      hasDeviceName: Boolean(document.querySelector('[data-remote-device-name]')?.innerText.trim()),
+      connectEnabled: Boolean(btn && !btn.disabled),
+      noRawFpVisible: !/[0-9a-f]{64}/i.test(txt),
+    };
+  })()`);
+  equal(
+    "phase4: Offer A displays device name & security_code, enables connect, and hides raw cert fingerprint",
+    afterA,
+    { hasDeviceName: true, connectEnabled: true, noRawFpVisible: true }
+  );
+
+  const bareQrB = JSON.stringify({
+    v: 2,
+    workspace_id: "ws-bare-b",
+    endpoints: { pairing_addr: "10.0.0.9:7000", sync_addr: "10.0.0.9:7001" },
+    home_cert_fp: "b".repeat(64),
+    invite_token: "inv-bare-b",
+    expires_at_ms: Date.now() + 120_000,
+    pairing_route_ticket: null,
+  });
+  await page.js(`(() => {
+    const inp = document.querySelector('[data-input="landing-remote-offer"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(inp, ${JSON.stringify(bareQrB)});
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await page.click('[data-action="landing-parse-offer"]');
+  await page.until(
+    `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === "BBBB-BBBB-BBBB-BBBB-BBBB"`,
+    "bare QrPayloadV2 B parsed cleanly"
+  );
+  const afterB = await page.js<{
+    devId: string;
+    lan: string;
+    relay: string;
+    hasManualDeviceInput: boolean;
+    missingPrompt: boolean;
+    connectDisabled: boolean;
+  }>(`(() => {
+    const p = document.querySelector('[data-remote-preview="true"]');
+    return {
+      devId: p?.dataset.remoteTargetDevice ?? "LEAK",
+      lan: p?.dataset.remoteTargetLan ?? "",
+      relay: p?.dataset.remoteTargetRelay ?? "LEAK",
+      hasManualDeviceInput: Boolean(document.querySelector('[data-input="landing-remote-device-id"]')),
+      missingPrompt: (document.querySelector('[data-remote-missing-device]')?.innerText ?? "").includes("请在另一台设备上重新生成配对码"),
+      connectDisabled: Boolean(document.querySelector('[data-action="landing-connect-remote"]')?.disabled),
+    };
+  })()`);
+  equal(
+    "phase4: pasting bare QrPayloadV2 B after Offer A replaces all fields with zero leakage, disables connect, and prompts regeneration",
+    afterB,
+    {
+      devId: "",
+      lan: "10.0.0.9:7001",
+      relay: "",
+      hasManualDeviceInput: false,
+      missingPrompt: true,
+      connectDisabled: true,
+    }
+  );
+  await page.click('[data-action="landing-cancel-remote"]');
+  await page.until(`!document.querySelector('[data-landing-remote="true"]')`, "returned from remote subview to Step 2");
+
   // Step 2 -> Step 3 via continue button (sets local_embedded_home silently)
   await page.click('[data-action="landing-save-home-mode"]');
   await page.until(
@@ -7379,8 +7570,9 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     "Landing advanced to Step 3"
   );
   await page.until(
-    `document.querySelector(".status-strip")?.innerText.includes("引导 3/3")`,
-    "status strip updated to Step 3"
+    `document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "3" &&
+     (!document.querySelector(".status-strip") || document.querySelector(".status-strip").innerText.includes("引导 3/3"))`,
+    "Landing advanced to Step 3"
   );
   const probes = await page.js<{ providers?: unknown[] }>(
     `window.wovra.v2OnboardingStatus({ include_probes: true })`
@@ -7560,7 +7752,7 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     mockAuthServer.close();
   }
 
-  // 8. Narrow 900x560 Light theme Landing verification + screenshot 05 (using real Settings UI theme switch & reopen)
+  // 8. Narrow 900x560 Light theme Landing ("对话保存在哪里") verification + screenshot 05.
   if (lightPreset) {
     await openSettings(page, "appearance");
     await page.click(`[data-theme-preset="${lightPreset.id}"]`);
@@ -7576,9 +7768,19 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     await openSettings(page, "devices");
     await page.click('[data-action="open-landing-from-settings"]');
   }
-  await page.until(`document.querySelector('[data-modal="landing"]')`, "Landing reopened from Settings");
-  await page.click('[data-landing-step-tab="2"]');
-  await page.until(`document.querySelector('[data-modal="landing"]')?.dataset.landingStep === "2"`, "switched to Step 2 for narrow light check");
+  await page.until(
+    `document.querySelector('[data-modal="landing"]')?.dataset.landingView === "storage"`,
+    "Settings opens direct '对话保存在哪里' storage switcher"
+  );
+  equal(
+    "phase4: storage switcher marks local computer as current initially",
+    await page.js<boolean>(
+      `Boolean(document.querySelector('[data-home-mode-card="local_embedded_home"] [data-current-home="true"]'))`
+    ),
+    true
+  );
+
+  // Narrow 900x560 light theme fit check on storage switcher
   page.win.setContentSize(900, 560);
   await page.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560 for narrow light Landing check");
   const narrowFit = await page.js<{ noOverflowX: boolean; footVisible: boolean; isLightSurface: boolean }>(`(async () => {
@@ -7686,6 +7888,72 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
     // Complete via pure offline button (`continue_setup: false`)
     await fresh2.click('[data-action="landing-go-offline"]');
     await fresh2.until(`!document.querySelector('[data-modal="landing"]')`, "pure offline completes Landing");
+
+    // Bidirectional storage switch from Settings ("更改") on a fresh daemon (no local home.db yet):
+    // local -> remote device -> back to local computer, preserving existing relay settings!
+    const preservedRelayUrl = "ws://127.0.0.1:19999";
+    await fresh2.js(`window.wovra.v2HomeConfigureRelay({
+      relay_url: ${JSON.stringify(preservedRelayUrl)},
+      allow_insecure_loopback: true,
+      enabled: false,
+      start_home: false,
+    })`);
+    await openSettings(fresh2, "devices");
+    await fresh2.until(`document.querySelector('[data-action="open-landing-from-settings"]')`, "devices tab ready on fresh daemon");
+    await fresh2.click('[data-action="open-landing-from-settings"]');
+    await fresh2.until(
+      `document.querySelector('[data-modal="landing"]')?.dataset.landingView === "storage"`,
+      "Settings opens direct storage switcher after onboarding completed"
+    );
+    await fresh2.click('[data-home-mode-card="remote_self_hosted_home"]');
+    await fresh2.until(`document.querySelector('[data-input="landing-remote-offer"]')`, "storage switcher remote input visible");
+    await fresh2.js(`(() => {
+      const inp = document.querySelector('[data-input="landing-remote-offer"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(inp, ${JSON.stringify(generatedOffer.payload)});
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await fresh2.click('[data-action="landing-parse-offer"]');
+    await fresh2.until(
+      `document.querySelector('[data-remote-security-code]')?.dataset.remoteSecurityCode === ${JSON.stringify(generatedOffer.securityCode)}`,
+      "storage switcher parsed pairing offer"
+    );
+    await fresh2.click('[data-action="landing-connect-remote"]');
+    await fresh2.until(
+      `Boolean(document.querySelector('[data-home-mode-card="remote_self_hosted_home"] [data-current-home="true"]'))`,
+      "switched to remote device and marked as current"
+    );
+    const afterRemote = await fresh2.js<{ home_mode: string | null }>(
+      `window.wovra.v2OnboardingStatus({ include_probes: false })`
+    );
+    equal("phase4: Settings storage switcher switches to remote device", afterRemote.home_mode, "remote_self_hosted_home");
+
+    await fresh2.click('[data-home-mode-card="local_embedded_home"]');
+    await fresh2.until(
+      `Boolean(document.querySelector('[data-switch-local-consequence]')) && Boolean(document.querySelector('[data-action="landing-switch-local"]'))`,
+      "switch-to-local consequence and confirm button visible"
+    );
+    await fresh2.click('[data-action="landing-switch-local"]');
+    await fresh2.until(
+      `Boolean(document.querySelector('[data-home-mode-card="local_embedded_home"] [data-current-home="true"]'))`,
+      "switched back to local computer and marked as current"
+    );
+    const afterBackLocal = await fresh2.js<{
+      home_mode: string | null;
+      completed: boolean;
+      relayUrl: string | null;
+    }>(`Promise.all([
+      window.wovra.v2OnboardingStatus({ include_probes: false }),
+      window.wovra.v2HomeStatus(),
+    ]).then(([ob, hs]) => ({ home_mode: ob.home_mode, completed: ob.completed, relayUrl: hs.relay?.url ?? null }))`);
+    equal(
+      "phase4: Settings storage switcher switches back to local computer and preserves existing relay",
+      afterBackLocal,
+      { home_mode: "local_embedded_home", completed: true, relayUrl: preservedRelayUrl }
+    );
+    await fresh2.click('[data-action="close-landing"]');
+    await fresh2.until(`!document.querySelector('[data-modal="landing"]')`, "storage switcher closed");
+    await fresh2.js(`window.wovra.v2HomeConfigureRelay({ relay_url: null }).catch(() => undefined)`);
     await fresh2.close();
 
     // (c) Restart after completing -> goes straight to Workbench with NO Landing

@@ -492,6 +492,13 @@ function Report({
   const [shownSkipped, setShownSkipped] = useState(GROUP_ROWS);
   const listedSkipped = Math.min(shownSkipped, r.skipped_sessions.length);
   const outcome = outcomeOf(report);
+  const noNewContent =
+    !running &&
+    outcome === "clean" &&
+    r.created_sessions === 0 &&
+    r.updated_sessions === 0 &&
+    r.appended_turns === 0 &&
+    r.extended_turns === 0;
 
   return (
     <div className="import-report wv-scrollable" data-import-report={running ? "running" : "done"}>
@@ -513,14 +520,20 @@ function Report({
       >
         <span style={{ transform: `scaleX(${share})` }} />
       </div>
-      <div className="import-stats">
-        {stats.map(([id, label, n]) => (
-          <div key={id} className="import-stat" data-import-stat={id}>
-            <strong>{count(n)}</strong>
-            <span>{label}</span>
-          </div>
-        ))}
-      </div>
+      {noNewContent ? (
+        <div className="import-no-new" data-import-no-new="true">
+          没有新内容
+        </div>
+      ) : (
+        <div className="import-stats">
+          {stats.map(([id, label, n]) => (
+            <div key={id} className="import-stat" data-import-stat={id}>
+              <strong>{count(n)}</strong>
+              <span>{label}</span>
+            </div>
+          ))}
+        </div>
+      )}
       {problem && (
         <div className="import-problem" role="alert" data-import-open-problem={problem.why.reason}>
           <strong>无法打开对话</strong>

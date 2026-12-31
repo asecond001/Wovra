@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSlidingIndicator } from "./motion";
+import { BUILTIN_PLUGINS } from "./plugins";
 
 export type DrawerTab = "diff" | "team" | "workers" | "terminal" | "plugin";
 
@@ -21,6 +22,7 @@ export function RightDrawer({
   diffCount,
   teamCount = 0,
   workerCount,
+  hasNonBuiltinPlugins,
   onSelectTab,
   onClose,
   onResizeWidth,
@@ -35,6 +37,8 @@ export function RightDrawer({
   diffCount: number;
   teamCount?: number;
   workerCount: number;
+  /** True when at least one non-builtin plugin (id not starting with `builtin.`) is present. */
+  hasNonBuiltinPlugins?: boolean;
   onSelectTab: (tab: DrawerTab) => void;
   onClose: () => void;
   onResizeWidth: (width: number) => void;
@@ -46,6 +50,38 @@ export function RightDrawer({
   const [rendered, setRendered] = useState(open);
   const [closing, setClosing] = useState(false);
   const [allowIndicatorTransition, setAllowIndicatorTransition] = useState(false);
+  const [detectedNonBuiltinPlugins, setDetectedNonBuiltinPlugins] = useState(false);
+
+  // Fallback detection only when the host shell has not yet wired `hasNonBuiltinPlugins`.
+  useEffect(() => {
+    if (!open || hasNonBuiltinPlugins !== undefined) return;
+    let cancelled = false;
+    const probe = () => {
+      void window.wovra
+        .m1Overview()
+        .then((ov) => {
+          if (!cancelled) {
+            setDetectedNonBuiltinPlugins(
+              (ov.plugins ?? []).some(
+                (p) => !BUILTIN_PLUGINS.includes(p.id) && !p.id.startsWith("builtin.")
+              )
+            );
+          }
+        })
+        .catch(() => {
+          // Ignore when daemon is paired-remote or temporarily disconnected.
+        });
+    };
+    probe();
+    const timer = window.setInterval(probe, 600);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, hasNonBuiltinPlugins]);
+
+  const showPluginTab =
+    (hasNonBuiltinPlugins ?? detectedNonBuiltinPlugins) || activeTab === "plugin";
 
   const visibleTabs = useMemo(
     () =>
@@ -53,9 +89,9 @@ export function RightDrawer({
         if (t.id === "diff" || t.id === "terminal") return true;
         if (t.id === "team") return teamCount > 0 || activeTab === "team";
         if (t.id === "workers") return workerCount > 0 || activeTab === "workers";
-        return activeTab === "plugin";
+        return showPluginTab;
       }),
-    [activeTab, teamCount, workerCount]
+    [activeTab, showPluginTab, teamCount, workerCount]
   );
 
   const visibleTabIds = visibleTabs.map((t) => t.id).join(",");
