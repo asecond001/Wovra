@@ -1013,7 +1013,33 @@ fn rollback_created_worktree(
     let mut warnings = Vec::new();
     let target_str = target_dir.to_string_lossy().into_owned();
 
-    // 1. Verify target_dir ownership before touching filesystem or worktree registration.
+    // 1. Verify positive ownership evidence from `git worktree list --porcelain` AND store records
+    //    before touching filesystem, worktree registration, or branch refs.
+    let target_canon = if target_dir.exists() {
+        canonical_path(target_dir).unwrap_or_else(|_| target_dir.to_path_buf())
+    } else {
+        target_dir.to_path_buf()
+    };
+    let mut worktree_owns_branch = false;
+    let mut other_worktree_uses_branch = false;
+    match run_git(repo_dir, &["worktree", "list", "--porcelain"], LOCAL_GIT_TIMEOUT) {
+        Ok(raw_wt) => {
+            for entry in parse_worktree_porcelain(&raw_wt) {
+                let entry_canon = canonical_path(&entry.path).unwrap_or(entry.path);
+                if entry.branch.as_deref() == Some(branch) {
+                    if target_dir.exists() && entry_canon == target_canon {
+                        worktree_owns_branch = true;
+                    } else {
+                        other_worktree_uses_branch = true;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            warnings.push(format!("worktree ownership verification failed: {e}"));
+        }
+    }
+
     let mut allow_worktree_cleanup = true;
     if target_dir.parent() != Some(project_wt_root) {
         warnings.push("refused worktree rollback: target outside managed root".to_owned());
@@ -1028,7 +1054,6 @@ fn rollback_created_worktree(
         }
     }
     if allow_worktree_cleanup && target_dir.exists() {
-        let target_canon = canonical_path(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
         match ctx.store.is_team_worktree(&target_canon) {
             Ok(true) => {
                 warnings.push("refused worktree rollback: target is team-owned".to_owned());
@@ -1064,16 +1089,22 @@ fn rollback_created_worktree(
 
     // 2. Remove worktree without `--force` so concurrent untracked/modified files are never destroyed.
     //    Only allow removing an empty/unregistered directory on partial `git worktree add` failure.
+    let mut worktree_removed = false;
     if allow_worktree_cleanup && target_dir.exists() {
-        if let Err(rm_err) = run_git(repo_dir, &["worktree", "remove", "--", &target_str], LOCAL_GIT_TIMEOUT) {
-            if partial_add_failure && !target_dir.join(".git").exists() {
-                if let Err(dir_err) = fs::remove_dir(target_dir) {
-                    warnings.push(format!(
-                        "worktree cleanup failed: {rm_err}; directory remove failed: {dir_err}"
-                    ));
+        match run_git(repo_dir, &["worktree", "remove", "--", &target_str], LOCAL_GIT_TIMEOUT) {
+            Ok(_) => {
+                worktree_removed = true;
+            }
+            Err(rm_err) => {
+                if partial_add_failure && !target_dir.join(".git").exists() {
+                    if let Err(dir_err) = fs::remove_dir(target_dir) {
+                        warnings.push(format!(
+                            "worktree cleanup failed: {rm_err}; directory remove failed: {dir_err}"
+                        ));
+                    }
+                } else {
+                    warnings.push(format!("worktree cleanup skipped/failed (preserving files): {rm_err}"));
                 }
-            } else {
-                warnings.push(format!("worktree cleanup skipped/failed (preserving files): {rm_err}"));
             }
         }
     }
@@ -1082,21 +1113,36 @@ fn rollback_created_worktree(
         warnings.push(format!("git worktree prune failed: {e}"));
     }
 
-    // 3. Atomic compare-and-delete for refs/heads/<branch>: succeeds ONLY if branch still points
-    //    to `expected_base_sha` (preserves any concurrent commits on that branch).
-    let full_ref = format!("refs/heads/{branch}");
-    match ref_exists(repo_dir, &full_ref) {
-        Ok(true) => {
-            if let Err(e) = run_git(
-                repo_dir,
-                &["update-ref", "-d", &full_ref, expected_base_sha],
-                LOCAL_GIT_TIMEOUT,
-            ) {
-                warnings.push(format!("branch rollback skipped/failed for {branch:?}: {e}"));
+    // 3. Delete `refs/heads/<branch>` ONLY when we have positive ownership evidence that:
+    //    - our `target_dir` was registered on `refs/heads/<branch>` (`worktree_owns_branch`),
+    //    - our `target_dir` was actually removed (`worktree_removed`, never deleting a branch of a retained worktree),
+    //    - no other worktree checks out `refs/heads/<branch>`, AND
+    //    - Git's atomic compare-and-delete confirms tip is still `expected_base_sha`.
+    if worktree_owns_branch {
+        if !worktree_removed {
+            warnings.push(format!(
+                "branch rollback skipped for {branch:?}: preserving branch checked out by retained worktree"
+            ));
+        } else if other_worktree_uses_branch {
+            warnings.push(format!(
+                "branch rollback skipped for {branch:?}: branch is checked out by another worktree"
+            ));
+        } else {
+            let full_ref = format!("refs/heads/{branch}");
+            match ref_exists(repo_dir, &full_ref) {
+                Ok(true) => {
+                    if let Err(e) = run_git(
+                        repo_dir,
+                        &["update-ref", "-d", &full_ref, expected_base_sha],
+                        LOCAL_GIT_TIMEOUT,
+                    ) {
+                        warnings.push(format!("branch rollback skipped/failed for {branch:?}: {e}"));
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => warnings.push(format!("branch existence check failed during rollback: {e}")),
             }
         }
-        Ok(false) => {}
-        Err(e) => warnings.push(format!("branch existence check failed during rollback: {e}")),
     }
 
     let _ = fs::remove_dir(project_wt_root);
@@ -1106,6 +1152,8 @@ fn rollback_created_worktree(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorktreeCreateSessionFailPoint {
     None,
+    #[cfg(test)]
+    BeforeWorktreeAdd,
     #[cfg(test)]
     AfterWorktreeCreate,
     #[cfg(test)]
@@ -1123,7 +1171,7 @@ fn worktree_create_session_inner(
     a: WorktreeCreateSessionArgs,
     fail_point: WorktreeCreateSessionFailPoint,
     #[allow(unused_variables)]
-    on_before_fail_hook: Option<&dyn Fn(&Path, &str, &SessionRecord)>,
+    on_before_fail_hook: Option<&dyn Fn(&Path, &str, Option<&SessionRecord>)>,
 ) -> Result<Value, M1Error> {
     let _ = fail_point;
     let project = open_active_project(ctx, &a.project_id)?;
@@ -1165,10 +1213,14 @@ fn worktree_create_session_inner(
     }
     let target_str = target_dir.to_string_lossy().into_owned();
 
-    let mut args: Vec<&str> = vec!["worktree", "add", "-b", &branch, "--", &target_str];
-    if let Some(base) = base_ref.as_deref() {
-        args.push(base);
+    #[cfg(test)]
+    if fail_point == WorktreeCreateSessionFailPoint::BeforeWorktreeAdd {
+        if let Some(hook) = on_before_fail_hook {
+            hook(&target_dir, &branch, None);
+        }
     }
+
+    let args: [&str; 7] = ["worktree", "add", "-b", &branch, "--", &target_str, &expected_base_sha];
     if let Err(add_err) = run_git(&repo_dir, &args, LOCAL_GIT_TIMEOUT) {
         let warnings = rollback_created_worktree(
             ctx,
@@ -1194,6 +1246,9 @@ fn worktree_create_session_inner(
     let finish = |rollback_warnings: &mut Vec<String>| -> Result<(PathBuf, SessionRecord), M1Error> {
         #[cfg(test)]
         if fail_point == WorktreeCreateSessionFailPoint::AfterWorktreeCreate {
+            if let Some(hook) = on_before_fail_hook {
+                hook(&target_dir, &branch, None);
+            }
             return Err(M1Error::new(ErrorCode::Internal, "injected failure after worktree create"));
         }
         let canon = canonical_path(&target_dir)?;
@@ -1221,7 +1276,7 @@ fn worktree_create_session_inner(
             #[cfg(test)]
             if fail_point == WorktreeCreateSessionFailPoint::AfterSessionCreate {
                 if let Some(hook) = on_before_fail_hook {
-                    hook(&canon, &branch, &created);
+                    hook(&canon, &branch, Some(&created));
                 }
                 return Err(M1Error::new(ErrorCode::Internal, "injected failure after session create"));
             }
@@ -3721,7 +3776,8 @@ mod tests {
         // 4. Ownership-safe rollback MUST NOT destroy concurrently modified session, advanced branch, or dirty worktree,
         //    and MUST surface rollback warnings instead of silently ignoring them.
         let modified_sid = std::cell::RefCell::new(String::new());
-        let hook = |wt_dir: &Path, branch: &str, created_sess: &SessionRecord| {
+        let hook = |wt_dir: &Path, branch: &str, created_sess: Option<&SessionRecord>| {
+            let created_sess = created_sess.unwrap();
             *modified_sid.borrow_mut() = created_sess.session_id.clone();
             // Concurrently modify session (bumps version).
             h.store
@@ -3772,6 +3828,58 @@ mod tests {
         // Dirty worktree MUST still exist!
         let list_conc = h.call("v2.git.worktree.list", json!({ "project_id": h.project_id })).unwrap();
         assert_eq!(list_conc["worktrees"].as_array().unwrap().len(), 2, "dirty worktree must be preserved");
+
+        // 4b. Preserved dirty worktree whose branch SHA is UNCHANGED must STILL keep its branch!
+        let dirty_same_sha_hook = |wt_dir: &Path, _branch: &str, _sess: Option<&SessionRecord>| {
+            fs::write(wt_dir.join("untracked-same-sha.txt"), "keep branch too\n").unwrap();
+        };
+        let err_same_sha = worktree_create_session_inner(
+            &ctx,
+            WorktreeCreateSessionArgs {
+                project_id: h.project_id.clone(),
+                branch_name: "feat/retained-wt-same-sha".into(),
+                base_ref: None,
+                title: Some("Retained Same SHA".into()),
+            },
+            WorktreeCreateSessionFailPoint::AfterWorktreeCreate,
+            Some(&dirty_same_sha_hook),
+        )
+        .unwrap_err();
+        assert!(
+            err_same_sha.message().contains("preserving branch checked out by retained worktree"),
+            "must report skipped branch deletion for retained worktree, got: {err_same_sha}"
+        );
+        assert!(
+            ref_exists(&h.repo_dir, "refs/heads/feat/retained-wt-same-sha").unwrap(),
+            "branch checked out by a retained worktree MUST NOT be deleted even when SHA is unchanged"
+        );
+
+        // 4c. Concurrent same-SHA branch created between pre-check and `git worktree add` MUST NOT be deleted!
+        let head_sha = git_ok(&h.repo_dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        let race_branch_hook = |_wt_dir: &Path, branch: &str, _sess: Option<&SessionRecord>| {
+            git_ok(&h.repo_dir, &["branch", branch, &head_sha]);
+        };
+        let err_race = worktree_create_session_inner(
+            &ctx,
+            WorktreeCreateSessionArgs {
+                project_id: h.project_id.clone(),
+                branch_name: "feat/concurrent-same-sha-race".into(),
+                base_ref: None,
+                title: Some("Concurrent Same SHA Race".into()),
+            },
+            WorktreeCreateSessionFailPoint::BeforeWorktreeAdd,
+            Some(&race_branch_hook),
+        )
+        .unwrap_err();
+        assert!(!err_race.message().contains("rollback incomplete"), "unexpected warning: {err_race}");
+        assert!(
+            ref_exists(&h.repo_dir, "refs/heads/feat/concurrent-same-sha-race").unwrap(),
+            "concurrently created same-SHA branch MUST NOT be deleted when git worktree add fails"
+        );
+        assert_eq!(
+            git_ok(&h.repo_dir, &["rev-parse", "refs/heads/feat/concurrent-same-sha-race"]).trim(),
+            head_sha
+        );
 
         // 5. Post-binding worktree listing failure MUST NOT fail committed creation or suppress events.
         let mut rx = h.events.subscribe();
