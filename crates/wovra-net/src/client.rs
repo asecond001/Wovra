@@ -1729,10 +1729,8 @@ impl SyncClient {
             return Err(NetError::NotFound(err_msg));
         }
         if resp.status == 409 {
-            let current_rev = parsed_body
-                .as_ref()
-                .and_then(|v| v.get("current_rev").and_then(|c| c.as_u64()))
-                .unwrap_or(0);
+            let current_rev =
+                parsed_body.as_ref().and_then(|v| v.get("current_rev").and_then(|c| c.as_u64())).unwrap_or(0);
             return Err(NetError::VersionConflict { current_rev, message: err_msg });
         }
         if resp.status == 400 || resp.status == 413 || resp.status == 501 {

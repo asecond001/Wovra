@@ -554,7 +554,19 @@ impl CodexAdapter {
         ctx: &mut RunContext<'_>,
     ) -> Result<String> {
         Ok(self
-            .run_codex_with_egress(prompt, model, effort, attachments, control, None, None, None, None, false, ctx)?
+            .run_codex_with_egress(
+                prompt,
+                model,
+                effort,
+                attachments,
+                control,
+                None,
+                None,
+                None,
+                None,
+                false,
+                ctx,
+            )?
             .0)
     }
 

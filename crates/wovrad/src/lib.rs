@@ -502,10 +502,17 @@ impl DaemonState {
             workspace_dir: workspace_dir.clone(),
         }));
         {
-            let v2_bridge = Arc::clone(&v2);
+            // Weak reference avoids an Arc cycle (`V2Manager -> OnboardingManager -> M2HomeManager -> handler -> V2Manager`)
+            // so dropping `DaemonState` cleanly releases all handles, background tasks, and role locks.
+            let v2_bridge = Arc::downgrade(&v2);
             m2.set_workbench_rpc_handler(wovra_net::WorkbenchRpcHandler::new(move |ctx, method, params| {
-                let v2_call = Arc::clone(&v2_bridge);
-                async move { v2_call.call_remote_workbench(ctx, method, params).await }
+                let v2_weak = v2_bridge.clone();
+                async move {
+                    let v2_call = v2_weak.upgrade().ok_or_else(|| {
+                        wovra_net::NetError::Invalid("daemon workbench is shutting down".into())
+                    })?;
+                    v2_call.call_remote_workbench(ctx, method, params).await
+                }
             }));
         }
         Ok(Arc::new(Self {

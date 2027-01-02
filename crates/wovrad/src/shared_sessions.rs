@@ -223,11 +223,12 @@ pub struct AdoptedSessions {
 }
 
 /// The tables that make up the projects and conversations, each after those it refers to.
-const TABLES: [&str; 11] = [
+const TABLES: [&str; 12] = [
     "v2_projects",
     "v2_sessions",
     "v2_session_switches",
     "v2_session_turns",
+    "v2_attachments",
     "v2_approvals",
     "v2_session_history",
     "v2_handoff_packets",

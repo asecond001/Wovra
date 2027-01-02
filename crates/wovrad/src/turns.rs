@@ -541,7 +541,8 @@ impl TurnRunner {
         }
         let title: String =
             l.turn.prompt.lines().find(|t| !t.trim().is_empty()).unwrap_or("…").chars().take(80).collect();
-        let attachments = self.attachments.turn_attachment_refs(&self.store, &s.session_id, &l.turn.turn_id)?;
+        let attachments =
+            self.attachments.turn_attachment_refs(&self.store, &s.session_id, &l.turn.turn_id)?;
         let graph = self.m1.create_project_task(
             agent,
             &dir,

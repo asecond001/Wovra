@@ -6,8 +6,8 @@
 
 use crate::{
     adapter::{
-        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult,
-        AttachmentRef, AttemptIdentity, CutoffGuard, EgressLaunchConfig, EngineCapabilities, Lines, Log,
+        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult, AttachmentRef,
+        AttemptIdentity, CutoffGuard, EgressLaunchConfig, EngineCapabilities, Lines, Log,
         NormalizedUsageRecord, NormalizedUsageSummary, SanitizedToolEnv, UpstreamUsageSource,
         UsageAccumulator, append_attachments_manifest, normalize_upstream_usage,
     },

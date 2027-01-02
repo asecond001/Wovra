@@ -114,7 +114,11 @@ fn with_acp(f: &Fixture, acp: AcpConfig) -> Arc<M1Engine> {
 }
 
 fn acp_spec(resume: Option<&str>) -> EngineSpec {
-    EngineSpec::AcpStdio { prompt: "PROMPT-TEXT-42".into(), resume_session: resume.map(str::to_owned), attachments: Vec::new() }
+    EngineSpec::AcpStdio {
+        prompt: "PROMPT-TEXT-42".into(),
+        resume_session: resume.map(str::to_owned),
+        attachments: Vec::new(),
+    }
 }
 
 /// Durably persists a trusted prior session record in SQLite + `e.session_registry()` matching
@@ -834,7 +838,12 @@ fn with_claude(f: &Fixture, claude: ClaudeConfig) -> Arc<M1Engine> {
 }
 
 fn claude_spec() -> EngineSpec {
-    EngineSpec::ClaudeCode { prompt: "PROMPT-TEXT-42".into(), model: None, effort: None, attachments: Vec::new() }
+    EngineSpec::ClaudeCode {
+        prompt: "PROMPT-TEXT-42".into(),
+        model: None,
+        effort: None,
+        attachments: Vec::new(),
+    }
 }
 
 #[test]

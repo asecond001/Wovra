@@ -134,11 +134,7 @@ pub(crate) fn sanitize_staged_filename(name: &str) -> String {
         }
     }
     let clean = clean.trim_matches(['.', ' ']);
-    if clean.is_empty() || clean == "." || clean == ".." {
-        "attachment".to_owned()
-    } else {
-        clean.to_owned()
-    }
+    if clean.is_empty() || clean == "." || clean == ".." { "attachment".to_owned() } else { clean.to_owned() }
 }
 
 /// Stages read-only copies of `attachments` into `<private>/wovra-attachments/<idx>-<safe_filename>`.
@@ -269,11 +265,7 @@ pub fn append_attachments_manifest(prompt: &str, attachments: &[AttachmentRef]) 
         return prompt.to_owned();
     }
     let manifest = format_attachments_manifest(attachments);
-    if prompt.trim().is_empty() {
-        manifest
-    } else {
-        format!("{prompt}\n\n{manifest}")
-    }
+    if prompt.trim().is_empty() { manifest } else { format!("{prompt}\n\n{manifest}") }
 }
 
 /// Returns the common parent attachments directory when all attachments reside under it.

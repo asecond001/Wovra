@@ -16,8 +16,8 @@ use std::{path::Path, process::Command, sync::Arc};
 use tokio::{net::UnixStream, sync::oneshot};
 use wovra_client::{OpenConfig, WovraClient};
 use wovra_net::{
-    HomeServer, HomeServerConfig, NetError, SessionAccessSpec, SyncClient, SyncClientOptions,
-    pair_begin, pair_finish,
+    HomeServer, HomeServerConfig, NetError, SessionAccessSpec, SyncClient, SyncClientOptions, pair_begin,
+    pair_finish,
 };
 use wovrad::{
     DaemonConfig, DaemonState, LocalListener,
@@ -78,9 +78,8 @@ async fn pair_remote_client(
     session_access: Value,
 ) -> Arc<SyncClient> {
     *req_id += 1;
-    let invite = local_rpc(stream, *req_id, "m2.pairing.create_invite", json!({ "ttl_secs": 60 }))
-        .await
-        .unwrap();
+    let invite =
+        local_rpc(stream, *req_id, "m2.pairing.create_invite", json!({ "ttl_secs": 60 })).await.unwrap();
     let qr = invite["qr_payload"].as_str().unwrap().to_owned();
     let pairing = pair_begin(&qr, device_id).await.unwrap();
 
@@ -105,7 +104,7 @@ async fn pair_remote_client(
     std::fs::create_dir_all(&replica_dir).unwrap();
     let client = Arc::new(
         WovraClient::open_with(
-            &replica_dir.join("mobile.db"),
+            replica_dir.join("mobile.db"),
             OpenConfig { workspace: identity.workspace.clone(), ..OpenConfig::default() },
         )
         .unwrap(),
@@ -140,34 +139,53 @@ async fn workbench_rpc_mtls_enforces_allowlist_roles_scope_ownership_and_revocat
 
     // Create two projects and one session in each project via local IPC.
     rid += 1;
-    let p_a = local_rpc(&mut stream, rid, "v2.project.add", json!({ "repo_path": repo_a.to_str().unwrap(), "name": "Alpha" }))
-        .await
-        .unwrap();
+    let p_a = local_rpc(
+        &mut stream,
+        rid,
+        "v2.project.add",
+        json!({ "repo_path": repo_a.to_str().unwrap(), "name": "Alpha" }),
+    )
+    .await
+    .unwrap();
     let proj_a_id = p_a["project"]["project_id"].as_str().unwrap().to_owned();
 
     rid += 1;
-    let p_b = local_rpc(&mut stream, rid, "v2.project.add", json!({ "repo_path": repo_b.to_str().unwrap(), "name": "Beta" }))
-        .await
-        .unwrap();
+    let p_b = local_rpc(
+        &mut stream,
+        rid,
+        "v2.project.add",
+        json!({ "repo_path": repo_b.to_str().unwrap(), "name": "Beta" }),
+    )
+    .await
+    .unwrap();
     let proj_b_id = p_b["project"]["project_id"].as_str().unwrap().to_owned();
 
     rid += 1;
-    let s_a = local_rpc(&mut stream, rid, "v2.session.create", json!({ "project_id": proj_a_id, "title": "Alpha Chat" }))
-        .await
-        .unwrap();
+    let s_a = local_rpc(
+        &mut stream,
+        rid,
+        "v2.session.create",
+        json!({ "project_id": proj_a_id, "title": "Alpha Chat" }),
+    )
+    .await
+    .unwrap();
     let sess_a_id = s_a["session"]["session_id"].as_str().unwrap().to_owned();
 
     rid += 1;
-    let s_b = local_rpc(&mut stream, rid, "v2.session.create", json!({ "project_id": proj_b_id, "title": "Beta Secret" }))
-        .await
-        .unwrap();
+    let s_b = local_rpc(
+        &mut stream,
+        rid,
+        "v2.session.create",
+        json!({ "project_id": proj_b_id, "title": "Beta Secret" }),
+    )
+    .await
+    .unwrap();
     let sess_b_id = s_b["session"]["session_id"].as_str().unwrap().to_owned();
 
     // Start local Home server with workbench RPC bridge wired.
     rid += 1;
-    let home_st = local_rpc(&mut stream, rid, "m2.home.start", json!({ "bind_host": "127.0.0.1" }))
-        .await
-        .unwrap();
+    let home_st =
+        local_rpc(&mut stream, rid, "m2.home.start", json!({ "bind_host": "127.0.0.1" })).await.unwrap();
     assert_eq!(home_st["running"], json!(true));
 
     // 1. Full-access device (Read + Submit + Approve + Manage, Access::All).
@@ -183,12 +201,8 @@ async fn workbench_rpc_mtls_enforces_allowlist_roles_scope_ownership_and_revocat
 
     let proj_list_str = admin_dev.workbench_rpc("v2.project.list", "{}").await.unwrap();
     let proj_list: Value = serde_json::from_str(&proj_list_str).unwrap();
-    let listed_pids: Vec<&str> = proj_list["projects"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|p| p["project_id"].as_str())
-        .collect();
+    let listed_pids: Vec<&str> =
+        proj_list["projects"].as_array().unwrap().iter().filter_map(|p| p["project_id"].as_str()).collect();
     assert!(listed_pids.contains(&proj_a_id.as_str()));
     assert!(listed_pids.contains(&proj_b_id.as_str()));
 
@@ -311,7 +325,10 @@ async fn workbench_rpc_mtls_enforces_allowlist_roles_scope_ownership_and_revocat
     ));
     assert!(matches!(
         scoped_dev
-            .workbench_rpc("v2.session.create", &json!({ "project_id": proj_a_id, "title": "Sneaky" }).to_string())
+            .workbench_rpc(
+                "v2.session.create",
+                &json!({ "project_id": proj_a_id, "title": "Sneaky" }).to_string()
+            )
             .await
             .unwrap_err(),
         NetError::PermissionDenied(_)
@@ -331,10 +348,8 @@ async fn workbench_rpc_mtls_enforces_allowlist_roles_scope_ownership_and_revocat
         )
         .await
         .unwrap();
-    let upload_id = serde_json::from_str::<Value>(&begin_str).unwrap()["upload_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let upload_id =
+        serde_json::from_str::<Value>(&begin_str).unwrap()["upload_id"].as_str().unwrap().to_owned();
     assert!(matches!(
         scoped_dev
             .workbench_rpc(
@@ -378,14 +393,20 @@ async fn workbench_rpc_mtls_enforces_allowlist_roles_scope_ownership_and_revocat
     assert!(readonly_dev.workbench_rpc("v2.catalog.list", "{}").await.is_ok());
     assert!(matches!(
         readonly_dev
-            .workbench_rpc("v2.session.create", &json!({ "project_id": proj_a_id, "title": "Nope" }).to_string())
+            .workbench_rpc(
+                "v2.session.create",
+                &json!({ "project_id": proj_a_id, "title": "Nope" }).to_string()
+            )
             .await
             .unwrap_err(),
         NetError::PermissionDenied(_)
     ));
     assert!(matches!(
         readonly_dev
-            .workbench_rpc("v2.git.worktree.remove", &json!({ "project_id": proj_a_id, "worktree_path": wt_path }).to_string())
+            .workbench_rpc(
+                "v2.git.worktree.remove",
+                &json!({ "project_id": proj_a_id, "worktree_path": wt_path }).to_string()
+            )
             .await
             .unwrap_err(),
         NetError::PermissionDenied(_)
@@ -403,7 +424,10 @@ async fn workbench_rpc_mtls_enforces_allowlist_roles_scope_ownership_and_revocat
     .await;
     assert!(matches!(
         submit_dev
-            .workbench_rpc("v2.git.worktree.remove", &json!({ "project_id": proj_a_id, "worktree_path": wt_path }).to_string())
+            .workbench_rpc(
+                "v2.git.worktree.remove",
+                &json!({ "project_id": proj_a_id, "worktree_path": wt_path }).to_string()
+            )
             .await
             .unwrap_err(),
         NetError::PermissionDenied(_)
@@ -447,9 +471,7 @@ async fn workbench_rpc_mtls_enforces_allowlist_roles_scope_ownership_and_revocat
 
     // 5. Revoked device gets DeviceRevoked (401 REVOKED).
     rid += 1;
-    local_rpc(&mut stream, rid, "m2.device.revoke", json!({ "device_id": "ios-readonly" }))
-        .await
-        .unwrap();
+    local_rpc(&mut stream, rid, "m2.device.revoke", json!({ "device_id": "ios-readonly" })).await.unwrap();
     let rev_err = readonly_dev.workbench_rpc("v2.project.list", "{}").await.unwrap_err();
     assert!(matches!(rev_err, NetError::DeviceRevoked(_)), "expected DeviceRevoked, got {rev_err:?}");
 
@@ -484,7 +506,7 @@ async fn standalone_home_without_workbench_handler_returns_unsupported() {
     let id = pair_finish(&pairing).await.unwrap();
     let client = Arc::new(
         WovraClient::open_with(
-            &tmp.path().join("mobile.db"),
+            tmp.path().join("mobile.db"),
             OpenConfig { workspace: id.workspace.clone(), ..OpenConfig::default() },
         )
         .unwrap(),
@@ -531,9 +553,14 @@ async fn access_only_disjoint_sessions_strict_git_isolation_and_upload_caps() {
     let mut rid = 1u64;
 
     rid += 1;
-    let p = local_rpc(&mut stream, rid, "v2.project.add", json!({ "repo_path": repo.to_str().unwrap(), "name": "Shared" }))
-        .await
-        .unwrap();
+    let p = local_rpc(
+        &mut stream,
+        rid,
+        "v2.project.add",
+        json!({ "repo_path": repo.to_str().unwrap(), "name": "Shared" }),
+    )
+    .await
+    .unwrap();
     let pid = p["project"]["project_id"].as_str().unwrap().to_owned();
 
     // Create three sessions: s1 (bound to wt1), s2 (bound to wt2), s3 (bound to main checkout).
@@ -552,12 +579,13 @@ async fn access_only_disjoint_sessions_strict_git_isolation_and_upload_caps() {
         .unwrap()
         .to_owned();
     rid += 1;
-    let _s3_main = local_rpc(&mut stream, rid, "v2.session.create", json!({ "project_id": pid, "title": "S3 Main" }))
-        .await
-        .unwrap()["session"]["session_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let _s3_main =
+        local_rpc(&mut stream, rid, "v2.session.create", json!({ "project_id": pid, "title": "S3 Main" }))
+            .await
+            .unwrap()["session"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
 
     rid += 1;
     let wt1 = local_rpc(
@@ -600,9 +628,7 @@ async fn access_only_disjoint_sessions_strict_git_isolation_and_upload_caps() {
         .to_owned();
 
     rid += 1;
-    local_rpc(&mut stream, rid, "m2.home.start", json!({ "bind_host": "127.0.0.1" }))
-        .await
-        .unwrap();
+    local_rpc(&mut stream, rid, "m2.home.start", json!({ "bind_host": "127.0.0.1" })).await.unwrap();
 
     let dev1 = pair_remote_client(
         &mut stream,
@@ -640,9 +666,12 @@ async fn access_only_disjoint_sessions_strict_git_isolation_and_upload_caps() {
         NetError::PermissionDenied(_)
     ));
     assert!(matches!(
-        dev1.workbench_rpc("v2.git.commit", &json!({ "project_id": pid, "message": "x", "stage_all": true }).to_string())
-            .await
-            .unwrap_err(),
+        dev1.workbench_rpc(
+            "v2.git.commit",
+            &json!({ "project_id": pid, "message": "x", "stage_all": true }).to_string()
+        )
+        .await
+        .unwrap_err(),
         NetError::PermissionDenied(_)
     ));
 
@@ -714,10 +743,8 @@ async fn access_only_disjoint_sessions_strict_git_isolation_and_upload_caps() {
         )
         .await
         .unwrap();
-    let dev2_up_id = serde_json::from_str::<Value>(&dev2_up_str).unwrap()["upload_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let dev2_up_id =
+        serde_json::from_str::<Value>(&dev2_up_str).unwrap()["upload_id"].as_str().unwrap().to_owned();
 
     for i in 0..16 {
         dev1.workbench_rpc(
@@ -753,7 +780,8 @@ async fn access_only_disjoint_sessions_strict_git_isolation_and_upload_caps() {
     let co_res = dev1
         .workbench_rpc(
             "v2.git.checkout",
-            &json!({ "project_id": pid, "session_id": s1, "branch": "feat/wt1-sub", "create": true }).to_string(),
+            &json!({ "project_id": pid, "session_id": s1, "branch": "feat/wt1-sub", "create": true })
+                .to_string(),
         )
         .await
         .unwrap();

@@ -5533,13 +5533,8 @@ async fn serve_business_conn(
                 .await?;
             }
             Err(NetError::NotFound(m)) => {
-                write_json_response(
-                    &mut tls,
-                    404,
-                    "Not Found",
-                    &json!({ "error": m, "code": "NOT_FOUND" }),
-                )
-                .await?;
+                write_json_response(&mut tls, 404, "Not Found", &json!({ "error": m, "code": "NOT_FOUND" }))
+                    .await?;
             }
             Err(NetError::VersionConflict { current_rev, message }) => {
                 write_json_response(
@@ -5555,13 +5550,8 @@ async fn serve_business_conn(
                 .await?;
             }
             Err(NetError::Invalid(m)) => {
-                write_json_response(
-                    &mut tls,
-                    400,
-                    "Bad Request",
-                    &json!({ "error": m, "code": "INVALID" }),
-                )
-                .await?;
+                write_json_response(&mut tls, 400, "Bad Request", &json!({ "error": m, "code": "INVALID" }))
+                    .await?;
             }
             Err(e) => {
                 write_json_response(

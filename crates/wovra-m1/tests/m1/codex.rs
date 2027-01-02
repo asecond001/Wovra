@@ -41,7 +41,12 @@ fn with_codex(f: &Fixture, body: &str) -> Arc<M1Engine> {
 
 fn run(f: &Fixture, e: &M1Engine, verify: Option<&str>) -> TaskGraph {
     let mut n = node("w", &[], &[("a.txt", "")]);
-    n.engine = EngineSpec::Codex { prompt: "PROMPT-TEXT-42".into(), model: None, effort: None, attachments: Vec::new() };
+    n.engine = EngineSpec::Codex {
+        prompt: "PROMPT-TEXT-42".into(),
+        model: None,
+        effort: None,
+        attachments: Vec::new(),
+    };
     n.verify_cmd = verify.map(str::to_owned);
     e.create_graph(plan(f, "g", vec![n])).unwrap();
     e.run_graph("g").unwrap()
@@ -238,7 +243,8 @@ fn a_login_printed_in_any_form_reaches_neither_events_nor_the_store() {
         let e = with_codex(&f, &format!("{show}\n{}", body.replace("OK", OK)));
         fs::write(f.dir.join("auth/auth.json"), format!("{{\"OPENAI_API_KEY\":\"{FAKE}\"}}")).unwrap();
         let mut n = node("w", &[], &[("a.txt", "")]);
-        n.engine = EngineSpec::Codex { prompt: "p".into(), model: None, effort: None, attachments: Vec::new() };
+        n.engine =
+            EngineSpec::Codex { prompt: "p".into(), model: None, effort: None, attachments: Vec::new() };
         e.create_graph(plan(&f, "g", vec![n])).unwrap();
         let events = std::sync::Mutex::new(String::new());
         let g = e

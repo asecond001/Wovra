@@ -11,9 +11,9 @@
 
 use crate::{
     adapter::{
-        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult,
-        AttemptIdentity, CutoffGuard, EgressLaunchConfig, EngineCapabilities, Lines, Log,
-        SanitizedToolEnv, append_attachments_manifest, attachments_dir_of,
+        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult, AttemptIdentity,
+        CutoffGuard, EgressLaunchConfig, EngineCapabilities, Lines, Log, SanitizedToolEnv,
+        append_attachments_manifest, attachments_dir_of,
     },
     codex::{RunContext, StreamEvent, redact, redact_values},
     error::{ErrorCode, M1Error, Result, fail},

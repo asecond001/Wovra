@@ -1,5 +1,3 @@
-
-
 //! File & picture attachment blob storage, validation, chunked uploads, and metadata queries.
 //!
 //! Blobs are content-addressed under `<data_dir>/attachments/<sha256>` with private permissions
@@ -126,12 +124,7 @@ impl AttachmentManager {
     pub fn new(data_dir: &Path) -> Self {
         let blob_dir = data_dir.join("attachments");
         let uploads_dir = blob_dir.join(".uploads");
-        let mgr = Self {
-            blob_dir,
-            uploads_dir,
-            uploads: Mutex::default(),
-            digest_locks: Mutex::default(),
-        };
+        let mgr = Self { blob_dir, uploads_dir, uploads: Mutex::default(), digest_locks: Mutex::default() };
         // In-memory upload sessions never survive a restart; clean up any leftover staging/temp files.
         mgr.sweep_orphaned_staging_files_on_startup();
         mgr
@@ -189,9 +182,9 @@ impl AttachmentManager {
                 ),
             ));
         }
-        let bytes = B64.decode(data_b64.trim()).map_err(|e| {
-            M1Error::new(ErrorCode::InvalidArgument, format!("ERR_INVALID_BASE64: {e}"))
-        })?;
+        let bytes = B64
+            .decode(data_b64.trim())
+            .map_err(|e| M1Error::new(ErrorCode::InvalidArgument, format!("ERR_INVALID_BASE64: {e}")))?;
         if bytes.is_empty() {
             return Err(M1Error::new(ErrorCode::InvalidArgument, "ERR_ATTACHMENT_EMPTY: file is empty"));
         }
@@ -253,7 +246,9 @@ impl AttachmentManager {
         if staged.len() >= MAX_ATTACHMENTS_PER_TURN {
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
-                format!("ERR_TOO_MANY_ATTACHMENTS: at most {MAX_ATTACHMENTS_PER_TURN} attachments per message"),
+                format!(
+                    "ERR_TOO_MANY_ATTACHMENTS: at most {MAX_ATTACHMENTS_PER_TURN} attachments per message"
+                ),
             ));
         }
         self.ensure_dirs()?;
@@ -298,9 +293,9 @@ impl AttachmentManager {
                 format!("ERR_CHUNK_TOO_LARGE: chunk exceeds {UPLOAD_CHUNK_SIZE} bytes"),
             ));
         }
-        let bytes = B64.decode(data_b64.trim()).map_err(|e| {
-            M1Error::new(ErrorCode::InvalidArgument, format!("ERR_INVALID_BASE64: {e}"))
-        })?;
+        let bytes = B64
+            .decode(data_b64.trim())
+            .map_err(|e| M1Error::new(ErrorCode::InvalidArgument, format!("ERR_INVALID_BASE64: {e}")))?;
         if bytes.is_empty() || bytes.len() > UPLOAD_CHUNK_SIZE {
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
@@ -314,10 +309,7 @@ impl AttachmentManager {
         if offset != up.received_bytes {
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
-                format!(
-                    "ERR_UPLOAD_OFFSET_MISMATCH: expected offset {}, got {offset}",
-                    up.received_bytes
-                ),
+                format!("ERR_UPLOAD_OFFSET_MISMATCH: expected offset {}, got {offset}", up.received_bytes),
             ));
         }
         let next = up.received_bytes.checked_add(bytes.len() as u64).ok_or_else(|| {
@@ -365,10 +357,7 @@ impl AttachmentManager {
             cleanup_part(&up.temp_path);
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
-                format!(
-                    "ERR_UPLOAD_INCOMPLETE: received {} of {} bytes",
-                    up.received_bytes, up.total_bytes
-                ),
+                format!("ERR_UPLOAD_INCOMPLETE: received {} of {} bytes", up.received_bytes, up.total_bytes),
             ));
         }
         let digest = up.hasher.finalize();
@@ -476,11 +465,10 @@ impl AttachmentManager {
     }
 
     fn cleanup_blob_if_unreferenced_locked(&self, store: &V2Store, sha256: &str) -> Result<(), M1Error> {
-        let count: i64 = store.db().query_row(
-            "SELECT COUNT(*) FROM v2_attachments WHERE sha256 = ?1",
-            [sha256],
-            |r| r.get(0),
-        )?;
+        let count: i64 =
+            store
+                .db()
+                .query_row("SELECT COUNT(*) FROM v2_attachments WHERE sha256 = ?1", [sha256], |r| r.get(0))?;
         if count == 0 {
             let path = self.blob_path(sha256);
             match fs::symlink_metadata(&path) {
@@ -551,7 +539,10 @@ impl AttachmentManager {
         drop(file);
         if let Err(e) = fs::rename(&tmp_path, &dest) {
             let _ = fs::remove_file(&tmp_path);
-            if matches!(verify_existing_blob(&dest, sha256, Some(bytes.len() as u64))?, ExistingBlobState::Valid) {
+            if matches!(
+                verify_existing_blob(&dest, sha256, Some(bytes.len() as u64))?,
+                ExistingBlobState::Valid
+            ) {
                 return Ok(());
             }
             return Err(e.into());
@@ -598,11 +589,7 @@ impl AttachmentManager {
             |name| !active_paths.contains(&self.uploads_dir.join(name)),
             Some(UPLOAD_SESSION_TTL),
         );
-        sweep_orphan_files_in_dir(
-            &self.blob_dir,
-            |name| name.starts_with(".tmp-"),
-            Some(UPLOAD_SESSION_TTL),
-        );
+        sweep_orphan_files_in_dir(&self.blob_dir, |name| name.starts_with(".tmp-"), Some(UPLOAD_SESSION_TTL));
     }
 }
 
@@ -614,11 +601,7 @@ pub(crate) fn cleanup_orphan_staging_on_startup(data_dir: &Path) {
     sweep_orphan_files_in_dir(&blob_dir, |name| name.starts_with(".tmp-"), None);
 }
 
-fn sweep_orphan_files_in_dir(
-    dir: &Path,
-    predicate: impl Fn(&str) -> bool,
-    min_age: Option<Duration>,
-) {
+fn sweep_orphan_files_in_dir(dir: &Path, predicate: impl Fn(&str) -> bool, min_age: Option<Duration>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let now = SystemTime::now();
     for entry in entries.flatten() {
@@ -632,11 +615,8 @@ fn sweep_orphan_files_in_dir(
             continue;
         }
         if let Some(ttl) = min_age {
-            let expired = meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .is_some_and(|age| age >= ttl);
+            let expired =
+                meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= ttl);
             if !expired {
                 continue;
             }
@@ -657,10 +637,7 @@ fn open_regular_nofollow(path: &Path) -> Result<File, M1Error> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(M1Error::new(
-                ErrorCode::NotFound,
-                format!("ERR_ATTACHMENT_BLOB_MISSING: {e}"),
-            ));
+            return Err(M1Error::new(ErrorCode::NotFound, format!("ERR_ATTACHMENT_BLOB_MISSING: {e}")));
         }
         Err(e) => return Err(e.into()),
     };
@@ -1074,7 +1051,9 @@ fn insert_attachment_row(
         if staged_count as usize >= MAX_ATTACHMENTS_PER_TURN {
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
-                format!("ERR_TOO_MANY_ATTACHMENTS: at most {MAX_ATTACHMENTS_PER_TURN} attachments per message"),
+                format!(
+                    "ERR_TOO_MANY_ATTACHMENTS: at most {MAX_ATTACHMENTS_PER_TURN} attachments per message"
+                ),
             ));
         }
         tx.execute(
@@ -1211,7 +1190,10 @@ fn guess_non_image_mime(filename: &str, bytes: &[u8]) -> &'static str {
         Some("json") => "application/json",
         Some("md" | "markdown") => "text/markdown",
         Some("csv") => "text/csv",
-        Some("txt" | "log" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "h" | "cpp" | "toml" | "yaml" | "yml" | "sh" | "sql" | "css") => "text/plain",
+        Some(
+            "txt" | "log" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "h" | "cpp"
+            | "toml" | "yaml" | "yml" | "sh" | "sql" | "css",
+        ) => "text/plain",
         Some("xml") => "application/xml",
         Some("zip") => "application/zip",
         _ => "application/octet-stream",
@@ -1543,7 +1525,8 @@ mod tests {
         let mut reconstructed = Vec::new();
         let mut read_off = 0u64;
         loop {
-            let chunk = mgr.read_chunk(&store, &att2.attachment_id, Some(read_off), Some(512 * 1024)).unwrap();
+            let chunk =
+                mgr.read_chunk(&store, &att2.attachment_id, Some(read_off), Some(512 * 1024)).unwrap();
             reconstructed.extend_from_slice(&B64.decode(&chunk.data_b64).unwrap());
             read_off = chunk.next_offset;
             if chunk.eof {
@@ -1553,26 +1536,28 @@ mod tests {
         assert_eq!(reconstructed, big_payload);
 
         // 4. Size limit rejection (> 20 MiB)
-        let too_big = mgr.upload_begin(
-            &store,
-            &sid,
-            "huge.bin",
-            None,
-            (MAX_ATTACHMENT_BYTES + 1) as u64,
-        );
+        let too_big = mgr.upload_begin(&store, &sid, "huge.bin", None, (MAX_ATTACHMENT_BYTES + 1) as u64);
         assert!(too_big.is_err());
 
         // 5. Bind att1 to turn-1; refuse deleting bound att1; allow deleting staged att2 with orphan cleanup.
-        let bound = bind_turn_attachments(&store, &sid, "turn-1", std::slice::from_ref(&att1.attachment_id)).unwrap();
+        let bound =
+            bind_turn_attachments(&store, &sid, "turn-1", std::slice::from_ref(&att1.attachment_id)).unwrap();
         assert_eq!(bound.len(), 1);
         assert_eq!(bound[0].turn_id.as_deref(), Some("turn-1"));
 
         // Re-binding same attachment to same turn is idempotent; binding to another turn fails.
-        assert!(bind_turn_attachments(&store, &sid, "turn-1", std::slice::from_ref(&att1.attachment_id)).is_ok());
-        assert!(bind_turn_attachments(&store, &sid, "turn-2", std::slice::from_ref(&att1.attachment_id)).is_err());
+        assert!(
+            bind_turn_attachments(&store, &sid, "turn-1", std::slice::from_ref(&att1.attachment_id)).is_ok()
+        );
+        assert!(
+            bind_turn_attachments(&store, &sid, "turn-2", std::slice::from_ref(&att1.attachment_id)).is_err()
+        );
 
         // Deleting bound attachment is refused!
-        assert_eq!(mgr.delete_staged(&store, &att1.attachment_id).unwrap_err().code(), ErrorCode::PolicyDenied);
+        assert_eq!(
+            mgr.delete_staged(&store, &att1.attachment_id).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
         assert!(mgr.blob_path(&att1.sha256).is_file());
 
         // Deleting staged attachment removes row AND unreferenced orphan blob!
@@ -1656,9 +1641,8 @@ mod tests {
         assert_eq!(retry[0].attachment_id, original.attachment_id);
 
         // Newly staged attachment CANNOT be attached to an already-submitted turn.
-        let late = mgr
-            .upload_direct(&store, &sid, "late.txt", Some("text/plain"), &B64.encode(b"sneaky"))
-            .unwrap();
+        let late =
+            mgr.upload_direct(&store, &sid, "late.txt", Some("text/plain"), &B64.encode(b"sneaky")).unwrap();
         let err = bind_turn_attachments(
             &store,
             &sid,
@@ -1774,18 +1758,16 @@ mod tests {
         assert_eq!(fs::read(&secret_file).unwrap(), b"TOP-SECRET-HOST-DATA");
 
         // 2. Chunked upload MUST also reject symlink at blob destination.
-        let begin = mgr
-            .upload_begin(&store, &sid, "hello.txt", Some("text/plain"), payload.len() as u64)
-            .unwrap();
+        let begin =
+            mgr.upload_begin(&store, &sid, "hello.txt", Some("text/plain"), payload.len() as u64).unwrap();
         mgr.upload_chunk(&begin.upload_id, 0, &B64.encode(payload)).unwrap();
         let chunk_err = mgr.upload_finish(&store, &begin.upload_id, Some(&sha)).unwrap_err();
         assert_eq!(chunk_err.code(), ErrorCode::PathDenied);
 
         // 3. Remove symlink, upload normally, then swap blob for symlink -> read & turn_attachment_refs MUST reject.
         fs::remove_file(&blob_path).unwrap();
-        let att = mgr
-            .upload_direct(&store, &sid, "hello.txt", Some("text/plain"), &B64.encode(payload))
-            .unwrap();
+        let att =
+            mgr.upload_direct(&store, &sid, "hello.txt", Some("text/plain"), &B64.encode(payload)).unwrap();
         bind_turn_attachments(&store, &sid, "turn-sym", std::slice::from_ref(&att.attachment_id)).unwrap();
         fs::remove_file(&blob_path).unwrap();
         symlink(&secret_file, &blob_path).unwrap();
@@ -1821,15 +1803,21 @@ mod tests {
         let (_tmp, store, mgr, sid) = setup_store();
         let a1 = mgr.upload_direct(&store, &sid, "a1.txt", Some("text/plain"), &B64.encode(b"one")).unwrap();
         let a2 = mgr.upload_direct(&store, &sid, "a2.txt", Some("text/plain"), &B64.encode(b"two")).unwrap();
-        let a3 = mgr.upload_direct(&store, &sid, "a3.txt", Some("text/plain"), &B64.encode(b"three")).unwrap();
+        let a3 =
+            mgr.upload_direct(&store, &sid, "a3.txt", Some("text/plain"), &B64.encode(b"three")).unwrap();
 
         // Bind {a1, a2} to pending turn-p (before v2_session_turns row exists).
         bind_turn_attachments(&store, &sid, "turn-p", &[a1.attachment_id.clone(), a2.attachment_id.clone()])
             .unwrap();
         // Exact same set (in any order) succeeds idempotently.
         assert!(
-            bind_turn_attachments(&store, &sid, "turn-p", &[a2.attachment_id.clone(), a1.attachment_id.clone()])
-                .is_ok()
+            bind_turn_attachments(
+                &store,
+                &sid,
+                "turn-p",
+                &[a2.attachment_id.clone(), a1.attachment_id.clone()]
+            )
+            .is_ok()
         );
         // Subset or superset on already-bound turn-p MUST be rejected!
         assert_eq!(
@@ -1881,7 +1869,10 @@ mod tests {
             .update_session(&sid, UpdateSessionInput { archived: Some(false), ..Default::default() })
             .unwrap();
         store
-            .update_project(&sess.project_id, UpdateProjectInput { archived: Some(true), ..Default::default() })
+            .update_project(
+                &sess.project_id,
+                UpdateProjectInput { archived: Some(true), ..Default::default() },
+            )
             .unwrap();
         assert_eq!(
             mgr.upload_direct(&store, &sid, "x.txt", None, &B64.encode(b"x")).unwrap_err().code(),

@@ -111,10 +111,9 @@ impl CmdError {
         match self {
             Self::NotFound(e) => M1Error::new(ErrorCode::NotFound, format!("{label} not found: {e}")),
             Self::Spawn(e) => M1Error::new(ErrorCode::Io, format!("{label} failed to start: {e}")),
-            Self::Timeout(d) => M1Error::new(
-                ErrorCode::ProcessTimeout,
-                format!("{label} timed out after {}s", d.as_secs()),
-            ),
+            Self::Timeout(d) => {
+                M1Error::new(ErrorCode::ProcessTimeout, format!("{label} timed out after {}s", d.as_secs()))
+            }
             Self::OutputLimit(limit) => {
                 M1Error::new(ErrorCode::Io, format!("{label} output exceeded {limit} bytes"))
             }
@@ -812,7 +811,8 @@ fn find_registered_worktree(
     })?;
     let list = list_project_worktrees(ctx, project, true)?;
     for entry in list {
-        let entry_path = canonical_path(Path::new(&entry.path)).unwrap_or_else(|_| PathBuf::from(&entry.path));
+        let entry_path =
+            canonical_path(Path::new(&entry.path)).unwrap_or_else(|_| PathBuf::from(&entry.path));
         if entry_path == target {
             return Ok((target, entry));
         }
@@ -1063,13 +1063,12 @@ fn rollback_created_worktree(
         warnings.push("refused worktree rollback: target outside managed root".to_owned());
         allow_worktree_cleanup = false;
     }
-    if allow_worktree_cleanup {
-        if let Ok(meta) = fs::symlink_metadata(target_dir) {
-            if meta.file_type().is_symlink() {
-                warnings.push("refused worktree rollback: target is a symlink".to_owned());
-                allow_worktree_cleanup = false;
-            }
-        }
+    if allow_worktree_cleanup
+        && let Ok(meta) = fs::symlink_metadata(target_dir)
+        && meta.file_type().is_symlink()
+    {
+        warnings.push("refused worktree rollback: target is a symlink".to_owned());
+        allow_worktree_cleanup = false;
     }
     if allow_worktree_cleanup && target_dir.exists() {
         match ctx.store.is_team_worktree(&target_canon) {
@@ -1093,7 +1092,8 @@ fn rollback_created_worktree(
                         })
                     });
                     if has_linked {
-                        warnings.push("refused worktree rollback: worktree is linked to a session".to_owned());
+                        warnings
+                            .push("refused worktree rollback: worktree is linked to a session".to_owned());
                         allow_worktree_cleanup = false;
                     }
                 }
@@ -1111,7 +1111,9 @@ fn rollback_created_worktree(
     let mut worktree_removed = false;
     if allow_worktree_cleanup && target_dir.exists() {
         if invocation_owns_worktree {
-            if let Err(unlock_err) = run_git(repo_dir, &["worktree", "unlock", "--", &target_str], LOCAL_GIT_TIMEOUT) {
+            if let Err(unlock_err) =
+                run_git(repo_dir, &["worktree", "unlock", "--", &target_str], LOCAL_GIT_TIMEOUT)
+            {
                 warnings.push(format!("worktree unlock failed during rollback: {unlock_err}"));
             } else {
                 match run_git(repo_dir, &["worktree", "remove", "--", &target_str], LOCAL_GIT_TIMEOUT) {
@@ -1119,7 +1121,8 @@ fn rollback_created_worktree(
                         worktree_removed = true;
                     }
                     Err(rm_err) => {
-                        warnings.push(format!("worktree cleanup skipped/failed (preserving files): {rm_err}"));
+                        warnings
+                            .push(format!("worktree cleanup skipped/failed (preserving files): {rm_err}"));
                     }
                 }
             }
@@ -1185,6 +1188,8 @@ enum WorktreeCreateSessionFailPoint {
     AfterBindListWorktrees,
 }
 
+type CreateSessionTestHook<'a> = &'a dyn Fn(&Path, &str, Option<&SessionRecord>);
+
 fn worktree_create_session(ctx: &GitGithubCtx<'_>, a: WorktreeCreateSessionArgs) -> Result<Value, M1Error> {
     worktree_create_session_inner(ctx, a, WorktreeCreateSessionFailPoint::None, None)
 }
@@ -1193,8 +1198,7 @@ fn worktree_create_session_inner(
     ctx: &GitGithubCtx<'_>,
     a: WorktreeCreateSessionArgs,
     fail_point: WorktreeCreateSessionFailPoint,
-    #[allow(unused_variables)]
-    on_before_fail_hook: Option<&dyn Fn(&Path, &str, Option<&SessionRecord>)>,
+    #[allow(unused_variables)] on_before_fail_hook: Option<CreateSessionTestHook<'_>>,
 ) -> Result<Value, M1Error> {
     let _ = fail_point;
     let project = open_active_project(ctx, &a.project_id)?;
@@ -1208,9 +1212,8 @@ fn worktree_create_session_inner(
         Some(r) => format!("{r}^{{commit}}"),
         None => "HEAD^{commit}".to_owned(),
     };
-    let expected_base_sha = run_git(&repo_dir, &["rev-parse", "--verify", &base_spec], LOCAL_GIT_TIMEOUT)?
-        .trim()
-        .to_owned();
+    let expected_base_sha =
+        run_git(&repo_dir, &["rev-parse", "--verify", &base_spec], LOCAL_GIT_TIMEOUT)?.trim().to_owned();
 
     if ref_exists(&repo_dir, &format!("refs/heads/{branch}"))? {
         return Err(M1Error::new(
@@ -1237,10 +1240,10 @@ fn worktree_create_session_inner(
     let target_str = target_dir.to_string_lossy().into_owned();
 
     #[cfg(test)]
-    if fail_point == WorktreeCreateSessionFailPoint::BeforeWorktreeAdd {
-        if let Some(hook) = on_before_fail_hook {
-            hook(&target_dir, &branch, None);
-        }
+    if fail_point == WorktreeCreateSessionFailPoint::BeforeWorktreeAdd
+        && let Some(hook) = on_before_fail_hook
+    {
+        hook(&target_dir, &branch, None);
     }
 
     let claim_token = format!("wovra-create-{}-{}-{}", random_hex_4(), random_hex_4(), random_hex_4());
@@ -1308,27 +1311,36 @@ fn worktree_create_session_inner(
             external_session_id: None,
         })?;
 
-        let bind_res: Result<SessionRecord, M1Error> = (|| {
+        let bind_res: Result<SessionRecord, M1Error> = {
             #[cfg(test)]
-            if fail_point == WorktreeCreateSessionFailPoint::AfterSessionCreate {
+            let injected_err = if fail_point == WorktreeCreateSessionFailPoint::AfterSessionCreate {
                 if let Some(hook) = on_before_fail_hook {
                     hook(&canon, &branch, Some(&created));
                 }
-                return Err(M1Error::new(ErrorCode::Internal, "injected failure after session create"));
+                Some(M1Error::new(ErrorCode::Internal, "injected failure after session create"))
+            } else {
+                None
+            };
+            #[cfg(not(test))]
+            let injected_err: Option<M1Error> = None;
+
+            if let Some(err) = injected_err {
+                Err(err)
+            } else {
+                ctx.store.update_session(
+                    &created.session_id,
+                    UpdateSessionInput {
+                        title: None,
+                        status: None,
+                        branch_name: PatchField::Value(branch.clone()),
+                        worktree_path: PatchField::Value(canon_str),
+                        archived: None,
+                        expected_version: Some(created.version),
+                        touch_turn: false,
+                    },
+                )
             }
-            ctx.store.update_session(
-                &created.session_id,
-                UpdateSessionInput {
-                    title: None,
-                    status: None,
-                    branch_name: PatchField::Value(branch.clone()),
-                    worktree_path: PatchField::Value(canon_str),
-                    archived: None,
-                    expected_version: Some(created.version),
-                    touch_turn: false,
-                },
-            )
-        })();
+        };
 
         match bind_res {
             Ok(bound) => Ok((canon, bound)),
@@ -1339,10 +1351,8 @@ fn worktree_create_session_inner(
                         "session {:?} was concurrently modified; skipped destructive delete",
                         created.session_id
                     )),
-                    Err(del_err) => rollback_warnings.push(format!(
-                        "failed to roll back session {:?}: {del_err}",
-                        created.session_id
-                    )),
+                    Err(del_err) => rollback_warnings
+                        .push(format!("failed to roll back session {:?}: {del_err}", created.session_id)),
                 }
                 Err(err)
             }
@@ -1393,10 +1403,8 @@ fn worktree_create_session_inner(
             list_project_worktrees(ctx, &project, true)
         }
     };
-    let worktree = listed
-        .ok()
-        .and_then(|list| list.into_iter().find(|w| w.path == canon_str))
-        .unwrap_or(WorktreeEntry {
+    let worktree = listed.ok().and_then(|list| list.into_iter().find(|w| w.path == canon_str)).unwrap_or(
+        WorktreeEntry {
             path: canon_str.clone(),
             head_sha: git.head_sha.clone(),
             branch: Some(branch.clone()),
@@ -1411,7 +1419,8 @@ fn worktree_create_session_inner(
             dirty_count: 0,
             dirty_unknown: false,
             linked_session_ids: vec![bound_session.session_id.clone()],
-        });
+        },
+    );
 
     ctx.events.emit(
         "session.changed",
@@ -1952,14 +1961,9 @@ struct PushArgs {
 }
 
 fn has_upstream(dir: &Path) -> bool {
-    run_cmd(
-        "git",
-        dir,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        LOCAL_GIT_TIMEOUT,
-    )
-    .map(|r| r.success && !r.stdout.trim().is_empty())
-    .unwrap_or(false)
+    run_cmd("git", dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], LOCAL_GIT_TIMEOUT)
+        .map(|r| r.success && !r.stdout.trim().is_empty())
+        .unwrap_or(false)
 }
 
 /// Safely pushes only the validated current local branch with explicit full refspec.
@@ -2006,8 +2010,7 @@ fn git_push(ctx: &GitGithubCtx<'_>, a: PushArgs) -> Result<Value, M1Error> {
     let (work_dir, _) = resolve_work_dir(ctx, &project, a.session_id.as_deref())?;
     let canon_dir = ensure_git_repo(&work_dir)?;
 
-    let (remote, branch, output) =
-        push_current_branch(&canon_dir, a.remote.as_deref(), a.set_upstream)?;
+    let (remote, branch, output) = push_current_branch(&canon_dir, a.remote.as_deref(), a.set_upstream)?;
     let git = inspect_git_snapshot(&canon_dir);
 
     ctx.events.emit(
@@ -2070,17 +2073,11 @@ fn git_pull(ctx: &GitGithubCtx<'_>, a: PullArgs) -> Result<Value, M1Error> {
 /// Extracts `owner/repo` from HTTPS or SSH GitHub remote URLs.
 pub(crate) fn parse_github_repo_slug(remote_url: &str) -> Option<String> {
     let raw = remote_url.trim();
-    let rest = if let Some(r) = raw.strip_prefix("https://github.com/") {
-        r
-    } else if let Some(r) = raw.strip_prefix("http://github.com/") {
-        r
-    } else if let Some(r) = raw.strip_prefix("git@github.com:") {
-        r
-    } else if let Some(r) = raw.strip_prefix("ssh://git@github.com/") {
-        r
-    } else {
-        return None;
-    };
+    let rest = raw
+        .strip_prefix("https://github.com/")
+        .or_else(|| raw.strip_prefix("http://github.com/"))
+        .or_else(|| raw.strip_prefix("git@github.com:"))
+        .or_else(|| raw.strip_prefix("ssh://git@github.com/"))?;
     let clean = rest.trim_end_matches('/').trim_end_matches(".git");
     let mut segs = clean.split('/');
     let owner = segs.next()?;
@@ -2088,20 +2085,16 @@ pub(crate) fn parse_github_repo_slug(remote_url: &str) -> Option<String> {
     if owner.is_empty() || repo.is_empty() || segs.next().is_some() {
         return None;
     }
-    let valid_part = |s: &str| {
-        s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    };
-    if valid_part(owner) && valid_part(repo) {
-        Some(format!("{owner}/{repo}"))
-    } else {
-        None
-    }
+    let valid_part =
+        |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if valid_part(owner) && valid_part(repo) { Some(format!("{owner}/{repo}")) } else { None }
 }
 
 /// Returns `(remote_name, owner/repo)` for the first GitHub remote (`origin`, then `upstream`).
 fn detect_github_remote(dir: &Path) -> Option<(String, String)> {
     for remote in ["origin", "upstream"] {
-        if let Ok(url) = run_git(dir, &["config", "--get", &format!("remote.{remote}.url")], LOCAL_GIT_TIMEOUT)
+        if let Ok(url) =
+            run_git(dir, &["config", "--get", &format!("remote.{remote}.url")], LOCAL_GIT_TIMEOUT)
             && let Some(slug) = parse_github_repo_slug(&url)
         {
             return Some((remote.to_owned(), slug));
@@ -2215,16 +2208,9 @@ pub(crate) fn parse_pr_summary(v: &Value) -> Option<PullRequestSummary> {
         .and_then(Value::as_str)
         .and_then(|s| validate_commit_sha_40(s, "headRefOid").ok());
     let mergeable = v.get("mergeable").and_then(Value::as_str).unwrap_or("UNKNOWN").to_owned();
-    let review_decision = v
-        .get("reviewDecision")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let author = v
-        .get("author")
-        .and_then(|a| a.get("login"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let review_decision =
+        v.get("reviewDecision").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let author = v.get("author").and_then(|a| a.get("login")).and_then(Value::as_str).map(str::to_owned);
     let updated_at = v.get("updatedAt").and_then(Value::as_str).map(str::to_owned);
     let (checks_summary, _) = parse_checks_from_rollup(v.get("statusCheckRollup"));
 
@@ -2277,18 +2263,12 @@ pub(crate) fn parse_issue_list_json(raw: &str) -> Result<Vec<IssueSummary>, M1Er
         let title = v.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
         let url = v.get("url").and_then(Value::as_str).unwrap_or("").to_owned();
         let state = v.get("state").and_then(Value::as_str).unwrap_or("OPEN").to_owned();
-        let author = v
-            .get("author")
-            .and_then(|a| a.get("login"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let author = v.get("author").and_then(|a| a.get("login")).and_then(Value::as_str).map(str::to_owned);
         let labels = v
             .get("labels")
             .and_then(Value::as_array)
             .map(|ls| {
-                ls.iter()
-                    .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_owned))
-                    .collect()
+                ls.iter().filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_owned)).collect()
             })
             .unwrap_or_default();
         let updated_at = v.get("updatedAt").and_then(Value::as_str).map(str::to_owned);
@@ -2297,10 +2277,8 @@ pub(crate) fn parse_issue_list_json(raw: &str) -> Result<Vec<IssueSummary>, M1Er
     Ok(out)
 }
 
-const PR_SUMMARY_FIELDS: &str =
-    "number,title,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,statusCheckRollup,author,updatedAt";
-const PR_DETAIL_FIELDS: &str =
-    "number,title,body,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,statusCheckRollup,author,updatedAt,additions,deletions,changedFiles,files,reviews";
+const PR_SUMMARY_FIELDS: &str = "number,title,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,statusCheckRollup,author,updatedAt";
+const PR_DETAIL_FIELDS: &str = "number,title,body,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,statusCheckRollup,author,updatedAt,additions,deletions,changedFiles,files,reviews";
 
 fn probe_gh_with_bin(gh_bin: &str, dir: &Path) -> (bool, bool, Option<String>) {
     match run_cmd(gh_bin, dir, &["--version"], Duration::from_secs(5)) {
@@ -2591,13 +2569,8 @@ fn github_pr_create(ctx: &GitGithubCtx<'_>, a: GithubPrCreateArgs) -> Result<Val
     append_repo_flag(&mut args, repo_slug.as_deref());
 
     let out = run_gh_with_stdin(&canon_dir, &args, Some(a.body.as_bytes()), GH_TIMEOUT)?;
-    let url = out
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| l.starts_with("https://"))
-        .unwrap_or(out.trim())
-        .to_owned();
+    let url =
+        out.lines().rev().map(str::trim).find(|l| l.starts_with("https://")).unwrap_or(out.trim()).to_owned();
 
     let pr = if !url.is_empty() {
         let mut view_args = vec!["pr", "view", &url, "--json", PR_SUMMARY_FIELDS];
@@ -2752,12 +2725,10 @@ fn github_pr_checkout(ctx: &GitGithubCtx<'_>, a: GithubPrCheckoutArgs) -> Result
     let remote_name = gh_remote.as_ref().map(|(r, _)| r.as_str()).unwrap_or("origin");
     let mut view_args = vec!["pr", "view", &num_str, "--json", "headRefName,headRefOid,title"];
     append_repo_flag(&mut view_args, repo_slug.as_deref());
-    let pr_meta = run_gh(&repo_dir, &view_args, GH_TIMEOUT)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    let head_hint = pr_meta
-        .as_ref()
-        .and_then(|v| v.get("headRefName").and_then(Value::as_str).map(str::to_owned));
+    let pr_meta =
+        run_gh(&repo_dir, &view_args, GH_TIMEOUT).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let head_hint =
+        pr_meta.as_ref().and_then(|v| v.get("headRefName").and_then(Value::as_str).map(str::to_owned));
     let expected_oid = pr_meta
         .as_ref()
         .and_then(|v| v.get("headRefOid").and_then(Value::as_str))
@@ -2781,7 +2752,10 @@ fn github_pr_checkout(ctx: &GitGithubCtx<'_>, a: GithubPrCheckoutArgs) -> Result
     {
         return Err(M1Error::new(
             ErrorCode::VersionConflict,
-            format!("ERR_PR_HEAD_MISMATCH: fetched PR #{} commit {fetched_sha} did not match GitHub headRefOid {exp}", a.number),
+            format!(
+                "ERR_PR_HEAD_MISMATCH: fetched PR #{} commit {fetched_sha} did not match GitHub headRefOid {exp}",
+                a.number
+            ),
         ));
     }
 
@@ -2794,12 +2768,8 @@ fn github_pr_checkout(ctx: &GitGithubCtx<'_>, a: GithubPrCheckoutArgs) -> Result
         candidates.push(h);
     }
     candidates.push(format!("pr/{}", a.number));
-    let local_branch = allocate_unique_branch(
-        &repo_dir,
-        &candidates,
-        &checked_out_branches,
-        &format!("pr/{}", a.number),
-    )?;
+    let local_branch =
+        allocate_unique_branch(&repo_dir, &candidates, &checked_out_branches, &format!("pr/{}", a.number))?;
 
     let project_wt_root = ctx.chat_worktree_root.join(&project.project_id);
     ensure_private_dir(&project_wt_root)?;
@@ -2958,12 +2928,7 @@ mod tests {
             .env("GIT_COMMITTER_EMAIL", "test@wovra.local")
             .output()
             .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
@@ -3104,7 +3069,10 @@ mod tests {
             .unwrap_err();
         assert!(dirty_err.message().contains("ERR_WORKTREE_DIRTY"));
         // Session remains bound after refused removal.
-        assert_eq!(h.store.get_session(&h.session_id).unwrap().worktree_path.as_deref(), Some(wt_path.as_str()));
+        assert_eq!(
+            h.store.get_session(&h.session_id).unwrap().worktree_path.as_deref(),
+            Some(wt_path.as_str())
+        );
 
         // 4. Refuses to remove main worktree even with force=true.
         let main_path = wts0[0]["path"].as_str().unwrap();
@@ -3211,9 +3179,7 @@ mod tests {
             )
             .unwrap();
         let team_wt = wt_team_res["worktree"]["path"].as_str().unwrap().to_owned();
-        h.store
-            .register_team_worktree(&h.project_id, "team-1", "worker-1", Path::new(&team_wt))
-            .unwrap();
+        h.store.register_team_worktree(&h.project_id, "team-1", "worker-1", Path::new(&team_wt)).unwrap();
 
         // Both remove (even force=true) and bind_session MUST be rejected with ERR_WORKTREE_TEAM_OWNED!
         let rm_team_err = h
@@ -3353,7 +3319,9 @@ mod tests {
                 }),
             )
             .unwrap_err();
-        assert!(glob_err.message().contains("did not match") || glob_err.code() == ErrorCode::InvalidArgument);
+        assert!(
+            glob_err.message().contains("did not match") || glob_err.code() == ErrorCode::InvalidArgument
+        );
 
         let committed = h
             .call(
@@ -3367,7 +3335,11 @@ mod tests {
             .unwrap();
         let sha = committed["commit_sha"].as_str().unwrap();
         let files_in_commit = git_ok(&h.repo_dir, &["show", "--pretty=", "--name-only", sha]);
-        assert_eq!(files_in_commit.trim(), "target.txt", "commit --only must not include unrelated staged other.txt");
+        assert_eq!(
+            files_in_commit.trim(),
+            "target.txt",
+            "commit --only must not include unrelated staged other.txt"
+        );
     }
 
     #[test]
@@ -3460,18 +3432,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(co["branch"], "feat/commit-flow");
-        assert_eq!(h.store.get_session(&h.session_id).unwrap().branch_name.as_deref(), Some("feat/commit-flow"));
+        assert_eq!(
+            h.store.get_session(&h.session_id).unwrap().branch_name.as_deref(),
+            Some("feat/commit-flow")
+        );
 
         let br = h
             .call("v2.git.branches", json!({ "project_id": h.project_id, "session_id": h.session_id }))
             .unwrap();
         assert_eq!(br["current"], "feat/commit-flow");
-        let names: Vec<&str> = br["branches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|b| b["name"].as_str())
-            .collect();
+        let names: Vec<&str> =
+            br["branches"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str()).collect();
         assert!(names.contains(&"main"));
         assert!(names.contains(&"feat/commit-flow"));
 
@@ -3518,12 +3489,9 @@ mod tests {
             role_mode: DaemonRoleMode::PairedRemoteReplica,
             on_session_worktree_moved: &cb,
         };
-        let err = call(
-            &paired_ctx,
-            "v2.git.worktree.list",
-            &json!({ "project_id": h.project_id }).to_string(),
-        )
-        .unwrap_err();
+        let err =
+            call(&paired_ctx, "v2.git.worktree.list", &json!({ "project_id": h.project_id }).to_string())
+                .unwrap_err();
         assert!(err.message().contains("ERR_ROLE_MODE_FORBIDDEN"));
 
         let repo2 = h._tmp.path().join("repo2");
@@ -3542,10 +3510,7 @@ mod tests {
             })
             .unwrap();
         let err = h
-            .call(
-                "v2.git.branches",
-                json!({ "project_id": p2.project_id, "session_id": h.session_id }),
-            )
+            .call("v2.git.branches", json!({ "project_id": p2.project_id, "session_id": h.session_id }))
             .unwrap_err();
         assert!(err.message().contains("ERR_SESSION_PROJECT_MISMATCH"));
     }
@@ -3560,10 +3525,7 @@ mod tests {
             parse_github_repo_slug("git@github.com:asecond001/Wovra.git").as_deref(),
             Some("asecond001/Wovra")
         );
-        assert_eq!(
-            parse_github_repo_slug("ssh://git@github.com/octo/repo").as_deref(),
-            Some("octo/repo")
-        );
+        assert_eq!(parse_github_repo_slug("ssh://git@github.com/octo/repo").as_deref(), Some("octo/repo"));
         assert_eq!(parse_github_repo_slug("https://gitlab.com/octo/repo.git"), None);
 
         let sha = "a".repeat(40);
@@ -3645,12 +3607,7 @@ mod tests {
         fs::write(&git_file, "gitdir: /nonexistent/wovra-broken-gitdir\n").unwrap();
 
         let listed = h.call("v2.git.worktree.list", json!({ "project_id": h.project_id })).unwrap();
-        let entry = listed["worktrees"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|w| w["path"] == wt_path)
-            .unwrap();
+        let entry = listed["worktrees"].as_array().unwrap().iter().find(|w| w["path"] == wt_path).unwrap();
         assert_eq!(entry["dirty_unknown"], true);
 
         let err = h
@@ -3755,7 +3712,11 @@ mod tests {
             "branch must be deleted on step 1 rollback"
         );
         let list1 = h.call("v2.git.worktree.list", json!({ "project_id": h.project_id })).unwrap();
-        assert_eq!(list1["worktrees"].as_array().unwrap().len(), 1, "no orphan worktree after step 1 rollback");
+        assert_eq!(
+            list1["worktrees"].as_array().unwrap().len(),
+            1,
+            "no orphan worktree after step 1 rollback"
+        );
 
         // 2. Failure after session creation (during binding) must delete session AND roll back worktree & branch.
         let err2 = worktree_create_session_inner(
@@ -3782,7 +3743,11 @@ mod tests {
             "branch must be deleted on step 2 rollback"
         );
         let list2 = h.call("v2.git.worktree.list", json!({ "project_id": h.project_id })).unwrap();
-        assert_eq!(list2["worktrees"].as_array().unwrap().len(), 1, "no orphan worktree after step 2 rollback");
+        assert_eq!(
+            list2["worktrees"].as_array().unwrap().len(),
+            1,
+            "no orphan worktree after step 2 rollback"
+        );
 
         // 3. Partial git worktree add failure (failing post-checkout hook) must still roll back worktree & branch.
         #[cfg(unix)]
@@ -3803,13 +3768,20 @@ mod tests {
                 )
                 .unwrap_err();
             let _ = fs::remove_file(&hook_path);
-            assert!(!hook_err.message().contains("rollback incomplete"), "unexpected rollback warning: {hook_err}");
+            assert!(
+                !hook_err.message().contains("rollback incomplete"),
+                "unexpected rollback warning: {hook_err}"
+            );
             assert!(
                 !ref_exists(&h.repo_dir, "refs/heads/feat/partial-hook-fail").unwrap(),
                 "branch created before hook failure must be rolled back"
             );
             let list_hook = h.call("v2.git.worktree.list", json!({ "project_id": h.project_id })).unwrap();
-            assert_eq!(list_hook["worktrees"].as_array().unwrap().len(), 1, "partial worktree must be rolled back");
+            assert_eq!(
+                list_hook["worktrees"].as_array().unwrap().len(),
+                1,
+                "partial worktree must be rolled back"
+            );
             assert_eq!(h.store.list_sessions(Some(&h.project_id), true).unwrap().len(), initial_sessions);
         }
 
