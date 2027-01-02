@@ -2988,7 +2988,8 @@ mod attachment_delivery_tests {
             Some(&att_dir),
         )
         .unwrap();
-        assert!(codex_cfg.contains(&format!("\"{}\" = \"read\"", att_dir.display())));
+        let quoted_att_dir = serde_json::to_string(&att_dir.display().to_string()).unwrap();
+        assert!(codex_cfg.contains(&format!("{quoted_att_dir} = \"read\"")));
 
         // Claude: `--add-dir <attachments_dir>` when supported in `--help`, omitted when unsupported.
         let claude = ClaudeAdapter::new(ClaudeConfig::default());
