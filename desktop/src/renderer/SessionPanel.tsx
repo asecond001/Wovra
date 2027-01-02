@@ -28,7 +28,7 @@ import type {
   V2TeamWorker,
   V2Turn,
 } from "../shared/types";
-import { ImagePreviewModal, MessageAttachments } from "./AttachmentBar";
+import { MessageAttachments } from "./AttachmentBar";
 import type { PendingAttachmentUpload } from "./attachmentState";
 import { Composer, type ComposerHandle } from "./Composer";
 import { FailureNotice, Notice, runtimeLabel } from "./conversationParts";
@@ -304,6 +304,7 @@ export function SessionPanel({
   onPickAttachments,
   onUploadFiles,
   onRemoveAttachment,
+  onPreviewAttachment,
 }: {
   timeline: Timeline;
   sessionMeta?: V2Session | null;
@@ -378,6 +379,7 @@ export function SessionPanel({
   onPickAttachments?: (kind: V2AttachmentKind) => void;
   onUploadFiles?: (files: File[]) => void;
   onRemoveAttachment?: (attachmentId: string) => void;
+  onPreviewAttachment?: (attachment: V2Attachment) => void;
 }) {
   const scrollerRef = useRef<HTMLElement | null>(null);
   const innerRef = useRef<HTMLDivElement | null>(null);
@@ -388,7 +390,6 @@ export function SessionPanel({
   const scrollIdleTimer = useRef(0);
   const [openHandoff, setOpenHandoff] = useState<V2HandoffPacket | null>(null);
   const [pendingRetryPrompt, setPendingRetryPrompt] = useState<string | null>(null);
-  const [previewAttachment, setPreviewAttachment] = useState<V2Attachment | null>(null);
   const [canvasDropActive, setCanvasDropActive] = useState(false);
   const dragDepthRef = useRef(0);
   const handoff = openHandoff?.session_id === timeline.sessionId ? openHandoff : null;
@@ -402,7 +403,6 @@ export function SessionPanel({
     heightsRef.current.clear();
     setHeightsVersion((v) => v + 1);
     setPendingRetryPrompt(null);
-    setPreviewAttachment(null);
     dragDepthRef.current = 0;
     setCanvasDropActive(false);
   }, [timeline.sessionId]);
@@ -658,7 +658,9 @@ export function SessionPanel({
   const isEmpty =
     rows.length === 0 && sessionTeams.length === 0 && (timeline.stats !== null || isUnused) && imported.label === null;
 
-  const canAcceptDrops = workMode !== "team" && onUploadFiles !== undefined && !sending && !switching;
+  const canAcceptDrops =
+    !pairedRemote && workMode !== "team" && onUploadFiles !== undefined && !sending && !switching;
+  const handlePreviewAttachment = onPreviewAttachment ?? (() => undefined);
 
   return (
     <div
@@ -775,7 +777,7 @@ export function SessionPanel({
                   onResend={putBack}
                   onReloadGap={timeline.reloadGap}
                   attachmentsByTurnId={attachmentsByTurnId}
-                  onPreviewAttachment={setPreviewAttachment}
+                  onPreviewAttachment={handlePreviewAttachment}
                 />
               )}
             </MeasuredRow>
@@ -869,19 +871,13 @@ export function SessionPanel({
         onStop={running && (() => void cancelTurn(running.turn_id))}
         onSend={onSend}
         onSwitchRuntime={onSwitchRuntime}
-        attachments={stagedAttachments}
-        uploadingAttachments={uploadingAttachments}
-        onPickAttachments={onPickAttachments}
-        onUploadFiles={onUploadFiles}
-        onRemoveAttachment={onRemoveAttachment}
-        onPreviewAttachment={setPreviewAttachment}
+        attachments={pairedRemote ? [] : stagedAttachments}
+        uploadingAttachments={pairedRemote ? [] : uploadingAttachments}
+        onPickAttachments={pairedRemote ? undefined : onPickAttachments}
+        onUploadFiles={pairedRemote ? undefined : onUploadFiles}
+        onRemoveAttachment={pairedRemote ? undefined : onRemoveAttachment}
+        onPreviewAttachment={handlePreviewAttachment}
       />
-      {previewAttachment && (
-        <ImagePreviewModal
-          attachment={previewAttachment}
-          onClose={() => setPreviewAttachment(null)}
-        />
-      )}
     </div>
   );
 }

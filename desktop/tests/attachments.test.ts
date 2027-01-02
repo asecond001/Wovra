@@ -13,6 +13,7 @@ import {
   removeAttachmentById,
   validateFilesForUpload,
 } from "../src/renderer/attachmentState";
+import { PreviewUrlCache } from "../src/renderer/AttachmentBar";
 import * as v from "../src/main/validate";
 import type { V2Attachment } from "../src/shared/types";
 
@@ -161,4 +162,26 @@ test("main IPC attachment validators reject traversal, bad MIME, and invalid IDs
   );
   assert.deepEqual(v.v2AttachmentListOptions({ stagedOnly: true }), { staged_only: true });
   assert.deepEqual(v.v2AttachmentListOptions({ turnId: "turn-1" }), { turn_id: "turn-1" });
+});
+
+test("PreviewUrlCache enforces byte budget, LRU eviction, and skips oversized individual URLs", () => {
+  const cache = new PreviewUrlCache(4, 100, 50);
+  // Individual item > maxSingleBytes (50) is NOT cached.
+  assert.equal(cache.set("huge", "x".repeat(51)), false);
+  assert.equal(cache.size, 0);
+  assert.equal(cache.bytes, 0);
+
+  // Fill up to byte budget (40 + 40 = 80 <= 100).
+  assert.equal(cache.set("a", "a".repeat(40)), true);
+  assert.equal(cache.set("b", "b".repeat(40)), true);
+  assert.equal(cache.bytes, 80);
+
+  // Touch "a" so "b" becomes LRU, then insert "c" (40 bytes -> evicts "b", keeps "a" & "c").
+  assert.equal(cache.get("a"), "a".repeat(40));
+  assert.equal(cache.set("c", "c".repeat(40)), true);
+  assert.equal(cache.get("b"), undefined);
+  assert.equal(cache.get("a"), "a".repeat(40));
+  assert.equal(cache.get("c"), "c".repeat(40));
+  assert.equal(cache.bytes, 80);
+  assert.equal(cache.size, 2);
 });

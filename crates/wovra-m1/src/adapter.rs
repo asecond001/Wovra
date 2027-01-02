@@ -142,6 +142,7 @@ pub(crate) fn sanitize_staged_filename(name: &str) -> String {
 }
 
 /// Stages read-only copies of `attachments` into `<private>/wovra-attachments/<idx>-<safe_filename>`.
+/// Opens every source strictly without following symlinks and creates each destination exclusively.
 /// Returns updated [`AttachmentRef`] values pointing to the canonical staged paths.
 pub(crate) fn stage_attachments_in_private(
     private: &Path,
@@ -151,8 +152,7 @@ pub(crate) fn stage_attachments_in_private(
         return Ok(Vec::new());
     }
     let dir = private.join(ATTACHMENTS_DIR_NAME);
-    crate::util::create_private_dir(&dir)?;
-    let canonical_dir = std::fs::canonicalize(&dir)?;
+    let canonical_dir = crate::util::ensure_private_dir(&dir)?;
     let mut staged = Vec::with_capacity(attachments.len());
     for (idx, att) in attachments.iter().enumerate() {
         let safe_name = sanitize_staged_filename(&att.filename);
@@ -160,37 +160,84 @@ pub(crate) fn stage_attachments_in_private(
         if dest.parent() != Some(canonical_dir.as_path()) {
             return fail(ErrorCode::PathDenied, "staged attachment escaped attachments directory");
         }
-        let src_meta = std::fs::metadata(&att.path).map_err(|e| {
-            M1Error::new(
-                ErrorCode::NotFound,
-                format!("attachment {:?} is unavailable for staging: {e}", att.filename),
-            )
-        })?;
-        if !src_meta.is_file() {
-            return fail(
-                ErrorCode::InvalidArgument,
-                format!("attachment {:?} is not a regular file", att.filename),
-            );
-        }
-        std::fs::copy(&att.path, &dest)?;
+        let mut src_file = open_source_attachment_nofollow(&att.path, &att.filename)?;
+        let mut dst_opts = std::fs::OpenOptions::new();
+        dst_opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o400))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            dst_opts.mode(0o400);
         }
+        let mut dst_file = dst_opts.open(&dest).map_err(|e| {
+            M1Error::new(
+                ErrorCode::PathDenied,
+                format!("cannot create staged attachment {:?}: {e}", dest.display()),
+            )
+        })?;
+        let copied = std::io::copy(&mut src_file, &mut dst_file)?;
+        dst_file.sync_all()?;
+        drop(dst_file);
         let canonical_dest = std::fs::canonicalize(&dest)?;
         if !canonical_dest.starts_with(&canonical_dir) {
+            let _ = std::fs::remove_file(&dest);
             return fail(ErrorCode::PathDenied, "staged attachment resolved outside attachments directory");
         }
         staged.push(AttachmentRef {
             path: canonical_dest,
             filename: att.filename.clone(),
             mime_type: att.mime_type.clone(),
-            byte_size: src_meta.len(),
+            byte_size: copied,
             is_image: att.is_image,
         });
     }
     Ok(staged)
+}
+
+fn open_source_attachment_nofollow(path: &Path, filename: &str) -> Result<std::fs::File> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(M1Error::new(
+                ErrorCode::NotFound,
+                format!("attachment {filename:?} is unavailable for staging: {e}"),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return fail(
+            ErrorCode::PathDenied,
+            format!("attachment {filename:?} source path is a symlink and cannot be staged"),
+        );
+    }
+    if !meta.file_type().is_file() {
+        return fail(ErrorCode::InvalidArgument, format!("attachment {filename:?} is not a regular file"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            return M1Error::new(
+                ErrorCode::PathDenied,
+                format!("attachment {filename:?} source path is a symlink and cannot be staged"),
+            );
+        }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            M1Error::new(ErrorCode::NotFound, format!("attachment {filename:?} is unavailable: {e}"))
+        } else {
+            M1Error::from(e)
+        }
+    })?;
+    if !file.metadata()?.is_file() {
+        return fail(ErrorCode::InvalidArgument, format!("attachment {filename:?} is not a regular file"));
+    }
+    Ok(file)
 }
 
 /// Formats a structured `[Attached Files]` manifest block for agent prompts.
@@ -2846,6 +2893,53 @@ mod attachment_delivery_tests {
         // `remove_private` cleanly deletes the read-only staged files.
         crate::codex::remove_private(&private).unwrap();
         assert!(!private.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_attachments_rejects_symlink_source_and_preexisting_destination() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("secret.txt");
+        std::fs::write(&secret, b"host-secret").unwrap();
+        let link = tmp.path().join("blob-link");
+        symlink(&secret, &link).unwrap();
+
+        let private = tmp.path().join("private");
+        std::fs::create_dir_all(&private).unwrap();
+
+        let err = stage_attachments_in_private(
+            &private,
+            &[AttachmentRef {
+                path: link,
+                filename: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                byte_size: 11,
+                is_image: false,
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PathDenied);
+        assert!(!private.join(ATTACHMENTS_DIR_NAME).join("1-notes.txt").exists());
+
+        // Pre-existing file at destination must also fail exclusive creation.
+        let real = tmp.path().join("real.txt");
+        std::fs::write(&real, b"real-content").unwrap();
+        let existing_dest = private.join(ATTACHMENTS_DIR_NAME).join("1-notes.txt");
+        std::fs::write(&existing_dest, b"preexisting").unwrap();
+        let err = stage_attachments_in_private(
+            &private,
+            &[AttachmentRef {
+                path: real,
+                filename: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                byte_size: 12,
+                is_image: false,
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PathDenied);
     }
 
     #[test]

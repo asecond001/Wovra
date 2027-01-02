@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { V2Attachment } from "../shared/types";
 import {
   buildImageDataUrl,
@@ -8,23 +8,73 @@ import {
 } from "./attachmentState";
 import { Icon } from "./conversationParts";
 
-const MAX_PREVIEW_CACHE = 64;
-const previewCache = new Map<string, string>();
-const inFlightReads = new Map<string, Promise<string | null>>();
+export const MAX_PREVIEW_CACHE_ENTRIES = 32;
+export const MAX_PREVIEW_CACHE_BYTES = 32 * 1024 * 1024;
+export const MAX_SINGLE_CACHED_PREVIEW_BYTES = 8 * 1024 * 1024;
 
-function rememberPreview(attachmentId: string, url: string): void {
-  if (previewCache.has(attachmentId)) {
-    previewCache.delete(attachmentId);
-  } else if (previewCache.size >= MAX_PREVIEW_CACHE) {
-    const oldest = previewCache.keys().next().value;
-    if (oldest !== undefined) previewCache.delete(oldest);
+/** Byte-budgeted LRU cache for rendered attachment image data URLs. */
+export class PreviewUrlCache {
+  private readonly map = new Map<string, string>();
+  private totalBytes = 0;
+
+  constructor(
+    private readonly maxEntries = MAX_PREVIEW_CACHE_ENTRIES,
+    private readonly maxBytes = MAX_PREVIEW_CACHE_BYTES,
+    private readonly maxSingleBytes = MAX_SINGLE_CACHED_PREVIEW_BYTES
+  ) {}
+
+  get(key: string): string | undefined {
+    const val = this.map.get(key);
+    if (val === undefined) return undefined;
+    // Refresh LRU recency.
+    this.map.delete(key);
+    this.map.set(key, val);
+    return val;
   }
-  previewCache.set(attachmentId, url);
+
+  set(key: string, url: string): boolean {
+    if (url.length > this.maxSingleBytes || url.length > this.maxBytes) {
+      // Oversized images are loaded on-demand and released on unmount rather than pinning cache RAM.
+      this.delete(key);
+      return false;
+    }
+    this.delete(key);
+    while (
+      this.map.size >= this.maxEntries ||
+      this.totalBytes + url.length > this.maxBytes
+    ) {
+      const oldest = this.map.keys().next().value;
+      if (oldest === undefined) break;
+      this.delete(oldest);
+    }
+    this.map.set(key, url);
+    this.totalBytes += url.length;
+    return true;
+  }
+
+  delete(key: string): void {
+    const prev = this.map.get(key);
+    if (prev !== undefined) {
+      this.totalBytes -= prev.length;
+      this.map.delete(key);
+    }
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  get bytes(): number {
+    return this.totalBytes;
+  }
 }
+
+const previewCache = new PreviewUrlCache();
+const inFlightReads = new Map<string, Promise<string | null>>();
 
 export function primeAttachmentPreview(attachmentId: string, mimeType: string, dataB64: string): void {
   const url = buildImageDataUrl(mimeType, dataB64);
-  if (url) rememberPreview(attachmentId, url);
+  if (url) previewCache.set(attachmentId, url);
 }
 
 async function loadImagePreview(attachment: V2Attachment): Promise<string | null> {
@@ -36,7 +86,7 @@ async function loadImagePreview(attachment: V2Attachment): Promise<string | null
     .v2ReadAttachment(attachment.attachment_id)
     .then((res) => {
       const url = buildImageDataUrl(res.attachment.mime_type, res.dataB64);
-      if (url) rememberPreview(attachment.attachment_id, url);
+      if (url) previewCache.set(attachment.attachment_id, url);
       return url;
     })
     .catch(() => null)
@@ -83,12 +133,34 @@ export function ImagePreviewModal({
   onClose: () => void;
 }) {
   const url = useAttachmentPreview(attachment);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
+    requestAnimationFrame(() => closeBtnRef.current?.focus());
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
+        if (document.activeElement?.closest(".host-stack")) return;
         e.preventDefault();
         onClose();
+      } else if (e.key === "Tab" && dialogRef.current) {
+        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        if (!dialogRef.current.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        } else if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKey);
@@ -104,18 +176,20 @@ export function ImagePreviewModal({
       role="dialog"
       aria-modal="true"
       aria-label="预览"
+      data-modal="attachment-preview"
       data-attachment-lightbox="true"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="cv-lightbox">
+      <div ref={dialogRef} className="cv-lightbox">
         <div className="cv-lightbox-head">
           <span className="cv-ellipsis cv-lightbox-title">{attachment.filename}</span>
           <span className="cv-muted">
             {dims ? `${dims} · ${formatAttachmentSize(attachment.byte_size)}` : formatAttachmentSize(attachment.byte_size)}
           </span>
           <button
+            ref={closeBtnRef}
             type="button"
             className="cv-icon-btn"
             aria-label="关闭"

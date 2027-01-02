@@ -204,7 +204,7 @@ impl AttachmentManager {
                 ),
             ));
         }
-        let session = store.get_session(session_id)?;
+        let session = ensure_active_session_and_project(store, session_id)?;
         self.ensure_dirs()?;
         let sha256 = sha256_hex(&bytes);
         let inspected = inspect_bytes(&bytes, &safe_name, mime_type);
@@ -248,7 +248,7 @@ impl AttachmentManager {
                 format!("ERR_ATTACHMENT_TOO_LARGE: file exceeds limit of {MAX_ATTACHMENT_BYTES} bytes"),
             ));
         }
-        let session = store.get_session(session_id)?;
+        let session = ensure_active_session_and_project(store, session_id)?;
         let staged = list_attachments(store, session_id, None, true)?;
         if staged.len() >= MAX_ATTACHMENTS_PER_TURN {
             return Err(M1Error::new(
@@ -451,6 +451,7 @@ impl AttachmentManager {
         let _guard = digest_lock.lock().unwrap_or_else(|e| e.into_inner());
         let deleted = store.write(|tx| {
             let att = attachment_in(tx, attachment_id)?;
+            ensure_active_session_in(tx, &att.session_id)?;
             if att.turn_id.is_some() {
                 return Err(M1Error::new(
                     ErrorCode::PolicyDenied,
@@ -895,28 +896,20 @@ pub fn bind_turn_attachments(
         }
     }
     store.write(|tx| {
-        // Ensure session exists.
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM v2_sessions WHERE session_id = ?1)",
-            [session_id],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return Err(M1Error::new(
-                ErrorCode::NotFound,
-                format!("ERR_SESSION_NOT_FOUND: session {session_id:?} not found"),
-            ));
-        }
+        ensure_active_session_in(tx, session_id)?;
         let turn_exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM v2_session_turns WHERE turn_id = ?1)",
             [turn_id],
             |r| r.get(0),
         )?;
-        let already_bound: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM v2_attachments WHERE session_id = ?1 AND turn_id = ?2",
-            params![session_id, turn_id],
-            |r| r.get(0),
-        )?;
+        let existing_bound: HashSet<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT attachment_id FROM v2_attachments WHERE session_id = ?1 AND turn_id = ?2",
+            )?;
+            let rows = stmt.query_map(params![session_id, turn_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let requested: HashSet<String> = unique_ids.iter().map(|s| (*s).to_owned()).collect();
         let mut to_bind = Vec::new();
         for att_id in &unique_ids {
             let att = attachment_in(tx, att_id)?;
@@ -939,17 +932,26 @@ pub fn bind_turn_attachments(
                 }
             }
         }
-        // Submitted turns are immutable: reject binding any new attachment to an existing turn,
-        // while preserving idempotent retries where all requested attachments are already bound.
-        if turn_exists && !to_bind.is_empty() {
+        // Submitted turns AND already-bound turn_ids are immutable: enforce exact set equality so
+        // idempotent retries of the exact same set succeed, while any addition/removal is refused.
+        if turn_exists {
+            if existing_bound != requested || !to_bind.is_empty() {
+                return Err(M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "ERR_TURN_ALREADY_SUBMITTED: cannot modify attachments on existing turn {turn_id:?}"
+                    ),
+                ));
+            }
+        } else if !existing_bound.is_empty() && existing_bound != requested {
             return Err(M1Error::new(
                 ErrorCode::PolicyDenied,
                 format!(
-                    "ERR_TURN_ALREADY_SUBMITTED: cannot bind new attachments to existing turn {turn_id:?}"
+                    "ERR_TURN_ATTACHMENTS_IMMUTABLE: turn {turn_id:?} already has a fixed attachment set"
                 ),
             ));
         }
-        if already_bound as usize + to_bind.len() > MAX_ATTACHMENTS_PER_TURN {
+        if existing_bound.len() + to_bind.len() > MAX_ATTACHMENTS_PER_TURN {
             return Err(M1Error::new(
                 ErrorCode::InvalidArgument,
                 format!("ERR_TOO_MANY_ATTACHMENTS: at most {MAX_ATTACHMENTS_PER_TURN} attachments per turn"),
@@ -979,6 +981,7 @@ pub fn unbind_unsubmitted_turn_attachments(
     validate_id("session_id", session_id)?;
     validate_id("turn_id", turn_id)?;
     store.write(|tx| {
+        ensure_active_session_in(tx, session_id)?;
         let committed: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM v2_session_turns WHERE turn_id = ?1 AND status <> 'staging')",
             [turn_id],
@@ -998,6 +1001,58 @@ pub fn unbind_unsubmitted_turn_attachments(
     })
 }
 
+fn ensure_active_session_and_project(
+    store: &V2Store,
+    session_id: &str,
+) -> Result<crate::v2_store::SessionRecord, M1Error> {
+    let (session, project) = store.session_and_project(session_id)?;
+    if project.archived {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            format!("ERR_PROJECT_ARCHIVED: project {:?} is archived", project.project_id),
+        ));
+    }
+    if session.archived {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            format!("ERR_SESSION_ARCHIVED: session {session_id:?} is archived"),
+        ));
+    }
+    Ok(session)
+}
+
+fn ensure_active_session_in(tx: &Transaction<'_>, session_id: &str) -> Result<(), M1Error> {
+    let row: Option<(i64, i64, String)> = tx
+        .query_row(
+            "SELECT s.archived, p.archived, p.project_id
+             FROM v2_sessions s
+             JOIN v2_projects p ON p.project_id = s.project_id
+             WHERE s.session_id = ?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((sess_archived, proj_archived, project_id)) = row else {
+        return Err(M1Error::new(
+            ErrorCode::NotFound,
+            format!("ERR_SESSION_NOT_FOUND: session {session_id:?} not found"),
+        ));
+    };
+    if proj_archived != 0 {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            format!("ERR_PROJECT_ARCHIVED: project {project_id:?} is archived"),
+        ));
+    }
+    if sess_archived != 0 {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            format!("ERR_SESSION_ARCHIVED: session {session_id:?} is archived"),
+        ));
+    }
+    Ok(())
+}
+
 fn insert_attachment_row(
     store: &V2Store,
     session_id: &str,
@@ -1010,6 +1065,7 @@ fn insert_attachment_row(
     let attachment_id = new_prefixed_id("att");
     let now = now_wall_ms();
     store.write(|tx| {
+        ensure_active_session_in(tx, session_id)?;
         let staged_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM v2_attachments WHERE session_id = ?1 AND turn_id IS NULL",
             [session_id],
@@ -1756,5 +1812,81 @@ mod tests {
         assert_eq!(repaired.sha256, sha);
         let chunk = mgr.read_chunk(&store, &repaired.attachment_id, None, None).unwrap();
         assert_eq!(B64.decode(&chunk.data_b64).unwrap(), payload);
+    }
+
+    #[test]
+    fn already_bound_turn_enforces_exact_set_equality_and_archived_scopes_refuse_mutations() {
+        use crate::v2_store::{UpdateProjectInput, UpdateSessionInput};
+
+        let (_tmp, store, mgr, sid) = setup_store();
+        let a1 = mgr.upload_direct(&store, &sid, "a1.txt", Some("text/plain"), &B64.encode(b"one")).unwrap();
+        let a2 = mgr.upload_direct(&store, &sid, "a2.txt", Some("text/plain"), &B64.encode(b"two")).unwrap();
+        let a3 = mgr.upload_direct(&store, &sid, "a3.txt", Some("text/plain"), &B64.encode(b"three")).unwrap();
+
+        // Bind {a1, a2} to pending turn-p (before v2_session_turns row exists).
+        bind_turn_attachments(&store, &sid, "turn-p", &[a1.attachment_id.clone(), a2.attachment_id.clone()])
+            .unwrap();
+        // Exact same set (in any order) succeeds idempotently.
+        assert!(
+            bind_turn_attachments(&store, &sid, "turn-p", &[a2.attachment_id.clone(), a1.attachment_id.clone()])
+                .is_ok()
+        );
+        // Subset or superset on already-bound turn-p MUST be rejected!
+        assert_eq!(
+            bind_turn_attachments(&store, &sid, "turn-p", std::slice::from_ref(&a1.attachment_id))
+                .unwrap_err()
+                .code(),
+            ErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            bind_turn_attachments(
+                &store,
+                &sid,
+                "turn-p",
+                &[a1.attachment_id.clone(), a2.attachment_id.clone(), a3.attachment_id.clone()]
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::PolicyDenied
+        );
+        assert_eq!(get_attachment(&store, &a3.attachment_id).unwrap().turn_id, None);
+
+        // Archiving the session blocks all attachment mutations.
+        let sess = store.get_session(&sid).unwrap();
+        store
+            .update_session(&sid, UpdateSessionInput { archived: Some(true), ..Default::default() })
+            .unwrap();
+        assert_eq!(
+            mgr.upload_direct(&store, &sid, "x.txt", None, &B64.encode(b"x")).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            mgr.upload_begin(&store, &sid, "x.txt", None, 4).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+        assert_eq!(mgr.delete_staged(&store, &a3.attachment_id).unwrap_err().code(), ErrorCode::PolicyDenied);
+        assert_eq!(
+            bind_turn_attachments(&store, &sid, "turn-arch", std::slice::from_ref(&a3.attachment_id))
+                .unwrap_err()
+                .code(),
+            ErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            unbind_unsubmitted_turn_attachments(&store, &sid, "turn-p").unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+
+        // Unarchive session, archive project -> mutations still refused.
+        store
+            .update_session(&sid, UpdateSessionInput { archived: Some(false), ..Default::default() })
+            .unwrap();
+        store
+            .update_project(&sess.project_id, UpdateProjectInput { archived: Some(true), ..Default::default() })
+            .unwrap();
+        assert_eq!(
+            mgr.upload_direct(&store, &sid, "x.txt", None, &B64.encode(b"x")).unwrap_err().code(),
+            ErrorCode::PolicyDenied
+        );
+        assert_eq!(mgr.delete_staged(&store, &a3.attachment_id).unwrap_err().code(), ErrorCode::PolicyDenied);
     }
 }

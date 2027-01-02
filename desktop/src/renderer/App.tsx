@@ -38,7 +38,7 @@ import type {
   V2TeamWorkerMessage,
   V2Turn,
 } from "../shared/types";
-import { primeAttachmentPreview } from "./AttachmentBar";
+import { ImagePreviewModal, primeAttachmentPreview } from "./AttachmentBar";
 import {
   arrayBufferToBase64,
   buildAttachmentOnlyPrompt,
@@ -192,6 +192,7 @@ type ActiveModal =
   | { kind: "palette" }
   | { kind: "import"; returnToLanding?: { canDismiss: boolean; step: 1 | 2 | 3 } }
   | { kind: "landing"; canDismiss: boolean; initialStep?: 1 | 2 | 3 }
+  | { kind: "attachment-preview"; attachment: V2Attachment }
   | null;
 
 export type StatusLevel = "error" | "notice";
@@ -1366,16 +1367,31 @@ export function App() {
   >({});
   const stagedAttachmentsRef = useRef(stagedAttachmentsBySession);
   stagedAttachmentsRef.current = stagedAttachmentsBySession;
+  const uploadingBySessionRef = useRef(uploadingBySession);
+  uploadingBySessionRef.current = uploadingBySession;
+  const stagedAttGenRef = useRef(new Map<string, number>());
+  const pendingAttachmentIdsRef = useRef(new Map<string, string[]>());
 
-  const loadStagedAttachments = useCallback(async (sid: string) => {
-    if (!sid || sid === NO_SESSION) return;
-    try {
-      const res = await window.wovra.v2ListAttachments(sid, { stagedOnly: true });
-      setStagedAttachmentsBySession((prev) => ({ ...prev, [sid]: res.attachments }));
-    } catch {
-      // Staged attachments are best-effort on connect/switch; errors surface on user action.
-    }
+  const bumpStagedAttGen = useCallback((sid: string): number => {
+    const next = (stagedAttGenRef.current.get(sid) ?? 0) + 1;
+    stagedAttGenRef.current.set(sid, next);
+    return next;
   }, []);
+
+  const loadStagedAttachments = useCallback(
+    async (sid: string) => {
+      if (!sid || sid === NO_SESSION || pairedRef.current) return;
+      const gen = bumpStagedAttGen(sid);
+      try {
+        const res = await window.wovra.v2ListAttachments(sid, { stagedOnly: true });
+        if (stagedAttGenRef.current.get(sid) !== gen) return;
+        setStagedAttachmentsBySession((prev) => ({ ...prev, [sid]: res.attachments }));
+      } catch {
+        // Staged attachments are best-effort on connect/switch; errors surface on user action.
+      }
+    },
+    [bumpStagedAttGen]
+  );
 
   const recordsRef = useRef(records);
   recordsRef.current = records;
@@ -2315,10 +2331,11 @@ export function App() {
   const pickAttachments = useCallback(
     async (kind: V2AttachmentKind) => {
       const sid = activeSessionRef.current;
-      if (sid === NO_SESSION) return;
+      if (sid === NO_SESSION || pairedRef.current) return;
       try {
         const res = await window.wovra.v2PickAttachments(sid, kind);
         if (res.attachments.length > 0) {
+          bumpStagedAttGen(sid);
           setStagedAttachmentsBySession((prev) => ({
             ...prev,
             [sid]: mergeUploadedAttachments(prev[sid] ?? [], res.attachments),
@@ -2331,14 +2348,16 @@ export function App() {
         setStatus(`上传失败: ${refusalText(errorText(err))}`, "error");
       }
     },
-    [setStatus]
+    [bumpStagedAttGen, setStatus]
   );
 
   const uploadFiles = useCallback(
     async (files: File[]) => {
       const sid = activeSessionRef.current;
-      if (sid === NO_SESSION || files.length === 0) return;
-      const existingCount = (stagedAttachmentsRef.current[sid] ?? []).length;
+      if (sid === NO_SESSION || pairedRef.current || files.length === 0) return;
+      const existingCount =
+        (stagedAttachmentsRef.current[sid] ?? []).length +
+        (uploadingBySessionRef.current[sid] ?? []).length;
       const { acceptedIndices, errors } = validateFilesForUpload(
         files.map((f) => ({ name: f.name, size: f.size })),
         existingCount
@@ -2374,6 +2393,7 @@ export function App() {
           if (attachment.is_image && isSafeImageMime(attachment.mime_type)) {
             primeAttachmentPreview(attachment.attachment_id, attachment.mime_type, b64);
           }
+          bumpStagedAttGen(sid);
           setStagedAttachmentsBySession((prev) => ({
             ...prev,
             [sid]: mergeUploadedAttachments(prev[sid] ?? [], [attachment]),
@@ -2388,15 +2408,23 @@ export function App() {
         }
       }
     },
-    [setStatus]
+    [bumpStagedAttGen, setStatus]
   );
 
   const removeAttachment = useCallback(
     async (attachmentId: string) => {
       const sid = activeSessionRef.current;
-      if (sid === NO_SESSION) return;
+      if (sid === NO_SESSION || pairedRef.current) return;
       try {
         await window.wovra.v2DeleteAttachment(attachmentId);
+        bumpStagedAttGen(sid);
+        for (const [cmdId, ids] of pendingAttachmentIdsRef.current.entries()) {
+          if (ids.includes(attachmentId)) {
+            const next = ids.filter((id) => id !== attachmentId);
+            if (next.length === 0) pendingAttachmentIdsRef.current.delete(cmdId);
+            else pendingAttachmentIdsRef.current.set(cmdId, next);
+          }
+        }
         setStagedAttachmentsBySession((prev) => ({
           ...prev,
           [sid]: removeAttachmentById(prev[sid] ?? [], attachmentId),
@@ -2405,7 +2433,7 @@ export function App() {
         setStatus(`移除附件失败: ${refusalText(errorText(err))}`, "error");
       }
     },
-    [setStatus]
+    [bumpStagedAttGen, setStatus]
   );
 
   const send = async () => {
@@ -2419,13 +2447,15 @@ export function App() {
       setStatus(NEEDS_RUNTIME, "error");
       return;
     }
-    if ((uploadingBySession[sid] ?? []).length > 0) {
+    if ((uploadingBySessionRef.current[sid] ?? []).length > 0) {
       setStatus("附件正在上传，请稍候发送", "notice");
       return;
     }
     const activeDraft = getOrCreateDraft(sid);
-    const staged = stagedAttachmentsRef.current[sid] ?? [];
-    if (sendLock.current.has(sid) || (!activeDraft.getText().trim() && staged.length === 0)) return;
+    const initialStaged = pairedRef.current ? [] : (stagedAttachmentsRef.current[sid] ?? []);
+    if (sendLock.current.has(sid) || (!activeDraft.getText().trim() && initialStaged.length === 0)) {
+      return;
+    }
     sendLock.current.add(sid);
     setSendingIn((prev) => ({ ...prev, [sid]: true }));
     let sent: string | null = null;
@@ -2433,13 +2463,21 @@ export function App() {
     let synthesizedPrompt = false;
     try {
       await loadDraft(sid);
+      // Re-read current attachment/upload state AFTER async loadDraft so concurrent changes aren't stale.
+      if ((uploadingBySessionRef.current[sid] ?? []).length > 0) {
+        setStatus("附件正在上传，请稍候发送", "notice");
+        return;
+      }
+      const staged = pairedRef.current ? [] : (stagedAttachmentsRef.current[sid] ?? []);
       const earlier = activeDraft.pending;
       const isRetry = earlier?.text === activeDraft.getText() && earlier.followUp === followUpTask;
       if (earlier && !isRetry) {
         if ((await queuedCommands(sid)).has(earlier.commandId)) {
+          pendingAttachmentIdsRef.current.delete(earlier.commandId);
           activeDraft.confirmSend(earlier.commandId);
           await timeline.refreshAux();
         } else {
+          pendingAttachmentIdsRef.current.delete(earlier.commandId);
           activeDraft.forgetSend(earlier.commandId);
         }
         if (!activeDraft.getText().trim() && staged.length === 0) {
@@ -2464,24 +2502,40 @@ export function App() {
       }
       const { commandId, followUp } = attempt;
       sent = commandId;
-      if (staged.length > 0) {
-        const ids = staged.map((a) => a.attachment_id);
-        await window.wovra.v2BindTurnAttachments(sid, commandId, ids);
-        boundIds = ids;
+      // Freeze the exact attachment ID snapshot for this commandId across retries.
+      let frozenIds = pendingAttachmentIdsRef.current.get(commandId);
+      if (frozenIds === undefined) {
+        frozenIds = staged.map((a) => a.attachment_id);
+        if (frozenIds.length > 0) {
+          pendingAttachmentIdsRef.current.set(commandId, frozenIds);
+        }
+      }
+      if (frozenIds.length > 0) {
+        bumpStagedAttGen(sid);
+        await window.wovra.v2BindTurnAttachments(sid, commandId, frozenIds);
+        boundIds = frozenIds;
       }
       const bubble = await transmit(sid, attempt, attempt.expectedDraftVersion);
       if (bubble.state === "withdrawn") {
         if (boundIds.length > 0) {
+          bumpStagedAttGen(sid);
           await window.wovra.v2UnbindTurnAttachments(sid, commandId).catch(() => undefined);
           boundIds = [];
         }
+        pendingAttachmentIdsRef.current.delete(commandId);
         activeDraft.forgetSend(commandId, true);
         if (synthesizedPrompt) activeDraft.set("");
         setStatus("消息已在别处撤回，草稿已保留", "notice");
         return;
       }
+      pendingAttachmentIdsRef.current.delete(commandId);
       if (boundIds.length > 0) {
-        setStagedAttachmentsBySession((prev) => ({ ...prev, [sid]: [] }));
+        const boundSet = new Set(boundIds);
+        bumpStagedAttGen(sid);
+        setStagedAttachmentsBySession((prev) => ({
+          ...prev,
+          [sid]: (prev[sid] ?? []).filter((a) => !boundSet.has(a.attachment_id)),
+        }));
         boundIds = [];
       }
       activeDraft.confirmSend(commandId);
@@ -2492,8 +2546,14 @@ export function App() {
       if (activeSessionRef.current === sid) await timeline.refreshTail();
     } catch (err) {
       if (sent !== null && errorText(err).includes("ERR_COMMAND_SUPERSEDED")) {
+        pendingAttachmentIdsRef.current.delete(sent);
         if (boundIds.length > 0) {
-          setStagedAttachmentsBySession((prev) => ({ ...prev, [sid]: [] }));
+          const boundSet = new Set(boundIds);
+          bumpStagedAttGen(sid);
+          setStagedAttachmentsBySession((prev) => ({
+            ...prev,
+            [sid]: (prev[sid] ?? []).filter((a) => !boundSet.has(a.attachment_id)),
+          }));
         }
         activeDraft.confirmSend(sent);
         activeDraft.flush().catch((e: unknown) => setStatus(`草稿保存失败: ${errorText(e)}`, "error"));
@@ -2501,6 +2561,7 @@ export function App() {
         return;
       }
       if (sent !== null && boundIds.length > 0) {
+        bumpStagedAttGen(sid);
         await window.wovra.v2UnbindTurnAttachments(sid, sent).catch(() => undefined);
       }
       if (synthesizedPrompt) {
@@ -4391,9 +4452,10 @@ export function App() {
         onStatus={setStatus}
         stagedAttachments={stagedAttachmentsBySession[activeSessionId] ?? []}
         uploadingAttachments={uploadingBySession[activeSessionId] ?? []}
-        onPickAttachments={(kind) => void pickAttachments(kind)}
-        onUploadFiles={(files) => void uploadFiles(files)}
-        onRemoveAttachment={(id) => void removeAttachment(id)}
+        onPickAttachments={pairedRemote ? undefined : (kind) => void pickAttachments(kind)}
+        onUploadFiles={pairedRemote ? undefined : (files) => void uploadFiles(files)}
+        onRemoveAttachment={pairedRemote ? undefined : (id) => void removeAttachment(id)}
+        onPreviewAttachment={(att) => openModal({ kind: "attachment-preview", attachment: att })}
       />
     );
   };
@@ -5082,6 +5144,10 @@ export function App() {
           hasHostApproval={hasAnyHostApproval}
           onJumpToHostBar={jumpToHostBar}
         />
+
+        {activeModal?.kind === "attachment-preview" && (
+          <ImagePreviewModal attachment={activeModal.attachment} onClose={closeModal} />
+        )}
 
         {landingOpen && (
           <LandingFlow

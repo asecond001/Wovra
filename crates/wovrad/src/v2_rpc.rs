@@ -1472,6 +1472,7 @@ impl V2Manager {
 
             // ---------------------------------------------------------- File & Picture Attachments
             "v2.attachment.upload" => {
+                self.role_mode.check_local_home(method)?;
                 let a: AttachmentUploadArgs = parse_args(params)?;
                 let att = self.attachments.upload_direct(
                     &self.store,
@@ -1491,6 +1492,7 @@ impl V2Manager {
                 Ok(json!({ "attachment": att }))
             }
             "v2.attachment.upload_begin" => {
+                self.role_mode.check_local_home(method)?;
                 let a: AttachmentUploadBeginArgs = parse_args(params)?;
                 let res = self.attachments.upload_begin(
                     &self.store,
@@ -1502,11 +1504,13 @@ impl V2Manager {
                 Ok(serde_json::to_value(res)?)
             }
             "v2.attachment.upload_chunk" => {
+                self.role_mode.check_local_home(method)?;
                 let a: AttachmentUploadChunkArgs = parse_args(params)?;
                 let res = self.attachments.upload_chunk(&a.upload_id, a.offset, &a.data_b64)?;
                 Ok(serde_json::to_value(res)?)
             }
             "v2.attachment.upload_finish" => {
+                self.role_mode.check_local_home(method)?;
                 let a: AttachmentUploadFinishArgs = parse_args(params)?;
                 let att = self.attachments.upload_finish(
                     &self.store,
@@ -1524,18 +1528,21 @@ impl V2Manager {
                 Ok(json!({ "attachment": att }))
             }
             "v2.attachment.list" => {
+                self.role_mode.check_local_home(method)?;
                 let a: AttachmentListArgs = parse_args(params)?;
                 let items =
                     list_attachments(&self.store, &a.session_id, a.turn_id.as_deref(), a.staged_only)?;
                 Ok(json!({ "attachments": items }))
             }
             "v2.attachment.read" => {
+                self.role_mode.check_local_home(method)?;
                 let a: AttachmentReadArgs = parse_args(params)?;
                 let chunk =
                     self.attachments.read_chunk(&self.store, &a.attachment_id, a.offset, a.limit)?;
                 Ok(serde_json::to_value(chunk)?)
             }
             "v2.attachment.delete" => {
+                self.role_mode.check_local_home(method)?;
                 let a: AttachmentIdArgs = parse_args(params)?;
                 let deleted = self.attachments.delete_staged(&self.store, &a.attachment_id)?;
                 self.events.emit(
@@ -1549,6 +1556,7 @@ impl V2Manager {
                 Ok(json!({ "attachment_id": deleted.attachment_id, "deleted": true }))
             }
             "v2.attachment.bind_turn" => {
+                self.role_mode.check_local_home(method)?;
                 let a: AttachmentBindTurnArgs = parse_args(params)?;
                 let bound =
                     bind_turn_attachments(&self.store, &a.session_id, &a.turn_id, &a.attachment_ids)?;
@@ -1564,6 +1572,7 @@ impl V2Manager {
                 Ok(json!({ "attachments": bound }))
             }
             "v2.attachment.unbind_turn" => {
+                self.role_mode.check_local_home(method)?;
                 let a: AttachmentUnbindTurnArgs = parse_args(params)?;
                 let count = unbind_unsubmitted_turn_attachments(&self.store, &a.session_id, &a.turn_id)?;
                 if count > 0 {

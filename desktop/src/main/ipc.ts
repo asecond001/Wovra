@@ -983,6 +983,34 @@ export function registerIpcHandlers(): void {
   const DIRECT_UPLOAD_LIMIT = Math.floor(1.5 * 1024 * 1024);
   const DEFAULT_CHUNK_SIZE = 1024 * 1024;
 
+  const callAttachment = (
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 2 * MINUTE
+  ) =>
+    withDaemon(async (s) => {
+      if (s.identity().daemonRoleMode === "paired-remote") {
+        throw new Error(
+          `ERR_ROLE_MODE_FORBIDDEN: ${method} is not available in paired-remote mode`
+        );
+      }
+      return s.m1.m1Call(method, params, timeoutMs);
+    });
+
+  const callAttachmentExec = (
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 2 * MINUTE
+  ) =>
+    withDaemon(async (s) => {
+      if (s.identity().daemonRoleMode === "paired-remote") {
+        throw new Error(
+          `ERR_ROLE_MODE_FORBIDDEN: ${method} is not available in paired-remote mode`
+        );
+      }
+      return s.exec.m1Call(method, params, timeoutMs);
+    });
+
   async function uploadBufferToDaemon(
     sessionId: string,
     filename: string,
@@ -998,7 +1026,7 @@ export function registerIpcHandlers(): void {
       );
     }
     if (buf.length <= DIRECT_UPLOAD_LIMIT) {
-      const res = (await callV2("v2.attachment.upload", {
+      const res = (await callAttachment("v2.attachment.upload", {
         session_id: sessionId,
         filename,
         ...(mimeType ? { mime_type: mimeType } : {}),
@@ -1007,49 +1035,42 @@ export function registerIpcHandlers(): void {
       return res.attachment;
     }
     const sha256 = createHash("sha256").update(buf).digest("hex");
-    const begin = (await withDaemon((s) =>
-      s.exec.m1Call(
-        "v2.attachment.upload_begin",
-        {
-          session_id: sessionId,
-          filename,
-          ...(mimeType ? { mime_type: mimeType } : {}),
-          total_bytes: buf.length,
-        },
-        2 * MINUTE
-      )
-    )) as { upload_id: string; chunk_size: number };
+    const begin = (await callAttachmentExec("v2.attachment.upload_begin", {
+      session_id: sessionId,
+      filename,
+      ...(mimeType ? { mime_type: mimeType } : {}),
+      total_bytes: buf.length,
+    })) as { upload_id: string; chunk_size: number };
     const chunkSize = Math.min(begin.chunk_size || DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_SIZE);
     for (let offset = 0; offset < buf.length; offset += chunkSize) {
       const slice = buf.subarray(offset, Math.min(offset + chunkSize, buf.length));
-      await withDaemon((s) =>
-        s.exec.m1Call(
-          "v2.attachment.upload_chunk",
-          {
-            upload_id: begin.upload_id,
-            offset,
-            data_b64: slice.toString("base64"),
-          },
-          2 * MINUTE
-        )
-      );
+      await callAttachmentExec("v2.attachment.upload_chunk", {
+        upload_id: begin.upload_id,
+        offset,
+        data_b64: slice.toString("base64"),
+      });
     }
-    const finished = (await withDaemon((s) =>
-      s.exec.m1Call(
-        "v2.attachment.upload_finish",
-        {
-          upload_id: begin.upload_id,
-          expected_sha256: sha256,
-        },
-        2 * MINUTE
-      )
-    )) as { attachment: V2Attachment };
+    const finished = (await callAttachmentExec("v2.attachment.upload_finish", {
+      upload_id: begin.upload_id,
+      expected_sha256: sha256,
+    })) as { attachment: V2Attachment };
     return finished.attachment;
   }
 
   handle("wovra:v2:pickAttachments", 2, async (sessionId, kindArg) => {
     const sid = v.id(sessionId, "sessionId");
     const kind = v.v2AttachmentKind(kindArg);
+    const existing = (await callAttachment("v2.attachment.list", {
+      session_id: sid,
+      staged_only: true,
+    })) as { attachments: V2Attachment[] };
+    let remaining = Math.max(0, v.MAX_ATTACHMENTS_PER_TURN - (existing.attachments?.length ?? 0));
+    if (remaining === 0) {
+      return {
+        attachments: [],
+        errors: [`每条消息最多添加 ${v.MAX_ATTACHMENTS_PER_TURN} 个附件`],
+      };
+    }
     const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
     const filters =
       kind === "image"
@@ -1065,7 +1086,11 @@ export function registerIpcHandlers(): void {
     }
     const attachments: V2Attachment[] = [];
     const errors: string[] = [];
-    for (const filePath of res.filePaths.slice(0, v.MAX_ATTACHMENTS_PER_TURN)) {
+    for (const filePath of res.filePaths) {
+      if (remaining <= 0) {
+        errors.push(`每条消息最多添加 ${v.MAX_ATTACHMENTS_PER_TURN} 个附件`);
+        break;
+      }
       const base = path.basename(filePath);
       try {
         const filename = v.v2AttachmentFilename(base);
@@ -1085,6 +1110,7 @@ export function registerIpcHandlers(): void {
         const buf = await fs.readFile(filePath);
         const att = await uploadBufferToDaemon(sid, filename, null, buf);
         attachments.push(att);
+        remaining -= 1;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${base}: ${msg}`);
@@ -1104,7 +1130,7 @@ export function registerIpcHandlers(): void {
   });
 
   handle("wovra:v2:listAttachments", 2, (sessionId, options) =>
-    callV2("v2.attachment.list", {
+    callAttachment("v2.attachment.list", {
       session_id: v.id(sessionId, "sessionId"),
       ...v.v2AttachmentListOptions(options),
     })
@@ -1114,9 +1140,10 @@ export function registerIpcHandlers(): void {
     const aid = v.id(attachmentId, "attachmentId");
     const chunks: Buffer[] = [];
     let offset = 0;
+    let totalRead = 0;
     let attachment: V2Attachment | null = null;
     while (true) {
-      const part = (await callV2("v2.attachment.read", {
+      const part = (await callAttachment("v2.attachment.read", {
         attachment_id: aid,
         offset,
         limit: DEFAULT_CHUNK_SIZE,
@@ -1130,9 +1157,21 @@ export function registerIpcHandlers(): void {
       };
       attachment = part.attachment;
       if (part.data_b64) {
-        chunks.push(Buffer.from(part.data_b64, "base64"));
+        const buf = Buffer.from(part.data_b64, "base64");
+        totalRead += buf.length;
+        if (totalRead > v.MAX_ATTACHMENT_BYTES) {
+          throw new Error(
+            `ERR_ATTACHMENT_TOO_LARGE: attachment read exceeded ${v.MAX_ATTACHMENT_BYTES} bytes`
+          );
+        }
+        chunks.push(buf);
       }
-      if (part.eof || part.next_offset <= offset) break;
+      if (part.eof) break;
+      if (part.next_offset <= offset) {
+        throw new Error(
+          "ERR_ATTACHMENT_READ_STALLED: attachment read made no progress before eof"
+        );
+      }
       offset = part.next_offset;
     }
     if (!attachment) {
@@ -1145,11 +1184,11 @@ export function registerIpcHandlers(): void {
   });
 
   handle("wovra:v2:deleteAttachment", 1, (attachmentId) =>
-    callV2("v2.attachment.delete", { attachment_id: v.id(attachmentId, "attachmentId") })
+    callAttachment("v2.attachment.delete", { attachment_id: v.id(attachmentId, "attachmentId") })
   );
 
   handle("wovra:v2:bindTurnAttachments", 3, (sessionId, turnId, attachmentIds) =>
-    callV2("v2.attachment.bind_turn", {
+    callAttachment("v2.attachment.bind_turn", {
       session_id: v.id(sessionId, "sessionId"),
       turn_id: v.id(turnId, "turnId"),
       attachment_ids: v.v2AttachmentIds(attachmentIds),
@@ -1157,7 +1196,7 @@ export function registerIpcHandlers(): void {
   );
 
   handle("wovra:v2:unbindTurnAttachments", 2, (sessionId, turnId) =>
-    callV2("v2.attachment.unbind_turn", {
+    callAttachment("v2.attachment.unbind_turn", {
       session_id: v.id(sessionId, "sessionId"),
       turn_id: v.id(turnId, "turnId"),
     })
