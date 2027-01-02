@@ -8,7 +8,7 @@ use crate::{
     http1::{OBJECT_CHUNK_BYTES, parse_content_range_span, send_http_request},
     pairing::{PairedIdentity, now_wall_ms},
     pki::{constant_time_eq, mtls_client_config, random_bytes, server_name_for_addr},
-    server::{FeedHead, NarrowedFromAllEvent, SessionAccessSpec},
+    server::{FeedHead, MAX_WORKBENCH_RPC_BODY_BYTES, NarrowedFromAllEvent, SessionAccessSpec},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -1657,6 +1657,94 @@ impl SyncClient {
 
     pub fn metrics(&self) -> SyncMetrics {
         self.inner.lock().map(|g| g.metrics.clone()).unwrap_or_default()
+    }
+
+    /// Calls an allowlisted `v2.*` workbench RPC on Home over mTLS 1.3 (`POST /v1/workbench/rpc`).
+    pub async fn workbench_rpc(&self, method: &str, params_json: &str) -> Result<String> {
+        if self.revoked_flag.load(Ordering::SeqCst) {
+            return Err(NetError::DeviceRevoked("device has been revoked".into()));
+        }
+        let trimmed_method = method.trim();
+        if trimmed_method.is_empty() {
+            return Err(NetError::Invalid("workbench RPC method must not be empty".into()));
+        }
+        let params_val: serde_json::Value = if params_json.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(params_json)
+                .map_err(|e| NetError::Invalid(format!("invalid params_json: {e}")))?
+        };
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "method": trimmed_method,
+            "params": params_val,
+        }))?;
+        if payload.len() > MAX_WORKBENCH_RPC_BODY_BYTES {
+            return Err(NetError::Invalid(format!(
+                "workbench RPC payload {} bytes exceeds limit {} bytes",
+                payload.len(),
+                MAX_WORKBENCH_RPC_BODY_BYTES
+            )));
+        }
+        let map_mtls_err = |e: NetError| -> NetError {
+            let msg = e.to_string();
+            if msg.contains("CertificateRevoked") {
+                self.mark_revoked(&msg);
+                NetError::DeviceRevoked(msg)
+            } else {
+                e
+            }
+        };
+        let mut tls = connect_mtls_routed(&self.identity, self.options.routes.as_deref())
+            .await
+            .map_err(map_mtls_err)?;
+        let resp = send_http_request(
+            &mut tls,
+            "POST",
+            "/v1/workbench/rpc",
+            &self.identity.sync_addr,
+            &[("Content-Type", "application/json")],
+            &payload,
+            4 * 1024 * 1024,
+        )
+        .await
+        .map_err(map_mtls_err)?;
+        let parsed_body = serde_json::from_slice::<serde_json::Value>(&resp.body).ok();
+        let err_msg = parsed_body
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("POST /v1/workbench/rpc failed (HTTP {})", resp.status));
+
+        if resp.status == 401 {
+            if is_confirmed_device_revoked_http(&resp) {
+                self.mark_revoked(&err_msg);
+                return Err(NetError::DeviceRevoked(err_msg));
+            }
+            return Err(NetError::PermissionDenied(err_msg));
+        }
+        if resp.status == 403 {
+            return Err(NetError::PermissionDenied(err_msg));
+        }
+        if resp.status == 404 {
+            return Err(NetError::NotFound(err_msg));
+        }
+        if resp.status == 409 {
+            let current_rev = parsed_body
+                .as_ref()
+                .and_then(|v| v.get("current_rev").and_then(|c| c.as_u64()))
+                .unwrap_or(0);
+            return Err(NetError::VersionConflict { current_rev, message: err_msg });
+        }
+        if resp.status == 400 || resp.status == 413 || resp.status == 501 {
+            return Err(NetError::Invalid(err_msg));
+        }
+        if resp.status != 200 {
+            return Err(NetError::Network(err_msg));
+        }
+        let body_val = parsed_body
+            .ok_or_else(|| NetError::Invalid("malformed JSON in /v1/workbench/rpc response".into()))?;
+        let result_val = body_val.get("result").cloned().unwrap_or(serde_json::Value::Null);
+        Ok(serde_json::to_string(&result_val)?)
     }
 
     /// Lists approvals: queries Home over mTLS HTTPS when connected (and replaces local cache

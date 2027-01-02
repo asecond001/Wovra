@@ -14,7 +14,7 @@
 use crate::{
     EventBus,
     attachments::{
-        AttachmentManager, bind_turn_attachments, list_attachments, sha256s_for_project,
+        AttachmentManager, bind_turn_attachments, get_attachment, list_attachments, sha256s_for_project,
         sha256s_for_session, unbind_unsubmitted_turn_attachments,
     },
     egress::EgressManager,
@@ -44,13 +44,15 @@ use crate::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use wovra_client::WovraClient;
+use wovra_core::home::{Access, Role};
 use wovra_import::HostEnv;
 use wovra_m1::{
-    AuthenticatedSession, ErrorCode, GraphOwner, M1Engine, M1Error, NewTask, TaskGraph, codex::EngineSpec,
-    util::canonical_path,
+    AuthenticatedSession, ErrorCode, GraphOwner, M1Engine, M1Error, NewTask, TaskGraph, UserSession,
+    codex::EngineSpec, util::canonical_path,
 };
+use wovra_net::{NetError, WorkbenchRpcContext};
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
 fn is_onboarding(method: &str) -> bool {
@@ -156,6 +158,8 @@ pub struct V2Manager {
     egress: Option<Arc<EgressManager>>,
     /// The memory revision waiting handoffs were last compared with.
     memory_seen: std::sync::Mutex<Option<u64>>,
+    /// Tracks `(device_id, session_id)` ownership for remote mTLS chunked uploads (`upload_id -> (device_id, session_id)`).
+    remote_upload_owners: std::sync::Mutex<HashMap<String, (String, String)>>,
     role_mode: DaemonRoleMode,
     chat_worktree_root: PathBuf,
     workspace_dir: Option<PathBuf>,
@@ -207,6 +211,7 @@ impl V2Manager {
             teams,
             egress: p.egress,
             memory_seen: std::sync::Mutex::default(),
+            remote_upload_owners: std::sync::Mutex::default(),
             role_mode: p.role_mode,
             chat_worktree_root: p.chat_worktree_root,
             workspace_dir: p.workspace_dir,
@@ -733,6 +738,323 @@ impl V2Manager {
         tokio::task::spawn_blocking(move || this.call_blocking(&user_session, conn_id, &method, &params))
             .await
             .map_err(|e| M1Error::new(ErrorCode::Internal, e.to_string()))?
+    }
+
+    /// Executes a strictly allowlisted `v2.*` workbench RPC received over mTLS 1.3
+    /// (`POST /v1/workbench/rpc`) after verifying device roles, session scope, and upload ownership.
+    pub async fn call_remote_workbench(
+        self: &Arc<Self>,
+        ctx: WorkbenchRpcContext,
+        method: String,
+        params: String,
+    ) -> Result<Value, NetError> {
+        let this = Arc::clone(self);
+        tokio::task::spawn_blocking(move || this.call_remote_workbench_blocking(&ctx, &method, &params))
+            .await
+            .map_err(|e| NetError::Storage(format!("workbench RPC task join failed: {e}")))?
+    }
+
+    fn call_remote_workbench_blocking(
+        &self,
+        ctx: &WorkbenchRpcContext,
+        method: &str,
+        params: &str,
+    ) -> Result<Value, NetError> {
+        let req_val: Value = if params.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(params).map_err(|e| NetError::Invalid(format!("parameters: {e}")))?
+        };
+        let require_role = |role: Role| -> Result<(), NetError> {
+            if ctx.roles.contains(&role) {
+                Ok(())
+            } else {
+                Err(NetError::PermissionDenied(format!(
+                    "role {role:?} required for workbench RPC {method:?}"
+                )))
+            }
+        };
+        let require_approve_or_manage = || -> Result<(), NetError> {
+            if ctx.roles.contains(&Role::Approve) || ctx.roles.contains(&Role::Manage) {
+                Ok(())
+            } else {
+                Err(NetError::PermissionDenied(format!(
+                    "Approve or Manage role required for workbench RPC {method:?}"
+                )))
+            }
+        };
+        let require_session_access = |session_id: &str| -> Result<(), NetError> {
+            if ctx.session_access.covers(session_id) {
+                Ok(())
+            } else {
+                Err(NetError::PermissionDenied(format!(
+                    "device {:?} is not authorized to access session {session_id:?}",
+                    ctx.device_id
+                )))
+            }
+        };
+        let require_project_access =
+            |project_id: &str, session_id_opt: Option<&str>| -> Result<(), NetError> {
+                if let Some(sid) = session_id_opt {
+                    require_session_access(sid)?;
+                    let sess = self.store.get_session(sid).map_err(map_m1_to_net)?;
+                    if sess.project_id != project_id {
+                        return Err(NetError::Invalid(format!(
+                            "session {sid:?} does not belong to project {project_id:?}"
+                        )));
+                    }
+                    return Ok(());
+                }
+                match &ctx.session_access {
+                    Access::All => Ok(()),
+                    Access::Only(_) => {
+                        let sessions =
+                            self.store.list_sessions(Some(project_id), false).map_err(map_m1_to_net)?;
+                        if sessions.iter().any(|s| ctx.session_access.covers(&s.session_id)) {
+                            Ok(())
+                        } else {
+                            Err(NetError::PermissionDenied(format!(
+                                "device {:?} is not authorized to access project {project_id:?}",
+                                ctx.device_id
+                            )))
+                        }
+                    }
+                }
+            };
+        let str_field = |key: &str| -> Result<String, NetError> {
+            req_val
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| NetError::Invalid(format!("missing required string field {key:?}")))
+        };
+        let opt_str_field = |key: &str| -> Option<String> {
+            req_val
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+
+        let internal_user = AuthenticatedSession::User(UserSession::from_verified_peer(0));
+
+        match method {
+            // ---------------------------------------------- Read methods (Role::Read)
+            "v2.project.list" => {
+                require_role(Role::Read)?;
+                let mut val = self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)?;
+                if let Access::Only(_) = &ctx.session_access
+                    && let Some(arr) = val.get_mut("projects").and_then(|p| p.as_array_mut())
+                {
+                    let all_sessions = self.store.list_sessions(None, false).map_err(map_m1_to_net)?;
+                    let allowed_projects: std::collections::HashSet<String> = all_sessions
+                        .into_iter()
+                        .filter(|s| ctx.session_access.covers(&s.session_id))
+                        .map(|s| s.project_id)
+                        .collect();
+                    arr.retain(|item| {
+                        item.get("project_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|pid| allowed_projects.contains(pid))
+                    });
+                }
+                Ok(val)
+            }
+            "v2.session.list" => {
+                require_role(Role::Read)?;
+                let mut val = self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)?;
+                if let Access::Only(_) = &ctx.session_access
+                    && let Some(arr) = val.get_mut("sessions").and_then(|s| s.as_array_mut())
+                {
+                    arr.retain(|item| {
+                        item.get("session_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|sid| ctx.session_access.covers(sid))
+                    });
+                }
+                Ok(val)
+            }
+            "v2.session.switches" | "v2.turn.list" | "v2.attachment.list" => {
+                require_role(Role::Read)?;
+                let sid = str_field("session_id")?;
+                require_session_access(&sid)?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.attachment.read" => {
+                require_role(Role::Read)?;
+                let att_id = str_field("attachment_id")?;
+                let att = get_attachment(&self.store, &att_id).map_err(map_m1_to_net)?;
+                require_session_access(&att.session_id)?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.catalog.list" => {
+                require_role(Role::Read)?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.project.git_status"
+            | "v2.git.worktree.list"
+            | "v2.git.branches"
+            | "v2.github.status"
+            | "v2.github.pr.list"
+            | "v2.github.pr.get"
+            | "v2.github.issue.list"
+            | "v2.github.checks" => {
+                require_role(Role::Read)?;
+                let pid = str_field("project_id")?;
+                let sid = opt_str_field("session_id");
+                require_project_access(&pid, sid.as_deref())?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+
+            // ---------------------------------------------- Write/Submit methods (Role::Submit)
+            "v2.session.create" => {
+                require_role(Role::Submit)?;
+                if !matches!(ctx.session_access, Access::All) {
+                    return Err(NetError::PermissionDenied(
+                        "scoped device cannot create new sessions; Access::All required".into(),
+                    ));
+                }
+                let pid = str_field("project_id")?;
+                require_project_access(&pid, None)?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.session.switch_runtime" => {
+                require_role(Role::Submit)?;
+                let sid = str_field("session_id")?;
+                require_session_access(&sid)?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.attachment.upload" => {
+                require_role(Role::Submit)?;
+                let sid = str_field("session_id")?;
+                require_session_access(&sid)?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.attachment.upload_begin" => {
+                require_role(Role::Submit)?;
+                let sid = str_field("session_id")?;
+                require_session_access(&sid)?;
+                let val = self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)?;
+                if let Some(upload_id) = val.get("upload_id").and_then(|v| v.as_str()) {
+                    let mut owners =
+                        self.remote_upload_owners.lock().unwrap_or_else(|e| e.into_inner());
+                    if owners.len() > 256 {
+                        owners.clear();
+                    }
+                    owners.insert(upload_id.to_owned(), (ctx.device_id.clone(), sid));
+                }
+                Ok(val)
+            }
+            "v2.attachment.upload_chunk" => {
+                require_role(Role::Submit)?;
+                let upload_id = str_field("upload_id")?;
+                let session_id = {
+                    let owners = self.remote_upload_owners.lock().unwrap_or_else(|e| e.into_inner());
+                    match owners.get(&upload_id) {
+                        Some((owner_dev, sid)) if owner_dev == &ctx.device_id => sid.clone(),
+                        _ => {
+                            return Err(NetError::PermissionDenied(format!(
+                                "device {:?} does not own upload {upload_id:?}",
+                                ctx.device_id
+                            )));
+                        }
+                    }
+                };
+                require_session_access(&session_id)?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.attachment.upload_finish" => {
+                require_role(Role::Submit)?;
+                let upload_id = str_field("upload_id")?;
+                let session_id = {
+                    let owners = self.remote_upload_owners.lock().unwrap_or_else(|e| e.into_inner());
+                    match owners.get(&upload_id) {
+                        Some((owner_dev, sid)) if owner_dev == &ctx.device_id => sid.clone(),
+                        _ => {
+                            return Err(NetError::PermissionDenied(format!(
+                                "device {:?} does not own upload {upload_id:?}",
+                                ctx.device_id
+                            )));
+                        }
+                    }
+                };
+                require_session_access(&session_id)?;
+                let res = self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net);
+                let mut owners = self.remote_upload_owners.lock().unwrap_or_else(|e| e.into_inner());
+                owners.remove(&upload_id);
+                res
+            }
+            "v2.attachment.delete" => {
+                require_role(Role::Submit)?;
+                let att_id = str_field("attachment_id")?;
+                let att = get_attachment(&self.store, &att_id).map_err(map_m1_to_net)?;
+                require_session_access(&att.session_id)?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.attachment.bind_turn" | "v2.attachment.unbind_turn" => {
+                require_role(Role::Submit)?;
+                let sid = str_field("session_id")?;
+                require_session_access(&sid)?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.git.worktree.create"
+            | "v2.git.checkout"
+            | "v2.git.commit"
+            | "v2.github.pr.checkout" => {
+                require_role(Role::Submit)?;
+                let pid = str_field("project_id")?;
+                let sid = opt_str_field("session_id");
+                require_project_access(&pid, sid.as_deref())?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.git.worktree.bind_session" => {
+                require_role(Role::Submit)?;
+                let sid = str_field("session_id")?;
+                require_session_access(&sid)?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+
+            // ---------------------------------------------- Privileged Git/GitHub mutations (Role::Approve or Role::Manage)
+            "v2.git.worktree.remove" => {
+                require_approve_or_manage()?;
+                let pid = str_field("project_id")?;
+                require_project_access(&pid, None)?;
+                if let Access::Only(_) = &ctx.session_access {
+                    let target_path = str_field("worktree_path")?;
+                    let target_canon =
+                        canonical_path(std::path::Path::new(&target_path)).unwrap_or_else(|_| PathBuf::from(&target_path));
+                    let sessions = self.store.list_sessions(Some(&pid), false).map_err(map_m1_to_net)?;
+                    for s in sessions {
+                        if let Some(wp) = &s.worktree_path {
+                            let wp_canon = canonical_path(std::path::Path::new(wp))
+                                .unwrap_or_else(|_| PathBuf::from(wp));
+                            if wp_canon == target_canon && !ctx.session_access.covers(&s.session_id) {
+                                return Err(NetError::PermissionDenied(format!(
+                                    "worktree is linked to unauthorized session {:?}",
+                                    s.session_id
+                                )));
+                            }
+                        }
+                    }
+                }
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.git.push" | "v2.git.pull" | "v2.github.pr.create" | "v2.github.pr.merge" => {
+                require_approve_or_manage()?;
+                let pid = str_field("project_id")?;
+                let sid = opt_str_field("session_id");
+                require_project_access(&pid, sid.as_deref())?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+
+            // ---------------------------------------------- Everything else strictly denied
+            _ => Err(NetError::PermissionDenied(format!(
+                "workbench RPC method {method:?} is not allowed over remote mTLS"
+            ))),
+        }
     }
 
     fn call_blocking(
@@ -1617,6 +1939,23 @@ impl V2Manager {
 
             other => Err(M1Error::new(ErrorCode::NotFound, format!("unknown v2 method {other:?}"))),
         }
+    }
+}
+
+fn map_m1_to_net(e: M1Error) -> NetError {
+    match e.code() {
+        ErrorCode::NotFound => NetError::NotFound(e.to_string()),
+        ErrorCode::PolicyDenied
+        | ErrorCode::MemoryUnauthorized
+        | ErrorCode::PathDenied
+        | ErrorCode::UserSessionRequired => NetError::PermissionDenied(e.to_string()),
+        ErrorCode::VersionConflict => NetError::VersionConflict { current_rev: 0, message: e.to_string() },
+        ErrorCode::InvalidArgument
+        | ErrorCode::WorkspaceNotConfigured
+        | ErrorCode::BudgetExceeded
+        | ErrorCode::ProcessTimeout => NetError::Invalid(e.to_string()),
+        ErrorCode::Storage | ErrorCode::Io | ErrorCode::Internal => NetError::Storage(e.to_string()),
+        _ => NetError::Invalid(e.to_string()),
     }
 }
 

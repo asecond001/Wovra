@@ -68,6 +68,13 @@ IDS = {
     "ref_approval_sheet_vc": "AA000000000000000000011C",
     "ref_mock_sync_transport": "AA000000000000000000011D",
     "ref_m2_tests_swift": "AA000000000000000000011E",
+    "ref_workbench_models": "AA0000000000000000000120",
+    "ref_workbench_service": "AA0000000000000000000121",
+    "ref_project_chooser_vc": "AA0000000000000000000122",
+    "ref_git_github_vc": "AA0000000000000000000123",
+    "ref_model_picker_vc": "AA0000000000000000000124",
+    "ref_image_preview_vc": "AA0000000000000000000125",
+    "ref_workbench_tests_swift": "AA0000000000000000000126",
     "ref_relay_ca": "AA0000000000000000000199",
 
     "bf_app_delegate": "AA0000000000000000000201",
@@ -93,6 +100,13 @@ IDS = {
     "bf_approval_sheet_vc": "AA000000000000000000021C",
     "bf_mock_sync_transport": "AA000000000000000000021D",
     "bf_m2_tests_swift": "AA000000000000000000021E",
+    "bf_workbench_models": "AA0000000000000000000220",
+    "bf_workbench_service": "AA0000000000000000000221",
+    "bf_project_chooser_vc": "AA0000000000000000000222",
+    "bf_git_github_vc": "AA0000000000000000000223",
+    "bf_model_picker_vc": "AA0000000000000000000224",
+    "bf_image_preview_vc": "AA0000000000000000000225",
+    "bf_workbench_tests_swift": "AA0000000000000000000226",
     "bf_relay_ca": "AA0000000000000000000299",
 }
 
@@ -129,6 +143,13 @@ PBXPROJ = f"""// !$*UTF8*$!
 		{IDS['bf_approval_sheet_vc']} /* ApprovalSheetViewController.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_approval_sheet_vc']} /* ApprovalSheetViewController.swift */; }};
 		{IDS['bf_mock_sync_transport']} /* MockSyncTransport.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_mock_sync_transport']} /* MockSyncTransport.swift */; }};
 		{IDS['bf_m2_tests_swift']} /* WovraM2Tests.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_m2_tests_swift']} /* WovraM2Tests.swift */; }};
+		{IDS['bf_workbench_models']} /* WorkbenchModels.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_workbench_models']} /* WorkbenchModels.swift */; }};
+		{IDS['bf_workbench_service']} /* WorkbenchService.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_workbench_service']} /* WorkbenchService.swift */; }};
+		{IDS['bf_project_chooser_vc']} /* ProjectChooserViewController.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_project_chooser_vc']} /* ProjectChooserViewController.swift */; }};
+		{IDS['bf_git_github_vc']} /* GitGithubViewController.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_git_github_vc']} /* GitGithubViewController.swift */; }};
+		{IDS['bf_model_picker_vc']} /* ModelPickerViewController.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_model_picker_vc']} /* ModelPickerViewController.swift */; }};
+		{IDS['bf_image_preview_vc']} /* ImagePreviewViewController.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_image_preview_vc']} /* ImagePreviewViewController.swift */; }};
+		{IDS['bf_workbench_tests_swift']} /* WovraWorkbenchParityTests.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {IDS['ref_workbench_tests_swift']} /* WovraWorkbenchParityTests.swift */; }};
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -169,6 +190,13 @@ PBXPROJ = f"""// !$*UTF8*$!
 		{IDS['ref_approval_sheet_vc']} /* ApprovalSheetViewController.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalSheetViewController.swift; sourceTree = "<group>"; }};
 		{IDS['ref_mock_sync_transport']} /* MockSyncTransport.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockSyncTransport.swift; sourceTree = "<group>"; }};
 		{IDS['ref_m2_tests_swift']} /* WovraM2Tests.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WovraM2Tests.swift; sourceTree = "<group>"; }};
+		{IDS['ref_workbench_models']} /* WorkbenchModels.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchModels.swift; sourceTree = "<group>"; }};
+		{IDS['ref_workbench_service']} /* WorkbenchService.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchService.swift; sourceTree = "<group>"; }};
+		{IDS['ref_project_chooser_vc']} /* ProjectChooserViewController.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectChooserViewController.swift; sourceTree = "<group>"; }};
+		{IDS['ref_git_github_vc']} /* GitGithubViewController.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitGithubViewController.swift; sourceTree = "<group>"; }};
+		{IDS['ref_model_picker_vc']} /* ModelPickerViewController.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelPickerViewController.swift; sourceTree = "<group>"; }};
+		{IDS['ref_image_preview_vc']} /* ImagePreviewViewController.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImagePreviewViewController.swift; sourceTree = "<group>"; }};
+		{IDS['ref_workbench_tests_swift']} /* WovraWorkbenchParityTests.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WovraWorkbenchParityTests.swift; sourceTree = "<group>"; }};
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -237,6 +265,12 @@ PBXPROJ = f"""// !$*UTF8*$!
 				{IDS['ref_pairing_vc']} /* PairingViewController.swift */,
 				{IDS['ref_diff_viewer_vc']} /* DiffViewerViewController.swift */,
 				{IDS['ref_approval_sheet_vc']} /* ApprovalSheetViewController.swift */,
+				{IDS['ref_workbench_models']} /* WorkbenchModels.swift */,
+				{IDS['ref_workbench_service']} /* WorkbenchService.swift */,
+				{IDS['ref_project_chooser_vc']} /* ProjectChooserViewController.swift */,
+				{IDS['ref_git_github_vc']} /* GitGithubViewController.swift */,
+				{IDS['ref_model_picker_vc']} /* ModelPickerViewController.swift */,
+				{IDS['ref_image_preview_vc']} /* ImagePreviewViewController.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -275,6 +309,7 @@ PBXPROJ = f"""// !$*UTF8*$!
 				{IDS['ref_tests_swift']} /* WovraTests.swift */,
 				{IDS['ref_mock_sync_transport']} /* MockSyncTransport.swift */,
 				{IDS['ref_m2_tests_swift']} /* WovraM2Tests.swift */,
+				{IDS['ref_workbench_tests_swift']} /* WovraWorkbenchParityTests.swift */,
 			);
 			path = WovraTests;
 			sourceTree = "<group>";
@@ -397,6 +432,12 @@ PBXPROJ = f"""// !$*UTF8*$!
 				{IDS['bf_pairing_vc']} /* PairingViewController.swift in Sources */,
 				{IDS['bf_diff_viewer_vc']} /* DiffViewerViewController.swift in Sources */,
 				{IDS['bf_approval_sheet_vc']} /* ApprovalSheetViewController.swift in Sources */,
+				{IDS['bf_workbench_models']} /* WorkbenchModels.swift in Sources */,
+				{IDS['bf_workbench_service']} /* WorkbenchService.swift in Sources */,
+				{IDS['bf_project_chooser_vc']} /* ProjectChooserViewController.swift in Sources */,
+				{IDS['bf_git_github_vc']} /* GitGithubViewController.swift in Sources */,
+				{IDS['bf_model_picker_vc']} /* ModelPickerViewController.swift in Sources */,
+				{IDS['bf_image_preview_vc']} /* ImagePreviewViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		}};
@@ -407,6 +448,7 @@ PBXPROJ = f"""// !$*UTF8*$!
 				{IDS['bf_tests_swift']} /* WovraTests.swift in Sources */,
 				{IDS['bf_mock_sync_transport']} /* MockSyncTransport.swift in Sources */,
 				{IDS['bf_m2_tests_swift']} /* WovraM2Tests.swift in Sources */,
+				{IDS['bf_workbench_tests_swift']} /* WovraWorkbenchParityTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		}};

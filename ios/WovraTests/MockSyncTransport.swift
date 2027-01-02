@@ -165,6 +165,8 @@ final class MockSyncTransport: WovraSyncTransport {
     var approvals: [ApprovalItem] = []
     var concurrentConflictByApprovalId: [String: (rev: UInt64, winnerDevice: String, winnerStatus: String)] = [:]
     var remoteDiffs: [String: String] = [:]
+    var workbenchRpcHandler: ((_ method: String, _ paramsJson: String) async throws -> String)?
+    private(set) var workbenchRpcCalls: [(method: String, paramsJson: String)] = []
 
     var pendingOutboxAfterSync: UInt64 = 0
     var flushedOutboxLog: [String] = []
@@ -409,6 +411,17 @@ final class MockSyncTransport: WovraSyncTransport {
             throw SyncTransportError.notCachedOffline
         }
         return diff
+    }
+
+    func workbenchRpc(method: String, paramsJson: String) async throws -> String {
+        workbenchRpcCalls.append((method, paramsJson))
+        guard isConnected && isReachable else {
+            throw SyncTransportError.onlineOnly
+        }
+        if let handler = workbenchRpcHandler {
+            return try await handler(method, paramsJson)
+        }
+        throw SyncTransportError.invalid(message: "未配置 Mock workbenchRpcHandler: \(method)")
     }
 
     func confirmReauthorizationCommitted(session: String, policyGeneration: UInt64) async throws {

@@ -501,6 +501,13 @@ impl DaemonState {
             account: config.account.clone(),
             workspace_dir: workspace_dir.clone(),
         }));
+        {
+            let v2_bridge = Arc::clone(&v2);
+            m2.set_workbench_rpc_handler(wovra_net::WorkbenchRpcHandler::new(move |ctx, method, params| {
+                let v2_call = Arc::clone(&v2_bridge);
+                async move { v2_call.call_remote_workbench(ctx, method, params).await }
+            }));
+        }
         Ok(Arc::new(Self {
             client,
             m1,

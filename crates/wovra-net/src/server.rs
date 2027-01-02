@@ -104,6 +104,48 @@ pub enum SessionAccessSpec {
     Only { sessions: Vec<String> },
 }
 
+/// Maximum request body size for `POST /v1/workbench/rpc` (2 MiB — accommodates 1 MiB base64 chunks).
+pub const MAX_WORKBENCH_RPC_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Authenticated mTLS device context passed to [`WorkbenchRpcHandler`] on `POST /v1/workbench/rpc`.
+#[derive(Debug, Clone)]
+pub struct WorkbenchRpcContext {
+    pub device_id: String,
+    pub user: String,
+    pub roles: BTreeSet<Role>,
+    pub session_access: Access,
+    pub workspace: String,
+}
+
+pub type WorkbenchRpcFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send>>;
+
+/// Callback bridged by `wovrad` into `HomeServer` to serve allowlisted `v2.*` workbench RPCs over mTLS.
+#[derive(Clone)]
+pub struct WorkbenchRpcHandler(
+    Arc<dyn Fn(WorkbenchRpcContext, String, String) -> WorkbenchRpcFuture + Send + Sync>,
+);
+
+impl WorkbenchRpcHandler {
+    pub fn new<F, Fut>(f: F) -> Self
+    where
+        F: Fn(WorkbenchRpcContext, String, String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<serde_json::Value>> + Send + 'static,
+    {
+        Self(Arc::new(move |ctx, method, params| Box::pin(f(ctx, method, params))))
+    }
+
+    pub fn call(&self, ctx: WorkbenchRpcContext, method: String, params: String) -> WorkbenchRpcFuture {
+        (self.0)(ctx, method, params)
+    }
+}
+
+impl std::fmt::Debug for WorkbenchRpcHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkbenchRpcHandler(..)")
+    }
+}
+
 impl SessionAccessSpec {
     pub fn into_access(self) -> Access {
         match self {
@@ -163,6 +205,8 @@ pub struct HomeServerConfig {
     pub mac_only_verification: BTreeMap<String, String>,
     pub relay_url: Option<String>,
     pub relay_ca_pem: Option<String>,
+    /// Optional authenticated workbench RPC handler for `POST /v1/workbench/rpc`.
+    pub workbench_rpc_handler: Option<WorkbenchRpcHandler>,
 }
 
 impl HomeServerConfig {
@@ -192,6 +236,7 @@ impl HomeServerConfig {
             mac_only_verification: BTreeMap::new(),
             relay_url: None,
             relay_ca_pem: None,
+            workbench_rpc_handler: None,
         }
     }
 
@@ -477,6 +522,8 @@ pub struct HomeRuntime {
     sync_command_gate_for_test: Mutex<Option<SyncCommandGate>>,
     /// Shared update-draining flag blocking new submits & queued lease dispatch (P0-2).
     draining_for_update: Arc<std::sync::atomic::AtomicBool>,
+    /// Optional authenticated workbench RPC bridge (`POST /v1/workbench/rpc`).
+    workbench_rpc_handler: Option<WorkbenchRpcHandler>,
 }
 
 impl HomeRuntime {
@@ -4838,6 +4885,7 @@ impl HomeServer {
             runner_report_gate_for_test: Mutex::new(None),
             sync_command_gate_for_test: Mutex::new(None),
             draining_for_update: Arc::clone(&cfg.draining_for_update),
+            workbench_rpc_handler: cfg.workbench_rpc_handler.clone(),
         });
 
         // Before any runner can connect: nothing persisted is handed out unchecked.
@@ -5346,6 +5394,151 @@ async fn serve_business_conn(
             },
             Err(e) => {
                 write_json_response(&mut tls, 400, "Bad Request", &json!({ "error": e.to_string() })).await?;
+            }
+        }
+        return Ok(());
+    }
+
+    if path == "/v1/workbench/rpc" && head.method == "POST" {
+        let ctx_opt = {
+            let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            db.state().active_device(&identity).map(|dev| WorkbenchRpcContext {
+                device_id: dev.id.clone(),
+                user: dev.user.clone(),
+                roles: dev.roles.clone(),
+                session_access: dev.access.clone(),
+                workspace: rt.workspace.clone(),
+            })
+        };
+        let Some(ctx) = ctx_opt else {
+            write_json_response_with_headers(
+                &mut tls,
+                401,
+                "Unauthorized",
+                &[("X-Wovra-Error-Code", "REVOKED")],
+                &json!({ "error": "device is not authorised", "code": "REVOKED" }),
+            )
+            .await?;
+            return Ok(());
+        };
+        let Some(handler) = rt.workbench_rpc_handler.clone() else {
+            write_json_response(
+                &mut tls,
+                501,
+                "Not Implemented",
+                &json!({ "error": "workbench RPC is not enabled on this Home", "code": "UNSUPPORTED" }),
+            )
+            .await?;
+            return Ok(());
+        };
+        let body = match read_body(&mut tls, &head, MAX_WORKBENCH_RPC_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(e) => {
+                let status = if e.to_string().contains("exceeds limit") { 413 } else { 400 };
+                let reason = if status == 413 { "Payload Too Large" } else { "Bad Request" };
+                write_json_response(
+                    &mut tls,
+                    status,
+                    reason,
+                    &json!({ "error": e.to_string(), "code": "INVALID" }),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        #[derive(Deserialize)]
+        struct WorkbenchRpcReq {
+            method: String,
+            #[serde(default)]
+            params: Option<serde_json::Value>,
+        }
+        let req: WorkbenchRpcReq = match serde_json::from_slice::<WorkbenchRpcReq>(&body) {
+            Ok(r) if !r.method.trim().is_empty() => r,
+            Ok(_) => {
+                write_json_response(
+                    &mut tls,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "method must not be empty", "code": "INVALID" }),
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(e) => {
+                write_json_response(
+                    &mut tls,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": format!("invalid workbench RPC JSON: {e}"), "code": "INVALID" }),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let params_val = req.params.unwrap_or_else(|| json!({}));
+        let params_json = serde_json::to_string(&params_val)?;
+        match handler.call(ctx, req.method, params_json).await {
+            Ok(result) => {
+                write_json_response(&mut tls, 200, "OK", &json!({ "result": result })).await?;
+            }
+            Err(NetError::DeviceRevoked(m)) => {
+                write_json_response_with_headers(
+                    &mut tls,
+                    401,
+                    "Unauthorized",
+                    &[("X-Wovra-Error-Code", "REVOKED")],
+                    &json!({ "error": m, "code": "REVOKED" }),
+                )
+                .await?;
+            }
+            Err(NetError::PermissionDenied(m)) => {
+                write_json_response(
+                    &mut tls,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": m, "code": "PERMISSION_DENIED" }),
+                )
+                .await?;
+            }
+            Err(NetError::NotFound(m)) => {
+                write_json_response(
+                    &mut tls,
+                    404,
+                    "Not Found",
+                    &json!({ "error": m, "code": "NOT_FOUND" }),
+                )
+                .await?;
+            }
+            Err(NetError::VersionConflict { current_rev, message }) => {
+                write_json_response(
+                    &mut tls,
+                    409,
+                    "Conflict",
+                    &json!({
+                        "error": message,
+                        "code": "VERSION_CONFLICT",
+                        "current_rev": current_rev,
+                    }),
+                )
+                .await?;
+            }
+            Err(NetError::Invalid(m)) => {
+                write_json_response(
+                    &mut tls,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": m, "code": "INVALID" }),
+                )
+                .await?;
+            }
+            Err(e) => {
+                write_json_response(
+                    &mut tls,
+                    500,
+                    "Internal Server Error",
+                    &json!({ "error": e.to_string(), "code": "INTERNAL" }),
+                )
+                .await?;
             }
         }
         return Ok(());

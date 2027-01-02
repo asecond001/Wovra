@@ -663,6 +663,8 @@ protocol WovraSyncTransport: AnyObject {
     func fetchApprovalsOnlineOnly() async throws -> [ApprovalItem]
     func decideApproval(approval: ApprovalItem, verdict: ApprovalVerdict) async throws -> ApprovalItem
     func fetchObjectDiff(objectSha256: String, session: String) async throws -> String
+    /// Invokes an allowlisted `v2.*` workbench RPC on Home over mTLS 1.3 (`POST /v1/workbench/rpc`).
+    func workbenchRpc(method: String, paramsJson: String) async throws -> String
     /// Confirms that the Rust/transport side has durably committed prior-generation cleanup and unlock
     /// for a re-authorized session before Swift clears `pendingSessionWipes` (Gate 2 R6 P0-2).
     func confirmReauthorizationCommitted(session: String, policyGeneration: UInt64) async throws

@@ -144,11 +144,20 @@ final class PairingViewController: UIViewController {
     private var captureSession: AVCaptureSession?
     private var previewLayer: AVCaptureVideoPreviewLayer?
 
-    // Manual QR JSON paste
+    // Manual QR JSON / Phase 4 Offer / Device Directory paste
     private let pasteCard = UIView()
     private let qrTextView = UITextView()
     private let qrPlaceholderLabel = UILabel()
     private let beginButton = UIButton(type: .system)
+
+    // Phase 4 Pairing Offer / Device Directory discovery card
+    private let discoveryCard = UIView()
+    private let discoveryTitleLabel = UILabel()
+    private let discoveryDetailLabel = UILabel()
+    private let discoveryPairButton = UIButton(type: .system)
+    private(set) var discoveredOffer: FfiPairingOffer?
+    private(set) var discoveredDevices: [FfiDiscoveredDevice] = []
+    private var lastDirectoryPayload: String?
 
     // Verification card (shown after `beginPairing`)
     private let verifyCard = UIView()
@@ -430,6 +439,33 @@ final class PairingViewController: UIViewController {
         pasteStack.spacing = 11
         embed(pasteStack, in: pasteCard)
 
+        // 2b. Phase 4 Pairing Offer / Device Directory Discovery Card
+        styleCard(discoveryCard)
+        discoveryCard.isHidden = true
+        discoveryCard.accessibilityIdentifier = "pairing-discovery-card"
+
+        discoveryTitleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        discoveryTitleLabel.textColor = Palette.primaryText
+        discoveryTitleLabel.numberOfLines = 0
+
+        discoveryDetailLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        discoveryDetailLabel.textColor = Palette.secondaryText
+        discoveryDetailLabel.numberOfLines = 0
+
+        var quickPairCfg = UIButton.Configuration.filled()
+        quickPairCfg.title = "一键配对此设备"
+        quickPairCfg.baseBackgroundColor = Palette.accentBlueFill
+        quickPairCfg.baseForegroundColor = .white
+        quickPairCfg.background.cornerRadius = 10
+        discoveryPairButton.configuration = quickPairCfg
+        discoveryPairButton.addTarget(self, action: #selector(tappedDiscoveredOfferPair), for: .touchUpInside)
+        discoveryPairButton.heightAnchor.constraint(equalToConstant: 42).isActive = true
+
+        let discoveryStack = UIStackView(arrangedSubviews: [discoveryTitleLabel, discoveryDetailLabel, discoveryPairButton])
+        discoveryStack.axis = .vertical
+        discoveryStack.spacing = 8
+        embed(discoveryStack, in: discoveryCard, inset: 13)
+
         // 3. Verification Card (Hidden until `beginPairing` succeeds; placed right after Scanner Card so it is immediately visible)
         styleCard(verifyCard)
         verifyCard.isHidden = true
@@ -609,6 +645,7 @@ final class PairingViewController: UIViewController {
         verifyStack.spacing = 9
         embed(verifyStack, in: verifyCard, inset: 13)
         contentStack.addArrangedSubview(verifyCard)
+        contentStack.addArrangedSubview(discoveryCard)
         contentStack.addArrangedSubview(pasteCard)
 
         // 4. Status & Spinner
@@ -700,7 +737,7 @@ final class PairingViewController: UIViewController {
         let cardBorder = Palette.border.resolvedColor(with: tc).cgColor
         let subtleBorder = Palette.subtleBorder.resolvedColor(with: tc).cgColor
 
-        for card in [scannerCard, pasteCard, feedbackContainer] {
+        for card in [scannerCard, pasteCard, discoveryCard, feedbackContainer] {
             card.layer.borderColor = cardBorder
             card.layer.shadowOpacity = isDark ? 0.0 : 0.04
         }
@@ -796,8 +833,74 @@ final class PairingViewController: UIViewController {
     @objc private func tappedBeginPairing() {
         let payload = qrTextView.text.trimmingCharacters(in: .whitespacesAndNewlines)
         Task { @MainActor [weak self] in
-            _ = try? await self?.submitQrPayload(payload)
+            guard let self else { return }
+            if self.tryHandlePhase4DiscoveryInput(payload) {
+                return
+            }
+            _ = try? await self.submitQrPayload(payload)
         }
+    }
+
+    @objc private func tappedDiscoveredOfferPair() {
+        guard let offer = discoveredOffer else { return }
+        Task { @MainActor [weak self] in
+            _ = try? await self?.submitQrPayload(offer.qrPayload)
+        }
+    }
+
+    /// Parses Phase 4 `PairingOffer` v1 JSON or `DeviceDirectory` JSON via UniFFI (`ffiParsePairingOffer`,
+    /// `ffiParseDeviceDirectory`, `ffiFindOfferingHome`) for one-tap pairing discovery.
+    /// Returns `true` when input was a DeviceDirectory JSON (listing devices without immediately pairing).
+    @MainActor
+    @discardableResult
+    func tryHandlePhase4DiscoveryInput(_ rawPayload: String, nowMs: UInt64? = nil) -> Bool {
+        let trimmed = rawPayload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let now = nowMs ?? UInt64(Date().timeIntervalSince1970 * 1000.0)
+
+        if let devices = try? ffiParseDeviceDirectory(payload: trimmed), !devices.isEmpty {
+            lastDirectoryPayload = trimmed
+            discoveredDevices = devices
+            let homes = devices.filter { $0.isHome && !$0.revoked }
+            let summaryLines = homes.map { h in
+                "\(h.displayName) · \(h.online ? "在线" : "离线") · \(h.platform)"
+            }
+            discoveryCard.isHidden = false
+            discoveryTitleLabel.text = "已识别账号设备目录（\(homes.count) 台主机）"
+            discoveryDetailLabel.text = summaryLines.isEmpty
+                ? "目录中暂无可用主机设备"
+                : summaryLines.joined(separator: "\n")
+            discoveryPairButton.isHidden = (discoveredOffer == nil)
+            setLoading(false, message: "已导入设备目录，请继续扫码或粘贴配对邀请。")
+            return true
+        }
+
+        if let offer = try? ffiParsePairingOffer(payload: trimmed, nowMs: now) {
+            discoveredOffer = offer
+            var candidateName = offer.home?.displayName
+            if candidateName == nil,
+               let dir = lastDirectoryPayload,
+               let acct = offer.accountId,
+               let matched = try? ffiFindOfferingHome(
+                   offerPayload: trimmed,
+                   directoryPayload: dir,
+                   accountId: acct,
+                   nowMs: now
+               ) {
+                candidateName = matched.displayName
+            }
+            discoveryCard.isHidden = false
+            let displayName = candidateName ?? offer.workspace
+            discoveryTitleLabel.text = "已识别配对邀请：\(displayName)"
+            var details = ["安全码：\(offer.securityCode)"]
+            if offer.relayUrl != nil {
+                details.append("支持中继与局域网直连")
+            }
+            discoveryDetailLabel.text = details.joined(separator: " · ")
+            discoveryPairButton.isHidden = false
+            return false
+        }
+        return false
     }
 
     @objc private func tappedFinishPairing() {
@@ -817,10 +920,19 @@ final class PairingViewController: UIViewController {
             throw err
         }
 
+        // If the user pasted a Phase 4 PairingOffer v1 JSON, unwrap its validated v2 QR payload while
+        // displaying the discovered Home device & security code card.
+        var effectiveQrPayload = trimmed
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+        if let offer = try? ffiParsePairingOffer(payload: trimmed, nowMs: nowMs) {
+            _ = tryHandlePhase4DiscoveryInput(trimmed, nowMs: nowMs)
+            effectiveQrPayload = offer.qrPayload
+        }
+
         setLoading(true, message: "正在校验 Home 公钥指纹并生成本机密钥…")
         do {
             let session = try await syncCoordinator.pairingProvider.beginPairing(
-                qrPayload: trimmed,
+                qrPayload: effectiveQrPayload,
                 deviceName: deviceName ?? deviceNameProvider()
             )
             activeSession = session

@@ -72,7 +72,7 @@ pub use runner_proto::{
 };
 pub use server::{
     AuthorizedSessionsReply, DeviceSummary, FeedHead, HomeRuntime, HomeServer, HomeServerConfig, HomeStatus,
-    LOCAL_OPERATOR_DEVICE, NarrowedFromAllEvent, RelayLinkState, RelayLinkStatus, SessionAccessSpec,
-    parse_role, role_to_str,
+    LOCAL_OPERATOR_DEVICE, MAX_WORKBENCH_RPC_BODY_BYTES, NarrowedFromAllEvent, RelayLinkState,
+    RelayLinkStatus, SessionAccessSpec, WorkbenchRpcContext, WorkbenchRpcHandler, parse_role, role_to_str,
 };
 pub use wovra_relay::TicketPurpose;

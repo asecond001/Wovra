@@ -1,4 +1,6 @@
 import UIKit
+import PhotosUI
+import UniformTypeIdentifiers
 
 /// Per-session composer state with a unified serial operation queue shared by BOTH
 /// draft saves AND send/followUp, plus `consumedEditRevision` & `sendingEditRevision`
@@ -34,6 +36,7 @@ struct SessionComposerState {
 final class TimelineViewController: UIViewController {
     let service: ReplicaService
     let syncCoordinator: SyncCoordinator
+    let workbenchService: WorkbenchService
     let launchMode: ReplicaLaunchMode
     private let heightCache = BlockHeightCache()
 
@@ -73,9 +76,14 @@ final class TimelineViewController: UIViewController {
 
     private let composerBar = UIView()
     private let composerStatusStack = UIStackView()
+    private let stagedAttachmentsScrollView = UIScrollView()
+    private let stagedAttachmentsStack = UIStackView()
+    private var stagedAttachmentsHeightConstraint: NSLayoutConstraint?
     private let composerCapsule = UIView()
+    private let attachButton = AccessibleTouchButton(type: .system)
     private let composerPlaceholderLabel = UILabel()
     private let statusLabel = UILabel()
+    private let modelSwitcherButton = AccessibleTouchButton(type: .system)
     private let modeBadge = AccessibleTouchButton(type: .system)
     let inputViewField = UITextView()
     private let sendButton = AccessibleTouchButton(type: .system)
@@ -98,13 +106,21 @@ final class TimelineViewController: UIViewController {
     }
     private var currentStatusTone: ComposerStatusTone = .normal
     private var hasNonEmptyComposerText: Bool {
-        !(inputViewField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !(inputViewField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !stagedAttachments.isEmpty
     }
 
     private var revokedOverlayView: RevokedLockoutView?
     private var approvalBarButton: UIBarButtonItem?
     private var sessionBarButton: UIBarButtonItem?
+    private var gitBarButton: UIBarButtonItem?
     private var currentSyncState: SyncConnectionState = .offline(reason: nil)
+
+    private(set) var activeProject: V2Project?
+    private(set) var activeV2Session: V2Session?
+    private(set) var stagedAttachments: [V2Attachment] = []
+    private var uploadingAttachmentCount: Int = 0
+    private var attachmentsByTurnId: [String: [V2Attachment]] = [:]
+    private var hasPresentedStartupProjectChooser = false
 
     private(set) var currentSession: String = ReplicaService.defaultSession
     private(set) var viewGeneration: UInt64 = 1
@@ -148,8 +164,10 @@ final class TimelineViewController: UIViewController {
         launchMode: ReplicaLaunchMode? = nil
     ) {
         let resolvedService = service ?? ReplicaService()
+        let resolvedCoordinator = syncCoordinator ?? SyncCoordinator(replicaService: resolvedService)
         self.service = resolvedService
-        self.syncCoordinator = syncCoordinator ?? SyncCoordinator(replicaService: resolvedService)
+        self.syncCoordinator = resolvedCoordinator
+        self.workbenchService = WorkbenchService(transport: resolvedCoordinator.transport)
         if let explicitMode = launchMode {
             self.launchMode = explicitMode
         } else if service != nil && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
@@ -170,7 +188,7 @@ final class TimelineViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "Wovra · session:\(currentSession)"
+        title = "Wovra"
         view.backgroundColor = WovraTheme.canvas
         if let navBar = navigationController?.navigationBar {
             SceneDelegate.configureNavigationBarAppearance(navBar)
@@ -245,14 +263,14 @@ final class TimelineViewController: UIViewController {
             target: self,
             action: #selector(tappedSwitchSession)
         )
-        sessionBtn.accessibilityLabel = "会话"
+        sessionBtn.accessibilityLabel = "项目与对话"
         sessionBtn.accessibilityIdentifier = "nav-session-button"
         sessionBarButton = sessionBtn
         navigationItem.leftBarButtonItem = sessionBtn
 
-        // T3 Code / Lody style two-line interactive session switcher title
+        // Clean two-line interactive project/conversation switcher title
         navTitleButton.addTarget(self, action: #selector(tappedSwitchSession), for: .touchUpInside)
-        navTitleButton.accessibilityLabel = "切换会话"
+        navTitleButton.accessibilityLabel = "切换项目或对话"
 
         navSessionLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         navSessionLabel.textColor = .label
@@ -329,10 +347,20 @@ final class TimelineViewController: UIViewController {
             target: self,
             action: #selector(tappedQuickDiff)
         )
-        diffBtn.accessibilityLabel = "Diff"
+        diffBtn.accessibilityLabel = "变更"
         diffBtn.accessibilityIdentifier = "nav-diff-button"
 
-        navigationItem.rightBarButtonItems = [pairBtn, approvalBtn, diffBtn]
+        let gitBtn = UIBarButtonItem(
+            image: UIImage(systemName: "arrow.triangle.branch", withConfiguration: symbolCfg),
+            style: .plain,
+            target: self,
+            action: #selector(tappedGitGithub)
+        )
+        gitBtn.accessibilityLabel = "Git 与工作树"
+        gitBtn.accessibilityIdentifier = "nav-git-button"
+        gitBarButton = gitBtn
+
+        navigationItem.rightBarButtonItems = [pairBtn, approvalBtn, gitBtn, diffBtn]
     }
 
     private func updateApprovalBadge(pendingCount: Int) {
@@ -363,26 +391,80 @@ final class TimelineViewController: UIViewController {
     }
 
     private func updateNavTitle() {
-        title = "Wovra · session:\(currentSession)"
-        navSessionLabel.text = currentSession
+        let conversationTitle: String
+        if let v2Sess = activeV2Session, !v2Sess.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            conversationTitle = v2Sess.title
+        } else {
+            conversationTitle = currentSession == ReplicaService.defaultSession ? "新对话" : currentSession
+        }
+        title = conversationTitle
+        navSessionLabel.text = conversationTitle
+
+        let branchBadge: String? = {
+            if let br = activeV2Session?.branchName, !br.isEmpty {
+                return activeV2Session?.isWorktreeBound == true ? "工作树 · \(br)" : br
+            }
+            if let br = activeProject?.defaultBranch, !br.isEmpty {
+                return br
+            }
+            return nil
+        }()
+
         switch currentSyncState {
         case .online:
             navStatusDot.backgroundColor = WovraTheme.online
-            navStatusLabel.text = "Wovra · 在线"
+            if let proj = activeProject {
+                navStatusLabel.text = [proj.name, branchBadge].compactMap { $0 }.joined(separator: " · ")
+            } else {
+                navStatusLabel.text = branchBadge ?? "已连接"
+            }
         case .connecting:
             navStatusDot.backgroundColor = WovraTheme.accent
-            navStatusLabel.text = "Wovra · 连接中"
+            navStatusLabel.text = "连接中"
         case .offline:
             navStatusDot.backgroundColor = WovraTheme.amber
-            navStatusLabel.text = "Wovra · 离线"
+            navStatusLabel.text = activeProject.map { "\($0.name) · 离线" } ?? "离线"
         case .unpaired:
             navStatusDot.backgroundColor = .tertiaryLabel
-            navStatusLabel.text = "Wovra · 未配对"
+            navStatusLabel.text = "未配对"
         case .revoked:
             navStatusDot.backgroundColor = WovraTheme.danger
-            navStatusLabel.text = "Wovra · 已撤权"
+            navStatusLabel.text = "已撤权"
         }
         navTitleButton.sizeToFit()
+        updateModelSwitcherTitle()
+    }
+
+    private func updateModelSwitcherTitle() {
+        var cfg = UIButton.Configuration.tinted()
+        cfg.cornerStyle = .capsule
+        cfg.buttonSize = .mini
+        cfg.baseForegroundColor = WovraTheme.accent
+        cfg.baseBackgroundColor = WovraTheme.accent
+        cfg.image = UIImage(
+            systemName: "sparkles",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        )
+        cfg.imagePadding = 4
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 9, bottom: 4, trailing: 9)
+
+        let labelText: String
+        if let v2 = activeV2Session {
+            let modelName = v2.model ?? v2.harness
+            if let eff = v2.effort, !eff.isEmpty {
+                labelText = "\(modelName) · \(WorkbenchLogic.effortDisplayLabel(eff))"
+            } else {
+                labelText = modelName
+            }
+        } else {
+            labelText = "模型"
+        }
+        cfg.attributedTitle = AttributedString(
+            labelText,
+            attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 11, weight: .semibold)])
+        )
+        modelSwitcherButton.configuration = cfg
+        modelSwitcherButton.isHidden = !syncCoordinator.isOnline || !workbenchService.isWorkbenchSupported
     }
 
     private func setupUI() {
@@ -559,18 +641,49 @@ final class TimelineViewController: UIViewController {
         modeBadge.addTarget(self, action: #selector(clearFollowUpTarget), for: .touchUpInside)
         modeBadge.translatesAutoresizingMaskIntoConstraints = false
 
+        modelSwitcherButton.isHidden = true
+        modelSwitcherButton.addTarget(self, action: #selector(tappedModelPicker), for: .touchUpInside)
+        modelSwitcherButton.accessibilityLabel = "选择模型"
+        modelSwitcherButton.accessibilityIdentifier = "composer-model-button"
+        modelSwitcherButton.translatesAutoresizingMaskIntoConstraints = false
+
         composerStatusStack.axis = .horizontal
         composerStatusStack.alignment = .center
         composerStatusStack.spacing = 8
         composerStatusStack.translatesAutoresizingMaskIntoConstraints = false
         composerStatusStack.addArrangedSubview(statusLabel)
+        composerStatusStack.addArrangedSubview(modelSwitcherButton)
         composerStatusStack.addArrangedSubview(modeBadge)
+
+        stagedAttachmentsScrollView.showsHorizontalScrollIndicator = false
+        stagedAttachmentsScrollView.isHidden = true
+        stagedAttachmentsScrollView.translatesAutoresizingMaskIntoConstraints = false
+        stagedAttachmentsScrollView.accessibilityIdentifier = "staged-attachments-strip"
+
+        stagedAttachmentsStack.axis = .horizontal
+        stagedAttachmentsStack.spacing = 8
+        stagedAttachmentsStack.alignment = .center
+        stagedAttachmentsStack.translatesAutoresizingMaskIntoConstraints = false
+        stagedAttachmentsScrollView.addSubview(stagedAttachmentsStack)
 
         composerCapsule.backgroundColor = WovraTheme.surface
         composerCapsule.layer.cornerRadius = 23
         composerCapsule.layer.cornerCurve = .continuous
         composerCapsule.layer.borderWidth = 0.5
         composerCapsule.translatesAutoresizingMaskIntoConstraints = false
+
+        var attachCfg = UIButton.Configuration.plain()
+        attachCfg.image = UIImage(
+            systemName: "plus.circle.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .medium)
+        )
+        attachCfg.baseForegroundColor = .secondaryLabel
+        attachButton.configuration = attachCfg
+        attachButton.accessibilityLabel = "添加附件"
+        attachButton.accessibilityIdentifier = "composer-attach-button"
+        attachButton.showsMenuAsPrimaryAction = true
+        attachButton.menu = buildAttachmentMenu()
+        attachButton.translatesAutoresizingMaskIntoConstraints = false
 
         inputViewField.font = .systemFont(ofSize: 15.5, weight: .regular)
         inputViewField.textColor = .label
@@ -614,18 +727,23 @@ final class TimelineViewController: UIViewController {
         sendButton.translatesAutoresizingMaskIntoConstraints = false
         sendButton.accessibilityIdentifier = "composer-send-button"
 
+        composerCapsule.addSubview(attachButton)
         composerCapsule.addSubview(inputViewField)
         composerCapsule.addSubview(composerPlaceholderLabel)
         composerCapsule.addSubview(sendButton)
 
         composerBar.addSubview(composerStatusStack)
+        composerBar.addSubview(stagedAttachmentsScrollView)
         composerBar.addSubview(composerCapsule)
 
         let tasksBarHeight = confirmedTasksBar.heightAnchor.constraint(equalToConstant: 0)
         confirmedTasksBarHeightConstraint = tasksBarHeight
 
+        let stagedHeight = stagedAttachmentsScrollView.heightAnchor.constraint(equalToConstant: 0)
+        stagedAttachmentsHeightConstraint = stagedHeight
+
         let composerStatusTop = composerStatusStack.topAnchor.constraint(equalTo: composerBar.topAnchor, constant: 4)
-        let composerCapsuleTop = composerCapsule.topAnchor.constraint(equalTo: composerStatusStack.bottomAnchor, constant: 5)
+        let composerCapsuleTop = composerCapsule.topAnchor.constraint(equalTo: stagedAttachmentsScrollView.bottomAnchor, constant: 5)
         let composerCapsuleBottom = composerCapsule.bottomAnchor.constraint(equalTo: composerBar.bottomAnchor, constant: -8)
 
         composerStatusTopConstraint = composerStatusTop
@@ -746,14 +864,30 @@ final class TimelineViewController: UIViewController {
             composerStatusStack.leadingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.leadingAnchor, constant: 16),
             composerStatusStack.trailingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.trailingAnchor, constant: -14),
 
+            stagedAttachmentsScrollView.topAnchor.constraint(equalTo: composerStatusStack.bottomAnchor, constant: 4),
+            stagedAttachmentsScrollView.leadingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            stagedAttachmentsScrollView.trailingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            stagedHeight,
+
+            stagedAttachmentsStack.topAnchor.constraint(equalTo: stagedAttachmentsScrollView.contentLayoutGuide.topAnchor),
+            stagedAttachmentsStack.bottomAnchor.constraint(equalTo: stagedAttachmentsScrollView.contentLayoutGuide.bottomAnchor),
+            stagedAttachmentsStack.leadingAnchor.constraint(equalTo: stagedAttachmentsScrollView.contentLayoutGuide.leadingAnchor),
+            stagedAttachmentsStack.trailingAnchor.constraint(equalTo: stagedAttachmentsScrollView.contentLayoutGuide.trailingAnchor),
+            stagedAttachmentsStack.heightAnchor.constraint(equalTo: stagedAttachmentsScrollView.frameLayoutGuide.heightAnchor),
+
             composerCapsuleTop,
             composerCapsule.leadingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             composerCapsule.trailingAnchor.constraint(equalTo: composerBar.safeAreaLayoutGuide.trailingAnchor, constant: -12),
             composerCapsuleBottom,
 
+            attachButton.leadingAnchor.constraint(equalTo: composerCapsule.leadingAnchor, constant: 2),
+            attachButton.centerYAnchor.constraint(equalTo: composerCapsule.centerYAnchor),
+            attachButton.widthAnchor.constraint(equalToConstant: 40),
+            attachButton.heightAnchor.constraint(equalToConstant: 44),
+
             inputViewField.topAnchor.constraint(equalTo: composerCapsule.topAnchor, constant: 1),
             inputViewField.bottomAnchor.constraint(equalTo: composerCapsule.bottomAnchor, constant: -1),
-            inputViewField.leadingAnchor.constraint(equalTo: composerCapsule.leadingAnchor, constant: 8),
+            inputViewField.leadingAnchor.constraint(equalTo: attachButton.trailingAnchor, constant: 0),
             {
                 let h = inputViewField.heightAnchor.constraint(equalToConstant: 44)
                 inputViewHeightConstraint = h
@@ -773,6 +907,8 @@ final class TimelineViewController: UIViewController {
 
         syncPendingBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         syncBannerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        modelSwitcherButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        modelSwitcherButton.setContentHuggingPriority(.required, for: .horizontal)
         modeBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         modeBadge.setContentHuggingPriority(.required, for: .horizontal)
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1043,7 +1179,13 @@ final class TimelineViewController: UIViewController {
         }
 
         syncCoordinator.onStateChanged = { [weak self] state, status in
-            self?.renderSyncBanner(state: state, status: status)
+            guard let self else { return }
+            self.renderSyncBanner(state: state, status: status)
+            if state.isOnline {
+                Task { @MainActor [weak self] in
+                    await self?.refreshWorkbenchMetadata(presentStartupChooserIfNeeded: true)
+                }
+            }
         }
         syncCoordinator.onDataSynced = { [weak self] session, generation in
             guard let self else { return }
@@ -1112,6 +1254,14 @@ final class TimelineViewController: UIViewController {
     func freezeAndResetForIdentityChange() {
         isFrozenForIdentityChange = true
         dismissTransientChildControllers()
+        workbenchService.resetCacheForIdentityChange()
+        activeProject = nil
+        activeV2Session = nil
+        stagedAttachments.removeAll()
+        uploadingAttachmentCount = 0
+        attachmentsByTurnId.removeAll()
+        hasPresentedStartupProjectChooser = false
+        renderStagedAttachmentsStrip()
 
         for key in composerStates.keys {
             composerStates[key]?.debounceTask?.cancel()
@@ -1149,6 +1299,10 @@ final class TimelineViewController: UIViewController {
             viewGeneration = syncCoordinator.viewGeneration
             dismissTransientChildControllers()
             clearFollowUpTarget()
+            stagedAttachments.removeAll()
+            uploadingAttachmentCount = 0
+            attachmentsByTurnId.removeAll()
+            renderStagedAttachmentsStrip()
             inputViewField.text = ""
             updateComposerPlaceholder()
             blocks.removeAll()
@@ -1631,6 +1785,11 @@ final class TimelineViewController: UIViewController {
             if let stats = try? await service.fetchStats(session: targetSession) {
                 syncMetrics(stats: stats)
             }
+            if syncCoordinator.isOnline && workbenchService.isWorkbenchSupported {
+                Task { @MainActor [weak self] in
+                    await self?.refreshSessionAttachments(sessionId: targetSession, expectedGeneration: expectedGeneration)
+                }
+            }
         } catch {
             guard capturedIdGen == syncCoordinator.identityGeneration,
                   expectedGeneration == viewGeneration else {
@@ -2088,7 +2247,8 @@ final class TimelineViewController: UIViewController {
         guard grantOk else { return false }
 
         let rawText = inputViewField.text ?? ""
-        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentStaged = stagedAttachments
+        let text = WorkbenchLogic.synthesizeAttachmentPrompt(text: rawText, attachments: currentStaged)
         guard !text.isEmpty else { return false }
 
         let targetSession = currentSession
@@ -2159,7 +2319,19 @@ final class TimelineViewController: UIViewController {
             }
 
             let capturedDraftVersion = self.composerStates[targetSession]?.draftVersion ?? 0
+            let stagedIdsToBind = currentStaged.map(\.attachmentId)
+            var didBindAttachments = false
             do {
+                var boundAttachments: [V2Attachment] = []
+                if !stagedIdsToBind.isEmpty {
+                    boundAttachments = try await self.workbenchService.bindTurnAttachments(
+                        sessionId: targetSession,
+                        turnId: commandId,
+                        attachmentIds: stagedIdsToBind
+                    )
+                    didBindAttachments = true
+                }
+
                 let commitMs: Double
                 let committedCommandId: String
                 let authoritativeDraftVersion: UInt64
@@ -2190,6 +2362,14 @@ final class TimelineViewController: UIViewController {
                 }
 
                 resultSuccess = true
+
+                if !boundAttachments.isEmpty {
+                    self.attachmentsByTurnId[committedCommandId] = boundAttachments
+                    if targetSession == self.currentSession {
+                        self.stagedAttachments.removeAll { stagedIdsToBind.contains($0.attachmentId) }
+                        self.renderStagedAttachmentsStrip()
+                    }
+                }
 
                 guard capturedIdGen == self.syncCoordinator.identityGeneration,
                       capturedOwnerKey == self.syncCoordinator.currentOwnerStorageKey else {
@@ -2258,6 +2438,12 @@ final class TimelineViewController: UIViewController {
                     }
                 }
             } catch {
+                if didBindAttachments {
+                    _ = try? await self.workbenchService.unbindTurnAttachments(
+                        sessionId: targetSession,
+                        turnId: commandId
+                    )
+                }
                 if var failedState = self.composerStates[targetSession],
                    failedState.sendingEditRevision == capturedEditRev {
                     failedState.sendingEditRevision = 0
@@ -2381,24 +2567,412 @@ final class TimelineViewController: UIViewController {
 
     @objc private func tappedSwitchSession() {
         guard !syncCoordinator.isRevoked else { return }
-        let sessions = availableSessionsForSwitcher()
-        let sheet = UIAlertController(
-            title: sessions.isEmpty ? "暂无授权会话" : "切换授权会话",
-            message: sessions.isEmpty
-                ? "当前设备暂无任何获准访问的会话。"
-                : "会话列表由主机实时授权目录提供，切会话时同步切换订阅并串行落盘草稿",
-            preferredStyle: .actionSheet
-        )
-        for sessionName in sessions {
-            let label = sessionName == currentSession ? "\(sessionName)（当前）" : sessionName
-            sheet.addAction(UIAlertAction(title: label, style: .default) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    await self?.switchSession(to: sessionName)
-                }
-            })
+        presentProjectChooser(isStartup: false)
+    }
+
+    private func presentProjectChooser(isStartup: Bool) {
+        guard !syncCoordinator.isRevoked else { return }
+        if isStartup && (view.window == nil || presentedViewController != nil) {
+            return
         }
-        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
-        present(sheet, animated: true)
+        let chooser = ProjectChooserViewController(
+            workbenchService: workbenchService,
+            syncCoordinator: syncCoordinator,
+            currentSessionId: currentSession,
+            isStartupPresentation: isStartup
+        )
+        chooser.onSelectSession = { [weak self] project, session, sessionId in
+            guard let self else { return }
+            self.activeProject = project ?? self.workbenchService.project(forSessionId: sessionId)
+            self.activeV2Session = session ?? self.workbenchService.session(for: sessionId)
+            self.updateNavTitle()
+            Task { @MainActor [weak self] in
+                await self?.switchSession(to: sessionId)
+            }
+        }
+        let nav = UINavigationController(rootViewController: chooser)
+        if let sheet = nav.sheetPresentationController {
+            sheet.detents = [.large()]
+            sheet.prefersGrabberVisible = true
+        }
+        present(nav, animated: true)
+    }
+
+    @objc private func tappedGitGithub() {
+        guard !syncCoordinator.isRevoked else { return }
+        guard syncCoordinator.isOnline else {
+            setComposerStatus("当前离线，Git 与 GitHub 功能需联网后使用", tone: .warning)
+            return
+        }
+        guard let project = activeProject ?? workbenchService.projects.first else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.refreshWorkbenchMetadata(presentStartupChooserIfNeeded: false)
+                if let resolved = self.activeProject ?? self.workbenchService.projects.first {
+                    self.presentGitGithubSheet(for: resolved)
+                } else {
+                    self.setComposerStatus("当前暂无可用项目", tone: .warning)
+                }
+            }
+            return
+        }
+        presentGitGithubSheet(for: project)
+    }
+
+    private func presentGitGithubSheet(for project: V2Project) {
+        let vc = GitGithubViewController(
+            workbenchService: workbenchService,
+            project: project,
+            session: activeV2Session,
+            sessionId: currentSession
+        )
+        vc.onSessionUpdated = { [weak self] updated in
+            guard let self, updated.sessionId == self.currentSession else { return }
+            self.activeV2Session = updated
+            self.updateNavTitle()
+        }
+        vc.onInsertIssueReference = { [weak self] refText in
+            guard let self else { return }
+            let existing = self.inputViewField.text ?? ""
+            let next = existing.isEmpty ? refText : "\(existing) \(refText)"
+            self.recordComposerEdit(next)
+            self.inputViewField.becomeFirstResponder()
+        }
+        let nav = UINavigationController(rootViewController: vc)
+        if let sheet = nav.sheetPresentationController {
+            sheet.detents = [.large()]
+            sheet.prefersGrabberVisible = true
+        }
+        present(nav, animated: true)
+    }
+
+    @objc private func tappedModelPicker() {
+        guard !syncCoordinator.isRevoked, syncCoordinator.isOnline else { return }
+        let harness = activeV2Session?.harness ?? activeProject?.defaultHarness ?? "antigravity"
+        let model = activeV2Session?.model ?? activeProject?.defaultModel
+        let effort = activeV2Session?.effort ?? activeProject?.defaultEffort
+        let picker = ModelPickerViewController(
+            workbenchService: workbenchService,
+            sessionId: currentSession,
+            currentHarness: harness,
+            currentModel: model,
+            currentEffort: effort
+        )
+        picker.onRuntimeSwitched = { [weak self] res in
+            guard let self else { return }
+            if res.session.sessionId == self.currentSession {
+                self.activeV2Session = res.session
+                self.updateNavTitle()
+                self.setComposerStatus(res.`switch`.summary, tone: .accent)
+            }
+        }
+        let nav = UINavigationController(rootViewController: picker)
+        if let sheet = nav.sheetPresentationController {
+            sheet.detents = [.medium(), .large()]
+            sheet.prefersGrabberVisible = true
+        }
+        present(nav, animated: true)
+    }
+
+    @MainActor
+    private func refreshWorkbenchMetadata(presentStartupChooserIfNeeded: Bool) async {
+        guard syncCoordinator.isOnline, !syncCoordinator.isRevoked, workbenchService.isWorkbenchSupported else {
+            return
+        }
+        let idGen = syncCoordinator.identityGeneration
+        do {
+            let (projects, sessions) = try await workbenchService.refreshProjectsAndSessions()
+            guard idGen == syncCoordinator.identityGeneration else { return }
+            if let matchedSess = sessions.first(where: { $0.sessionId == currentSession }) {
+                activeV2Session = matchedSess
+                activeProject = projects.first(where: { $0.projectId == matchedSess.projectId })
+            } else if activeProject == nil, let firstProj = projects.first {
+                activeProject = firstProj
+            }
+            updateNavTitle()
+            await refreshSessionAttachments(sessionId: currentSession, expectedGeneration: viewGeneration)
+
+            if presentStartupChooserIfNeeded
+                && !hasPresentedStartupProjectChooser
+                && launchMode == .production
+                && !projects.isEmpty
+                && authGateView.isHidden {
+                hasPresentedStartupProjectChooser = true
+                presentProjectChooser(isStartup: true)
+            }
+        } catch {
+            // Silently tolerate standalone Homes without V2 workbench bridge.
+            updateModelSwitcherTitle()
+        }
+    }
+
+    @MainActor
+    private func refreshSessionAttachments(sessionId: String, expectedGeneration: UInt64) async {
+        guard syncCoordinator.isOnline, workbenchService.isWorkbenchSupported else { return }
+        let idGen = syncCoordinator.identityGeneration
+        do {
+            let all = try await workbenchService.listAttachments(sessionId: sessionId, turnId: nil, stagedOnly: false)
+            guard idGen == syncCoordinator.identityGeneration,
+                  expectedGeneration == viewGeneration,
+                  sessionId == currentSession else {
+                return
+            }
+            stagedAttachments = all.filter { $0.turnId == nil }
+            var byTurn: [String: [V2Attachment]] = [:]
+            for att in all {
+                if let tid = att.turnId, !tid.isEmpty {
+                    byTurn[tid, default: []].append(att)
+                }
+            }
+            attachmentsByTurnId = byTurn
+            renderStagedAttachmentsStrip()
+            heightCache.clear()
+            collectionView.reloadData()
+        } catch {
+            // Non-fatal if session is not registered in V2Store yet.
+        }
+    }
+
+    private func buildAttachmentMenu() -> UIMenu {
+        let pickImage = UIAction(
+            title: "上传图片",
+            image: UIImage(systemName: "photo.on.rectangle")
+        ) { [weak self] _ in
+            self?.presentPhotoPicker()
+        }
+        let pickFile = UIAction(
+            title: "上传文件",
+            image: UIImage(systemName: "doc")
+        ) { [weak self] _ in
+            self?.presentDocumentPicker()
+        }
+        return UIMenu(title: "", children: [pickImage, pickFile])
+    }
+
+    private func presentPhotoPicker() {
+        guard !syncCoordinator.isRevoked else { return }
+        let remaining = WorkbenchLogic.maxAttachmentsPerTurn - stagedAttachments.count
+        guard remaining > 0 else {
+            setComposerStatus("单条消息最多附加 \(WorkbenchLogic.maxAttachmentsPerTurn) 个文件", tone: .warning)
+            return
+        }
+        var cfg = PHPickerConfiguration()
+        cfg.selectionLimit = remaining
+        cfg.filter = .images
+        let picker = PHPickerViewController(configuration: cfg)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    private func presentDocumentPicker() {
+        guard !syncCoordinator.isRevoked else { return }
+        let remaining = WorkbenchLogic.maxAttachmentsPerTurn - stagedAttachments.count
+        guard remaining > 0 else {
+            setComposerStatus("单条消息最多附加 \(WorkbenchLogic.maxAttachmentsPerTurn) 个文件", tone: .warning)
+            return
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    @MainActor
+    private func uploadSelectedAttachment(filename: String, mimeType: String?, data: Data) async {
+        let targetSession = currentSession
+        let targetGen = viewGeneration
+        let idGen = syncCoordinator.identityGeneration
+        uploadingAttachmentCount += 1
+        renderStagedAttachmentsStrip()
+        defer {
+            uploadingAttachmentCount = max(0, uploadingAttachmentCount - 1)
+            renderStagedAttachmentsStrip()
+        }
+        do {
+            let uploaded = try await workbenchService.uploadAttachment(
+                sessionId: targetSession,
+                filename: filename,
+                mimeType: mimeType,
+                data: data,
+                currentStagedCount: stagedAttachments.count
+            )
+            guard idGen == syncCoordinator.identityGeneration,
+                  targetGen == viewGeneration,
+                  targetSession == currentSession else {
+                return
+            }
+            if uploaded.isImage, let img = UIImage(data: data) {
+                workbenchService.storeImagePreview(img, for: uploaded.sha256)
+            }
+            stagedAttachments.append(uploaded)
+            renderStagedAttachmentsStrip()
+            sendButton.setNeedsUpdateConfiguration()
+        } catch {
+            let mapped = LiveFfiErrorMapper.map(error)
+            setComposerStatus("上传失败：\(mapped.localizedDescription)", tone: .error)
+        }
+    }
+
+    private func renderStagedAttachmentsStrip() {
+        stagedAttachmentsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        guard !stagedAttachments.isEmpty || uploadingAttachmentCount > 0 else {
+            stagedAttachmentsScrollView.isHidden = true
+            stagedAttachmentsHeightConstraint?.constant = 0
+            sendButton.setNeedsUpdateConfiguration()
+            return
+        }
+        stagedAttachmentsScrollView.isHidden = false
+        stagedAttachmentsHeightConstraint?.constant = 64
+
+        for (index, att) in stagedAttachments.enumerated() {
+            let wrapper = UIView()
+            wrapper.translatesAutoresizingMaskIntoConstraints = false
+
+            if att.isImage {
+                let thumb = UIImageView()
+                thumb.backgroundColor = WovraTheme.surfaceSecondary
+                thumb.layer.cornerRadius = 10
+                thumb.layer.cornerCurve = .continuous
+                thumb.clipsToBounds = true
+                thumb.contentMode = .scaleAspectFill
+                thumb.translatesAutoresizingMaskIntoConstraints = false
+                if let cached = workbenchService.cachedImagePreview(for: att.sha256) {
+                    thumb.image = cached
+                } else {
+                    thumb.image = UIImage(systemName: "photo")
+                    thumb.tintColor = .tertiaryLabel
+                    thumb.contentMode = .center
+                    Task { @MainActor [weak self, weak thumb] in
+                        if let img = try? await self?.workbenchService.loadImagePreview(for: att) {
+                            thumb?.contentMode = .scaleAspectFill
+                            thumb?.image = img
+                        }
+                    }
+                }
+                wrapper.addSubview(thumb)
+                NSLayoutConstraint.activate([
+                    wrapper.widthAnchor.constraint(equalToConstant: 56),
+                    wrapper.heightAnchor.constraint(equalToConstant: 56),
+                    thumb.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 4),
+                    thumb.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
+                    thumb.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+                    thumb.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -4),
+                ])
+            } else {
+                let chip = UIView()
+                chip.backgroundColor = WovraTheme.surface
+                chip.layer.cornerRadius = 10
+                chip.layer.cornerCurve = .continuous
+                chip.layer.borderWidth = 0.5
+                chip.layer.borderColor = WovraTheme.hairline.resolvedColor(with: traitCollection).cgColor
+                chip.translatesAutoresizingMaskIntoConstraints = false
+
+                let nameLbl = UILabel()
+                let shortName = att.filename.count > 16 ? String(att.filename.prefix(14)) + "…" : att.filename
+                nameLbl.text = shortName
+                nameLbl.font = .systemFont(ofSize: 12, weight: .medium)
+                nameLbl.textColor = .label
+
+                let sizeLbl = UILabel()
+                sizeLbl.text = WorkbenchLogic.formatAttachmentSize(att.byteSize)
+                sizeLbl.font = .systemFont(ofSize: 10.5)
+                sizeLbl.textColor = .secondaryLabel
+
+                let textStack = UIStackView(arrangedSubviews: [nameLbl, sizeLbl])
+                textStack.axis = .vertical
+                textStack.spacing = 1
+                textStack.translatesAutoresizingMaskIntoConstraints = false
+                chip.addSubview(textStack)
+                wrapper.addSubview(chip)
+                NSLayoutConstraint.activate([
+                    wrapper.heightAnchor.constraint(equalToConstant: 52),
+                    chip.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 4),
+                    chip.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
+                    chip.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+                    chip.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -6),
+                    textStack.topAnchor.constraint(equalTo: chip.topAnchor, constant: 6),
+                    textStack.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -6),
+                    textStack.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 10),
+                    textStack.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -14),
+                ])
+            }
+
+            let removeBtn = UIButton(type: .system)
+            removeBtn.tag = index
+            removeBtn.setImage(
+                UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .bold)),
+                for: .normal
+            )
+            removeBtn.tintColor = .secondaryLabel
+            removeBtn.backgroundColor = WovraTheme.surface
+            removeBtn.layer.cornerRadius = 9
+            removeBtn.translatesAutoresizingMaskIntoConstraints = false
+            removeBtn.addTarget(self, action: #selector(tappedRemoveStagedAttachment(_:)), for: .touchUpInside)
+            wrapper.addSubview(removeBtn)
+            NSLayoutConstraint.activate([
+                removeBtn.topAnchor.constraint(equalTo: wrapper.topAnchor),
+                removeBtn.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+                removeBtn.widthAnchor.constraint(equalToConstant: 18),
+                removeBtn.heightAnchor.constraint(equalToConstant: 18),
+            ])
+
+            stagedAttachmentsStack.addArrangedSubview(wrapper)
+        }
+
+        if uploadingAttachmentCount > 0 {
+            let indicator = UIActivityIndicatorView(style: .medium)
+            indicator.startAnimating()
+            indicator.color = WovraTheme.accent
+            stagedAttachmentsStack.addArrangedSubview(indicator)
+        }
+        sendButton.setNeedsUpdateConfiguration()
+    }
+
+    @objc private func tappedRemoveStagedAttachment(_ sender: UIButton) {
+        guard sender.tag >= 0, sender.tag < stagedAttachments.count else { return }
+        let att = stagedAttachments.remove(at: sender.tag)
+        renderStagedAttachmentsStrip()
+        Task { @MainActor [weak self] in
+            do {
+                try await self?.workbenchService.deleteStagedAttachment(attachmentId: att.attachmentId)
+            } catch {
+                // Re-insert if deletion failed on Home.
+                self?.stagedAttachments.append(att)
+                self?.renderStagedAttachmentsStrip()
+                self?.setComposerStatus("移除附件失败：\(LiveFfiErrorMapper.map(error).localizedDescription)", tone: .error)
+            }
+        }
+    }
+
+    private func openAttachmentPreview(_ attachment: V2Attachment) {
+        guard attachment.isImage else {
+            setComposerStatus("\(attachment.filename) · \(WorkbenchLogic.formatAttachmentSize(attachment.byteSize))", tone: .normal)
+            return
+        }
+        if let cached = workbenchService.cachedImagePreview(for: attachment.sha256) {
+            presentImagePreview(cached, for: attachment)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let image = try await self.workbenchService.loadImagePreview(for: attachment)
+                self.presentImagePreview(image, for: attachment)
+            } catch {
+                self.setComposerStatus("加载图片失败：\(LiveFfiErrorMapper.map(error).localizedDescription)", tone: .error)
+            }
+        }
+    }
+
+    private func presentImagePreview(_ image: UIImage, for attachment: V2Attachment) {
+        let vc = ImagePreviewViewController(
+            image: image,
+            filename: attachment.filename,
+            byteSize: attachment.byteSize
+        )
+        let nav = UINavigationController(rootViewController: vc)
+        nav.modalPresentationStyle = .fullScreen
+        present(nav, animated: true)
     }
 
     private func openDiffViewer(for block: FfiBlock) {
@@ -2549,7 +3123,23 @@ extension TimelineViewController: UICollectionViewDataSource, UICollectionViewDe
         switch items[indexPath.item] {
         case .block(let b):
             let cell = collectionView.dequeueReusableCell(withReuseIdentifier: BlockCell.reuseId, for: indexPath) as! BlockCell
-            cell.configure(with: b)
+            let blockAttachments = b.submitCommandId.flatMap { attachmentsByTurnId[$0] } ?? []
+            cell.configure(
+                with: b,
+                attachments: blockAttachments,
+                imageProvider: { [weak self] att in
+                    self?.workbenchService.cachedImagePreview(for: att.sha256)
+                },
+                imageLoader: { [weak self] att, done in
+                    Task { @MainActor [weak self] in
+                        let img = try? await self?.workbenchService.loadImagePreview(for: att)
+                        done(img)
+                    }
+                }
+            )
+            cell.onAttachmentTapped = { [weak self] att in
+                self?.openAttachmentPreview(att)
+            }
             return cell
         case .gap(let r):
             let cell = collectionView.dequeueReusableCell(withReuseIdentifier: GapCell.reuseId, for: indexPath) as! GapCell
@@ -2581,7 +3171,14 @@ extension TimelineViewController: UICollectionViewDataSource, UICollectionViewDe
         sizeForItemAt indexPath: IndexPath
     ) -> CGSize {
         let width = collectionView.bounds.width
-        let height = heightCache.height(for: items[indexPath.item], containerWidth: width)
+        let item = items[indexPath.item]
+        let attCount: Int
+        if case .block(let b) = item, let cid = b.submitCommandId {
+            attCount = attachmentsByTurnId[cid]?.count ?? 0
+        } else {
+            attCount = 0
+        }
+        let height = heightCache.height(for: item, containerWidth: width, attachmentsCount: attCount)
         return CGSize(width: width, height: height)
     }
 
@@ -2778,5 +3375,50 @@ extension TimelineViewController: UITextViewDelegate {
         }
         state.serialOperationTail = nextTask
         composerStates[session] = state
+    }
+
+    /// Test helper for staging an uploaded attachment in XCTests without presenting PHPicker.
+    @MainActor
+    func stageAttachmentForTest(_ attachment: V2Attachment) {
+        stagedAttachments.append(attachment)
+        renderStagedAttachmentsStrip()
+    }
+}
+
+extension TimelineViewController: PHPickerViewControllerDelegate {
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true)
+        guard !results.isEmpty else { return }
+        for (idx, result) in results.enumerated() {
+            let provider = result.itemProvider
+            let suggestedName = provider.suggestedName ?? "photo-\(idx + 1)"
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, error in
+                    guard let data, error == nil else { return }
+                    let ext = provider.registeredTypeIdentifiers.first.flatMap { UTType($0)?.preferredFilenameExtension } ?? "jpg"
+                    let filename = suggestedName.contains(".") ? suggestedName : "\(suggestedName).\(ext)"
+                    let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "image/jpeg"
+                    Task { @MainActor [weak self] in
+                        await self?.uploadSelectedAttachment(filename: filename, mimeType: mime, data: data)
+                    }
+                }
+            }
+        }
+    }
+}
+
+extension TimelineViewController: UIDocumentPickerDelegate {
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        for url in urls {
+            let filename = url.lastPathComponent
+            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+            guard let data = try? Data(contentsOf: url) else {
+                setComposerStatus("无法读取文件：\(filename)", tone: .error)
+                continue
+            }
+            Task { @MainActor [weak self] in
+                await self?.uploadSelectedAttachment(filename: filename, mimeType: mime, data: data)
+            }
+        }
     }
 }

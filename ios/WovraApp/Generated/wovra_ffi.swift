@@ -590,6 +590,12 @@ public protocol FfiSyncHandleProtocol: AnyObject, Sendable {
 
     func syncOnce() throws  -> FfiSyncStatus
 
+    /**
+     * Invokes an allowlisted `v2.*` workbench RPC on Home over mTLS 1.3 (`POST /v1/workbench/rpc`).
+     * Respects background quiesce (`enter_sync_op`) and maps `NetError` cleanly to `FfiError`.
+     */
+    func workbenchRpc(method: String, paramsJson: String) throws  -> String
+
 }
 open class FfiSyncHandle: FfiSyncHandleProtocol, @unchecked Sendable {
     fileprivate let pointer: UnsafeMutableRawPointer!
@@ -805,6 +811,19 @@ open func status() -> FfiSyncStatus  {
 open func syncOnce()throws  -> FfiSyncStatus  {
     return try  FfiConverterTypeFfiSyncStatus_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_wovra_ffi_fn_method_ffisynchandle_sync_once(self.uniffiClonePointer(),$0
+    )
+})
+}
+
+    /**
+     * Invokes an allowlisted `v2.*` workbench RPC on Home over mTLS 1.3 (`POST /v1/workbench/rpc`).
+     * Respects background quiesce (`enter_sync_op`) and maps `NetError` cleanly to `FfiError`.
+     */
+open func workbenchRpc(method: String, paramsJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+    uniffi_wovra_ffi_fn_method_ffisynchandle_workbench_rpc(self.uniffiClonePointer(),
+        FfiConverterString.lower(method),
+        FfiConverterString.lower(paramsJson),$0
     )
 })
 }
@@ -5613,6 +5632,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_method_ffisynchandle_sync_once() != 8243) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_wovra_ffi_checksum_method_ffisynchandle_workbench_rpc() != 50196) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_wovra_ffi_checksum_method_wovrareplicahandle_apply_revocation_wipe() != 55651) {

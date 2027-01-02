@@ -438,6 +438,25 @@ final class LiveFfiSyncTransport: WovraSyncTransport {
         }
     }
 
+    func workbenchRpc(method: String, paramsJson: String) async throws -> String {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                assert(!Thread.isMainThread, "LiveFfiSyncTransport.workbenchRpc must never run on main thread")
+                let snap = self.snapshotHandles()
+                guard let handle = snap.sync else {
+                    cont.resume(throwing: SyncTransportError.onlineOnly)
+                    return
+                }
+                do {
+                    let result = try handle.workbenchRpc(method: method, paramsJson: paramsJson)
+                    cont.resume(returning: result)
+                } catch {
+                    cont.resume(throwing: LiveFfiErrorMapper.map(error, defaultSession: snap.activeSession))
+                }
+            }
+        }
+    }
+
     func confirmReauthorizationCommitted(session: String, policyGeneration: UInt64) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             queue.async {

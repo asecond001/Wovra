@@ -18,7 +18,7 @@ use wovra_client::WovraClient;
 use wovra_m1::{AuthenticatedSession, ErrorCode, M1Error};
 use wovra_net::{
     HomeServer, HomeServerConfig, NetError, ProjectTaskDefaults, SessionAccessSpec, SyncClient,
-    SyncClientOptions, SyncOutcome, parse_role,
+    SyncClientOptions, SyncOutcome, WorkbenchRpcHandler, parse_role,
 };
 
 #[derive(Clone, Copy)]
@@ -115,6 +115,8 @@ pub struct M2HomeManager {
     elsewhere: AtomicBool,
     /// The connection to the Home elsewhere, in mode paired-remote.
     remote_sync: Versioned<SyncClient>,
+    /// Optional authenticated workbench RPC handler wired from `V2Manager` into `HomeServerConfig`.
+    workbench_rpc_handler: std::sync::Mutex<Option<WorkbenchRpcHandler>>,
 }
 
 impl M2HomeManager {
@@ -142,7 +144,12 @@ impl M2HomeManager {
             relay: std::sync::Mutex::new(None),
             elsewhere: AtomicBool::new(false),
             remote_sync: Versioned::default(),
+            workbench_rpc_handler: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn set_workbench_rpc_handler(&self, handler: WorkbenchRpcHandler) {
+        *self.workbench_rpc_handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
     }
 
     pub fn set_relay(&self, relay: Option<(String, Option<String>)>) {
@@ -365,6 +372,8 @@ impl M2HomeManager {
                         M1Error::new(ErrorCode::Internal, "this machine is not a Home and has no name as one")
                     })?;
                     cfg.draining_for_update = Arc::clone(&self.draining_for_update);
+                    cfg.workbench_rpc_handler =
+                        self.workbench_rpc_handler.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let relay = self.next_relay();
                     let launch = HomeLaunch { relay: relay.clone(), params: params.to_owned() };
                     if let Some((url, ca)) = relay {

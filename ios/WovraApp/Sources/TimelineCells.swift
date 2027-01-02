@@ -178,13 +178,14 @@ final class BlockHeightCache {
 
     var count: Int { storage.count }
 
-    func height(for item: TimelineItem, containerWidth: CGFloat) -> CGFloat {
+    func height(for item: TimelineItem, containerWidth: CGFloat, attachmentsCount: Int = 0) -> CGFloat {
         let width = max(200, containerWidth)
-        let key = Key(id: item.itemId, rev: item.revKey, widthBucket: Int(width.rounded()))
+        let attBucket = attachmentsCount > 0 ? 1 : 0
+        let key = Key(id: item.itemId, rev: item.revKey ^ (UInt64(attBucket) << 56), widthBucket: Int(width.rounded()))
         if let cached = storage[key] {
             return cached
         }
-        let computed = Self.measure(item: item, width: width)
+        let computed = Self.measure(item: item, width: width, hasAttachments: attachmentsCount > 0)
         if storage.count > 4000 {
             storage.removeAll(keepingCapacity: true)
         }
@@ -214,7 +215,7 @@ final class BlockHeightCache {
         if block.hasInlineDiff {
             return attributedDiffPreview(clipped)
         }
-        return attributedProse(clipped, color: .label)
+        return MarkdownAttributedRenderer.render(clipped, textColor: .label)
     }
 
     static func attributedProse(_ text: String, color: UIColor) -> NSAttributedString {
@@ -268,7 +269,7 @@ final class BlockHeightCache {
         return result
     }
 
-    private static func measure(item: TimelineItem, width: CGFloat) -> CGFloat {
+    private static func measure(item: TimelineItem, width: CGFloat, hasAttachments: Bool) -> CGFloat {
         switch item {
         case .block(let b):
             // User bubble: outer(44+14=58) + inner(14+14=28) = 86
@@ -281,8 +282,9 @@ final class BlockHeightCache {
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 context: nil
             )
+            let attachmentExtra: CGFloat = hasAttachments ? 74 : 0
             // outer(5+5=10) + cardTop(11) + header(22) + gap(8) + text + cardBottom(12) + safety(3) = 66
-            return ceil(rect.height) + 66
+            return ceil(rect.height) + 66 + attachmentExtra
 
         case .gap:
             return 68
@@ -314,6 +316,13 @@ final class BlockCell: UICollectionViewCell {
     private let diffPill = UIView()
     private let diffPillLabel = UILabel()
     private let bodyLabel = UILabel()
+    private let attachmentsScrollView = UIScrollView()
+    private let attachmentsStack = UIStackView()
+    private var attachmentsHeightConstraint: NSLayoutConstraint!
+    private var boundAttachments: [V2Attachment] = []
+    private var reuseToken: UInt64 = 0
+
+    var onAttachmentTapped: ((V2Attachment) -> Void)?
 
     private var cardLeadingConstraint: NSLayoutConstraint!
     private var currentAuthor: FfiBlockAuthor = .agent
@@ -380,10 +389,22 @@ final class BlockCell: UICollectionViewCell {
         bodyLabel.numberOfLines = 0
         bodyLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        attachmentsScrollView.showsHorizontalScrollIndicator = false
+        attachmentsScrollView.isHidden = true
+        attachmentsScrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        attachmentsStack.axis = .horizontal
+        attachmentsStack.spacing = 8
+        attachmentsStack.alignment = .center
+        attachmentsStack.translatesAutoresizingMaskIntoConstraints = false
+        attachmentsScrollView.addSubview(attachmentsStack)
+
         card.addSubview(headerRow)
         card.addSubview(bodyLabel)
+        card.addSubview(attachmentsScrollView)
 
         cardLeadingConstraint = card.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14)
+        attachmentsHeightConstraint = attachmentsScrollView.heightAnchor.constraint(equalToConstant: 0)
 
         NSLayoutConstraint.activate([
             card.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 5),
@@ -417,7 +438,18 @@ final class BlockCell: UICollectionViewCell {
             bodyLabel.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 8),
             bodyLabel.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
             bodyLabel.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-            bodyLabel.bottomAnchor.constraint(lessThanOrEqualTo: card.bottomAnchor, constant: -12),
+
+            attachmentsScrollView.topAnchor.constraint(equalTo: bodyLabel.bottomAnchor, constant: 8),
+            attachmentsScrollView.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            attachmentsScrollView.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+            attachmentsScrollView.bottomAnchor.constraint(lessThanOrEqualTo: card.bottomAnchor, constant: -10),
+            attachmentsHeightConstraint,
+
+            attachmentsStack.topAnchor.constraint(equalTo: attachmentsScrollView.contentLayoutGuide.topAnchor),
+            attachmentsStack.bottomAnchor.constraint(equalTo: attachmentsScrollView.contentLayoutGuide.bottomAnchor),
+            attachmentsStack.leadingAnchor.constraint(equalTo: attachmentsScrollView.contentLayoutGuide.leadingAnchor),
+            attachmentsStack.trailingAnchor.constraint(equalTo: attachmentsScrollView.contentLayoutGuide.trailingAnchor),
+            attachmentsStack.heightAnchor.constraint(equalTo: attachmentsScrollView.frameLayoutGuide.heightAnchor),
         ])
 
         leftStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -432,9 +464,17 @@ final class BlockCell: UICollectionViewCell {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configure(with block: FfiBlock) {
+    func configure(
+        with block: FfiBlock,
+        attachments: [V2Attachment] = [],
+        imageProvider: ((V2Attachment) -> UIImage?)? = nil,
+        imageLoader: ((V2Attachment, @escaping (UIImage?) -> Void) -> Void)? = nil
+    ) {
+        reuseToken &+= 1
+        let capturedToken = reuseToken
         currentAuthor = block.author
         isDeletedBlock = block.deleted
+        boundAttachments = attachments
 
         switch block.author {
         case .user:
@@ -479,7 +519,88 @@ final class BlockCell: UICollectionViewCell {
         diffPill.backgroundColor = WovraTheme.accent.withAlphaComponent(0.12)
 
         bodyLabel.attributedText = BlockHeightCache.attributedBody(for: block)
+        renderAttachments(attachments, token: capturedToken, imageProvider: imageProvider, imageLoader: imageLoader)
         applySurfaceBorders()
+    }
+
+    private func renderAttachments(
+        _ attachments: [V2Attachment],
+        token: UInt64,
+        imageProvider: ((V2Attachment) -> UIImage?)?,
+        imageLoader: ((V2Attachment, @escaping (UIImage?) -> Void) -> Void)?
+    ) {
+        attachmentsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        guard !attachments.isEmpty else {
+            attachmentsScrollView.isHidden = true
+            attachmentsHeightConstraint.constant = 0
+            return
+        }
+        attachmentsScrollView.isHidden = false
+        attachmentsHeightConstraint.constant = 64
+
+        for (index, att) in attachments.enumerated() {
+            if att.isImage {
+                let btn = UIButton(type: .custom)
+                btn.tag = index
+                btn.backgroundColor = WovraTheme.surfaceSecondary
+                btn.layer.cornerRadius = 10
+                btn.layer.cornerCurve = .continuous
+                btn.clipsToBounds = true
+                btn.translatesAutoresizingMaskIntoConstraints = false
+                btn.widthAnchor.constraint(equalToConstant: 58).isActive = true
+                btn.heightAnchor.constraint(equalToConstant: 58).isActive = true
+                btn.addTarget(self, action: #selector(tappedAttachmentItem(_:)), for: .touchUpInside)
+
+                let imgView = UIImageView()
+                imgView.contentMode = .scaleAspectFill
+                imgView.clipsToBounds = true
+                imgView.isUserInteractionEnabled = false
+                imgView.translatesAutoresizingMaskIntoConstraints = false
+                btn.addSubview(imgView)
+                NSLayoutConstraint.activate([
+                    imgView.topAnchor.constraint(equalTo: btn.topAnchor),
+                    imgView.bottomAnchor.constraint(equalTo: btn.bottomAnchor),
+                    imgView.leadingAnchor.constraint(equalTo: btn.leadingAnchor),
+                    imgView.trailingAnchor.constraint(equalTo: btn.trailingAnchor),
+                ])
+
+                if let cached = imageProvider?(att) {
+                    imgView.image = cached
+                } else {
+                    imgView.image = UIImage(systemName: "photo")
+                    imgView.tintColor = .tertiaryLabel
+                    imgView.contentMode = .center
+                    imageLoader?(att) { [weak self, weak imgView] loaded in
+                        guard let self, self.reuseToken == token, let loaded, let imgView else { return }
+                        imgView.contentMode = .scaleAspectFill
+                        imgView.image = loaded
+                    }
+                }
+                attachmentsStack.addArrangedSubview(btn)
+            } else {
+                var cfg = UIButton.Configuration.filled()
+                cfg.cornerStyle = .medium
+                cfg.baseBackgroundColor = WovraTheme.surfaceSecondary
+                cfg.baseForegroundColor = .label
+                cfg.image = UIImage(systemName: "doc.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+                cfg.imagePadding = 5
+                cfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+                let shortName = att.filename.count > 18 ? String(att.filename.prefix(16)) + "…" : att.filename
+                cfg.attributedTitle = AttributedString(
+                    "\(shortName) · \(WorkbenchLogic.formatAttachmentSize(att.byteSize))",
+                    attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 11.5, weight: .medium)])
+                )
+                let chip = UIButton(configuration: cfg)
+                chip.tag = index
+                chip.addTarget(self, action: #selector(tappedAttachmentItem(_:)), for: .touchUpInside)
+                attachmentsStack.addArrangedSubview(chip)
+            }
+        }
+    }
+
+    @objc private func tappedAttachmentItem(_ sender: UIButton) {
+        guard sender.tag >= 0, sender.tag < boundAttachments.count else { return }
+        onAttachmentTapped?(boundAttachments[sender.tag])
     }
 
     private func applySurfaceBorders() {

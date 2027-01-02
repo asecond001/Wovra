@@ -31,6 +31,13 @@
 		AA000000000000000000021C /* ApprovalSheetViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011C /* ApprovalSheetViewController.swift */; };
 		AA000000000000000000021D /* MockSyncTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011D /* MockSyncTransport.swift */; };
 		AA000000000000000000021E /* WovraM2Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000011E /* WovraM2Tests.swift */; };
+		AA0000000000000000000220 /* WorkbenchModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000120 /* WorkbenchModels.swift */; };
+		AA0000000000000000000221 /* WorkbenchService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000121 /* WorkbenchService.swift */; };
+		AA0000000000000000000222 /* ProjectChooserViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000122 /* ProjectChooserViewController.swift */; };
+		AA0000000000000000000223 /* GitGithubViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000123 /* GitGithubViewController.swift */; };
+		AA0000000000000000000224 /* ModelPickerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000124 /* ModelPickerViewController.swift */; };
+		AA0000000000000000000225 /* ImagePreviewViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000125 /* ImagePreviewViewController.swift */; };
+		AA0000000000000000000226 /* WovraWorkbenchParityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000126 /* WovraWorkbenchParityTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -71,6 +78,13 @@
 		AA000000000000000000011C /* ApprovalSheetViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalSheetViewController.swift; sourceTree = "<group>"; };
 		AA000000000000000000011D /* MockSyncTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockSyncTransport.swift; sourceTree = "<group>"; };
 		AA000000000000000000011E /* WovraM2Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WovraM2Tests.swift; sourceTree = "<group>"; };
+		AA0000000000000000000120 /* WorkbenchModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchModels.swift; sourceTree = "<group>"; };
+		AA0000000000000000000121 /* WorkbenchService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchService.swift; sourceTree = "<group>"; };
+		AA0000000000000000000122 /* ProjectChooserViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectChooserViewController.swift; sourceTree = "<group>"; };
+		AA0000000000000000000123 /* GitGithubViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitGithubViewController.swift; sourceTree = "<group>"; };
+		AA0000000000000000000124 /* ModelPickerViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelPickerViewController.swift; sourceTree = "<group>"; };
+		AA0000000000000000000125 /* ImagePreviewViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImagePreviewViewController.swift; sourceTree = "<group>"; };
+		AA0000000000000000000126 /* WovraWorkbenchParityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WovraWorkbenchParityTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -139,6 +153,12 @@
 				AA000000000000000000011A /* PairingViewController.swift */,
 				AA000000000000000000011B /* DiffViewerViewController.swift */,
 				AA000000000000000000011C /* ApprovalSheetViewController.swift */,
+				AA0000000000000000000120 /* WorkbenchModels.swift */,
+				AA0000000000000000000121 /* WorkbenchService.swift */,
+				AA0000000000000000000122 /* ProjectChooserViewController.swift */,
+				AA0000000000000000000123 /* GitGithubViewController.swift */,
+				AA0000000000000000000124 /* ModelPickerViewController.swift */,
+				AA0000000000000000000125 /* ImagePreviewViewController.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -177,6 +197,7 @@
 				AA0000000000000000000114 /* WovraTests.swift */,
 				AA000000000000000000011D /* MockSyncTransport.swift */,
 				AA000000000000000000011E /* WovraM2Tests.swift */,
+				AA0000000000000000000126 /* WovraWorkbenchParityTests.swift */,
 			);
 			path = WovraTests;
 			sourceTree = "<group>";
@@ -299,6 +320,12 @@
 				AA000000000000000000021A /* PairingViewController.swift in Sources */,
 				AA000000000000000000021B /* DiffViewerViewController.swift in Sources */,
 				AA000000000000000000021C /* ApprovalSheetViewController.swift in Sources */,
+				AA0000000000000000000220 /* WorkbenchModels.swift in Sources */,
+				AA0000000000000000000221 /* WorkbenchService.swift in Sources */,
+				AA0000000000000000000222 /* ProjectChooserViewController.swift in Sources */,
+				AA0000000000000000000223 /* GitGithubViewController.swift in Sources */,
+				AA0000000000000000000224 /* ModelPickerViewController.swift in Sources */,
+				AA0000000000000000000225 /* ImagePreviewViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -309,6 +336,7 @@
 				AA0000000000000000000214 /* WovraTests.swift in Sources */,
 				AA000000000000000000021D /* MockSyncTransport.swift in Sources */,
 				AA000000000000000000021E /* WovraM2Tests.swift in Sources */,
+				AA0000000000000000000226 /* WovraWorkbenchParityTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

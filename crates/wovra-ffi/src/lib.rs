@@ -2919,6 +2919,13 @@ impl FfiSyncHandle {
         })
     }
 
+    /// Invokes an allowlisted `v2.*` workbench RPC on Home over mTLS 1.3 (`POST /v1/workbench/rpc`).
+    /// Respects background quiesce (`enter_sync_op`) and maps `NetError` cleanly to `FfiError`.
+    pub fn workbench_rpc(&self, method: String, params_json: String) -> Result<String, FfiError> {
+        let (_op_guard, _rep_guard, _gen, sync) = self.enter_sync_op()?;
+        self.run_cancellable(async move { Ok(sync.workbench_rpc(&method, &params_json).await?) })
+    }
+
     pub fn disconnect(&self) {
         if let Some(sync) = self.ctrl.sync.read().ok().and_then(|g| g.clone()) {
             self.ctrl.snapshot_from_live(&sync);
