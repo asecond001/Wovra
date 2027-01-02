@@ -8417,10 +8417,22 @@ async function checkPhase6MultiAgentTeam(): Promise<void> {
       }
     })()`);
     await page.until(
-      `document.querySelector('[data-action="toggle-drawer-workers"], [data-action="toggle-drawer-diff"]')`,
+      `document.querySelector('[data-action="toggle-drawer-workers"], [data-action="toggle-drawer-diff"]') && document.querySelector('[data-startup-checked="true"]')`,
       "workbench ready after reload",
       20_000
     );
+    if ((await page.count('[data-modal="project-chooser"] [data-startup-project]')) > 0) {
+      const targetSel = `[data-modal="project-chooser"] [data-startup-project=${JSON.stringify(projectId)}]`;
+      if ((await page.count(targetSel)) > 0) {
+        await page.click(targetSel);
+      } else {
+        await page.click('[data-modal="project-chooser"] [data-startup-project]');
+      }
+      await page.until(
+        `!document.querySelector('[data-modal="project-chooser"]')`,
+        "startup project chooser dismissed after reload"
+      );
+    }
     await assertTeamGraphHidden("reloaded");
 
     // 7b. P0 #1 + Lead #1 & #2: High-sensitivity team approval checks:
