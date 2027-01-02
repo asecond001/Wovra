@@ -9926,6 +9926,8 @@ async function checkStartupProjectChooser(): Promise<void> {
       // Reopen via Command Palette (`切换项目`) and verify 900x560 layout fits cleanly.
       await p1.click('[data-action="open-command-palette"]');
       await p1.until(`document.querySelector('[data-modal="command-palette"]')`, "palette open");
+      await p1.type("switch");
+      await p1.until(`document.querySelector('[data-palette-item="cmd:switch-project"]')`, "palette filters to switch-project");
       await p1.click('[data-palette-item="cmd:switch-project"]');
       await p1.until(
         `document.querySelector('[data-modal="project-chooser"][data-can-dismiss="true"]')`,
