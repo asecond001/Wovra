@@ -17,6 +17,7 @@
 
 use crate::{
     EventBus,
+    attachments::AttachmentManager,
     egress::EgressManager,
     handoff::{Sources, build_packet, memory_project_id, text_for_delivery},
     model_catalog::{ModelCatalogService, RuntimeTarget},
@@ -74,6 +75,7 @@ struct Sessions {
 
 pub struct TurnRunner {
     pub store: Arc<V2Store>,
+    pub attachments: Arc<AttachmentManager>,
     pub events: Arc<EventBus>,
     pub client: Arc<WovraClient>,
     pub m1: Arc<M1Engine>,
@@ -92,6 +94,7 @@ pub struct TurnRunner {
 /// What a runner works with.
 pub struct RunnerParts {
     pub store: Arc<V2Store>,
+    pub attachments: Arc<AttachmentManager>,
     pub events: Arc<EventBus>,
     pub client: Arc<WovraClient>,
     pub m1: Arc<M1Engine>,
@@ -133,6 +136,7 @@ impl TurnRunner {
     pub fn new(p: RunnerParts) -> Self {
         Self {
             store: p.store,
+            attachments: p.attachments,
             events: p.events,
             client: p.client,
             m1: p.m1,
@@ -537,6 +541,7 @@ impl TurnRunner {
         }
         let title: String =
             l.turn.prompt.lines().find(|t| !t.trim().is_empty()).unwrap_or("…").chars().take(80).collect();
+        let attachments = self.attachments.turn_attachment_refs(&self.store, &s.session_id, &l.turn.turn_id)?;
         let graph = self.m1.create_project_task(
             agent,
             &dir,
@@ -555,6 +560,7 @@ impl TurnRunner {
                     policy_version: l.project.policy_version,
                     team_id: None,
                 }),
+                attachments,
             },
         )?;
         let started =

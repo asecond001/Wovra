@@ -9,6 +9,7 @@ pub mod local_v1 {
     include!(concat!(env!("OUT_DIR"), "/wovra.local.v1.rs"));
 }
 
+mod attachments;
 mod cli;
 mod egress;
 mod events;

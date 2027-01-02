@@ -143,7 +143,7 @@ fn main() -> ExitCode {
                     "python3 -c \"import calc; assert calc.greet('Wovra') == '你好, Wovra!'\"".into(),
                 ),
                 budget_units: 20,
-                engine: EngineSpec::Codex { prompt, model: None, effort: None },
+                engine: EngineSpec::Codex { prompt, model: None, effort: None, attachments: Vec::new() },
             }],
         })
         .expect("create graph");

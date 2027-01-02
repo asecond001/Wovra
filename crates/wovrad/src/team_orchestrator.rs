@@ -7051,6 +7051,7 @@ impl TeamOrchestrator {
                     policy_version: project.policy_version,
                     team_id: Some(team.team_id.clone()),
                 }),
+                attachments: Vec::new(),
             },
         )?;
         // Deterministic hook for tests to pause/crash RIGHT AFTER M1 insert, BEFORE `team_graphs` registration!

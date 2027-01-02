@@ -252,10 +252,21 @@ impl AgentBox<'_> {
         let mut profile = PROFILE.to_owned();
         let mut params = vec![
             ("WORK".to_owned(), work.clone()),
-            ("SCRATCH".into(), private),
+            ("SCRATCH".into(), private.clone()),
             ("DEV".into(), developer_dir()),
             ("PROGRAM".into(), program.clone()),
         ];
+        // Staged turn attachments live under `<private>/wovra-attachments` and are strictly read-only.
+        let attachments_dir = private.join(crate::adapter::ATTACHMENTS_DIR_NAME);
+        if attachments_dir.is_dir()
+            && let Ok(canonical_att) = fs::canonicalize(&attachments_dir)
+        {
+            profile.push_str(
+                "(allow file-read* (subpath (param \"ATTACHMENTS\")))\n\
+                 (deny file-write* (subpath (param \"ATTACHMENTS\")))\n",
+            );
+            params.push(("ATTACHMENTS".to_owned(), canonical_att));
+        }
         if self.home_override.is_some() {
             profile.push_str(
                 "(allow file-read* file-write* (subpath (param \"HOME_DIR\")))\n\

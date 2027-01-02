@@ -9,11 +9,15 @@ import {
   type Ref,
 } from "react";
 import type {
+  V2Attachment,
+  V2AttachmentKind,
   V2ParsedTeamPlan,
   V2RuntimeCatalog,
   V2Session,
   V2TeamTemplate,
 } from "../shared/types";
+import { AttachmentBar } from "./AttachmentBar";
+import type { PendingAttachmentUpload } from "./attachmentState";
 import {
   applyMention,
   buildMentionCandidates,
@@ -77,6 +81,12 @@ export function Composer({
   onStop,
   onSend,
   onSwitchRuntime,
+  attachments = [],
+  uploadingAttachments = [],
+  onPickAttachments,
+  onUploadFiles,
+  onRemoveAttachment,
+  onPreviewAttachment,
 }: {
   ref?: Ref<ComposerHandle>;
   draft: DraftStore;
@@ -118,6 +128,12 @@ export function Composer({
   onStop: (() => void) | null;
   onSend: () => void;
   onSwitchRuntime?: (next: RuntimeChoice) => Promise<boolean>;
+  attachments?: V2Attachment[];
+  uploadingAttachments?: PendingAttachmentUpload[];
+  onPickAttachments?: (kind: V2AttachmentKind) => void;
+  onUploadFiles?: (files: File[]) => void;
+  onRemoveAttachment?: (attachmentId: string) => void;
+  onPreviewAttachment?: (attachment: V2Attachment) => void;
 }) {
   const text = useSyncExternalStore(draft.subscribe, draft.getText);
   const ime = useIme(() => draft.setComposing(false));
@@ -366,10 +382,42 @@ export function Composer({
   };
 
   const hasText = text.trim().length > 0;
-  const showStop = onStop !== null && !hasText && !isTeamMode && !locked;
+  const hasAttachments = !isTeamMode && attachments.length > 0;
+  const uploadingBusy = uploadingAttachments.length > 0;
+  const canSendMessage = hasText || hasAttachments;
+  const showStop = onStop !== null && !canSendMessage && !isTeamMode && !locked;
+  const canUpload = !isTeamMode && onPickAttachments !== undefined;
   const canAddFile = workspaceFiles.length > 0;
   const canToggleTeam = onWorkModeChange !== undefined && (teamCapability.allowed || isTeamMode);
-  const cannotSend = isTeamMode ? locked || !planShown || !hasText : locked || needsRuntime;
+  const cannotSend = isTeamMode
+    ? locked || !planShown || !hasText
+    : locked || needsRuntime || uploadingBusy;
+
+  const [boxDropActive, setBoxDropActive] = useState(false);
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    captureSelection(e.currentTarget);
+    if (isTeamMode || !onUploadFiles || locked) return;
+    const files: File[] = [];
+    if (e.clipboardData.files && e.clipboardData.files.length > 0) {
+      for (let i = 0; i < e.clipboardData.files.length; i++) {
+        const f = e.clipboardData.files[i];
+        if (f) files.push(f);
+      }
+    } else if (e.clipboardData.items) {
+      for (let i = 0; i < e.clipboardData.items.length; i++) {
+        const item = e.clipboardData.items[i];
+        if (item?.kind === "file") {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      onUploadFiles(files);
+    }
+  };
 
   return (
     <footer className="cv-composer" data-team-composer-bar={isTeamMode ? "true" : undefined}>
@@ -463,7 +511,32 @@ export function Composer({
           )
         )}
 
-        <div ref={boxRef} className="cv-box">
+        <div
+          ref={boxRef}
+          className="cv-box"
+          data-drop-active={boxDropActive ? "true" : undefined}
+          onDragOver={(e) => {
+            if (isTeamMode || !onUploadFiles || locked) return;
+            if (!e.dataTransfer.types.includes("Files")) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+            if (!boxDropActive) setBoxDropActive(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setBoxDropActive(false);
+            }
+          }}
+          onDrop={(e) => {
+            setBoxDropActive(false);
+            if (isTeamMode || !onUploadFiles || locked) return;
+            const dropped = Array.from(e.dataTransfer.files ?? []);
+            if (dropped.length === 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            onUploadFiles(dropped);
+          }}
+        >
           {mentionTrigger && mentionCandidates.length > 0 && (
             <div
               ref={mentionListRef}
@@ -513,13 +586,22 @@ export function Composer({
               </button>
             </div>
           )}
+          {!isTeamMode && onRemoveAttachment && onPreviewAttachment && (
+            <AttachmentBar
+              attachments={attachments}
+              uploading={uploadingAttachments}
+              disabled={locked}
+              onRemove={onRemoveAttachment}
+              onPreview={onPreviewAttachment}
+            />
+          )}
           <textarea
             ref={textareaRef}
             aria-label="消息"
             data-input="composer"
             value={text}
             onBeforeInput={(e) => captureSelection(e.currentTarget)}
-            onPaste={(e) => captureSelection(e.currentTarget)}
+            onPaste={handlePaste}
             onCut={(e) => captureSelection(e.currentTarget)}
             onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? 0)}
             onChange={(e) => {
@@ -587,7 +669,7 @@ export function Composer({
             rows={1}
           />
           <div className="cv-bar">
-            {(canAddFile || canToggleTeam) && (
+            {(canUpload || canAddFile || canToggleTeam) && (
               <div className="cv-menu-anchor">
                 <button
                   ref={addRef}
@@ -604,6 +686,36 @@ export function Composer({
                 </button>
                 {addOpen && (
                   <ComposerMenu anchorRef={addRef} label="添加" align="start" onClose={() => setAddOpen(false)}>
+                    {canUpload && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="cv-menu-item"
+                          data-action="composer-upload-image"
+                          onClick={() => {
+                            setAddOpen(false);
+                            onPickAttachments?.("image");
+                          }}
+                        >
+                          <Icon name="image" />
+                          <span className="cv-ellipsis">上传图片</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="cv-menu-item"
+                          data-action="composer-upload-file"
+                          onClick={() => {
+                            setAddOpen(false);
+                            onPickAttachments?.("any");
+                          }}
+                        >
+                          <Icon name="upload" />
+                          <span className="cv-ellipsis">上传文件</span>
+                        </button>
+                      </>
+                    )}
                     {canAddFile && (
                       <button
                         type="button"
@@ -734,7 +846,7 @@ export function Composer({
                 data-busy={locked ? "true" : undefined}
                 aria-label={isTeamMode ? "开始协同" : "发送"}
                 title={isTeamMode ? "开始协同" : "发送"}
-                aria-disabled={!hasText || undefined}
+                aria-disabled={!canSendMessage || uploadingBusy || undefined}
                 disabled={cannotSend}
                 onClick={() => void handleSubmit()}
               >

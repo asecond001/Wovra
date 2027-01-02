@@ -20,6 +20,7 @@ import type {
   SendInput,
   V2AddProjectInput,
   V2ApprovalDecision,
+  V2AttachmentKind,
   V2CreateSessionInput,
   V2EffortLevel,
   V2HarnessId,
@@ -1629,4 +1630,67 @@ export function v2TeamApproveIntegration(v: unknown): V2TeamApproveIntegrationIn
     test_digest: digest(o.test_digest, "test_digest"),
     policy_version: int(o.policy_version, "policy_version", 0, Number.MAX_SAFE_INTEGER),
   };
+}
+
+// ------------------------------------------------------------------ File & Picture Attachments (Feature 3)
+
+export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+export const MAX_ATTACHMENT_B64_CHARS = Math.ceil((MAX_ATTACHMENT_BYTES * 4) / 3) + 64;
+export const MAX_ATTACHMENTS_PER_TURN = 10;
+
+const MIME_TOKEN = /^[a-z0-9][a-z0-9.+-]{0,62}\/[a-z0-9][a-z0-9.+_-]{0,62}$/i;
+
+export function v2AttachmentKind(v: unknown): V2AttachmentKind {
+  if (v === undefined) return "any";
+  if (v === "any" || v === "image") return v;
+  throw new InvalidArgError('kind must be "any" or "image"');
+}
+
+export function v2AttachmentFilename(v: unknown): string {
+  const s = text(v, "filename", 512).trim();
+  if (
+    s.length === 0 ||
+    s === "." ||
+    s === ".." ||
+    s.includes("..") ||
+    s.includes("/") ||
+    s.includes("\\") ||
+    hasControlChar(s)
+  ) {
+    throw new InvalidArgError("filename is malformed");
+  }
+  return s;
+}
+
+export function v2AttachmentMime(v: unknown): string | null {
+  if (v === undefined || v === null || v === "") return null;
+  const s = text(v, "mimeType", 128).split(";")[0]!.trim().toLowerCase();
+  if (!MIME_TOKEN.test(s)) throw new InvalidArgError("mimeType is malformed");
+  return s;
+}
+
+export function v2AttachmentDataB64(v: unknown): string {
+  if (typeof v !== "string") throw new InvalidArgError("dataB64 must be a string");
+  const trimmed = v.trim();
+  if (trimmed.length === 0) throw new InvalidArgError("dataB64 is empty");
+  if (trimmed.length > MAX_ATTACHMENT_B64_CHARS) {
+    throw new InvalidArgError(`dataB64 exceeds ${MAX_ATTACHMENT_B64_CHARS} characters`);
+  }
+  return trimmed;
+}
+
+export function v2AttachmentListOptions(v: unknown): { turn_id?: string; staged_only?: boolean } {
+  if (v === undefined || v === null) return {};
+  const o = record(v, "attachmentListOptions", [], ["turnId", "stagedOnly"]);
+  const out: { turn_id?: string; staged_only?: boolean } = {};
+  if (o.turnId !== undefined) out.turn_id = id(o.turnId, "turnId");
+  if (o.stagedOnly !== undefined) out.staged_only = bool(o.stagedOnly, "stagedOnly");
+  return out;
+}
+
+export function v2AttachmentIds(v: unknown): string[] {
+  if (!Array.isArray(v) || v.length === 0 || v.length > MAX_ATTACHMENTS_PER_TURN) {
+    throw new InvalidArgError(`attachmentIds must list 1..${MAX_ATTACHMENTS_PER_TURN} IDs`);
+  }
+  return v.map((item, idx) => id(item, `attachmentIds[${idx}]`));
 }

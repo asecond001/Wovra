@@ -2101,8 +2101,10 @@ impl Client<'_> {
     fn prompt(&mut self, session: String) {
         // From here on the turn may cost something.
         self.ran.set(true);
+        let effective_prompt =
+            adapter::append_attachments_manifest(&self.request.prompt, &self.request.attachments);
         let params =
-            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": self.request.prompt }] });
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": effective_prompt }] });
         self.event("session.ready", &session);
         self.session = Some(session);
         self.turn =

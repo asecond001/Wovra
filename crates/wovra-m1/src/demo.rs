@@ -127,7 +127,15 @@ impl M1Engine {
                 };
                 (
                     "Codex 真实适配器 · 在隔离副本中完成改动与自测",
-                    vec![worker.spec(EngineSpec::Codex { prompt: prompt.into(), model: None, effort: None }, 25)],
+                    vec![worker.spec(
+                        EngineSpec::Codex {
+                            prompt: prompt.into(),
+                            model: None,
+                            effort: None,
+                            attachments: Vec::new(),
+                        },
+                        25,
+                    )],
                 )
             }
         };

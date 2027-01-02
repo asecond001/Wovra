@@ -11,8 +11,9 @@
 
 use crate::{
     adapter::{
-        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult, AttemptIdentity,
-        CutoffGuard, EgressLaunchConfig, EngineCapabilities, Lines, Log, SanitizedToolEnv,
+        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult,
+        AttemptIdentity, CutoffGuard, EgressLaunchConfig, EngineCapabilities, Lines, Log,
+        SanitizedToolEnv, append_attachments_manifest, attachments_dir_of,
     },
     codex::{RunContext, StreamEvent, redact, redact_values},
     error::{ErrorCode, M1Error, Result, fail},
@@ -292,8 +293,28 @@ impl ClaudeAdapter {
         }
     }
 
-    /// The command line. The prompt is not part of it.
+    #[cfg(test)]
     fn args(&self, model: Option<&str>, effort: Option<&str>) -> Result<Vec<String>> {
+        self.args_with_attachments(model, effort, None)
+    }
+
+    /// The command line, adding `--add-dir <attachments_dir>` when supported by the installed CLI.
+    pub fn args_with_attachments(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        attachments_dir: Option<&Path>,
+    ) -> Result<Vec<String>> {
+        self.args_with_help(&self.probe().help, model, effort, attachments_dir)
+    }
+
+    pub(crate) fn args_with_help(
+        &self,
+        help: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        attachments_dir: Option<&Path>,
+    ) -> Result<Vec<String>> {
         let mut args: Vec<String> = [
             "--print",
             "--output-format",
@@ -311,18 +332,25 @@ impl ClaudeAdapter {
         ]
         .map(String::from)
         .into();
+        let has_flag = |flag: &str| help.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == flag);
         for (option, value) in NEWER_OPTIONS {
-            if self.probe().help.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == *option) {
+            if has_flag(option) {
                 args.push((*option).into());
                 args.extend(value.map(String::from));
             }
+        }
+        if let Some(dir) = attachments_dir
+            && has_flag("--add-dir")
+        {
+            args.push("--add-dir".into());
+            args.push(dir.display().to_string());
         }
         if let Some(m) = model {
             args.push(format!("--model={m}"));
         }
         if let Some(e) = effort.map(str::trim).filter(|e| !e.is_empty()) {
             // Dropping the choice would run another effort than the one shown to the user.
-            if !self.probe().help.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == "--effort") {
+            if !has_flag("--effort") {
                 return Err(M1Error::capability_unsupported("effort"));
             }
             args.push(format!("--effort={e}"));
@@ -429,6 +457,7 @@ impl AgentAdapter for ClaudeAdapter {
             #[cfg(any(test, feature = "test-fixtures"))]
             EgressLaunchConfig::TestFake { .. } => AgentNetworkMode::Disabled,
         };
+        let attachments_dir = attachments_dir_of(ctx.private, &request.attachments);
         let mut cmd = AgentBox {
             work: ctx.work,
             private: ctx.private,
@@ -439,7 +468,11 @@ impl AgentAdapter for ClaudeAdapter {
             home_override: None,
             network: network_mode,
         }
-        .command(self.args(request.model.as_deref(), request.effort.as_deref())?)?;
+        .command(self.args_with_attachments(
+            request.model.as_deref(),
+            request.effort.as_deref(),
+            attachments_dir.as_deref(),
+        )?)?;
         for (k, v) in &prepared.env_vars {
             cmd.env(k, v);
         }
@@ -503,8 +536,9 @@ impl AgentAdapter for ClaudeAdapter {
             }
             false
         };
+        let effective_prompt = append_attachments_manifest(&request.prompt, &request.attachments);
         let hooks = Hooks {
-            stdin: Some(request.prompt.as_bytes().to_vec()),
+            stdin: Some(effective_prompt.into_bytes()),
             cancel: Some(ctx.cancel),
             on_spawn: Some(&mut *ctx.on_spawn),
             pre_release_check: Some(&mut pre_release),

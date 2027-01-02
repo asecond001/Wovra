@@ -11,6 +11,8 @@ import type {
   OrdRange,
   PendingBubble,
   ReplicaStats,
+  V2Attachment,
+  V2AttachmentKind,
   V2EffortLevel,
   V2HandoffPacket,
   V2HarnessId,
@@ -26,6 +28,8 @@ import type {
   V2TeamWorker,
   V2Turn,
 } from "../shared/types";
+import { ImagePreviewModal, MessageAttachments } from "./AttachmentBar";
+import type { PendingAttachmentUpload } from "./attachmentState";
 import { Composer, type ComposerHandle } from "./Composer";
 import { FailureNotice, Notice, runtimeLabel } from "./conversationParts";
 import "./conversation.css";
@@ -295,6 +299,11 @@ export function SessionPanel({
   onSendTeam,
   onPlanDraftChange,
   onStatus,
+  stagedAttachments = [],
+  uploadingAttachments = [],
+  onPickAttachments,
+  onUploadFiles,
+  onRemoveAttachment,
 }: {
   timeline: Timeline;
   sessionMeta?: V2Session | null;
@@ -364,6 +373,11 @@ export function SessionPanel({
   onSendTeam?: (goal: string) => Promise<boolean>;
   onPlanDraftChange?: (goal: string) => void;
   onStatus: (text: string, level: "error" | "notice") => void;
+  stagedAttachments?: V2Attachment[];
+  uploadingAttachments?: PendingAttachmentUpload[];
+  onPickAttachments?: (kind: V2AttachmentKind) => void;
+  onUploadFiles?: (files: File[]) => void;
+  onRemoveAttachment?: (attachmentId: string) => void;
 }) {
   const scrollerRef = useRef<HTMLElement | null>(null);
   const innerRef = useRef<HTMLDivElement | null>(null);
@@ -374,6 +388,9 @@ export function SessionPanel({
   const scrollIdleTimer = useRef(0);
   const [openHandoff, setOpenHandoff] = useState<V2HandoffPacket | null>(null);
   const [pendingRetryPrompt, setPendingRetryPrompt] = useState<string | null>(null);
+  const [previewAttachment, setPreviewAttachment] = useState<V2Attachment | null>(null);
+  const [canvasDropActive, setCanvasDropActive] = useState(false);
+  const dragDepthRef = useRef(0);
   const handoff = openHandoff?.session_id === timeline.sessionId ? openHandoff : null;
 
   // Measured per-row heights for true dynamic-height virtualization (P1 #10).
@@ -385,7 +402,20 @@ export function SessionPanel({
     heightsRef.current.clear();
     setHeightsVersion((v) => v + 1);
     setPendingRetryPrompt(null);
+    setPreviewAttachment(null);
+    dragDepthRef.current = 0;
+    setCanvasDropActive(false);
   }, [timeline.sessionId]);
+
+  const attachmentsByTurnId = useMemo(() => {
+    const map = new Map<string, V2Attachment[]>();
+    for (const t of turns.items) {
+      if (t.attachments && t.attachments.length > 0) {
+        map.set(t.turn_id, t.attachments);
+      }
+    }
+    return map;
+  }, [turns.items]);
 
   const liveRows = useMemo(
     () =>
@@ -628,8 +658,44 @@ export function SessionPanel({
   const isEmpty =
     rows.length === 0 && sessionTeams.length === 0 && (timeline.stats !== null || isUnused) && imported.label === null;
 
+  const canAcceptDrops = workMode !== "team" && onUploadFiles !== undefined && !sending && !switching;
+
   return (
-    <div className="session-col" data-active-session={timeline.sessionId} data-empty={isEmpty ? "true" : undefined}>
+    <div
+      className="session-col"
+      data-active-session={timeline.sessionId}
+      data-empty={isEmpty ? "true" : undefined}
+      onDragEnter={(e) => {
+        if (!canAcceptDrops || !e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        dragDepthRef.current += 1;
+        setCanvasDropActive(true);
+      }}
+      onDragOver={(e) => {
+        if (!canAcceptDrops || !e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      }}
+      onDragLeave={() => {
+        if (!canAcceptDrops) return;
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setCanvasDropActive(false);
+      }}
+      onDrop={(e) => {
+        dragDepthRef.current = 0;
+        setCanvasDropActive(false);
+        if (!canAcceptDrops) return;
+        const dropped = Array.from(e.dataTransfer.files ?? []);
+        if (dropped.length === 0) return;
+        e.preventDefault();
+        onUploadFiles?.(dropped);
+      }}
+    >
+      {canvasDropActive && (
+        <div className="cv-drop-overlay" data-attachment-drop-overlay="true">
+          释放以添加附件
+        </div>
+      )}
       {hasMore && (
         <button
           type="button"
@@ -708,6 +774,8 @@ export function SessionPanel({
                   onRetryWithModel={retryWithAnotherModel}
                   onResend={putBack}
                   onReloadGap={timeline.reloadGap}
+                  attachmentsByTurnId={attachmentsByTurnId}
+                  onPreviewAttachment={setPreviewAttachment}
                 />
               )}
             </MeasuredRow>
@@ -801,7 +869,19 @@ export function SessionPanel({
         onStop={running && (() => void cancelTurn(running.turn_id))}
         onSend={onSend}
         onSwitchRuntime={onSwitchRuntime}
+        attachments={stagedAttachments}
+        uploadingAttachments={uploadingAttachments}
+        onPickAttachments={onPickAttachments}
+        onUploadFiles={onUploadFiles}
+        onRemoveAttachment={onRemoveAttachment}
+        onPreviewAttachment={setPreviewAttachment}
       />
+      {previewAttachment && (
+        <ImagePreviewModal
+          attachment={previewAttachment}
+          onClose={() => setPreviewAttachment(null)}
+        />
+      )}
     </div>
   );
 }
@@ -931,6 +1011,7 @@ function TurnRow({
   onLogin,
   onRetryWithModel,
   onResend,
+  onPreviewAttachment,
 }: {
   turn: V2Turn;
   entering: boolean;
@@ -941,6 +1022,7 @@ function TurnRow({
   onLogin?: () => void;
   onRetryWithModel: (prompt: string) => void;
   onResend: (text: string) => void;
+  onPreviewAttachment: (attachment: V2Attachment) => void;
 }) {
   const cancelButton = !turn.cancel_requested && (
     <button
@@ -965,6 +1047,9 @@ function TurnRow({
       data-turn-status={turn.status}
     >
       <div className="cv-user">
+        {turn.attachments && turn.attachments.length > 0 && (
+          <MessageAttachments attachments={turn.attachments} onPreview={onPreviewAttachment} />
+        )}
         <MarkdownView text={turn.prompt} />
       </div>
 
@@ -1063,12 +1148,16 @@ function BubbleRow({
   onFollowUp,
   onCancel,
   onResend,
+  attachments,
+  onPreviewAttachment,
 }: {
   bubble: PendingBubble;
   entering: boolean;
   onFollowUp: (task: string) => void;
   onCancel: (b: PendingBubble) => void;
   onResend: (text: string) => void;
+  attachments?: V2Attachment[];
+  onPreviewAttachment: (attachment: V2Attachment) => void;
 }) {
   const cancelButton = (
     <button type="button" className="cv-quiet" data-action="cancel-bubble" onClick={() => onCancel(b)}>
@@ -1087,6 +1176,9 @@ function BubbleRow({
       data-bubble-state={b.state}
     >
       <div className="cv-user">
+        {attachments && attachments.length > 0 && (
+          <MessageAttachments attachments={attachments} onPreview={onPreviewAttachment} />
+        )}
         <MarkdownView text={b.text} />
       </div>
       {b.state === "rejected" ? (
@@ -1117,12 +1209,25 @@ function BubbleRow({
   );
 }
 
-function BlockRow({ block: b, entering }: { block: BlockView; entering: boolean }) {
+function BlockRow({
+  block: b,
+  entering,
+  attachments,
+  onPreviewAttachment,
+}: {
+  block: BlockView;
+  entering: boolean;
+  attachments?: V2Attachment[];
+  onPreviewAttachment: (attachment: V2Attachment) => void;
+}) {
   const enter = entering ? " tl-enter" : "";
   if (b.deleted) return <div className={`cv-muted${enter}`}>消息已删除</div>;
   if (b.author === "user") {
     return (
       <div className={`cv-user${enter}`}>
+        {attachments && attachments.length > 0 && (
+          <MessageAttachments attachments={attachments} onPreview={onPreviewAttachment} />
+        )}
         <MarkdownView text={b.text} />
       </div>
     );
@@ -1155,6 +1260,8 @@ function Row({
   onRetryWithModel,
   onResend,
   onReloadGap,
+  attachmentsByTurnId,
+  onPreviewAttachment,
 }: {
   row: RowItem;
   entering: boolean;
@@ -1171,6 +1278,8 @@ function Row({
   onRetryWithModel: (prompt: string) => void;
   onResend: (text: string) => void;
   onReloadGap: (gap: OrdRange) => Promise<boolean>;
+  attachmentsByTurnId: Map<string, V2Attachment[]>;
+  onPreviewAttachment: (attachment: V2Attachment) => void;
 }) {
   switch (row.kind) {
     case "turn":
@@ -1185,6 +1294,7 @@ function Row({
           onLogin={onLogin}
           onRetryWithModel={onRetryWithModel}
           onResend={onResend}
+          onPreviewAttachment={onPreviewAttachment}
         />
       );
     case "switch":
@@ -1207,9 +1317,20 @@ function Row({
           onFollowUp={onFollowUp}
           onCancel={onCancel}
           onResend={onResend}
+          attachments={attachmentsByTurnId.get(row.bubble.commandId)}
+          onPreviewAttachment={onPreviewAttachment}
         />
       );
     case "block":
-      return <BlockRow block={row.block} entering={entering} />;
+      return (
+        <BlockRow
+          block={row.block}
+          entering={entering}
+          attachments={
+            row.block.submitCommandId ? attachmentsByTurnId.get(row.block.submitCommandId) : undefined
+          }
+          onPreviewAttachment={onPreviewAttachment}
+        />
+      );
   }
 }

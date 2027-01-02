@@ -772,6 +772,8 @@ impl M1Engine {
         });
         let engine_deadline =
             claim.control.stop_deadline().unwrap_or_else(|| Instant::now() + self.limits.engine_timeout);
+        let staged_attachments =
+            crate::adapter::stage_attachments_in_private(&private, node.engine.attachments())?;
 
         let ran = self.adapters.run_with_result(
             &node.engine,
@@ -782,6 +784,7 @@ impl M1Engine {
             Some(self.session_registry.clone()),
             Some(engine_deadline),
             Some(cutoff_guard.clone()),
+            staged_attachments,
             &mut RunContext {
                 work: &work,
                 private: &private,

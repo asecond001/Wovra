@@ -13,6 +13,10 @@
 
 use crate::{
     EventBus,
+    attachments::{
+        AttachmentManager, bind_turn_attachments, list_attachments, sha256s_for_project,
+        sha256s_for_session, unbind_unsubmitted_turn_attachments,
+    },
     egress::EgressManager,
     handoff::{
         HandoffContextPacket, Sources, Successor, basis_of, build_packet, memory_project_id, renew_packet,
@@ -96,6 +100,15 @@ pub fn is_slow(method: &str) -> bool {
                 | "v2.team.approve_integration"
                 | "v2.team.cancel"
                 | "v2.team.resume"
+                | "v2.attachment.upload"
+                | "v2.attachment.upload_begin"
+                | "v2.attachment.upload_chunk"
+                | "v2.attachment.upload_finish"
+                | "v2.attachment.list"
+                | "v2.attachment.read"
+                | "v2.attachment.delete"
+                | "v2.attachment.bind_turn"
+                | "v2.attachment.unbind_turn"
         )
 }
 
@@ -123,6 +136,7 @@ pub struct Parts {
 pub struct V2Manager {
     onboarding: Arc<OnboardingManager>,
     store: Arc<V2Store>,
+    attachments: Arc<AttachmentManager>,
     providers: Arc<ProviderAuthManager>,
     catalog: Arc<ModelCatalogService>,
     presence: Arc<SessionPresenceLeaseManager>,
@@ -145,9 +159,11 @@ pub struct V2Manager {
 impl V2Manager {
     pub fn new(p: Parts) -> Self {
         let catalog = Arc::new(ModelCatalogService::new());
+        let attachments = Arc::new(AttachmentManager::new(p.store.data_dir()));
         let turns = p.m1.as_ref().map(|m1| {
             Arc::new(TurnRunner::new(RunnerParts {
                 store: Arc::clone(&p.store),
+                attachments: Arc::clone(&attachments),
                 events: Arc::clone(&p.events),
                 client: Arc::clone(&p.client),
                 m1: Arc::clone(m1),
@@ -175,6 +191,7 @@ impl V2Manager {
             onboarding: p.onboarding,
             pty: Arc::new(PtyManager::new(Arc::clone(&p.events))),
             store: p.store,
+            attachments,
             providers: p.providers,
             catalog,
             presence: p.presence,
@@ -830,7 +847,11 @@ impl V2Manager {
                 let _stopped = self.turns.as_ref().map(|t| t.close_sessions(&sessions)).transpose()?;
                 let _cut = self.egress.as_ref().map(|e| e.close_project(&a.project_id)).transpose()?;
                 self.pty.kill_project(&a.project_id);
+                let att_shas = sha256s_for_project(&self.store, &a.project_id).unwrap_or_default();
                 let removed = self.store.remove_project(&a.project_id)?;
+                if removed {
+                    self.attachments.cleanup_blobs_if_unreferenced(&self.store, &att_shas);
+                }
                 if let Some(m1) = &self.m1 {
                     m1.forget_project(std::path::Path::new(&project.repo_path))?;
                 }
@@ -960,8 +981,10 @@ impl V2Manager {
                     (Some(t), Some(s)) => Some(t.close_sessions(std::slice::from_ref(s))?),
                     _ => None,
                 };
+                let att_shas = sha256s_for_session(&self.store, &a.session_id).unwrap_or_default();
                 let deleted = self.store.delete_session(&a.session_id)?;
                 if deleted {
+                    self.attachments.cleanup_blobs_if_unreferenced(&self.store, &att_shas);
                     self.events.emit(
                         "session.changed",
                         json!({
@@ -1142,6 +1165,7 @@ impl V2Manager {
                         verify_cmd: a.verify_cmd,
                         combo_test_cmd: a.combo_test_cmd,
                         owner: Some(owner_of(&project)),
+                        attachments: Vec::new(),
                     },
                 )?;
                 let mut detail = engine.detail_of(&graph)?;
@@ -1444,6 +1468,116 @@ impl V2Manager {
                 let a: TeamResumeArgs = parse_args(params)?;
                 let orch = self.team_orchestrator(method)?;
                 orch.resume_team(&a.team_id, a.role_bindings, a.pending_input_action)
+            }
+
+            // ---------------------------------------------------------- File & Picture Attachments
+            "v2.attachment.upload" => {
+                let a: AttachmentUploadArgs = parse_args(params)?;
+                let att = self.attachments.upload_direct(
+                    &self.store,
+                    &a.session_id,
+                    &a.filename,
+                    a.mime_type.as_deref(),
+                    &a.data_b64,
+                )?;
+                self.events.emit(
+                    "attachment.changed",
+                    json!({
+                        "action": "uploaded",
+                        "session_id": att.session_id,
+                        "attachment_id": att.attachment_id,
+                    }),
+                );
+                Ok(json!({ "attachment": att }))
+            }
+            "v2.attachment.upload_begin" => {
+                let a: AttachmentUploadBeginArgs = parse_args(params)?;
+                let res = self.attachments.upload_begin(
+                    &self.store,
+                    &a.session_id,
+                    &a.filename,
+                    a.mime_type.as_deref(),
+                    a.total_bytes,
+                )?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "v2.attachment.upload_chunk" => {
+                let a: AttachmentUploadChunkArgs = parse_args(params)?;
+                let res = self.attachments.upload_chunk(&a.upload_id, a.offset, &a.data_b64)?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "v2.attachment.upload_finish" => {
+                let a: AttachmentUploadFinishArgs = parse_args(params)?;
+                let att = self.attachments.upload_finish(
+                    &self.store,
+                    &a.upload_id,
+                    a.expected_sha256.as_deref(),
+                )?;
+                self.events.emit(
+                    "attachment.changed",
+                    json!({
+                        "action": "uploaded",
+                        "session_id": att.session_id,
+                        "attachment_id": att.attachment_id,
+                    }),
+                );
+                Ok(json!({ "attachment": att }))
+            }
+            "v2.attachment.list" => {
+                let a: AttachmentListArgs = parse_args(params)?;
+                let items =
+                    list_attachments(&self.store, &a.session_id, a.turn_id.as_deref(), a.staged_only)?;
+                Ok(json!({ "attachments": items }))
+            }
+            "v2.attachment.read" => {
+                let a: AttachmentReadArgs = parse_args(params)?;
+                let chunk =
+                    self.attachments.read_chunk(&self.store, &a.attachment_id, a.offset, a.limit)?;
+                Ok(serde_json::to_value(chunk)?)
+            }
+            "v2.attachment.delete" => {
+                let a: AttachmentIdArgs = parse_args(params)?;
+                let deleted = self.attachments.delete_staged(&self.store, &a.attachment_id)?;
+                self.events.emit(
+                    "attachment.changed",
+                    json!({
+                        "action": "deleted",
+                        "session_id": deleted.session_id,
+                        "attachment_id": deleted.attachment_id,
+                    }),
+                );
+                Ok(json!({ "attachment_id": deleted.attachment_id, "deleted": true }))
+            }
+            "v2.attachment.bind_turn" => {
+                let a: AttachmentBindTurnArgs = parse_args(params)?;
+                let bound =
+                    bind_turn_attachments(&self.store, &a.session_id, &a.turn_id, &a.attachment_ids)?;
+                self.events.emit(
+                    "attachment.changed",
+                    json!({
+                        "action": "bound",
+                        "session_id": a.session_id,
+                        "turn_id": a.turn_id,
+                        "count": bound.len(),
+                    }),
+                );
+                Ok(json!({ "attachments": bound }))
+            }
+            "v2.attachment.unbind_turn" => {
+                let a: AttachmentUnbindTurnArgs = parse_args(params)?;
+                let count = unbind_unsubmitted_turn_attachments(&self.store, &a.session_id, &a.turn_id)?;
+                if count > 0 {
+                    self.events.emit(
+                        "attachment.changed",
+                        json!({
+                            "action": "unbound",
+                            "session_id": a.session_id,
+                            "turn_id": a.turn_id,
+                            "count": count,
+                        }),
+                    );
+                }
+                Ok(json!({ "unbound": count }))
             }
 
             other => Err(M1Error::new(ErrorCode::NotFound, format!("unknown v2 method {other:?}"))),
@@ -1959,4 +2093,81 @@ struct TeamCancelArgs {
     team_id: String,
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentUploadArgs {
+    session_id: String,
+    filename: String,
+    #[serde(default)]
+    mime_type: Option<String>,
+    data_b64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentUploadBeginArgs {
+    session_id: String,
+    filename: String,
+    #[serde(default)]
+    mime_type: Option<String>,
+    total_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentUploadChunkArgs {
+    upload_id: String,
+    offset: u64,
+    data_b64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentUploadFinishArgs {
+    upload_id: String,
+    #[serde(default)]
+    expected_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentListArgs {
+    session_id: String,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    staged_only: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentReadArgs {
+    attachment_id: String,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentIdArgs {
+    attachment_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentBindTurnArgs {
+    session_id: String,
+    turn_id: String,
+    attachment_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentUnbindTurnArgs {
+    session_id: String,
+    turn_id: String,
 }

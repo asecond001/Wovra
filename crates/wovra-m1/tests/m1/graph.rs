@@ -101,7 +101,7 @@ fn plans_beyond_policy_are_refused_before_anything_is_stored() {
     let one = |n| plan(&f, "g", vec![n]);
     let base = || node("w", &[], &[("a.txt", "x")]);
     let codex =
-        |model: &str| EngineSpec::Codex { prompt: "p".into(), model: Some(model.into()), effort: None };
+        |model: &str| EngineSpec::Codex { prompt: "p".into(), model: Some(model.into()), effort: None, attachments: Vec::new() };
     let cases = [
         (one(wovra_m1::TaskNodeSpec { budget_units: 31, ..base() }), ErrorCode::PolicyDenied),
         (one(wovra_m1::TaskNodeSpec { engine: codex("gpt-unlisted"), ..base() }), ErrorCode::PolicyDenied),
@@ -288,7 +288,7 @@ fn an_interrupted_paid_engine_waits_for_the_user() {
         let config = f.config();
         let e = f.open();
         let mut n = node("w", &[], &[("a.txt", "x")]);
-        n.engine = EngineSpec::Codex { prompt: "p".into(), model: None, effort: None };
+        n.engine = EngineSpec::Codex { prompt: "p".into(), model: None, effort: None, attachments: Vec::new() };
         e.create_graph(plan(&f, "g", vec![n, node("next", &["w"], &[("b.txt", "y")])])).unwrap();
         let raw = Connection::open(db(&e)).unwrap();
         raw.execute_batch(&format!(
