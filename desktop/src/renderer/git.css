@@ -1,0 +1,317 @@
+/*
+ * Git Worktrees & GitHub popover + drawer styles.
+ * Uses only semantic CSS variables derived by theme.ts.
+ */
+
+/* ------------------------------------------------------------------ Composer Branch Pill & Popover */
+
+.cv-branch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 240px;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.cv-branch-btn:hover,
+.cv-branch-btn[aria-expanded="true"] {
+  background: var(--surface-hover);
+  color: var(--fg-primary);
+}
+
+.cv-wt-pill {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.wt-popover {
+  position: absolute;
+  z-index: 35;
+  left: 0;
+  bottom: calc(100% + 8px);
+  width: min(340px, 88cqw);
+  max-height: min(440px, 68vh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  box-shadow: var(--shadow-popover);
+  color: var(--fg-primary);
+  font-size: 12.5px;
+}
+
+.wt-popover-body {
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wt-pop-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px 2px;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.wt-pop-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.wt-pop-row > .cv-menu-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.wt-pop-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+
+.wt-pop-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--surface-input);
+  color: var(--fg-primary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+}
+
+.wt-pop-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.wt-pop-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.wt-pop-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--fg-primary);
+  font-size: 12px;
+}
+
+.wt-pop-confirm-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.wt-pop-error {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ Sidebar Worktree Badge & Form */
+
+.v2-sess-wt-badge {
+  flex-shrink: 0;
+  max-width: 84px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-family: var(--font-code);
+  font-size: 10.5px;
+  line-height: 17px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-wt-create {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 6px 6px 14px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+
+.sidebar-wt-create-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* ------------------------------------------------------------------ Git & GitHub Right Drawer Panel */
+
+.git-panel .git-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.git-panel .git-branch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  font-family: var(--font-code);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.git-panel .git-check-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.git-panel .git-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--warn-soft);
+  color: var(--fg-primary);
+  font-size: 12px;
+}
+
+.git-panel .git-confirm-box[data-tone="danger"] {
+  background: var(--danger-soft);
+}
+
+.git-panel .git-confirm-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.git-panel .git-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.git-panel .git-item-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-panel);
+}
+
+.git-panel .git-item-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.git-panel .git-item-title {
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.git-panel .git-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+
+.git-panel .git-subtab {
+  min-height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.git-panel .git-subtab.active {
+  background: var(--surface-raised);
+  color: var(--fg-primary);
+  font-weight: 500;
+}
+
+.git-panel .git-checks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+}
+
+.git-panel .git-check-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  font-size: 11.5px;
+}

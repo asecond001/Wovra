@@ -33,6 +33,7 @@ import type { RuntimeChoice, WorkMode } from "./SessionPanel";
 import { TeamPlanCard } from "./TeamPlanCard";
 import { isPlanFor } from "./teamFeatures";
 import { canUseTeamMode } from "./teamState";
+import { WorktreeBranchPopover } from "./WorktreeBranchPopover";
 
 export interface ComposerHandle {
   chooseModel(): void;
@@ -54,6 +55,9 @@ export function Composer({
   projectId,
   projectName,
   branchName,
+  gitEventSeq = 0,
+  onWorkspaceChanged,
+  onStatus,
   teamTemplates,
   selectedTemplateId,
   onSelectTemplate,
@@ -93,6 +97,9 @@ export function Composer({
   projectId: string | null;
   projectName: string | null;
   branchName: string | null;
+  gitEventSeq?: number;
+  onWorkspaceChanged?: () => Promise<void> | void;
+  onStatus?: (text: string, level: "error" | "notice") => void;
   teamTemplates: V2TeamTemplate[];
   selectedTemplateId: string | null;
   onSelectTemplate?: (templateId: string | null) => void;
@@ -752,10 +759,15 @@ export function Composer({
             </span>
           )}
           {branchName && (
-            <span className="cv-tag" data-composer-branch="true">
-              <Icon name="branch" />
-              <span className="cv-ellipsis">{branchName}</span>
-            </span>
+            <WorktreeBranchPopover
+              projectId={projectId}
+              sessionMeta={sessionMeta}
+              branchName={branchName}
+              disabled={pairedRemote}
+              gitEventSeq={gitEventSeq}
+              onWorkspaceChanged={onWorkspaceChanged}
+              onStatus={onStatus}
+            />
           )}
           <span className="cv-spring" />
           {!isTeamMode && catalog && onSwitchRuntime && (

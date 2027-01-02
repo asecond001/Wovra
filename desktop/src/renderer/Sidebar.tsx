@@ -25,6 +25,7 @@ export function Sidebar({
   onSelectSession,
   onAddProject,
   onCreateSession,
+  onCreateWorktreeSession,
   onToggleSensitivity,
   onRenameProject,
   onArchiveProject,
@@ -49,6 +50,7 @@ export function Sidebar({
   onSelectSession: (sessionId: string) => void;
   onAddProject: () => void;
   onCreateSession: (projectId: string) => void;
+  onCreateWorktreeSession?: (projectId: string, branchName: string) => Promise<void>;
   onToggleSensitivity: (project: V2Project) => void;
   onRenameProject?: (project: V2Project, name: string) => Promise<void> | void;
   onArchiveProject?: (project: V2Project) => Promise<void> | void;
@@ -67,6 +69,9 @@ export function Sidebar({
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const [creatingWtProjectId, setCreatingWtProjectId] = useState<string | null>(null);
+  const [newWtBranch, setNewWtBranch] = useState("");
+  const [creatingWtBusy, setCreatingWtBusy] = useState(false);
   const [pendingArchive, setPendingArchive] = useState<
     | { kind: "session"; session: V2Session }
     | { kind: "project"; project: V2Project; activeCount: number }
@@ -78,6 +83,20 @@ export function Sidebar({
 
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const editIme = useIme();
+  const wtIme = useIme();
+
+  const submitNewWorktreeSession = async (projectId: string) => {
+    const branch = newWtBranch.trim();
+    if (!branch || !onCreateWorktreeSession || creatingWtBusy) return;
+    setCreatingWtBusy(true);
+    try {
+      await onCreateWorktreeSession(projectId, branch);
+      setCreatingWtProjectId(null);
+      setNewWtBranch("");
+    } finally {
+      setCreatingWtBusy(false);
+    }
+  };
 
   const defaultProjectId = activeProjectId ?? projects[0]?.project_id ?? null;
   const anyMenuOpen = Boolean(openMenuProjectId || openMenuSessionId);
@@ -431,6 +450,22 @@ export function Sidebar({
                     >
                       <span>新对话</span>
                     </button>
+                    {onCreateWorktreeSession && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="sidebar-menu-item"
+                        data-action="new-worktree-session"
+                        onClick={() => {
+                          setOpenMenuProjectId(null);
+                          setCollapsedProjects((prev) => ({ ...prev, [proj.project_id]: false }));
+                          setCreatingWtProjectId(proj.project_id);
+                          setNewWtBranch("");
+                        }}
+                      >
+                        <span>在 Worktree 中新建对话</span>
+                      </button>
+                    )}
                     {onRenameProject && (
                       <button
                         type="button"
@@ -482,6 +517,53 @@ export function Sidebar({
 
               {!isClosed && (
                 <div className="v2-session-list">
+                  {creatingWtProjectId === proj.project_id && (
+                    <div className="sidebar-wt-create" data-sidebar-wt-create={proj.project_id}>
+                      <input
+                        type="text"
+                        className="sidebar-inline-input"
+                        data-input="sidebar-worktree-branch"
+                        aria-label="新 Worktree 分支名"
+                        placeholder="输入新分支名"
+                        autoFocus
+                        value={newWtBranch}
+                        onChange={(e) => setNewWtBranch(e.target.value)}
+                        {...wtIme.handlers}
+                        onKeyDown={(e) => {
+                          if (wtIme.isComposing(e)) return;
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void submitNewWorktreeSession(proj.project_id);
+                          } else if (e.key === "Escape") {
+                            setCreatingWtProjectId(null);
+                            setNewWtBranch("");
+                          }
+                        }}
+                      />
+                      <div className="sidebar-wt-create-actions">
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={creatingWtBusy}
+                          onClick={() => {
+                            setCreatingWtProjectId(null);
+                            setNewWtBranch("");
+                          }}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          className="primary"
+                          data-action="submit-sidebar-worktree"
+                          disabled={creatingWtBusy || !newWtBranch.trim()}
+                          onClick={() => void submitNewWorktreeSession(proj.project_id)}
+                        >
+                          创建
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {projSessions.map((sess) => {
                     const active = sess.session_id === activeSessionId;
                     const showStatus =
@@ -531,6 +613,15 @@ export function Sidebar({
                               onClick={() => onSelectSession(sess.session_id)}
                             >
                               <span className="v2-sess-title">{sess.title}</span>
+                              {sess.worktree_path && (
+                                <span
+                                  className="v2-sess-wt-badge"
+                                  data-session-worktree-badge="true"
+                                  title={`Worktree：${sess.branch_name ?? sess.worktree_path}`}
+                                >
+                                  {sess.branch_name ?? "Worktree"}
+                                </span>
+                              )}
                               {showStatus && (
                                 <span
                                   className={`v2-sess-dot ${sess.status}${sess.status === "running" ? " status-pulse" : ""}`}

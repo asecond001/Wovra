@@ -205,6 +205,30 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
     ipcRenderer.invoke("wovra:v2:teamApproveIntegration", input),
   v2TeamCancel: (teamId, reason) => ipcRenderer.invoke("wovra:v2:teamCancel", teamId, reason),
 
+  v2GitWorktreeList: (projectId) => ipcRenderer.invoke("wovra:v2:gitWorktreeList", projectId),
+  v2GitWorktreeCreate: (input) => ipcRenderer.invoke("wovra:v2:gitWorktreeCreate", input),
+  v2GitWorktreeRemove: (input) => ipcRenderer.invoke("wovra:v2:gitWorktreeRemove", input),
+  v2GitWorktreeBindSession: (sessionId, worktreePath) =>
+    ipcRenderer.invoke("wovra:v2:gitWorktreeBindSession", sessionId, worktreePath),
+  v2GitBranches: (projectId, sessionId) =>
+    ipcRenderer.invoke("wovra:v2:gitBranches", projectId, sessionId),
+  v2GitCheckout: (input) => ipcRenderer.invoke("wovra:v2:gitCheckout", input),
+  v2GitCommit: (input) => ipcRenderer.invoke("wovra:v2:gitCommit", input),
+  v2GitPush: (input) => ipcRenderer.invoke("wovra:v2:gitPush", input),
+  v2GitPull: (projectId, sessionId) =>
+    ipcRenderer.invoke("wovra:v2:gitPull", projectId, sessionId),
+  v2GithubStatus: (projectId, sessionId) =>
+    ipcRenderer.invoke("wovra:v2:githubStatus", projectId, sessionId),
+  v2GithubPrList: (input) => ipcRenderer.invoke("wovra:v2:githubPrList", input),
+  v2GithubPrGet: (projectId, number) =>
+    ipcRenderer.invoke("wovra:v2:githubPrGet", projectId, number),
+  v2GithubPrCreate: (input) => ipcRenderer.invoke("wovra:v2:githubPrCreate", input),
+  v2GithubPrMerge: (input) => ipcRenderer.invoke("wovra:v2:githubPrMerge", input),
+  v2GithubPrCheckout: (input) => ipcRenderer.invoke("wovra:v2:githubPrCheckout", input),
+  v2GithubIssueList: (input) => ipcRenderer.invoke("wovra:v2:githubIssueList", input),
+  v2GithubChecks: (input) => ipcRenderer.invoke("wovra:v2:githubChecks", input),
+  v2OpenExternalUrl: (url) => ipcRenderer.invoke("wovra:v2:openExternalUrl", url),
+
   onV2Event: (listener) => {
     v2EventListeners.add(listener);
     return () => {

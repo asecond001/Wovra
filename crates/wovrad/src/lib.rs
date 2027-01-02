@@ -12,6 +12,7 @@ pub mod local_v1 {
 mod cli;
 mod egress;
 mod events;
+mod git_github;
 mod handoff;
 mod home_relay;
 mod import_rpc;
@@ -403,6 +404,7 @@ impl DaemonState {
         let private_dir = binding.workbench_dir(&state_root);
         let team_store = Arc::new(team_store::TeamStore::open_bound(&state_root, &binding)?);
         let team_worktree_root = private_dir.join("team-worktrees");
+        let chat_worktree_root = private_dir.join("chat-worktrees");
         let remote_home = Arc::new(home_relay::RemoteHome::new(
             Arc::clone(&v2_store),
             config.remote_home_identity,
@@ -485,6 +487,7 @@ impl DaemonState {
             store: Arc::clone(&v2_store),
             team_store,
             team_worktree_root,
+            chat_worktree_root,
             publisher_id,
             events: Arc::clone(&events),
             client: Arc::clone(&client),

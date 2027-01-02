@@ -14,6 +14,7 @@
 use crate::{
     EventBus,
     egress::EgressManager,
+    git_github,
     handoff::{
         HandoffContextPacket, Sources, Successor, basis_of, build_packet, memory_project_id, renew_packet,
     },
@@ -54,6 +55,8 @@ fn is_onboarding(method: &str) -> bool {
 
 pub fn is_slow(method: &str) -> bool {
     is_onboarding(method)
+        || method.starts_with("v2.git.")
+        || method.starts_with("v2.github.")
         || matches!(
             method,
             "v2.provider.status_all"
@@ -107,6 +110,7 @@ pub struct Parts {
     pub store: Arc<V2Store>,
     pub team_store: Arc<TeamStore>,
     pub team_worktree_root: PathBuf,
+    pub chat_worktree_root: PathBuf,
     pub events: Arc<EventBus>,
     pub client: Arc<WovraClient>,
     pub m1: Option<Arc<M1Engine>>,
@@ -139,6 +143,7 @@ pub struct V2Manager {
     /// The memory revision waiting handoffs were last compared with.
     memory_seen: std::sync::Mutex<Option<u64>>,
     role_mode: DaemonRoleMode,
+    chat_worktree_root: PathBuf,
     workspace_dir: Option<PathBuf>,
 }
 
@@ -186,6 +191,7 @@ impl V2Manager {
             egress: p.egress,
             memory_seen: std::sync::Mutex::default(),
             role_mode: p.role_mode,
+            chat_worktree_root: p.chat_worktree_root,
             workspace_dir: p.workspace_dir,
         }
     }
@@ -1326,6 +1332,26 @@ impl V2Manager {
                     }
                 }
                 done
+            }
+
+            // ---------------------------------------------------------- Git Worktrees & GitHub
+            m if m.starts_with("v2.git.") || m.starts_with("v2.github.") => {
+                let on_moved = |sid: &str| {
+                    self.renew_handoffs(session, Some(sid))?;
+                    self.events.emit("approval.changed", json!({ "session_id": sid }));
+                    if let Some(t) = &self.turns {
+                        t.pump(sid);
+                    }
+                    Ok(())
+                };
+                let ctx = git_github::GitGithubCtx {
+                    store: &self.store,
+                    events: &self.events,
+                    chat_worktree_root: &self.chat_worktree_root,
+                    role_mode: self.role_mode,
+                    on_session_worktree_moved: &on_moved,
+                };
+                git_github::call(&ctx, m, params)
             }
 
             // ---------------------------------------------------------- Multi-Agent Teams

@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSlidingIndicator } from "./motion";
 
-export type DrawerTab = "diff" | "team" | "workers" | "terminal" | "plugin";
+export type DrawerTab = "diff" | "git" | "team" | "workers" | "terminal" | "plugin";
 
 const DRAWER_TABS: { id: DrawerTab; label: string }[] = [
   { id: "diff", label: "变更" },
+  { id: "git", label: "Git" },
   { id: "terminal", label: "终端" },
   { id: "team", label: "协同" },
   { id: "workers", label: "任务" },
@@ -55,7 +56,7 @@ export function RightDrawer({
   const visibleTabs = useMemo(
     () =>
       DRAWER_TABS.filter((t) => {
-        if (t.id === "diff" || t.id === "terminal") return true;
+        if (t.id === "diff" || t.id === "git" || t.id === "terminal") return true;
         if (t.id === "team") return teamCount > 0 || activeTab === "team";
         if (t.id === "workers") return workerCount > 0 || activeTab === "workers";
         return showPluginTab;
