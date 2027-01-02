@@ -1689,6 +1689,25 @@ impl V2Store {
         Ok(deleted > 0)
     }
 
+    /// Atomically deletes a session only if it has not been concurrently modified, bound to a
+    /// worktree, or used for a turn (used for ownership-safe compensating rollback).
+    pub fn delete_session_if_unmodified(
+        &self,
+        session_id: &str,
+        expected_version: u64,
+    ) -> Result<bool, M1Error> {
+        let conn = self.db();
+        let deleted = conn.execute(
+            "DELETE FROM v2_sessions
+              WHERE session_id = ?1
+                AND version = ?2
+                AND worktree_path IS NULL
+                AND last_turn_at_ms IS NULL",
+            params![session_id, expected_version as i64],
+        )?;
+        Ok(deleted > 0)
+    }
+
     /// Changes what a session runs with and records the event. The handoff, if any, replaces
     /// every earlier one that no engine has got yet.
     ///

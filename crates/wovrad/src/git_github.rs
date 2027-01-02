@@ -992,17 +992,115 @@ struct WorktreeCreateSessionArgs {
     title: Option<String>,
 }
 
-/// Best-effort compensating rollback for a managed worktree and newly-created branch when an
+/// Ownership-safe compensating rollback for a managed worktree and newly-created branch when an
 /// intermediate step of `v2.git.worktree.create_session` fails.
-fn rollback_created_worktree(repo_dir: &Path, target_dir: &Path, branch: &str, project_wt_root: &Path) {
+///
+/// Never force-deletes a worktree containing concurrent user changes or referenced by another
+/// session/team, and deletes `refs/heads/<branch>` strictly via Git's atomic compare-and-delete
+/// (`git update-ref -d <ref> <expected_base_sha>`) so concurrently committed work is never lost.
+/// Returns a list of any cleanup warnings so rollback failures are never silently swallowed.
+#[allow(clippy::too_many_arguments)]
+fn rollback_created_worktree(
+    ctx: &GitGithubCtx<'_>,
+    project_id: &str,
+    repo_dir: &Path,
+    target_dir: &Path,
+    branch: &str,
+    expected_base_sha: &str,
+    project_wt_root: &Path,
+    partial_add_failure: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
     let target_str = target_dir.to_string_lossy().into_owned();
-    let _ = run_git(repo_dir, &["worktree", "remove", "--force", "--", &target_str], LOCAL_GIT_TIMEOUT);
-    if target_dir.exists() {
-        let _ = fs::remove_dir_all(target_dir);
+
+    // 1. Verify target_dir ownership before touching filesystem or worktree registration.
+    let mut allow_worktree_cleanup = true;
+    if target_dir.parent() != Some(project_wt_root) {
+        warnings.push("refused worktree rollback: target outside managed root".to_owned());
+        allow_worktree_cleanup = false;
     }
-    let _ = run_git(repo_dir, &["worktree", "prune"], LOCAL_GIT_TIMEOUT);
-    let _ = run_git(repo_dir, &["branch", "-D", "--", branch], LOCAL_GIT_TIMEOUT);
+    if allow_worktree_cleanup {
+        if let Ok(meta) = fs::symlink_metadata(target_dir) {
+            if meta.file_type().is_symlink() {
+                warnings.push("refused worktree rollback: target is a symlink".to_owned());
+                allow_worktree_cleanup = false;
+            }
+        }
+    }
+    if allow_worktree_cleanup && target_dir.exists() {
+        let target_canon = canonical_path(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+        match ctx.store.is_team_worktree(&target_canon) {
+            Ok(true) => {
+                warnings.push("refused worktree rollback: target is team-owned".to_owned());
+                allow_worktree_cleanup = false;
+            }
+            Err(e) => {
+                warnings.push(format!("refused worktree rollback: team check failed: {e}"));
+                allow_worktree_cleanup = false;
+            }
+            Ok(false) => {}
+        }
+        if allow_worktree_cleanup {
+            match ctx.store.list_sessions(Some(project_id), true) {
+                Ok(sessions) => {
+                    let has_linked = sessions.iter().any(|s| {
+                        s.worktree_path.as_deref().is_some_and(|wp| {
+                            canonical_path(Path::new(wp)).unwrap_or_else(|_| PathBuf::from(wp))
+                                == target_canon
+                        })
+                    });
+                    if has_linked {
+                        warnings.push("refused worktree rollback: worktree is linked to a session".to_owned());
+                        allow_worktree_cleanup = false;
+                    }
+                }
+                Err(e) => {
+                    warnings.push(format!("refused worktree rollback: session lookup failed: {e}"));
+                    allow_worktree_cleanup = false;
+                }
+            }
+        }
+    }
+
+    // 2. Remove worktree without `--force` so concurrent untracked/modified files are never destroyed.
+    //    Only allow removing an empty/unregistered directory on partial `git worktree add` failure.
+    if allow_worktree_cleanup && target_dir.exists() {
+        if let Err(rm_err) = run_git(repo_dir, &["worktree", "remove", "--", &target_str], LOCAL_GIT_TIMEOUT) {
+            if partial_add_failure && !target_dir.join(".git").exists() {
+                if let Err(dir_err) = fs::remove_dir(target_dir) {
+                    warnings.push(format!(
+                        "worktree cleanup failed: {rm_err}; directory remove failed: {dir_err}"
+                    ));
+                }
+            } else {
+                warnings.push(format!("worktree cleanup skipped/failed (preserving files): {rm_err}"));
+            }
+        }
+    }
+
+    if let Err(e) = run_git(repo_dir, &["worktree", "prune"], LOCAL_GIT_TIMEOUT) {
+        warnings.push(format!("git worktree prune failed: {e}"));
+    }
+
+    // 3. Atomic compare-and-delete for refs/heads/<branch>: succeeds ONLY if branch still points
+    //    to `expected_base_sha` (preserves any concurrent commits on that branch).
+    let full_ref = format!("refs/heads/{branch}");
+    match ref_exists(repo_dir, &full_ref) {
+        Ok(true) => {
+            if let Err(e) = run_git(
+                repo_dir,
+                &["update-ref", "-d", &full_ref, expected_base_sha],
+                LOCAL_GIT_TIMEOUT,
+            ) {
+                warnings.push(format!("branch rollback skipped/failed for {branch:?}: {e}"));
+            }
+        }
+        Ok(false) => {}
+        Err(e) => warnings.push(format!("branch existence check failed during rollback: {e}")),
+    }
+
     let _ = fs::remove_dir(project_wt_root);
+    warnings
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1012,30 +1110,36 @@ enum WorktreeCreateSessionFailPoint {
     AfterWorktreeCreate,
     #[cfg(test)]
     AfterSessionCreate,
+    #[cfg(test)]
+    AfterBindListWorktrees,
 }
 
 fn worktree_create_session(ctx: &GitGithubCtx<'_>, a: WorktreeCreateSessionArgs) -> Result<Value, M1Error> {
-    worktree_create_session_inner(ctx, a, WorktreeCreateSessionFailPoint::None)
+    worktree_create_session_inner(ctx, a, WorktreeCreateSessionFailPoint::None, None)
 }
 
 fn worktree_create_session_inner(
     ctx: &GitGithubCtx<'_>,
     a: WorktreeCreateSessionArgs,
     fail_point: WorktreeCreateSessionFailPoint,
+    #[allow(unused_variables)]
+    on_before_fail_hook: Option<&dyn Fn(&Path, &str, &SessionRecord)>,
 ) -> Result<Value, M1Error> {
     let _ = fail_point;
     let project = open_active_project(ctx, &a.project_id)?;
     let repo_dir = ensure_git_repo(Path::new(&project.repo_path))?;
     let branch = validate_branch_name(&repo_dir, &a.branch_name)?;
     let base_ref = match a.base_ref.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => {
-            let r = validate_ref_name(raw, "base_ref")?;
-            let verify_arg = format!("{r}^{{commit}}");
-            run_git(&repo_dir, &["rev-parse", "--verify", &verify_arg], LOCAL_GIT_TIMEOUT)?;
-            Some(r)
-        }
+        Some(raw) if !raw.trim().is_empty() => Some(validate_ref_name(raw, "base_ref")?),
         _ => None,
     };
+    let base_spec = match base_ref.as_deref() {
+        Some(r) => format!("{r}^{{commit}}"),
+        None => "HEAD^{commit}".to_owned(),
+    };
+    let expected_base_sha = run_git(&repo_dir, &["rev-parse", "--verify", &base_spec], LOCAL_GIT_TIMEOUT)?
+        .trim()
+        .to_owned();
 
     if ref_exists(&repo_dir, &format!("refs/heads/{branch}"))? {
         return Err(M1Error::new(
@@ -1053,15 +1157,41 @@ fn worktree_create_session_inner(
         target_dir = project_wt_root.join(format!("{slug}-{}", random_hex_4()));
         tries += 1;
     }
+    if target_dir.exists() {
+        return Err(M1Error::new(
+            ErrorCode::Io,
+            "ERR_WORKTREE_PATH_COLLISION: could not allocate a fresh worktree directory",
+        ));
+    }
     let target_str = target_dir.to_string_lossy().into_owned();
 
     let mut args: Vec<&str> = vec!["worktree", "add", "-b", &branch, "--", &target_str];
     if let Some(base) = base_ref.as_deref() {
         args.push(base);
     }
-    run_git(&repo_dir, &args, LOCAL_GIT_TIMEOUT)?;
+    if let Err(add_err) = run_git(&repo_dir, &args, LOCAL_GIT_TIMEOUT) {
+        let warnings = rollback_created_worktree(
+            ctx,
+            &project.project_id,
+            &repo_dir,
+            &target_dir,
+            &branch,
+            &expected_base_sha,
+            &project_wt_root,
+            true,
+        );
+        return if warnings.is_empty() {
+            Err(add_err)
+        } else {
+            Err(M1Error::new(
+                add_err.code(),
+                format!("{} (rollback incomplete: {})", add_err.message(), warnings.join("; ")),
+            ))
+        };
+    }
 
-    let finish = || -> Result<(PathBuf, SessionRecord), M1Error> {
+    let mut rollback_warnings: Vec<String> = Vec::new();
+    let finish = |rollback_warnings: &mut Vec<String>| -> Result<(PathBuf, SessionRecord), M1Error> {
         #[cfg(test)]
         if fail_point == WorktreeCreateSessionFailPoint::AfterWorktreeCreate {
             return Err(M1Error::new(ErrorCode::Internal, "injected failure after worktree create"));
@@ -1090,6 +1220,9 @@ fn worktree_create_session_inner(
         let bind_res: Result<SessionRecord, M1Error> = (|| {
             #[cfg(test)]
             if fail_point == WorktreeCreateSessionFailPoint::AfterSessionCreate {
+                if let Some(hook) = on_before_fail_hook {
+                    hook(&canon, &branch, &created);
+                }
                 return Err(M1Error::new(ErrorCode::Internal, "injected failure after session create"));
             }
             ctx.store.update_session(
@@ -1109,25 +1242,65 @@ fn worktree_create_session_inner(
         match bind_res {
             Ok(bound) => Ok((canon, bound)),
             Err(err) => {
-                let _ = ctx.store.delete_session(&created.session_id);
+                match ctx.store.delete_session_if_unmodified(&created.session_id, created.version) {
+                    Ok(true) => {}
+                    Ok(false) => rollback_warnings.push(format!(
+                        "session {:?} was concurrently modified; skipped destructive delete",
+                        created.session_id
+                    )),
+                    Err(del_err) => rollback_warnings.push(format!(
+                        "failed to roll back session {:?}: {del_err}",
+                        created.session_id
+                    )),
+                }
                 Err(err)
             }
         }
     };
 
-    let (canon, bound_session) = match finish() {
+    let (canon, bound_session) = match finish(&mut rollback_warnings) {
         Ok(pair) => pair,
         Err(err) => {
-            rollback_created_worktree(&repo_dir, &target_dir, &branch, &project_wt_root);
-            return Err(err);
+            rollback_warnings.extend(rollback_created_worktree(
+                ctx,
+                &project.project_id,
+                &repo_dir,
+                &target_dir,
+                &branch,
+                &expected_base_sha,
+                &project_wt_root,
+                false,
+            ));
+            return if rollback_warnings.is_empty() {
+                Err(err)
+            } else {
+                Err(M1Error::new(
+                    err.code(),
+                    format!("{} (rollback incomplete: {})", err.message(), rollback_warnings.join("; ")),
+                ))
+            };
         }
     };
 
     let canon_str = canon.display().to_string();
     let git = inspect_git_snapshot(&canon);
-    let worktree = list_project_worktrees(ctx, &project, true)?
-        .into_iter()
-        .find(|w| w.path == canon_str)
+    let listed = {
+        #[cfg(test)]
+        {
+            if fail_point == WorktreeCreateSessionFailPoint::AfterBindListWorktrees {
+                Err(M1Error::new(ErrorCode::Internal, "injected worktree list failure after bind"))
+            } else {
+                list_project_worktrees(ctx, &project, true)
+            }
+        }
+        #[cfg(not(test))]
+        {
+            list_project_worktrees(ctx, &project, true)
+        }
+    };
+    let worktree = listed
+        .ok()
+        .and_then(|list| list.into_iter().find(|w| w.path == canon_str))
         .unwrap_or(WorktreeEntry {
             path: canon_str.clone(),
             head_sha: git.head_sha.clone(),
@@ -3476,9 +3649,11 @@ mod tests {
                 title: Some("Rollback 1".into()),
             },
             WorktreeCreateSessionFailPoint::AfterWorktreeCreate,
+            None,
         )
         .unwrap_err();
         assert!(err1.message().contains("injected failure after worktree create"));
+        assert!(!err1.message().contains("rollback incomplete"));
         assert_eq!(h.store.list_sessions(Some(&h.project_id), true).unwrap().len(), initial_sessions);
         assert!(
             !ref_exists(&h.repo_dir, "refs/heads/feat/rollback-step1").unwrap(),
@@ -3497,9 +3672,11 @@ mod tests {
                 title: Some("Rollback 2".into()),
             },
             WorktreeCreateSessionFailPoint::AfterSessionCreate,
+            None,
         )
         .unwrap_err();
         assert!(err2.message().contains("injected failure after session create"));
+        assert!(!err2.message().contains("rollback incomplete"));
         assert_eq!(
             h.store.list_sessions(Some(&h.project_id), true).unwrap().len(),
             initial_sessions,
@@ -3512,7 +3689,115 @@ mod tests {
         let list2 = h.call("v2.git.worktree.list", json!({ "project_id": h.project_id })).unwrap();
         assert_eq!(list2["worktrees"].as_array().unwrap().len(), 1, "no orphan worktree after step 2 rollback");
 
-        // 3. Happy path creates and binds both atomically.
+        // 3. Partial git worktree add failure (failing post-checkout hook) must still roll back worktree & branch.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let hook_path = h.repo_dir.join(".git/hooks/post-checkout");
+            fs::write(&hook_path, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let hook_err = h
+                .call(
+                    "v2.git.worktree.create_session",
+                    json!({
+                        "project_id": h.project_id,
+                        "branch_name": "feat/partial-hook-fail",
+                        "title": "Hook Fail",
+                    }),
+                )
+                .unwrap_err();
+            let _ = fs::remove_file(&hook_path);
+            assert!(!hook_err.message().contains("rollback incomplete"), "unexpected rollback warning: {hook_err}");
+            assert!(
+                !ref_exists(&h.repo_dir, "refs/heads/feat/partial-hook-fail").unwrap(),
+                "branch created before hook failure must be rolled back"
+            );
+            let list_hook = h.call("v2.git.worktree.list", json!({ "project_id": h.project_id })).unwrap();
+            assert_eq!(list_hook["worktrees"].as_array().unwrap().len(), 1, "partial worktree must be rolled back");
+            assert_eq!(h.store.list_sessions(Some(&h.project_id), true).unwrap().len(), initial_sessions);
+        }
+
+        // 4. Ownership-safe rollback MUST NOT destroy concurrently modified session, advanced branch, or dirty worktree,
+        //    and MUST surface rollback warnings instead of silently ignoring them.
+        let modified_sid = std::cell::RefCell::new(String::new());
+        let hook = |wt_dir: &Path, branch: &str, created_sess: &SessionRecord| {
+            *modified_sid.borrow_mut() = created_sess.session_id.clone();
+            // Concurrently modify session (bumps version).
+            h.store
+                .update_session(
+                    &created_sess.session_id,
+                    UpdateSessionInput {
+                        title: Some("Concurrently Edited".into()),
+                        status: None,
+                        branch_name: PatchField::Missing,
+                        worktree_path: PatchField::Missing,
+                        archived: None,
+                        expected_version: Some(created_sess.version),
+                        touch_turn: false,
+                    },
+                )
+                .unwrap();
+            // Concurrently commit on the branch and leave an untracked user file in the worktree.
+            fs::write(wt_dir.join("user-commit.txt"), "important\n").unwrap();
+            git_ok(wt_dir, &["add", "user-commit.txt"]);
+            git_ok(wt_dir, &["commit", "-m", "concurrent user commit"]);
+            fs::write(wt_dir.join("untracked-draft.txt"), "keep me\n").unwrap();
+            assert_eq!(branch, "feat/concurrent-owned");
+        };
+        let err_conc = worktree_create_session_inner(
+            &ctx,
+            WorktreeCreateSessionArgs {
+                project_id: h.project_id.clone(),
+                branch_name: "feat/concurrent-owned".into(),
+                base_ref: None,
+                title: Some("Concurrent".into()),
+            },
+            WorktreeCreateSessionFailPoint::AfterSessionCreate,
+            Some(&hook),
+        )
+        .unwrap_err();
+        assert!(
+            err_conc.message().contains("rollback incomplete"),
+            "cleanup refusals/failures must be surfaced, got: {err_conc}"
+        );
+        // Modified session MUST still exist!
+        let preserved_sess = h.store.get_session(&modified_sid.borrow()).unwrap();
+        assert_eq!(preserved_sess.title, "Concurrently Edited");
+        // Advanced branch MUST still exist!
+        assert!(
+            ref_exists(&h.repo_dir, "refs/heads/feat/concurrent-owned").unwrap(),
+            "branch with concurrent commit must be preserved"
+        );
+        // Dirty worktree MUST still exist!
+        let list_conc = h.call("v2.git.worktree.list", json!({ "project_id": h.project_id })).unwrap();
+        assert_eq!(list_conc["worktrees"].as_array().unwrap().len(), 2, "dirty worktree must be preserved");
+
+        // 5. Post-binding worktree listing failure MUST NOT fail committed creation or suppress events.
+        let mut rx = h.events.subscribe();
+        let after_bind_ok = worktree_create_session_inner(
+            &ctx,
+            WorktreeCreateSessionArgs {
+                project_id: h.project_id.clone(),
+                branch_name: "feat/post-bind-list-err".into(),
+                base_ref: None,
+                title: Some("Post Bind Fallback".into()),
+            },
+            WorktreeCreateSessionFailPoint::AfterBindListWorktrees,
+            None,
+        )
+        .unwrap();
+        assert_eq!(after_bind_ok["session"]["title"], "Post Bind Fallback");
+        assert_eq!(after_bind_ok["worktree"]["branch"], "feat/post-bind-list-err");
+        assert_eq!(after_bind_ok["session"]["worktree_path"], after_bind_ok["worktree"]["path"]);
+        let mut seen_events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            seen_events.push(ev.kind);
+        }
+        assert!(seen_events.iter().any(|e| e == "session.changed"), "session.changed must be emitted");
+        assert!(seen_events.iter().any(|e| e == "git.changed"), "git.changed must be emitted");
+
+        // 6. Happy path creates and binds both atomically.
         let created = h
             .call(
                 "v2.git.worktree.create_session",
@@ -3527,6 +3812,5 @@ mod tests {
         assert_eq!(created["session"]["title"], "Atomic Chat");
         assert_eq!(created["session"]["branch_name"], "feat/atomic-ok");
         assert_eq!(created["session"]["worktree_path"], wt_path);
-        assert_eq!(h.store.list_sessions(Some(&h.project_id), true).unwrap().len(), initial_sessions + 1);
     }
 }
