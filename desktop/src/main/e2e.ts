@@ -4963,7 +4963,7 @@ async function checkAutoUpdater(): Promise<void> {
   }
 
   // 4. Full live local HTTP update feed + redirect downgrade rejection + 5-step install order
-  const artifactBody = Buffer.from("wovra-e2e-update-zip-payload-0.3.2-" + "x".repeat(4096));
+  const artifactBody = Buffer.from("wovra-e2e-update-zip-payload-0.3.3-" + "x".repeat(4096));
   const goodSha512 = createHash("sha512").update(artifactBody).digest("base64");
   let serveTampered = false;
   let serveSameVersion = false;
@@ -4976,8 +4976,8 @@ async function checkAutoUpdater(): Promise<void> {
     }
     if (req.url === manifestFile) {
       const yml = [
-        `version: ${serveSameVersion ? "0.3.1" : "0.3.2"}`,
-        "path: Wovra-0.3.2-arm64-mac.zip",
+        `version: ${serveSameVersion ? "0.3.2" : "0.3.3"}`,
+        "path: Wovra-0.3.3-arm64-mac.zip",
         `sha512: ${serveTampered ? "badsha512==" : goodSha512}`,
         "releaseDate: '2026-12-27T00:00:00.000Z'",
         "releaseNotes: 'Auto-updater E2E release'",
@@ -4986,7 +4986,7 @@ async function checkAutoUpdater(): Promise<void> {
       res.end(yml);
       return;
     }
-    if (req.url === "/Wovra-0.3.2-arm64-mac.zip") {
+    if (req.url === "/Wovra-0.3.3-arm64-mac.zip") {
       res.writeHead(200, {
         "content-type": "application/zip",
         "content-length": String(artifactBody.length),
@@ -5102,8 +5102,8 @@ async function checkAutoUpdater(): Promise<void> {
     );
     await closeSettings(page);
     check(
-      "updater ui (P2 #4): newer check finds v0.3.2 and clears stale '已是最新版本' notice",
-      (await page.text('[data-host="update-status"]')).includes("0.3.2") &&
+      "updater ui (P2 #4): newer check finds v0.3.3 and clears stale '已是最新版本' notice",
+      (await page.text('[data-host="update-status"]')).includes("0.3.3") &&
         (await page.count('[data-toast="notice"]')) === 0
     );
 
