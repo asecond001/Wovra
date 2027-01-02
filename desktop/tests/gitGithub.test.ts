@@ -14,10 +14,12 @@ import {
 import {
   appendReferenceToDraft,
   buildGitPushConfirm,
+  buildPrCreatePushConfirm,
   buildPrMergeConfirm,
   buildWorktreeRemoveConfirm,
   checkRunStatusTone,
   checksSummaryView,
+  describeGitError,
   filterBranches,
   formatAheadBehind,
   formatIssueReference,
@@ -39,8 +41,10 @@ const sampleWt = (over: Partial<V2GitWorktree> = {}): V2GitWorktree => ({
   prunable: false,
   is_main: false,
   is_managed: true,
+  is_team: false,
   dirty: false,
   dirty_count: 0,
+  dirty_unknown: false,
   linked_session_ids: [],
   ...over,
 });
@@ -53,6 +57,7 @@ const samplePr = (over: Partial<V2GithubPrSummary> = {}): V2GithubPrSummary => (
   is_draft: false,
   base_ref: "main",
   head_ref: "feat/worktrees",
+  head_sha: "b".repeat(40),
   mergeable: "MERGEABLE",
   review_decision: "APPROVED",
   author: "alice",
@@ -73,7 +78,7 @@ test("validateBranchNameInput accepts valid branch names and rejects unsafe refs
   assert.notEqual(validateBranchNameInput("a//b"), null);
 });
 
-test("worktree removal confirmation includes exact path, branch, dirty count, and linked sessions", () => {
+test("worktree removal confirmation includes exact path, branch, dirty count, dirty_unknown, and linked sessions", () => {
   const dirtyWt = sampleWt({
     dirty: true,
     dirty_count: 4,
@@ -89,12 +94,16 @@ test("worktree removal confirmation includes exact path, branch, dirty count, an
   assert.ok(joined.includes("2 个"));
   assert.ok(joined.includes("同时删除本地分支 feat/login"));
 
+  const unknownConfirm = buildWorktreeRemoveConfirm(sampleWt({ dirty_unknown: true }), false);
+  assert.equal(unknownConfirm.requiresForce, true);
+  assert.ok(unknownConfirm.lines.some((l) => l.includes("未能确认状态")));
+
   const cleanConfirm = buildWorktreeRemoveConfirm(sampleWt(), false);
   assert.equal(cleanConfirm.requiresForce, false);
   assert.ok(cleanConfirm.lines.some((l) => l.includes("0 项")));
 });
 
-test("git push confirmation names exact repo, branch, remote, and upstream behavior", () => {
+test("git push and PR-create-with-push confirmations name exact targets and consequences", () => {
   const confirm = buildGitPushConfirm({
     projectName: "asecond001/Wovra",
     branch: "feat/worktrees",
@@ -107,10 +116,25 @@ test("git push confirmation names exact repo, branch, remote, and upstream behav
   assert.ok(joined.includes("feat/worktrees → origin/feat/worktrees"));
   assert.ok(joined.includes("2 个"));
   assert.ok(joined.includes("自动创建远程跟踪分支"));
+
+  const prPush = buildPrCreatePushConfirm({
+    repoSlug: "asecond001/Wovra",
+    branch: "feat/worktrees",
+    base: "main",
+    title: "Add worktree support",
+    draft: true,
+  });
+  const prJoined = prPush.lines.join("\n");
+  assert.ok(prJoined.includes("asecond001/Wovra"));
+  assert.ok(prJoined.includes("feat/worktrees → origin/feat/worktrees"));
+  assert.ok(prJoined.includes("feat/worktrees → main"));
+  assert.ok(prJoined.includes("Add worktree support"));
+  assert.ok(prJoined.includes("草稿 PR"));
 });
 
-test("PR merge confirmation names repo, PR number, branches, method, and failed check warning", () => {
+test("PR merge confirmation names repo, PR number, head_sha, branches, method, and failed check warning", () => {
   const pr = samplePr({
+    head_sha: "deadbeef1234567890abcdef1234567890abcdef",
     checks_summary: { total: 3, passed: 2, failed: 1, pending: 0 },
   });
   const confirm = buildPrMergeConfirm({
@@ -123,9 +147,25 @@ test("PR merge confirmation names repo, PR number, branches, method, and failed 
   assert.ok(joined.includes("asecond001/Wovra"));
   assert.ok(joined.includes("#42 Add Git Worktree support"));
   assert.ok(joined.includes("feat/worktrees → main"));
+  assert.ok(joined.includes("deadbee"));
   assert.ok(joined.includes(mergeMethodLabel("squash")));
   assert.ok(joined.includes("1 项检查未通过"));
   assert.ok(joined.includes("删除远程分支 feat/worktrees"));
+});
+
+test("describeGitError maps internal error codes to concise Chinese summaries while keeping detail", () => {
+  const active = describeGitError("ERR_SESSION_TURN_ACTIVE: session s1 has an active turn");
+  assert.ok(active.summary.includes("正在执行任务"));
+  assert.ok(active.detail.includes("ERR_SESSION_TURN_ACTIVE"));
+
+  const team = describeGitError("ERR_WORKTREE_TEAM_OWNED: owned by team");
+  assert.ok(team.summary.includes("协同任务"));
+
+  const locked = describeGitError("ERR_WORKTREE_LOCKED: worktree is locked");
+  assert.ok(locked.summary.includes("已锁定"));
+
+  const mismatch = describeGitError("ERR_PR_HEAD_MISMATCH: expected aaaa");
+  assert.ok(mismatch.summary.includes("新提交"));
 });
 
 test("formatting helpers for PR states, reviews, checks, ahead/behind, and issue quotes", () => {
@@ -147,17 +187,36 @@ test("formatting helpers for PR states, reviews, checks, ahead/behind, and issue
   const ref = formatIssueReference({ number: 7, title: "  Support PR checkout  " });
   assert.equal(ref, "#7 Support PR checkout");
   assert.equal(appendReferenceToDraft("", ref), "#7 Support PR checkout");
-  assert.equal(appendReferenceToDraft("先看下这个问题", ref), "先看下这个问题\n#7 Support PR checkout");
+  assert.equal(
+    appendReferenceToDraft("先看下这个问题", ref),
+    "先看下这个问题\n#7 Support PR checkout"
+  );
 
   const branches: V2GitBranch[] = [
-    { name: "main", is_remote: false, is_current: true, upstream: "origin/main", ahead: 0, behind: 0, worktree_path: null },
-    { name: "feat/github", is_remote: false, is_current: false, upstream: null, ahead: 0, behind: 0, worktree_path: null },
+    {
+      name: "main",
+      is_remote: false,
+      is_current: true,
+      upstream: "origin/main",
+      ahead: 0,
+      behind: 0,
+      worktree_path: null,
+    },
+    {
+      name: "feat/github",
+      is_remote: false,
+      is_current: false,
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      worktree_path: null,
+    },
   ];
   assert.equal(filterBranches(branches, "git").length, 1);
   assert.equal(filterBranches(branches, "").length, 2);
 });
 
-test("IPC validators enforce strict Git/GitHub schemas and github.com-only external URLs", () => {
+test("IPC validators enforce strict Git/GitHub schemas, head_sha, and github.com-only external URLs", () => {
   assert.deepEqual(
     v2GitWorktreeCreate({ project_id: "proj-1", branch_name: "feat/wt", create_branch: true }),
     { project_id: "proj-1", branch_name: "feat/wt", create_branch: true }
@@ -179,6 +238,23 @@ test("IPC validators enforce strict Git/GitHub schemas and github.com-only exter
   );
   assert.throws(() =>
     v2GithubPrMerge({ project_id: "proj-1", number: 10, method: "force" })
+  );
+  assert.throws(() =>
+    v2GithubPrMerge({ project_id: "proj-1", number: 10, method: "squash", head_sha: "not-a-sha" })
+  );
+  assert.deepEqual(
+    v2GithubPrMerge({
+      project_id: "proj-1",
+      number: 10,
+      method: "squash",
+      head_sha: "ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+    }),
+    {
+      project_id: "proj-1",
+      number: 10,
+      method: "squash",
+      head_sha: "abcdef1234567890abcdef1234567890abcdef12",
+    }
   );
   assert.deepEqual(
     v2GithubPrCreate({ project_id: "proj-1", title: "My PR", draft: true }),

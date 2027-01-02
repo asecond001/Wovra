@@ -2285,8 +2285,10 @@ export interface V2GitWorktree {
   prunable: boolean;
   is_main: boolean;
   is_managed: boolean;
+  is_team: boolean;
   dirty: boolean;
   dirty_count: number;
+  dirty_unknown: boolean;
   linked_session_ids: string[];
 }
 
@@ -2422,6 +2424,7 @@ export interface V2GithubPrSummary {
   is_draft: boolean;
   base_ref: string;
   head_ref: string;
+  head_sha: string | null;
   mergeable: string;
   review_decision: string | null;
   author: string | null;
@@ -2485,6 +2488,7 @@ export interface V2GithubPrMergeInput {
   number: number;
   method: V2GithubMergeMethod;
   delete_branch?: boolean;
+  head_sha?: string;
 }
 
 export interface V2GithubPrMergeResult {

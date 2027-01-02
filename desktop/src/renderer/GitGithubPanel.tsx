@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   V2GitBranch,
   V2GitSnapshot,
@@ -15,10 +15,12 @@ import type {
 import { errorText } from "./errors";
 import {
   buildGitPushConfirm,
+  buildPrCreatePushConfirm,
   buildPrMergeConfirm,
   buildWorktreeRemoveConfirm,
   checkRunStatusTone,
   checksSummaryView,
+  describeGitError,
   findCurrentBranchInfo,
   formatAheadBehind,
   formatIssueReference,
@@ -28,6 +30,7 @@ import {
   shortWorktreeLabel,
   validateBranchNameInput,
   type GitPushConfirm,
+  type PrCreatePushConfirm,
   type PrMergeConfirm,
   type WorktreeRemoveConfirm,
 } from "./gitGithubState";
@@ -41,19 +44,29 @@ export function GitGithubPanel({
   onWorkspaceChanged,
   onCreateSessionInWorktree,
   onInsertReference,
-  onStatus,
 }: {
   project: V2Project | null;
   session: V2Session | null;
   git: V2GitSnapshot | null;
   gitEventSeq?: number;
   onWorkspaceChanged: () => Promise<void> | void;
-  onCreateSessionInWorktree: (projectId: string, worktreePath: string, branchName: string | null) => Promise<void>;
+  onCreateSessionInWorktree: (
+    projectId: string,
+    worktreePath: string,
+    branchName: string | null
+  ) => Promise<void>;
   onInsertReference: (text: string) => void;
-  onStatus: (text: string, level: "error" | "notice") => void;
+  onStatus?: (text: string, level: "error" | "notice") => void;
 }) {
   const projectId = project?.project_id ?? null;
   const sessionId = session?.session_id;
+  const scopeKey = `${projectId ?? ""}:${sessionId ?? ""}`;
+
+  // Monotonic request sequence refs scoped to `(projectId, sessionId)` to discard stale responses.
+  const scopeKeyRef = useRef(scopeKey);
+  const gitReqSeqRef = useRef(0);
+  const ghReqSeqRef = useRef(0);
+  const checksReqSeqRef = useRef(0);
 
   const [worktrees, setWorktrees] = useState<V2GitWorktree[]>([]);
   const [branches, setBranches] = useState<V2GitBranch[]>([]);
@@ -86,6 +99,7 @@ export function GitGithubPanel({
   const [prBase, setPrBase] = useState("");
   const [prDraft, setPrDraft] = useState(false);
   const [prPushFirst, setPrPushFirst] = useState(true);
+  const [prCreatePushConfirm, setPrCreatePushConfirm] = useState<PrCreatePushConfirm | null>(null);
 
   const [mergeConfirm, setMergeConfirm] = useState<PrMergeConfirm | null>(null);
   const [mergeMethod, setMergeMethod] = useState<V2GithubMergeMethod>("squash");
@@ -103,8 +117,34 @@ export function GitGithubPanel({
   const prTitleIme = useIme();
   const prBodyIme = useIme();
 
+  // Immediately clear stale data & invalidate in-flight requests on scope change.
+  useEffect(() => {
+    scopeKeyRef.current = scopeKey;
+    gitReqSeqRef.current += 1;
+    ghReqSeqRef.current += 1;
+    checksReqSeqRef.current += 1;
+    setWorktrees([]);
+    setBranches([]);
+    setCurrentBranch(null);
+    setGhStatus(null);
+    setPrs([]);
+    setIssues([]);
+    setError(null);
+    setPushConfirm(null);
+    setWtRemoveConfirm(null);
+    setMergeConfirm(null);
+    setPrCreatePushConfirm(null);
+    setChecksOpenForPr(null);
+    setChecksData(null);
+    setLoading(false);
+    setGhLoading(false);
+    setChecksLoading(false);
+  }, [scopeKey]);
+
   const loadGitData = useCallback(async () => {
     if (!projectId) return;
+    const seq = ++gitReqSeqRef.current;
+    const reqScope = scopeKey;
     setLoading(true);
     setError(null);
     try {
@@ -112,31 +152,39 @@ export function GitGithubPanel({
         window.wovra.v2GitWorktreeList(projectId),
         window.wovra.v2GitBranches(projectId, sessionId),
       ]);
+      if (gitReqSeqRef.current !== seq || scopeKeyRef.current !== reqScope) return;
       setWorktrees(wtRes.worktrees);
       setBranches(brRes.branches);
       setCurrentBranch(brRes.current);
     } catch (err) {
+      if (gitReqSeqRef.current !== seq || scopeKeyRef.current !== reqScope) return;
       setError(errorText(err));
     } finally {
-      setLoading(false);
+      if (gitReqSeqRef.current === seq && scopeKeyRef.current === reqScope) {
+        setLoading(false);
+      }
     }
-  }, [projectId, sessionId]);
+  }, [projectId, sessionId, scopeKey]);
 
   const loadGithubData = useCallback(async () => {
     if (!projectId) return;
+    const seq = ++ghReqSeqRef.current;
+    const reqScope = scopeKey;
     setGhLoading(true);
     try {
       const st = await window.wovra.v2GithubStatus(projectId, sessionId);
+      if (ghReqSeqRef.current !== seq || scopeKeyRef.current !== reqScope) return;
       setGhStatus(st);
       if (st.gh_installed && st.gh_authenticated && st.repo_slug) {
         const [prRes, issueRes] = await Promise.all([
-          window.wovra.v2GithubPrList({ project_id: projectId, state: "open", limit: 30 }).catch(
-            () => ({ project_id: projectId, repo_slug: st.repo_slug, prs: [] })
-          ),
-          window.wovra.v2GithubIssueList({ project_id: projectId, state: "open", limit: 30 }).catch(
-            () => ({ project_id: projectId, repo_slug: st.repo_slug, issues: [] })
-          ),
+          window.wovra
+            .v2GithubPrList({ project_id: projectId, state: "open", limit: 30 })
+            .catch(() => ({ project_id: projectId, repo_slug: st.repo_slug, prs: [] })),
+          window.wovra
+            .v2GithubIssueList({ project_id: projectId, state: "open", limit: 30 })
+            .catch(() => ({ project_id: projectId, repo_slug: st.repo_slug, issues: [] })),
         ]);
+        if (ghReqSeqRef.current !== seq || scopeKeyRef.current !== reqScope) return;
         setPrs(prRes.prs);
         setIssues(issueRes.issues);
       } else {
@@ -144,20 +192,18 @@ export function GitGithubPanel({
         setIssues([]);
       }
     } catch {
+      if (ghReqSeqRef.current !== seq || scopeKeyRef.current !== reqScope) return;
       setGhStatus(null);
       setPrs([]);
       setIssues([]);
     } finally {
-      setGhLoading(false);
+      if (ghReqSeqRef.current === seq && scopeKeyRef.current === reqScope) {
+        setGhLoading(false);
+      }
     }
-  }, [projectId, sessionId]);
+  }, [projectId, sessionId, scopeKey]);
 
   useEffect(() => {
-    setPushConfirm(null);
-    setWtRemoveConfirm(null);
-    setMergeConfirm(null);
-    setChecksOpenForPr(null);
-    setChecksData(null);
     void loadGitData();
     void loadGithubData();
   }, [loadGitData, loadGithubData, gitEventSeq]);
@@ -175,11 +221,23 @@ export function GitGithubPanel({
     (git?.total_changed_count ?? git?.changed_files.length ?? 0) +
     (git?.total_untracked_count ?? git?.untracked_files?.length ?? 0);
 
+  // Enforce AGENTS.md: at most ONE primary button visible per view at any time.
+  const anyConfirmOpen = Boolean(
+    pushConfirm || wtRemoveConfirm || mergeConfirm || prCreatePushConfirm
+  );
+  const primarySlot: "confirm" | "new_wt" | "create_pr" | "commit" = anyConfirmOpen
+    ? "confirm"
+    : showCreatePr
+      ? "create_pr"
+      : showNewWt
+        ? "new_wt"
+        : "commit";
+
   const openExternal = async (url: string) => {
     try {
       await window.wovra.v2OpenExternalUrl(url);
     } catch (err) {
-      onStatus(errorText(err), "error");
+      setError(errorText(err));
     }
   };
 
@@ -190,14 +248,13 @@ export function GitGithubPanel({
     setBusy(true);
     setError(null);
     try {
-      const res = await window.wovra.v2GitCommit({
+      await window.wovra.v2GitCommit({
         project_id: projectId,
         ...(sessionId ? { session_id: sessionId } : {}),
         message: msg,
         stage_all: stageAll,
       });
       setCommitMsg("");
-      onStatus(`已提交 ${res.commit_sha.slice(0, 7)}`, "notice");
       await loadGitData();
       await onWorkspaceChanged();
     } catch (err) {
@@ -209,6 +266,9 @@ export function GitGithubPanel({
 
   const requestPush = () => {
     if (!project || !activeBranchName) return;
+    setWtRemoveConfirm(null);
+    setMergeConfirm(null);
+    setPrCreatePushConfirm(null);
     setPushConfirm(
       buildGitPushConfirm({
         projectName: ghStatus?.repo_slug ?? project.name,
@@ -231,7 +291,6 @@ export function GitGithubPanel({
         set_upstream: pushConfirm.setUpstream,
       });
       setPushConfirm(null);
-      onStatus(`已推送 ${pushConfirm.branch}`, "notice");
       await loadGitData();
       await loadGithubData();
       await onWorkspaceChanged();
@@ -248,7 +307,6 @@ export function GitGithubPanel({
     setError(null);
     try {
       await window.wovra.v2GitPull(projectId, sessionId);
-      onStatus("已拉取最新变更", "notice");
       await loadGitData();
       await onWorkspaceChanged();
     } catch (err) {
@@ -288,7 +346,7 @@ export function GitGithubPanel({
   };
 
   const handleBindWorktree = async (wt: V2GitWorktree) => {
-    if (!sessionId || busy) return;
+    if (!sessionId || busy || wt.is_team) return;
     setBusy(true);
     setError(null);
     try {
@@ -324,12 +382,12 @@ export function GitGithubPanel({
     }
   };
 
-  const handleCreatePr = async () => {
+  const executeCreatePr = async () => {
     if (!projectId || busy || !prTitle.trim()) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await window.wovra.v2GithubPrCreate({
+      await window.wovra.v2GithubPrCreate({
         project_id: projectId,
         ...(sessionId ? { session_id: sessionId } : {}),
         title: prTitle.trim(),
@@ -341,8 +399,8 @@ export function GitGithubPanel({
       setPrTitle("");
       setPrBody("");
       setPrDraft(false);
+      setPrCreatePushConfirm(null);
       setShowCreatePr(false);
-      onStatus(res.pr ? `已创建 PR #${res.pr.number}` : "已创建 PR", "notice");
       await loadGithubData();
       await loadGitData();
     } catch (err) {
@@ -352,7 +410,30 @@ export function GitGithubPanel({
     }
   };
 
+  const requestCreatePr = () => {
+    if (!prTitle.trim() || busy) return;
+    if (prPushFirst) {
+      setPushConfirm(null);
+      setWtRemoveConfirm(null);
+      setMergeConfirm(null);
+      setPrCreatePushConfirm(
+        buildPrCreatePushConfirm({
+          repoSlug: ghStatus?.repo_slug ?? project?.name ?? "当前仓库",
+          branch: activeBranchName ?? "当前分支",
+          base: prBase || project?.default_branch || "默认分支",
+          title: prTitle,
+          draft: prDraft,
+        })
+      );
+      return;
+    }
+    void executeCreatePr();
+  };
+
   const openMergeConfirm = (pr: V2GithubPrSummary) => {
+    setPushConfirm(null);
+    setWtRemoveConfirm(null);
+    setPrCreatePushConfirm(null);
     setMergeMethod("squash");
     setMergeDeleteBranch(false);
     setMergeConfirm(
@@ -375,8 +456,8 @@ export function GitGithubPanel({
         number: mergeConfirm.pr.number,
         method: mergeMethod,
         delete_branch: mergeDeleteBranch,
+        ...(mergeConfirm.pr.head_sha ? { head_sha: mergeConfirm.pr.head_sha } : {}),
       });
-      onStatus(`已合并 PR #${mergeConfirm.pr.number}`, "notice");
       setMergeConfirm(null);
       await loadGithubData();
       await loadGitData();
@@ -399,7 +480,6 @@ export function GitGithubPanel({
         as_worktree: true,
         ...(sessionId ? { session_id: sessionId } : {}),
       });
-      onStatus(`已检出 PR #${pr.number} 到 Worktree`, "notice");
       await loadGitData();
       await loadGithubData();
       await onWorkspaceChanged();
@@ -416,11 +496,16 @@ export function GitGithubPanel({
   const toggleChecks = async (prNumber: number) => {
     if (!projectId) return;
     if (checksOpenForPr === prNumber) {
+      checksReqSeqRef.current += 1;
       setChecksOpenForPr(null);
       setChecksData(null);
+      setChecksLoading(false);
       return;
     }
+    const seq = ++checksReqSeqRef.current;
+    const reqScope = scopeKey;
     setChecksOpenForPr(prNumber);
+    setChecksData(null);
     setChecksLoading(true);
     try {
       const res = await window.wovra.v2GithubChecks({
@@ -428,12 +513,16 @@ export function GitGithubPanel({
         pr_number: prNumber,
         ...(sessionId ? { session_id: sessionId } : {}),
       });
+      if (checksReqSeqRef.current !== seq || scopeKeyRef.current !== reqScope) return;
       setChecksData({ summary: res.summary, checks: res.checks });
     } catch (err) {
-      onStatus(errorText(err), "error");
+      if (checksReqSeqRef.current !== seq || scopeKeyRef.current !== reqScope) return;
+      setError(errorText(err));
       setChecksOpenForPr(null);
     } finally {
-      setChecksLoading(false);
+      if (checksReqSeqRef.current === seq && scopeKeyRef.current === reqScope) {
+        setChecksLoading(false);
+      }
     }
   };
 
@@ -446,13 +535,32 @@ export function GitGithubPanel({
   }
 
   const activeWtPath = session?.worktree_path ?? null;
+  const parsedError = error ? describeGitError(error) : null;
 
   return (
     <div className="wv wv-scroll git-panel" data-git-github-panel="true">
-      {error && (
-        <div className="git-confirm-box" data-tone="danger" role="alert" style={{ marginTop: 0, marginBottom: 10 }}>
-          <span>{error}</span>
+      {parsedError && (
+        <div className="git-confirm-box" data-tone="danger" role="alert">
+          <span>{parsedError.summary}</span>
+          {parsedError.detail !== parsedError.summary && (
+            <details className="git-error-details">
+              <summary>详情</summary>
+              <pre>{parsedError.detail}</pre>
+            </details>
+          )}
           <div className="wv-actions">
+            <button
+              type="button"
+              className="wv-btn wv-sm"
+              disabled={loading || ghLoading || busy}
+              onClick={() => {
+                setError(null);
+                void loadGitData();
+                void loadGithubData();
+              }}
+            >
+              重试
+            </button>
             <button type="button" className="wv-btn wv-sm" onClick={() => setError(null)}>
               关闭
             </button>
@@ -481,9 +589,17 @@ export function GitGithubPanel({
         <div className="git-head-row">
           <span className="git-branch-chip">
             <span>{activeBranchName ?? "无分支"}</span>
-            {activeWtPath && <span className="wv-pill" data-tone="run">Worktree</span>}
+            {activeWtPath && (
+              <span className="wv-pill" data-tone="run">
+                工作树
+              </span>
+            )}
           </span>
-          {changedCount > 0 && <span className="wv-pill" data-tone="warn">{changedCount} 变更</span>}
+          {changedCount > 0 && (
+            <span className="wv-pill" data-tone="warn">
+              {changedCount} 变更
+            </span>
+          )}
         </div>
 
         <input
@@ -516,7 +632,7 @@ export function GitGithubPanel({
         <div className="wv-actions">
           <button
             type="button"
-            className="wv-btn wv-primary wv-sm"
+            className={`wv-btn wv-sm${primarySlot === "commit" ? " wv-primary" : ""}`}
             data-action="git-commit"
             disabled={busy || !commitMsg.trim()}
             onClick={() => void handleCommit()}
@@ -576,16 +692,19 @@ export function GitGithubPanel({
 
       {/* Section 2: Worktrees */}
       <div className="wv-sec">
-        <h3>Worktrees</h3>
+        <h3>工作树</h3>
         <span className="wv-count">{worktrees.length}</span>
         <button
           type="button"
           className="wv-btn wv-sm"
           data-action="panel-new-worktree"
           disabled={busy}
-          onClick={() => setShowNewWt((v) => !v)}
+          onClick={() => {
+            setShowNewWt((v) => !v);
+            setShowCreatePr(false);
+          }}
         >
-          {showNewWt ? "收起" : "新建 Worktree"}
+          {showNewWt ? "收起" : "新建工作树"}
         </button>
       </div>
 
@@ -614,7 +733,7 @@ export function GitGithubPanel({
               value={newWtBase}
               onChange={(e) => setNewWtBase(e.target.value)}
             >
-              <option value="">基于当前 HEAD</option>
+              <option value="">基于当前分支</option>
               {localBranches.map((b) => (
                 <option key={b.name} value={b.name}>
                   {b.name}
@@ -632,7 +751,7 @@ export function GitGithubPanel({
               </button>
               <button
                 type="button"
-                className="wv-btn wv-primary wv-sm"
+                className={`wv-btn wv-sm${primarySlot === "new_wt" ? " wv-primary" : ""}`}
                 disabled={busy || !newWtBranch.trim()}
                 onClick={() => void handleCreateWorktree()}
               >
@@ -643,8 +762,13 @@ export function GitGithubPanel({
         )}
 
         {wtRemoveConfirm && (
-          <div className="git-confirm-box" data-tone="danger" role="alert" data-panel-wt-remove-confirm="true">
-            <strong>确认删除 Worktree</strong>
+          <div
+            className="git-confirm-box"
+            data-tone="danger"
+            role="alert"
+            data-panel-wt-remove-confirm="true"
+          >
+            <strong>确认删除工作树</strong>
             <ul className="git-confirm-lines">
               {wtRemoveConfirm.lines.map((line, i) => (
                 <li key={i}>{line}</li>
@@ -698,9 +822,23 @@ export function GitGithubPanel({
                 <div className="git-item-top">
                   <div className="git-item-title">{shortWorktreeLabel(wt)}</div>
                   <div className="wv-tags">
-                    {isCurrent && <span className="wv-pill" data-tone="run">当前</span>}
-                    {wt.dirty_count > 0 && (
-                      <span className="wv-pill" data-tone="warn">{wt.dirty_count} 变更</span>
+                    {isCurrent && (
+                      <span className="wv-pill" data-tone="run">
+                        当前
+                      </span>
+                    )}
+                    {wt.is_team && <span className="wv-pill">协同</span>}
+                    {wt.locked && <span className="wv-pill">已锁定</span>}
+                    {wt.dirty_unknown ? (
+                      <span className="wv-pill" data-tone="warn">
+                        状态未知
+                      </span>
+                    ) : (
+                      wt.dirty_count > 0 && (
+                        <span className="wv-pill" data-tone="warn">
+                          {wt.dirty_count} 变更
+                        </span>
+                      )
                     )}
                     {wt.linked_session_ids.length > 0 && (
                       <span className="wv-pill">{wt.linked_session_ids.length} 对话</span>
@@ -709,7 +847,7 @@ export function GitGithubPanel({
                 </div>
                 <div className="wv-sub wv-mono">{wt.path}</div>
                 <div className="wv-actions">
-                  {!isCurrent && sessionId && (
+                  {!isCurrent && sessionId && !wt.is_team && (
                     <button
                       type="button"
                       className="wv-btn wv-sm"
@@ -719,26 +857,31 @@ export function GitGithubPanel({
                       切换
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="wv-btn wv-sm"
-                    disabled={busy}
-                    onClick={() =>
-                      void onCreateSessionInWorktree(
-                        project.project_id,
-                        wt.is_main ? "" : wt.path,
-                        wt.branch
-                      )
-                    }
-                  >
-                    新对话
-                  </button>
-                  {!wt.is_main && (
+                  {!wt.is_team && (
+                    <button
+                      type="button"
+                      className="wv-btn wv-sm"
+                      disabled={busy}
+                      onClick={() =>
+                        void onCreateSessionInWorktree(
+                          project.project_id,
+                          wt.is_main ? "" : wt.path,
+                          wt.branch
+                        )
+                      }
+                    >
+                      新对话
+                    </button>
+                  )}
+                  {!wt.is_main && !wt.is_team && !wt.locked && (
                     <button
                       type="button"
                       className="wv-btn wv-danger wv-sm"
                       disabled={busy}
                       onClick={() => {
+                        setPushConfirm(null);
+                        setMergeConfirm(null);
+                        setPrCreatePushConfirm(null);
                         setWtDeleteBranch(false);
                         setWtRemoveConfirm(buildWorktreeRemoveConfirm(wt, false));
                       }}
@@ -750,7 +893,7 @@ export function GitGithubPanel({
               </div>
             );
           })}
-          {!loading && worktrees.length === 0 && <div className="wv-empty">暂无 Worktree</div>}
+          {!loading && worktrees.length === 0 && <div className="wv-empty">暂无工作树</div>}
         </div>
       </div>
 
@@ -849,7 +992,7 @@ export function GitGithubPanel({
                     {ghStatus.current_pr.state.toUpperCase() === "OPEN" && (
                       <button
                         type="button"
-                        className="wv-btn wv-primary wv-sm"
+                        className="wv-btn wv-sm"
                         data-action="open-pr-merge-confirm"
                         disabled={busy}
                         onClick={() => openMergeConfirm(ghStatus.current_pr!)}
@@ -870,10 +1013,14 @@ export function GitGithubPanel({
                 <div className="wv-actions">
                   <button
                     type="button"
-                    className="wv-btn wv-primary wv-sm"
+                    className="wv-btn wv-sm"
                     data-action="toggle-create-pr"
                     disabled={busy}
-                    onClick={() => setShowCreatePr((v) => !v)}
+                    onClick={() => {
+                      setShowCreatePr((v) => !v);
+                      setShowNewWt(false);
+                      setPrCreatePushConfirm(null);
+                    }}
                   >
                     {showCreatePr ? "收起" : "创建 PR"}
                   </button>
@@ -926,7 +1073,10 @@ export function GitGithubPanel({
                     <input
                       type="checkbox"
                       checked={prPushFirst}
-                      onChange={(e) => setPrPushFirst(e.target.checked)}
+                      onChange={(e) => {
+                        setPrPushFirst(e.target.checked);
+                        setPrCreatePushConfirm(null);
+                      }}
                     />
                     <span>先推送当前分支</span>
                   </label>
@@ -935,26 +1085,68 @@ export function GitGithubPanel({
                       type="button"
                       className="wv-btn wv-sm"
                       disabled={busy}
-                      onClick={() => setShowCreatePr(false)}
+                      onClick={() => {
+                        setShowCreatePr(false);
+                        setPrCreatePushConfirm(null);
+                      }}
                     >
                       取消
                     </button>
                     <button
                       type="button"
-                      className="wv-btn wv-primary wv-sm"
+                      className={`wv-btn wv-sm${primarySlot === "create_pr" ? " wv-primary" : ""}`}
                       data-action="submit-create-pr"
                       disabled={busy || !prTitle.trim()}
-                      onClick={() => void handleCreatePr()}
+                      onClick={requestCreatePr}
                     >
                       提交 PR
                     </button>
                   </div>
+
+                  {prCreatePushConfirm && (
+                    <div
+                      className="git-confirm-box"
+                      role="alert"
+                      data-pr-create-push-confirm="true"
+                    >
+                      <strong>确认推送并创建 PR</strong>
+                      <ul className="git-confirm-lines">
+                        {prCreatePushConfirm.lines.map((line, i) => (
+                          <li key={i}>{line}</li>
+                        ))}
+                      </ul>
+                      <div className="wv-actions">
+                        <button
+                          type="button"
+                          className="wv-btn wv-sm"
+                          disabled={busy}
+                          onClick={() => setPrCreatePushConfirm(null)}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          className="wv-btn wv-primary wv-sm"
+                          data-action="confirm-pr-create-push"
+                          disabled={busy}
+                          onClick={() => void executeCreatePr()}
+                        >
+                          确认推送并创建
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
               {/* Merge PR Safety Confirmation */}
               {mergeConfirm && (
-                <div className="git-confirm-box" data-tone="danger" role="alert" data-pr-merge-confirm="true">
+                <div
+                  className="git-confirm-box"
+                  data-tone="danger"
+                  role="alert"
+                  data-pr-merge-confirm="true"
+                >
                   <strong>确认合并 PR</strong>
                   <ul className="git-confirm-lines">
                     {mergeConfirm.lines.map((line, i) => (
@@ -1024,7 +1216,7 @@ export function GitGithubPanel({
                 </div>
               )}
 
-              {/* Subtabs: PR / Issues */}
+              {/* Subtabs: PR / 议题 */}
               <div className="git-head-row">
                 <div className="git-subtabs" role="tablist">
                   <button
@@ -1043,7 +1235,7 @@ export function GitGithubPanel({
                     className={`git-subtab ${ghTab === "issues" ? "active" : ""}`}
                     onClick={() => setGhTab("issues")}
                   >
-                    Issues ({issues.length})
+                    议题 ({issues.length})
                   </button>
                 </div>
               </div>
@@ -1083,7 +1275,7 @@ export function GitGithubPanel({
                             disabled={busy}
                             onClick={() => void handleCheckoutPrWorktree(pr)}
                           >
-                            检出到 Worktree
+                            检出到工作树
                           </button>
                           <button
                             type="button"
@@ -1115,7 +1307,11 @@ export function GitGithubPanel({
               ) : (
                 <div className="git-item-list">
                   {issues.map((issue) => (
-                    <div key={issue.number} className="git-item-card" data-issue-item={issue.number}>
+                    <div
+                      key={issue.number}
+                      className="git-item-card"
+                      data-issue-item={issue.number}
+                    >
                       <div className="git-item-top">
                         <div className="git-item-title">
                           #{issue.number} {issue.title}
@@ -1150,7 +1346,7 @@ export function GitGithubPanel({
                     </div>
                   ))}
                   {!ghLoading && issues.length === 0 && (
-                    <div className="wv-empty">暂无开放 Issues</div>
+                    <div className="wv-empty">暂无开放议题</div>
                   )}
                 </div>
               )}

@@ -129,6 +129,37 @@ export function appendReferenceToDraft(existing: string, reference: string): str
   return existing.endsWith("\n") ? `${existing}${clean}` : `${existing}\n${clean}`;
 }
 
+/** Translates raw Git / GitHub error messages into concise Simplified Chinese + expandable detail. */
+export function describeGitError(raw: string): { summary: string; detail: string } {
+  const text = raw.trim();
+  const rules: [string, string][] = [
+    ["ERR_SESSION_TURN_ACTIVE", "当前对话正在执行任务，请等待完成后再切换或删除工作树"],
+    ["ERR_WORKTREE_TEAM_OWNED", "该工作树由协同任务占用，不能直接切换或删除"],
+    ["ERR_WORKTREE_LOCKED", "该工作树已锁定，请先解锁后再删除"],
+    ["ERR_WORKTREE_MAIN_FORBIDDEN", "不能删除项目主目录"],
+    ["ERR_WORKTREE_DIRTY_UNKNOWN", "未能读取工作树变更状态，请刷新后重试或选择强制删除"],
+    ["ERR_WORKTREE_DIRTY", "工作树存在未提交变更，如需删除请确认强制删除"],
+    ["ERR_BRANCH_EXISTS", "同名本地分支已存在，请换一个分支名"],
+    ["ERR_BRANCH_NOT_FOUND", "未找到目标分支，请刷新分支列表后重试"],
+    ["ERR_DETACHED_HEAD", "当前处于分离头指针状态，请先切换到分支后再推送"],
+    ["ERR_UNBORN_HEAD", "当前分支还没有提交记录，请先提交后再推送"],
+    ["ERR_PR_HEAD_MISMATCH", "该 PR 已有新提交，请刷新确认后再操作"],
+    ["ERR_GH_NOT_INSTALLED", "未检测到 GitHub CLI"],
+    ["ERR_INVALID_BRANCH", "分支名格式无效"],
+    ["ERR_COMMIT_MESSAGE_EMPTY", "请输入提交说明"],
+    ["ERR_NOT_GIT_REPO", "当前目录不是 Git 仓库"],
+    ["nothing to commit", "没有可提交的变更"],
+    ["non-fast-forward", "远程分支已有新提交，请先拉取后再推送"],
+    ["Not possible to fast-forward", "本地与远程分支已分叉，无法直接快进拉取"],
+  ];
+  for (const [needle, summary] of rules) {
+    if (text.includes(needle)) {
+      return { summary, detail: text };
+    }
+  }
+  return { summary: "操作未能完成，请重试或查看详情", detail: text };
+}
+
 /** Safety Rule #9 confirmation descriptor for removing a worktree. */
 export interface WorktreeRemoveConfirm {
   worktree: V2GitWorktree;
@@ -145,7 +176,9 @@ export function buildWorktreeRemoveConfirm(
     `目标目录：${wt.path}`,
     `分支：${wt.branch ?? "分离头指针"}`,
   ];
-  if (wt.dirty_count > 0) {
+  if (wt.dirty_unknown) {
+    lines.push("未提交变更：未能确认状态，强制删除可能永久丢弃本地改动");
+  } else if (wt.dirty_count > 0) {
     lines.push(`未提交变更：${wt.dirty_count} 项，强制删除将永久丢弃这些本地改动`);
   } else {
     lines.push("未提交变更：0 项");
@@ -159,7 +192,7 @@ export function buildWorktreeRemoveConfirm(
   return {
     worktree: wt,
     deleteBranch,
-    requiresForce: wt.dirty_count > 0,
+    requiresForce: wt.dirty_count > 0 || wt.dirty_unknown,
     lines,
   };
 }
@@ -204,6 +237,42 @@ export function buildGitPushConfirm(params: {
   };
 }
 
+/** Safety Rule #9 confirmation descriptor for creating a PR with auto-push. */
+export interface PrCreatePushConfirm {
+  repoSlug: string;
+  branch: string;
+  base: string;
+  title: string;
+  draft: boolean;
+  lines: string[];
+}
+
+export function buildPrCreatePushConfirm(params: {
+  repoSlug: string;
+  branch: string;
+  base: string;
+  title: string;
+  draft: boolean;
+}): PrCreatePushConfirm {
+  const lines: string[] = [
+    `目标仓库：${params.repoSlug}`,
+    `推送分支：${params.branch} → origin/${params.branch}`,
+    `合并目标：${params.branch} → ${params.base || "默认分支"}`,
+    `PR 标题：${params.title.trim()}`,
+  ];
+  if (params.draft) {
+    lines.push("类型：草稿 PR");
+  }
+  return {
+    repoSlug: params.repoSlug,
+    branch: params.branch,
+    base: params.base,
+    title: params.title.trim(),
+    draft: params.draft,
+    lines,
+  };
+}
+
 /** Safety Rule #9 confirmation descriptor for merging a GitHub PR. */
 export interface PrMergeConfirm {
   pr: V2GithubPrSummary;
@@ -225,8 +294,11 @@ export function buildPrMergeConfirm(params: {
     `合并方向：${params.pr.head_ref} → ${params.pr.base_ref}`,
     `合并方式：${mergeMethodLabel(params.method)}`,
   ];
+  if (params.pr.head_sha) {
+    lines.push(`已审查提交：${params.pr.head_sha.slice(0, 7)}`);
+  }
   if (params.pr.checks_summary.failed > 0) {
-    lines.push(`警告：当前有 ${params.pr.checks_summary.failed} 项检查未通过`);
+    lines.push(`有 ${params.pr.checks_summary.failed} 项检查未通过`);
   }
   if (params.deleteBranch) {
     lines.push(`合并后将删除远程分支 ${params.pr.head_ref}`);

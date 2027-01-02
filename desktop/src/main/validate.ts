@@ -1837,12 +1837,14 @@ export function v2GithubPrCreate(v: unknown): V2GithubPrCreateInput {
   return out;
 }
 
+const GH_HEAD_SHA = /^[0-9a-fA-F]{40}$/;
+
 export function v2GithubPrMerge(v: unknown): V2GithubPrMergeInput {
   const o = record(
     v,
     "githubPrMerge",
     ["project_id", "number", "method"],
-    ["delete_branch"]
+    ["delete_branch", "head_sha"]
   );
   if (
     typeof o.method !== "string" ||
@@ -1856,6 +1858,9 @@ export function v2GithubPrMerge(v: unknown): V2GithubPrMergeInput {
     method: o.method as V2GithubMergeMethod,
   };
   if (o.delete_branch !== undefined) out.delete_branch = bool(o.delete_branch, "delete_branch");
+  if (o.head_sha !== undefined && o.head_sha !== null && o.head_sha !== "") {
+    out.head_sha = matching(o.head_sha, "head_sha", GH_HEAD_SHA).toLowerCase();
+  }
   return out;
 }
 

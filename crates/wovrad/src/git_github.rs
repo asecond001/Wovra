@@ -3,14 +3,16 @@
 //! Security & process-safety invariants:
 //! - Never executes shell strings (`sh -c`). Every invocation uses `Command::new("git" | "gh")`
 //!   with explicit argument arrays, non-interactive env vars (`GIT_TERMINAL_PROMPT=0`,
-//!   `GH_PROMPT_DISABLED=1`), process-group isolation (`crate::cli::own_group`), wall-clock
-//!   timeouts, and bounded stdout/stderr caps.
+//!   `GH_PROMPT_DISABLED=1`, `GCM_INTERACTIVE=never`), process-group isolation
+//!   (`crate::cli::own_group`), wall-clock timeouts, and bounded stdout/stderr caps.
 //! - Refuses `paired-remote` mode and archived projects.
 //! - Validates `session_id` belongs to `project_id` on every session-scoped call.
 //! - Validates branch names via strict character rules + `git check-ref-format --branch`.
 //! - Canonicalizes and verifies every `worktree_path` against `git worktree list --porcelain`
 //!   of the project's repository before binding or removing.
-//! - Refuses to remove the main worktree; refuses to remove a dirty worktree unless `force == true`.
+//! - Protects main worktrees, locked worktrees, team-owned worktrees (`v2_team_worktrees`),
+//!   dirty/unknown-status worktrees (unless `force`), and sessions with active turns.
+//! - Never overwrites existing local branches (never uses `git worktree add -B`).
 //! - Stores managed chat worktrees outside the repository tree under `<chat_worktree_root>/<project_id>/`.
 
 use crate::{
@@ -25,7 +27,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
@@ -124,13 +126,23 @@ enum PipeMsg {
 }
 
 fn run_cmd(program: &str, dir: &Path, args: &[&str], timeout: Duration) -> Result<CmdResult, CmdError> {
+    run_cmd_with_stdin(program, dir, args, None, timeout)
+}
+
+fn run_cmd_with_stdin(
+    program: &str,
+    dir: &Path,
+    args: &[&str],
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<CmdResult, CmdError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GCM_INTERACTIVE", "never")
-        .stdin(Stdio::null())
+        .stdin(if stdin_payload.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = own_group(&mut cmd).spawn().map_err(|e| {
@@ -141,6 +153,18 @@ fn run_cmd(program: &str, dir: &Path, args: &[&str], timeout: Duration) -> Resul
         }
     });
     let mut child = child?;
+
+    if let Some(payload) = stdin_payload {
+        let Some(mut stdin) = child.stdin.take() else {
+            kill_group(&mut child);
+            return Err(CmdError::Spawn("missing stdin pipe".into()));
+        };
+        let bytes = payload.to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+            let _ = stdin.flush();
+        });
+    }
 
     let (mut stdout, mut stderr) = match (child.stdout.take(), child.stderr.take()) {
         (Some(o), Some(e)) => (o, e),
@@ -288,8 +312,13 @@ fn run_git(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, M1Err
     Ok(res.stdout)
 }
 
-fn run_gh(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, M1Error> {
-    let res = run_cmd("gh", dir, args, timeout).map_err(|e| match e {
+fn run_gh_with_stdin(
+    dir: &Path,
+    args: &[&str],
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<String, M1Error> {
+    let res = run_cmd_with_stdin("gh", dir, args, stdin_payload, timeout).map_err(|e| match e {
         CmdError::NotFound(_) => {
             M1Error::new(ErrorCode::NotFound, "ERR_GH_NOT_INSTALLED: GitHub CLI (gh) is not installed")
         }
@@ -306,6 +335,10 @@ fn run_gh(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, M1Erro
         return Err(M1Error::new(ErrorCode::InvalidArgument, msg));
     }
     Ok(res.stdout)
+}
+
+fn run_gh(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, M1Error> {
+    run_gh_with_stdin(dir, args, None, timeout)
 }
 
 // --------------------------------------------------------------------------- Validation Helpers
@@ -394,12 +427,24 @@ fn validate_remote_name(raw: &str) -> Result<String, M1Error> {
     Ok(name.to_owned())
 }
 
+fn validate_commit_sha_40(raw: &str, field: &str) -> Result<String, M1Error> {
+    let s = raw.trim();
+    if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(M1Error::new(
+            ErrorCode::InvalidArgument,
+            format!("ERR_INVALID_SHA: {field} must be a 40-character hex commit SHA"),
+        ));
+    }
+    Ok(s.to_ascii_lowercase())
+}
+
 pub(crate) fn validate_relative_path(raw: &str) -> Result<String, M1Error> {
     if raw.is_empty()
         || raw.len() > 1024
         || raw.starts_with('/')
         || raw.starts_with('~')
         || raw.starts_with('-')
+        || raw.starts_with(':')
         || raw.contains('\\')
         || has_control_char(raw)
     {
@@ -484,11 +529,40 @@ fn resolve_work_dir(
     Ok((dir, Some(session)))
 }
 
+fn ensure_no_active_turn(ctx: &GitGithubCtx<'_>, session_id: &str) -> Result<(), M1Error> {
+    if ctx.store.has_active_turn_for_session(session_id)? {
+        return Err(M1Error::new(
+            ErrorCode::VersionConflict,
+            format!("ERR_SESSION_TURN_ACTIVE: session {session_id:?} has an active turn"),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_no_active_turn_in_dir(
+    ctx: &GitGithubCtx<'_>,
+    project: &ProjectRecord,
+    target_canon: &Path,
+) -> Result<(), M1Error> {
+    let sessions = ctx.store.list_sessions(Some(&project.project_id), true)?;
+    for s in sessions {
+        let dir = s.work_dir(project);
+        let canon = canonical_path(&dir).unwrap_or(dir);
+        if canon == target_canon {
+            ensure_no_active_turn(ctx, &s.session_id)?;
+        }
+    }
+    Ok(())
+}
+
 fn ensure_git_repo(dir: &Path) -> Result<PathBuf, M1Error> {
     let out = run_git(dir, &["rev-parse", "--show-toplevel"], LOCAL_GIT_TIMEOUT)?;
     let root = out.trim();
     if root.is_empty() {
-        return Err(M1Error::new(ErrorCode::InvalidArgument, "ERR_NOT_GIT_REPO: directory is not a Git repository"));
+        return Err(M1Error::new(
+            ErrorCode::InvalidArgument,
+            "ERR_NOT_GIT_REPO: directory is not a Git repository",
+        ));
     }
     Ok(canonical_path(Path::new(root))?)
 }
@@ -506,12 +580,63 @@ fn current_branch_in(dir: &Path) -> Option<String> {
         .filter(|s| !s.is_empty() && s != "HEAD")
 }
 
-fn dirty_count_in(dir: &Path) -> usize {
-    run_cmd("git", dir, &["status", "--porcelain=v1", "-uall"], LOCAL_GIT_TIMEOUT)
-        .ok()
-        .filter(|r| r.success)
-        .map(|r| r.stdout.lines().filter(|l| !l.trim().is_empty()).count())
-        .unwrap_or(0)
+fn ref_exists(repo_dir: &Path, full_ref: &str) -> Result<bool, M1Error> {
+    let res = run_cmd("git", repo_dir, &["show-ref", "--verify", "--quiet", full_ref], LOCAL_GIT_TIMEOUT)
+        .map_err(|e| e.into_m1("git show-ref"))?;
+    Ok(res.success)
+}
+
+/// Allocates a branch name guaranteed not to exist in `refs/heads/` and not checked out in any worktree.
+fn allocate_unique_branch(
+    repo_dir: &Path,
+    candidates: &[String],
+    checked_out: &HashSet<String>,
+    fallback_prefix: &str,
+) -> Result<String, M1Error> {
+    for raw in candidates {
+        if let Ok(valid) = validate_branch_name(repo_dir, raw)
+            && !checked_out.contains(&valid)
+            && !ref_exists(repo_dir, &format!("refs/heads/{valid}"))?
+        {
+            return Ok(valid);
+        }
+    }
+    for _ in 0..16 {
+        let candidate = format!("{fallback_prefix}-{}", random_hex_4());
+        let valid = validate_branch_name(repo_dir, &candidate)?;
+        if !checked_out.contains(&valid) && !ref_exists(repo_dir, &format!("refs/heads/{valid}"))? {
+            return Ok(valid);
+        }
+    }
+    Err(M1Error::new(
+        ErrorCode::Internal,
+        "ERR_BRANCH_ALLOC_FAILED: could not allocate a unique local branch name",
+    ))
+}
+
+fn dirty_count_in(dir: &Path) -> Result<usize, String> {
+    let res = run_cmd("git", dir, &["status", "--porcelain=v1", "-uall"], LOCAL_GIT_TIMEOUT)
+        .map_err(|e| e.into_m1("git status").message().to_owned())?;
+    if !res.success {
+        return Err(if !res.stderr.trim().is_empty() {
+            res.stderr.trim().to_owned()
+        } else {
+            format!("git status exited with {:?}", res.code)
+        });
+    }
+    Ok(res.stdout.lines().filter(|l| !l.trim().is_empty()).count())
+}
+
+/// RAII cleanup for a temporary fetched ref (`refs/wovra/tmp-pr-...`).
+struct TempRefGuard<'a> {
+    repo_dir: &'a Path,
+    ref_name: String,
+}
+
+impl Drop for TempRefGuard<'_> {
+    fn drop(&mut self) {
+        let _ = run_cmd("git", self.repo_dir, &["update-ref", "-d", &self.ref_name], LOCAL_GIT_TIMEOUT);
+    }
 }
 
 // --------------------------------------------------------------------------- Porcelain Worktree Parser
@@ -527,8 +652,10 @@ pub struct WorktreeEntry {
     pub prunable: bool,
     pub is_main: bool,
     pub is_managed: bool,
+    pub is_team: bool,
     pub dirty: bool,
     pub dirty_count: usize,
+    pub dirty_unknown: bool,
     pub linked_session_ids: Vec<String>,
 }
 
@@ -625,10 +752,16 @@ fn list_project_worktrees(
         let canon = canonical_path(&item.path).unwrap_or_else(|_| item.path.clone());
         let is_main = idx == 0 || canon == main_root;
         let is_managed = canon.starts_with(&managed_canon);
-        let dirty_count = if compute_dirty && !item.bare && canon.exists() {
-            dirty_count_in(&canon)
+        let is_team = ctx.store.is_team_worktree(&canon)?;
+        let (dirty_count, dirty_unknown) = if !compute_dirty || item.bare {
+            (0, false)
+        } else if !canon.exists() {
+            (0, true)
         } else {
-            0
+            match dirty_count_in(&canon) {
+                Ok(n) => (n, false),
+                Err(_) => (0, true),
+            }
         };
         let mut linked = linked_by_path.remove(&canon).unwrap_or_default();
         if is_main {
@@ -644,8 +777,10 @@ fn list_project_worktrees(
             prunable: item.prunable,
             is_main,
             is_managed,
+            is_team,
             dirty: dirty_count > 0,
             dirty_count,
+            dirty_unknown,
             linked_session_ids: linked,
         });
     }
@@ -689,11 +824,7 @@ fn update_session_worktree(
     let moved = worktree_path != PatchField::Missing;
     let sess = ctx.store.update_session(
         session_id,
-        UpdateSessionInput {
-            worktree_path,
-            branch_name,
-            ..Default::default()
-        },
+        UpdateSessionInput { worktree_path, branch_name, ..Default::default() },
     )?;
     if moved {
         (ctx.on_session_worktree_moved)(&sess.session_id)?;
@@ -745,22 +876,29 @@ fn default_true() -> bool {
 
 fn worktree_create(ctx: &GitGithubCtx<'_>, a: WorktreeCreateArgs) -> Result<Value, M1Error> {
     let project = open_active_project(ctx, &a.project_id)?;
-    // Validate session ownership before mutating git!
+    // Validate session ownership and idle state before mutating git.
     if let Some(sid) = a.session_id.as_deref() {
         let (_, _) = resolve_work_dir(ctx, &project, Some(sid))?;
+        ensure_no_active_turn(ctx, sid)?;
     }
     let repo_dir = ensure_git_repo(Path::new(&project.repo_path))?;
     let branch = validate_branch_name(&repo_dir, &a.branch_name)?;
     let base_ref = match a.base_ref.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
             let r = validate_ref_name(raw, "base_ref")?;
-            // Verify commit exists so git errors are clear.
             let verify_arg = format!("{r}^{{commit}}");
             run_git(&repo_dir, &["rev-parse", "--verify", &verify_arg], LOCAL_GIT_TIMEOUT)?;
             Some(r)
         }
         _ => None,
     };
+
+    if a.create_branch && ref_exists(&repo_dir, &format!("refs/heads/{branch}"))? {
+        return Err(M1Error::new(
+            ErrorCode::InvalidArgument,
+            format!("ERR_BRANCH_EXISTS: local branch {branch:?} already exists"),
+        ));
+    }
 
     let project_wt_root = ctx.chat_worktree_root.join(&project.project_id);
     ensure_private_dir(&project_wt_root)?;
@@ -811,8 +949,10 @@ fn worktree_create(ctx: &GitGithubCtx<'_>, a: WorktreeCreateArgs) -> Result<Valu
             prunable: false,
             is_main: false,
             is_managed: true,
+            is_team: false,
             dirty: false,
             dirty_count: 0,
+            dirty_unknown: false,
             linked_session_ids: updated_session
                 .as_ref()
                 .map(|s| vec![s.session_id.clone()])
@@ -859,6 +999,24 @@ fn worktree_remove(ctx: &GitGithubCtx<'_>, a: WorktreeRemoveArgs) -> Result<Valu
             "ERR_WORKTREE_MAIN_FORBIDDEN: cannot remove the main project worktree",
         ));
     }
+    if entry.is_team || ctx.store.is_team_worktree(&target_canon)? {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            "ERR_WORKTREE_TEAM_OWNED: worktree is owned by an active or recorded team worker and cannot be removed here",
+        ));
+    }
+    if entry.locked {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            "ERR_WORKTREE_LOCKED: worktree is locked and cannot be removed",
+        ));
+    }
+    if entry.dirty_unknown && !a.force {
+        return Err(M1Error::new(
+            ErrorCode::PolicyDenied,
+            "ERR_WORKTREE_DIRTY_UNKNOWN: could not inspect worktree status; pass force=true to remove",
+        ));
+    }
     if entry.dirty_count > 0 && !a.force {
         return Err(M1Error::new(
             ErrorCode::PolicyDenied,
@@ -869,24 +1027,20 @@ fn worktree_remove(ctx: &GitGithubCtx<'_>, a: WorktreeRemoveArgs) -> Result<Valu
         ));
     }
 
-    // Unbind any sessions pointing to this worktree before removing it on disk.
-    let main_branch = current_branch_in(&repo_dir);
-    let mut unbound_session_ids = Vec::new();
+    // Collect linked sessions and refuse removal if ANY linked session has an active turn (even when force=true).
     let all_sessions = ctx.store.list_sessions(Some(&project.project_id), true)?;
+    let mut linked_sessions = Vec::new();
     for s in all_sessions {
         if let Some(wp) = &s.worktree_path {
             let s_canon = canonical_path(Path::new(wp)).unwrap_or_else(|_| PathBuf::from(wp));
             if s_canon == target_canon {
-                let branch_patch = match &main_branch {
-                    Some(b) => PatchField::Value(b.clone()),
-                    None => PatchField::Null,
-                };
-                update_session_worktree(ctx, &s.session_id, PatchField::Null, branch_patch)?;
-                unbound_session_ids.push(s.session_id);
+                ensure_no_active_turn(ctx, &s.session_id)?;
+                linked_sessions.push(s);
             }
         }
     }
 
+    // Execute `git worktree remove` FIRST so failures never leave sessions detached!
     let target_str = target_canon.to_string_lossy().into_owned();
     let mut remove_args: Vec<&str> = vec!["worktree", "remove"];
     if a.force {
@@ -895,6 +1049,18 @@ fn worktree_remove(ctx: &GitGithubCtx<'_>, a: WorktreeRemoveArgs) -> Result<Valu
     remove_args.push("--");
     remove_args.push(&target_str);
     run_git(&repo_dir, &remove_args, LOCAL_GIT_TIMEOUT)?;
+
+    // Only after git succeeded, unbind linked sessions and renew waiting handoffs.
+    let main_branch = current_branch_in(&repo_dir);
+    let mut unbound_session_ids = Vec::with_capacity(linked_sessions.len());
+    for s in linked_sessions {
+        let branch_patch = match &main_branch {
+            Some(b) => PatchField::Value(b.clone()),
+            None => PatchField::Null,
+        };
+        update_session_worktree(ctx, &s.session_id, PatchField::Null, branch_patch)?;
+        unbound_session_ids.push(s.session_id);
+    }
 
     let mut branch_deleted = false;
     let mut branch_delete_error: Option<String> = None;
@@ -951,11 +1117,18 @@ fn worktree_bind_session(ctx: &GitGithubCtx<'_>, a: WorktreeBindSessionArgs) -> 
             format!("ERR_PROJECT_ARCHIVED: project {:?} is archived", project.project_id),
         ));
     }
+    ensure_no_active_turn(ctx, &session.session_id)?;
     let repo_dir = ensure_git_repo(Path::new(&project.repo_path))?;
 
     let (target_dir, wt_patch, branch_patch) = match a.worktree_path.as_deref() {
         Some(raw) => {
             let (canon, entry) = find_registered_worktree(ctx, &project, raw)?;
+            if entry.is_team || ctx.store.is_team_worktree(&canon)? {
+                return Err(M1Error::new(
+                    ErrorCode::PolicyDenied,
+                    "ERR_WORKTREE_TEAM_OWNED: cannot bind a conversation to a team-owned worktree",
+                ));
+            }
             let branch = entry.branch.or_else(|| current_branch_in(&canon));
             let b_patch = match branch {
                 Some(b) => PatchField::Value(b),
@@ -1134,43 +1307,41 @@ fn git_checkout(ctx: &GitGithubCtx<'_>, a: CheckoutArgs) -> Result<Value, M1Erro
     let (work_dir, session) = resolve_work_dir(ctx, &project, a.session_id.as_deref())?;
     let canon_dir = ensure_git_repo(&work_dir)?;
 
+    if let Some(sess) = &session {
+        ensure_no_active_turn(ctx, &sess.session_id)?;
+    }
+    ensure_no_active_turn_in_dir(ctx, &project, &canon_dir)?;
+
     if a.create {
         let branch = validate_branch_name(&canon_dir, &a.branch)?;
-        let mut args: Vec<&str> = vec!["checkout", "-b", &branch];
         let base_owned = match a.base_ref.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => Some(validate_ref_name(raw, "base_ref")?),
+            Some(raw) if !raw.trim().is_empty() => {
+                let r = validate_ref_name(raw, "base_ref")?;
+                let verify = format!("{r}^{{commit}}");
+                run_git(&canon_dir, &["rev-parse", "--verify", &verify], LOCAL_GIT_TIMEOUT)?;
+                Some(r)
+            }
             _ => None,
         };
+        let mut args: Vec<&str> = vec!["switch", "-c", &branch];
         if let Some(base) = base_owned.as_deref() {
             args.push(base);
         }
         run_git(&canon_dir, &args, LOCAL_GIT_TIMEOUT)?;
     } else {
         let target = validate_ref_name(&a.branch, "branch")?;
-        // Check if target is a remote tracking ref like `origin/feature`; if so, create/switch local tracking branch.
-        let is_remote_ref = run_cmd(
-            "git",
-            &canon_dir,
-            &["show-ref", "--verify", "--quiet", &format!("refs/remotes/{target}")],
-            LOCAL_GIT_TIMEOUT,
-        )
-        .map(|r| r.success)
-        .unwrap_or(false);
-        let is_local_ref = run_cmd(
-            "git",
-            &canon_dir,
-            &["show-ref", "--verify", "--quiet", &format!("refs/heads/{target}")],
-            LOCAL_GIT_TIMEOUT,
-        )
-        .map(|r| r.success)
-        .unwrap_or(false);
+        let is_local_ref = ref_exists(&canon_dir, &format!("refs/heads/{target}"))?;
+        let is_remote_ref = !is_local_ref && ref_exists(&canon_dir, &format!("refs/remotes/{target}"))?;
 
         if is_local_ref {
-            run_git(&canon_dir, &["checkout", &target], LOCAL_GIT_TIMEOUT)?;
+            run_git(&canon_dir, &["switch", &target], LOCAL_GIT_TIMEOUT)?;
         } else if is_remote_ref {
-            run_git(&canon_dir, &["checkout", "--track", &target], LOCAL_GIT_TIMEOUT)?;
+            run_git(&canon_dir, &["switch", "--track", &target], LOCAL_GIT_TIMEOUT)?;
         } else {
-            run_git(&canon_dir, &["checkout", &target], LOCAL_GIT_TIMEOUT)?;
+            return Err(M1Error::new(
+                ErrorCode::NotFound,
+                format!("ERR_BRANCH_NOT_FOUND: branch {target:?} does not exist"),
+            ));
         }
     }
 
@@ -1247,6 +1418,7 @@ fn git_commit(ctx: &GitGithubCtx<'_>, a: CommitArgs) -> Result<Value, M1Error> {
 
     if a.stage_all {
         run_git(&canon_dir, &["add", "-A"], LOCAL_GIT_TIMEOUT)?;
+        run_git(&canon_dir, &["commit", "-m", message], LOCAL_GIT_TIMEOUT)?;
     } else if let Some(paths) = a.paths.as_ref()
         && !paths.is_empty()
     {
@@ -1260,16 +1432,27 @@ fn git_commit(ctx: &GitGithubCtx<'_>, a: CommitArgs) -> Result<Value, M1Error> {
         for p in paths {
             checked.push(validate_relative_path(p)?);
         }
-        let mut args: Vec<&str> = Vec::with_capacity(checked.len() + 2);
-        args.push("add");
-        args.push("--");
+        // Use `--literal-pathspecs` and `commit --only -- <paths...>` so globs/magic pathspecs
+        // never expand and unrelated previously staged files stay untouched.
+        let mut add_args: Vec<&str> = Vec::with_capacity(checked.len() + 3);
+        add_args.push("--literal-pathspecs");
+        add_args.push("add");
+        add_args.push("--");
         for p in &checked {
-            args.push(p.as_str());
+            add_args.push(p.as_str());
         }
-        run_git(&canon_dir, &args, LOCAL_GIT_TIMEOUT)?;
+        run_git(&canon_dir, &add_args, LOCAL_GIT_TIMEOUT)?;
+
+        let mut commit_args: Vec<&str> = Vec::with_capacity(checked.len() + 6);
+        commit_args.extend(["--literal-pathspecs", "commit", "--only", "-m", message, "--"]);
+        for p in &checked {
+            commit_args.push(p.as_str());
+        }
+        run_git(&canon_dir, &commit_args, LOCAL_GIT_TIMEOUT)?;
+    } else {
+        run_git(&canon_dir, &["commit", "-m", message], LOCAL_GIT_TIMEOUT)?;
     }
 
-    run_git(&canon_dir, &["commit", "-m", message], LOCAL_GIT_TIMEOUT)?;
     let commit_sha = run_git(&canon_dir, &["rev-parse", "HEAD"], LOCAL_GIT_TIMEOUT)?.trim().to_owned();
     let branch = current_branch_in(&canon_dir);
     let git = inspect_git_snapshot(&canon_dir);
@@ -1317,32 +1500,54 @@ fn has_upstream(dir: &Path) -> bool {
     .unwrap_or(false)
 }
 
+/// Safely pushes only the validated current local branch with explicit full refspec.
+fn push_current_branch(
+    canon_dir: &Path,
+    remote_opt: Option<&str>,
+    set_upstream: bool,
+) -> Result<(String, String, String), M1Error> {
+    let raw_branch = current_branch_in(canon_dir).ok_or_else(|| {
+        M1Error::new(ErrorCode::InvalidArgument, "ERR_DETACHED_HEAD: cannot push a detached HEAD")
+    })?;
+    let branch = validate_branch_name(canon_dir, &raw_branch)?;
+
+    // Reject unborn HEAD (repo with zero commits).
+    run_git(canon_dir, &["rev-parse", "--verify", "HEAD^{commit}"], LOCAL_GIT_TIMEOUT).map_err(|_| {
+        M1Error::new(ErrorCode::InvalidArgument, "ERR_UNBORN_HEAD: cannot push before initial commit")
+    })?;
+
+    let remote = match remote_opt {
+        Some(r) if !r.trim().is_empty() => validate_remote_name(r)?,
+        _ => {
+            let cfg_key = format!("branch.{branch}.remote");
+            run_git(canon_dir, &["config", "--get", &cfg_key], LOCAL_GIT_TIMEOUT)
+                .ok()
+                .and_then(|s| validate_remote_name(s.trim()).ok())
+                .unwrap_or_else(|| "origin".to_owned())
+        }
+    };
+
+    let upstream_exists = has_upstream(canon_dir);
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let mut args: Vec<&str> = vec!["push"];
+    if set_upstream || !upstream_exists {
+        args.push("-u");
+    }
+    args.extend(["--", &remote, &refspec]);
+
+    let output = run_git(canon_dir, &args, NETWORK_GIT_TIMEOUT)?;
+    Ok((remote, branch, output))
+}
+
 fn git_push(ctx: &GitGithubCtx<'_>, a: PushArgs) -> Result<Value, M1Error> {
     let project = open_active_project(ctx, &a.project_id)?;
     let (work_dir, _) = resolve_work_dir(ctx, &project, a.session_id.as_deref())?;
     let canon_dir = ensure_git_repo(&work_dir)?;
 
-    let branch = current_branch_in(&canon_dir).ok_or_else(|| {
-        M1Error::new(ErrorCode::InvalidArgument, "ERR_DETACHED_HEAD: cannot push a detached HEAD")
-    })?;
-    let remote_opt = match a.remote.as_deref() {
-        Some(r) if !r.trim().is_empty() => Some(validate_remote_name(r)?),
-        _ => None,
-    };
-
-    let upstream_exists = has_upstream(&canon_dir);
-    let output = if a.set_upstream || (!upstream_exists && remote_opt.is_some()) {
-        let remote = remote_opt.clone().unwrap_or_else(|| "origin".to_owned());
-        run_git(&canon_dir, &["push", "-u", &remote, &branch], NETWORK_GIT_TIMEOUT)?
-    } else if !upstream_exists {
-        run_git(&canon_dir, &["push", "-u", "origin", &branch], NETWORK_GIT_TIMEOUT)?
-    } else if let Some(remote) = remote_opt.as_deref() {
-        run_git(&canon_dir, &["push", remote, &branch], NETWORK_GIT_TIMEOUT)?
-    } else {
-        run_git(&canon_dir, &["push"], NETWORK_GIT_TIMEOUT)?
-    };
-
+    let (remote, branch, output) =
+        push_current_branch(&canon_dir, a.remote.as_deref(), a.set_upstream)?;
     let git = inspect_git_snapshot(&canon_dir);
+
     ctx.events.emit(
         "git.changed",
         json!({
@@ -1357,7 +1562,7 @@ fn git_push(ctx: &GitGithubCtx<'_>, a: PushArgs) -> Result<Value, M1Error> {
         "ok": true,
         "project_id": project.project_id,
         "work_dir": canon_dir.display().to_string(),
-        "remote": remote_opt.unwrap_or_else(|| "origin".to_owned()),
+        "remote": remote,
         "branch": branch,
         "output": output.trim(),
         "git": git,
@@ -1431,15 +1636,20 @@ pub(crate) fn parse_github_repo_slug(remote_url: &str) -> Option<String> {
     }
 }
 
-fn detect_github_repo_slug(dir: &Path) -> Option<String> {
+/// Returns `(remote_name, owner/repo)` for the first GitHub remote (`origin`, then `upstream`).
+fn detect_github_remote(dir: &Path) -> Option<(String, String)> {
     for remote in ["origin", "upstream"] {
         if let Ok(url) = run_git(dir, &["config", "--get", &format!("remote.{remote}.url")], LOCAL_GIT_TIMEOUT)
             && let Some(slug) = parse_github_repo_slug(&url)
         {
-            return Some(slug);
+            return Some((remote.to_owned(), slug));
         }
     }
     None
+}
+
+fn detect_github_repo_slug(dir: &Path) -> Option<String> {
+    detect_github_remote(dir).map(|(_, slug)| slug)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1467,6 +1677,7 @@ pub struct PullRequestSummary {
     pub is_draft: bool,
     pub base_ref: String,
     pub head_ref: String,
+    pub head_sha: Option<String>,
     pub mergeable: String,
     pub review_decision: Option<String>,
     pub author: Option<String>,
@@ -1495,7 +1706,6 @@ pub(crate) fn parse_checks_from_rollup(rollup: Option<&Value>) -> (ChecksSummary
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        // GitHub GraphQL returns either CheckRun (`status` + `conclusion`) or StatusContext (`state`).
         let (status, conclusion) = if let Some(st) = entry.get("status").and_then(Value::as_str) {
             let conc = entry
                 .get("conclusion")
@@ -1538,6 +1748,10 @@ pub(crate) fn parse_pr_summary(v: &Value) -> Option<PullRequestSummary> {
     let is_draft = v.get("isDraft").and_then(Value::as_bool).unwrap_or(false);
     let base_ref = v.get("baseRefName").and_then(Value::as_str).unwrap_or("").to_owned();
     let head_ref = v.get("headRefName").and_then(Value::as_str).unwrap_or("").to_owned();
+    let head_sha = v
+        .get("headRefOid")
+        .and_then(Value::as_str)
+        .and_then(|s| validate_commit_sha_40(s, "headRefOid").ok());
     let mergeable = v.get("mergeable").and_then(Value::as_str).unwrap_or("UNKNOWN").to_owned();
     let review_decision = v
         .get("reviewDecision")
@@ -1560,6 +1774,7 @@ pub(crate) fn parse_pr_summary(v: &Value) -> Option<PullRequestSummary> {
         is_draft,
         base_ref,
         head_ref,
+        head_sha,
         mergeable,
         review_decision,
         author,
@@ -1621,9 +1836,9 @@ pub(crate) fn parse_issue_list_json(raw: &str) -> Result<Vec<IssueSummary>, M1Er
 }
 
 const PR_SUMMARY_FIELDS: &str =
-    "number,title,url,state,isDraft,baseRefName,headRefName,mergeable,reviewDecision,statusCheckRollup,author,updatedAt";
+    "number,title,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,statusCheckRollup,author,updatedAt";
 const PR_DETAIL_FIELDS: &str =
-    "number,title,body,url,state,isDraft,baseRefName,headRefName,mergeable,reviewDecision,statusCheckRollup,author,updatedAt,additions,deletions,changedFiles,files,reviews";
+    "number,title,body,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,statusCheckRollup,author,updatedAt,additions,deletions,changedFiles,files,reviews";
 
 fn probe_gh_with_bin(gh_bin: &str, dir: &Path) -> (bool, bool, Option<String>) {
     match run_cmd(gh_bin, dir, &["--version"], Duration::from_secs(5)) {
@@ -1643,7 +1858,7 @@ fn probe_gh_with_bin(gh_bin: &str, dir: &Path) -> (bool, bool, Option<String>) {
         Err(e) => return (false, false, Some(e.into_m1("gh").message().to_owned())),
     }
 
-    match run_cmd(gh_bin, dir, &["auth", "status"], Duration::from_secs(10)) {
+    match run_cmd(gh_bin, dir, &["auth", "status", "--hostname", "github.com"], Duration::from_secs(10)) {
         Ok(res) if res.success => (true, true, None),
         Ok(res) => {
             let detail = if !res.stderr.trim().is_empty() {
@@ -1654,6 +1869,13 @@ fn probe_gh_with_bin(gh_bin: &str, dir: &Path) -> (bool, bool, Option<String>) {
             (true, false, if detail.is_empty() { None } else { Some(detail) })
         }
         Err(e) => (true, false, Some(e.into_m1("gh auth status").message().to_owned())),
+    }
+}
+
+fn append_repo_flag<'a>(args: &mut Vec<&'a str>, repo_slug: Option<&'a str>) {
+    if let Some(slug) = repo_slug {
+        args.push("-R");
+        args.push(slug);
     }
 }
 
@@ -1687,8 +1909,14 @@ fn github_status(ctx: &GitGithubCtx<'_>, a: GithubStatusArgs) -> Result<Value, M
     let (gh_installed, gh_authenticated, mut error) = probe_gh_with_bin("gh", &canon_dir);
 
     let mut current_pr: Option<PullRequestSummary> = None;
-    if gh_installed && gh_authenticated && repo_slug.is_some() && current_branch.is_some() {
-        match run_cmd("gh", &canon_dir, &["pr", "view", "--json", PR_SUMMARY_FIELDS], GH_TIMEOUT) {
+    if gh_installed
+        && gh_authenticated
+        && let Some(slug) = repo_slug.as_deref()
+        && let Some(branch) = current_branch.as_deref()
+    {
+        let mut args = vec!["pr", "view", branch, "--json", PR_SUMMARY_FIELDS];
+        append_repo_flag(&mut args, Some(slug));
+        match run_cmd("gh", &canon_dir, &args, GH_TIMEOUT) {
             Ok(res) if res.success => {
                 if let Ok(val) = serde_json::from_str::<Value>(&res.stdout) {
                     current_pr = parse_pr_summary(&val);
@@ -1744,14 +1972,12 @@ fn github_pr_list(ctx: &GitGithubCtx<'_>, a: GithubPrListArgs) -> Result<Value, 
     };
     let limit = a.limit.unwrap_or(30).clamp(1, 100);
     let limit_str = limit.to_string();
-
-    let raw = run_gh(
-        &repo_dir,
-        &["pr", "list", "--state", state, "--limit", &limit_str, "--json", PR_SUMMARY_FIELDS],
-        GH_TIMEOUT,
-    )?;
-    let prs = parse_pr_list_json(&raw)?;
     let repo_slug = detect_github_repo_slug(&repo_dir);
+
+    let mut args = vec!["pr", "list", "--state", state, "--limit", &limit_str, "--json", PR_SUMMARY_FIELDS];
+    append_repo_flag(&mut args, repo_slug.as_deref());
+    let raw = run_gh(&repo_dir, &args, GH_TIMEOUT)?;
+    let prs = parse_pr_list_json(&raw)?;
 
     Ok(json!({
         "project_id": project.project_id,
@@ -1773,8 +1999,12 @@ fn github_pr_get(ctx: &GitGithubCtx<'_>, a: GithubPrGetArgs) -> Result<Value, M1
     }
     let project = open_active_project(ctx, &a.project_id)?;
     let repo_dir = ensure_git_repo(Path::new(&project.repo_path))?;
+    let repo_slug = detect_github_repo_slug(&repo_dir);
     let num_str = a.number.to_string();
-    let raw = run_gh(&repo_dir, &["pr", "view", &num_str, "--json", PR_DETAIL_FIELDS], GH_TIMEOUT)?;
+
+    let mut args = vec!["pr", "view", &num_str, "--json", PR_DETAIL_FIELDS];
+    append_repo_flag(&mut args, repo_slug.as_deref());
+    let raw = run_gh(&repo_dir, &args, GH_TIMEOUT)?;
     let val: Value = serde_json::from_str(&raw)
         .map_err(|e| M1Error::new(ErrorCode::Internal, format!("failed to parse gh pr view JSON: {e}")))?;
 
@@ -1828,6 +2058,7 @@ fn github_pr_get(ctx: &GitGithubCtx<'_>, a: GithubPrGetArgs) -> Result<Value, M1
             "is_draft": summary.is_draft,
             "base_ref": summary.base_ref,
             "head_ref": summary.head_ref,
+            "head_sha": summary.head_sha,
             "mergeable": summary.mergeable,
             "review_decision": summary.review_decision,
             "author": summary.author,
@@ -1877,20 +2108,17 @@ fn github_pr_create(ctx: &GitGithubCtx<'_>, a: GithubPrCreateArgs) -> Result<Val
         _ => None,
     };
 
+    let gh_remote = detect_github_remote(&canon_dir);
+    let repo_slug = gh_remote.as_ref().map(|(_, s)| s.clone());
+
     if a.push_first {
-        let branch = current_branch_in(&canon_dir).ok_or_else(|| {
-            M1Error::new(ErrorCode::InvalidArgument, "ERR_DETACHED_HEAD: cannot push detached HEAD")
-        })?;
-        if has_upstream(&canon_dir) {
-            run_git(&canon_dir, &["push"], NETWORK_GIT_TIMEOUT)?;
-        } else {
-            run_git(&canon_dir, &["push", "-u", "origin", &branch], NETWORK_GIT_TIMEOUT)?;
-        }
+        let preferred_remote = gh_remote.as_ref().map(|(r, _)| r.as_str());
+        let _ = push_current_branch(&canon_dir, preferred_remote, false)?;
     }
 
+    // Pass body via `--body-file -` on stdin so large bodies never exceed OS ARG_MAX.
     let title_flag = format!("--title={title}");
-    let body_flag = format!("--body={}", a.body);
-    let mut args: Vec<&str> = vec!["pr", "create", &title_flag, &body_flag];
+    let mut args: Vec<&str> = vec!["pr", "create", &title_flag, "--body-file", "-"];
     let base_flag = base.as_deref().map(|b| format!("--base={b}"));
     if let Some(ref bf) = base_flag {
         args.push(bf);
@@ -1898,8 +2126,9 @@ fn github_pr_create(ctx: &GitGithubCtx<'_>, a: GithubPrCreateArgs) -> Result<Val
     if a.draft {
         args.push("--draft");
     }
+    append_repo_flag(&mut args, repo_slug.as_deref());
 
-    let out = run_gh(&canon_dir, &args, GH_TIMEOUT)?;
+    let out = run_gh_with_stdin(&canon_dir, &args, Some(a.body.as_bytes()), GH_TIMEOUT)?;
     let url = out
         .lines()
         .rev()
@@ -1909,7 +2138,9 @@ fn github_pr_create(ctx: &GitGithubCtx<'_>, a: GithubPrCreateArgs) -> Result<Val
         .to_owned();
 
     let pr = if !url.is_empty() {
-        run_gh(&canon_dir, &["pr", "view", &url, "--json", PR_SUMMARY_FIELDS], GH_TIMEOUT)
+        let mut view_args = vec!["pr", "view", &url, "--json", PR_SUMMARY_FIELDS];
+        append_repo_flag(&mut view_args, repo_slug.as_deref());
+        run_gh(&canon_dir, &view_args, GH_TIMEOUT)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .and_then(|v| parse_pr_summary(&v))
@@ -1940,6 +2171,8 @@ struct GithubPrMergeArgs {
     method: String,
     #[serde(default)]
     delete_branch: bool,
+    #[serde(default)]
+    head_sha: Option<String>,
 }
 
 fn github_pr_merge(ctx: &GitGithubCtx<'_>, a: GithubPrMergeArgs) -> Result<Value, M1Error> {
@@ -1957,14 +2190,26 @@ fn github_pr_merge(ctx: &GitGithubCtx<'_>, a: GithubPrMergeArgs) -> Result<Value
             ));
         }
     };
+    let head_sha = match a.head_sha.as_deref() {
+        Some(s) if !s.trim().is_empty() => Some(validate_commit_sha_40(s, "head_sha")?),
+        _ => None,
+    };
+
     let project = open_active_project(ctx, &a.project_id)?;
     let repo_dir = ensure_git_repo(Path::new(&project.repo_path))?;
+    let repo_slug = detect_github_repo_slug(&repo_dir);
     let num_str = a.number.to_string();
 
     let mut args: Vec<&str> = vec!["pr", "merge", &num_str, method_flag];
     if a.delete_branch {
         args.push("--delete-branch");
     }
+    if let Some(sha) = head_sha.as_deref() {
+        args.push("--match-head-commit");
+        args.push(sha);
+    }
+    append_repo_flag(&mut args, repo_slug.as_deref());
+
     let out = run_gh(&repo_dir, &args, GH_TIMEOUT)?;
 
     ctx.events.emit(
@@ -2005,9 +2250,19 @@ fn github_pr_checkout(ctx: &GitGithubCtx<'_>, a: GithubPrCheckoutArgs) -> Result
     let repo_dir = ensure_git_repo(Path::new(&project.repo_path))?;
     let num_str = a.number.to_string();
 
+    if let Some(sess) = &session {
+        ensure_no_active_turn(ctx, &sess.session_id)?;
+    }
+
+    let gh_remote = detect_github_remote(&repo_dir);
+    let repo_slug = gh_remote.as_ref().map(|(_, s)| s.clone());
+
     if !a.as_worktree {
         let canon_dir = ensure_git_repo(&work_dir)?;
-        run_gh(&canon_dir, &["pr", "checkout", &num_str], NETWORK_GIT_TIMEOUT)?;
+        ensure_no_active_turn_in_dir(ctx, &project, &canon_dir)?;
+        let mut args = vec!["pr", "checkout", &num_str];
+        append_repo_flag(&mut args, repo_slug.as_deref());
+        run_gh(&canon_dir, &args, NETWORK_GIT_TIMEOUT)?;
         let branch = current_branch_in(&canon_dir);
         let updated = if let Some(sess) = session {
             let b_patch = match &branch {
@@ -2037,39 +2292,64 @@ fn github_pr_checkout(ctx: &GitGithubCtx<'_>, a: GithubPrCheckoutArgs) -> Result
         }));
     }
 
-    // Dedicated managed worktree checkout: fetch `pull/<number>/head` safely so fork PRs work too.
-    let pr_meta = run_gh(&repo_dir, &["pr", "view", &num_str, "--json", "headRefName,title"], GH_TIMEOUT).ok();
+    // Resolve GitHub remote name (origin/upstream) and fetch into an isolated temporary ref (never FETCH_HEAD).
+    let remote_name = gh_remote.as_ref().map(|(r, _)| r.as_str()).unwrap_or("origin");
+    let mut view_args = vec!["pr", "view", &num_str, "--json", "headRefName,headRefOid,title"];
+    append_repo_flag(&mut view_args, repo_slug.as_deref());
+    let pr_meta = run_gh(&repo_dir, &view_args, GH_TIMEOUT)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let head_hint = pr_meta
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .as_ref()
         .and_then(|v| v.get("headRefName").and_then(Value::as_str).map(str::to_owned));
+    let expected_oid = pr_meta
+        .as_ref()
+        .and_then(|v| v.get("headRefOid").and_then(Value::as_str))
+        .and_then(|s| validate_commit_sha_40(s, "headRefOid").ok());
 
-    let refspec = format!("pull/{}/head", a.number);
-    run_git(&repo_dir, &["fetch", "origin", &refspec], NETWORK_GIT_TIMEOUT)?;
+    let tmp_ref = format!("refs/wovra/tmp-pr-{}-{}", a.number, random_hex_4());
+    let _guard = TempRefGuard { repo_dir: &repo_dir, ref_name: tmp_ref.clone() };
+    let refspec = format!("refs/pull/{}/head:{tmp_ref}", a.number);
+    run_git(&repo_dir, &["fetch", "--", remote_name, &refspec], NETWORK_GIT_TIMEOUT)?;
+
+    let verify_arg = format!("{tmp_ref}^{{commit}}");
+    let fetched_sha = run_git(&repo_dir, &["rev-parse", "--verify", &verify_arg], LOCAL_GIT_TIMEOUT)?
+        .trim()
+        .to_ascii_lowercase();
+    if let Some(exp) = expected_oid.as_deref()
+        && fetched_sha != exp
+    {
+        return Err(M1Error::new(
+            ErrorCode::VersionConflict,
+            format!("ERR_PR_HEAD_MISMATCH: fetched PR #{} commit {fetched_sha} did not match GitHub headRefOid {exp}", a.number),
+        ));
+    }
 
     let existing_wts = list_project_worktrees(ctx, &project, false)?;
     let checked_out_branches: HashSet<String> =
         existing_wts.iter().filter_map(|w| w.branch.clone()).collect();
 
-    let preferred_branch = match head_hint {
-        Some(h) if validate_branch_name(&repo_dir, &h).is_ok() && !checked_out_branches.contains(&h) => h,
-        _ => format!("pr/{}", a.number),
-    };
-    let local_branch = if checked_out_branches.contains(&preferred_branch) {
-        format!("pr/{}-{}", a.number, random_hex_4())
-    } else {
-        preferred_branch
-    };
-    let local_branch = validate_branch_name(&repo_dir, &local_branch)?;
+    let mut candidates = Vec::new();
+    if let Some(h) = head_hint {
+        candidates.push(h);
+    }
+    candidates.push(format!("pr/{}", a.number));
+    let local_branch = allocate_unique_branch(
+        &repo_dir,
+        &candidates,
+        &checked_out_branches,
+        &format!("pr/{}", a.number),
+    )?;
 
     let project_wt_root = ctx.chat_worktree_root.join(&project.project_id);
     ensure_private_dir(&project_wt_root)?;
     let target_dir = project_wt_root.join(format!("pr-{}-{}", a.number, random_hex_4()));
     let target_str = target_dir.to_string_lossy().into_owned();
 
+    // NEVER use `-B`: create brand-new unique local branch with `-b` from verified SHA.
     run_git(
         &repo_dir,
-        &["worktree", "add", "-B", &local_branch, "--", &target_str, "FETCH_HEAD"],
+        &["worktree", "add", "-b", &local_branch, "--", &target_str, &fetched_sha],
         LOCAL_GIT_TIMEOUT,
     )?;
 
@@ -2131,23 +2411,21 @@ fn github_issue_list(ctx: &GitGithubCtx<'_>, a: GithubIssueListArgs) -> Result<V
     };
     let limit = a.limit.unwrap_or(30).clamp(1, 100);
     let limit_str = limit.to_string();
-
-    let raw = run_gh(
-        &repo_dir,
-        &[
-            "issue",
-            "list",
-            "--state",
-            state,
-            "--limit",
-            &limit_str,
-            "--json",
-            "number,title,url,state,author,labels,updatedAt",
-        ],
-        GH_TIMEOUT,
-    )?;
-    let issues = parse_issue_list_json(&raw)?;
     let repo_slug = detect_github_repo_slug(&repo_dir);
+
+    let mut args = vec![
+        "issue",
+        "list",
+        "--state",
+        state,
+        "--limit",
+        &limit_str,
+        "--json",
+        "number,title,url,state,author,labels,updatedAt",
+    ];
+    append_repo_flag(&mut args, repo_slug.as_deref());
+    let raw = run_gh(&repo_dir, &args, GH_TIMEOUT)?;
+    let issues = parse_issue_list_json(&raw)?;
 
     Ok(json!({
         "project_id": project.project_id,
@@ -2170,16 +2448,21 @@ fn github_checks(ctx: &GitGithubCtx<'_>, a: GithubChecksArgs) -> Result<Value, M
     let project = open_active_project(ctx, &a.project_id)?;
     let (work_dir, _) = resolve_work_dir(ctx, &project, a.session_id.as_deref())?;
     let canon_dir = ensure_git_repo(&work_dir)?;
+    let repo_slug = detect_github_repo_slug(&canon_dir);
 
     let num_owned = a.pr_number.map(|n| n.to_string());
+    let branch_owned = if num_owned.is_none() { current_branch_in(&canon_dir) } else { None };
     let mut args: Vec<&str> = vec!["pr", "view"];
     if let Some(ref num) = num_owned {
         if a.pr_number == Some(0) {
             return Err(M1Error::new(ErrorCode::InvalidArgument, "pr_number must be >= 1"));
         }
         args.push(num);
+    } else if let Some(ref branch) = branch_owned {
+        args.push(branch);
     }
     args.extend(["--json", "number,url,statusCheckRollup"]);
+    append_repo_flag(&mut args, repo_slug.as_deref());
 
     let raw = run_gh(&canon_dir, &args, GH_TIMEOUT)?;
     let val: Value = serde_json::from_str(&raw)
@@ -2250,7 +2533,7 @@ mod tests {
             fs::create_dir_all(&repo_dir).unwrap();
             init_repo(&repo_dir);
             let chat_wt_root = tmp.path().join("chat-worktrees");
-            let store = V2Store::open(&tmp.path().join("v2.db"), None).unwrap();
+            let store = V2Store::open(&tmp.path().join("v2-state"), None).unwrap();
             let project = store
                 .add_project(NewProjectInput {
                     name: Some("Demo".into()),
@@ -2314,8 +2597,9 @@ mod tests {
         assert_eq!(wts0[0]["is_main"], true);
         assert_eq!(wts0[0]["branch"], "main");
         assert_eq!(wts0[0]["dirty"], false);
+        assert_eq!(wts0[0]["dirty_unknown"], false);
 
-        // 2. Create a managed worktree bound to session_id; main repo stays completely clean!
+        // 2. Create a managed worktree bound to session_id; main repo stays clean.
         let created = h
             .call(
                 "v2.git.worktree.create",
@@ -2331,7 +2615,20 @@ mod tests {
         assert!(Path::new(&wt_path).starts_with(canonical_path(&h.chat_wt_root).unwrap()));
         assert_eq!(created["session"]["worktree_path"], wt_path);
         assert_eq!(created["session"]["branch_name"], "feat/worktree-ui");
-        assert_eq!(dirty_count_in(&h.repo_dir), 0, "main repo must not be dirtied");
+        assert_eq!(dirty_count_in(&h.repo_dir).unwrap(), 0, "main repo must not be dirtied");
+
+        // Creating another worktree with create_branch=true on an existing branch is refused!
+        let dup_err = h
+            .call(
+                "v2.git.worktree.create",
+                json!({
+                    "project_id": h.project_id,
+                    "branch_name": "feat/worktree-ui",
+                    "create_branch": true,
+                }),
+            )
+            .unwrap_err();
+        assert!(dup_err.message().contains("ERR_BRANCH_EXISTS"));
 
         // 3. Make worktree dirty and verify non-force remove fails with ERR_WORKTREE_DIRTY.
         fs::write(Path::new(&wt_path).join("scratch.txt"), "dirty\n").unwrap();
@@ -2345,11 +2642,9 @@ mod tests {
                 }),
             )
             .unwrap_err();
-        assert!(
-            dirty_err.message().contains("ERR_WORKTREE_DIRTY"),
-            "unexpected error: {}",
-            dirty_err.message()
-        );
+        assert!(dirty_err.message().contains("ERR_WORKTREE_DIRTY"));
+        // Session remains bound after refused removal.
+        assert_eq!(h.store.get_session(&h.session_id).unwrap().worktree_path.as_deref(), Some(wt_path.as_str()));
 
         // 4. Refuses to remove main worktree even with force=true.
         let main_path = wts0[0]["path"].as_str().unwrap();
@@ -2365,7 +2660,7 @@ mod tests {
             .unwrap_err();
         assert!(main_err.message().contains("ERR_WORKTREE_MAIN_FORBIDDEN"));
 
-        // 5. Force remove succeeds, unbinds session, and optionally deletes branch.
+        // 5. Force remove succeeds, unbinds session, and deletes branch.
         let removed = h
             .call(
                 "v2.git.worktree.remove",
@@ -2386,13 +2681,242 @@ mod tests {
     }
 
     #[test]
+    fn existing_local_branch_never_overwritten_by_pr_checkout() {
+        let h = Harness::new();
+
+        // Set up a bare origin remote with a `refs/pull/42/head` commit.
+        let bare = h._tmp.path().join("origin.git");
+        fs::create_dir_all(&bare).unwrap();
+        git_ok(&bare, &["init", "--bare"]);
+        git_ok(&h.repo_dir, &["remote", "add", "origin", &bare.display().to_string()]);
+        git_ok(&h.repo_dir, &["push", "-u", "origin", "main"]);
+
+        // Create a distinct commit for PR #42 and push it to `refs/pull/42/head` on origin.
+        git_ok(&h.repo_dir, &["switch", "-c", "pr-source-tmp"]);
+        fs::write(h.repo_dir.join("pr42.txt"), "from pr 42\n").unwrap();
+        git_ok(&h.repo_dir, &["add", "pr42.txt"]);
+        git_ok(&h.repo_dir, &["commit", "-m", "pr 42 commit"]);
+        let pr42_sha = git_ok(&h.repo_dir, &["rev-parse", "HEAD"]);
+        git_ok(&h.repo_dir, &["push", "origin", "HEAD:refs/pull/42/head"]);
+        git_ok(&h.repo_dir, &["switch", "main"]);
+        git_ok(&h.repo_dir, &["branch", "-D", "pr-source-tmp"]);
+
+        // Create a pre-existing local branch `pr/42` with precious user commits!
+        git_ok(&h.repo_dir, &["switch", "-c", "pr/42"]);
+        fs::write(h.repo_dir.join("precious.txt"), "keep me\n").unwrap();
+        git_ok(&h.repo_dir, &["add", "precious.txt"]);
+        git_ok(&h.repo_dir, &["commit", "-m", "precious local work"]);
+        let precious_sha = git_ok(&h.repo_dir, &["rev-parse", "HEAD"]);
+        git_ok(&h.repo_dir, &["switch", "main"]);
+
+        // Checkout PR #42 as a worktree. Must NOT overwrite local `pr/42`!
+        let res = h
+            .call(
+                "v2.github.pr.checkout",
+                json!({
+                    "project_id": h.project_id,
+                    "number": 42,
+                    "as_worktree": true,
+                    "session_id": h.session_id,
+                }),
+            )
+            .unwrap();
+        let allocated_branch = res["branch"].as_str().unwrap();
+        assert_ne!(allocated_branch, "pr/42", "must allocate a distinct non-existing branch");
+        assert!(allocated_branch.starts_with("pr/42-"));
+
+        // Local `pr/42` still points to the untouched precious commit!
+        let pr42_local_after = git_ok(&h.repo_dir, &["rev-parse", "refs/heads/pr/42"]);
+        assert_eq!(pr42_local_after, precious_sha);
+
+        // New worktree is at the fetched PR #42 commit, and temporary ref was cleaned up!
+        let wt_path = res["worktree_path"].as_str().unwrap();
+        assert_eq!(git_ok(Path::new(wt_path), &["rev-parse", "HEAD"]), pr42_sha);
+        let tmp_refs = git_ok(&h.repo_dir, &["for-each-ref", "refs/wovra/"]);
+        assert!(tmp_refs.is_empty(), "temporary PR fetch ref must be cleaned up: {tmp_refs}");
+    }
+
+    #[test]
+    fn protects_team_worktrees_locked_worktrees_and_active_turns() {
+        let h = Harness::new();
+
+        // 1. Create a worktree and register it as a team worktree in `v2_team_worktrees`.
+        let wt_team_res = h
+            .call(
+                "v2.git.worktree.create",
+                json!({
+                    "project_id": h.project_id,
+                    "branch_name": "team/worker-1",
+                }),
+            )
+            .unwrap();
+        let team_wt = wt_team_res["worktree"]["path"].as_str().unwrap().to_owned();
+        h.store
+            .register_team_worktree(&h.project_id, "team-1", "worker-1", Path::new(&team_wt))
+            .unwrap();
+
+        // Both remove (even force=true) and bind_session MUST be rejected with ERR_WORKTREE_TEAM_OWNED!
+        let rm_team_err = h
+            .call(
+                "v2.git.worktree.remove",
+                json!({
+                    "project_id": h.project_id,
+                    "worktree_path": team_wt,
+                    "force": true,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(rm_team_err.code(), ErrorCode::PolicyDenied);
+        assert!(rm_team_err.message().contains("ERR_WORKTREE_TEAM_OWNED"));
+
+        let bind_team_err = h
+            .call(
+                "v2.git.worktree.bind_session",
+                json!({
+                    "session_id": h.session_id,
+                    "worktree_path": team_wt,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(bind_team_err.code(), ErrorCode::PolicyDenied);
+        assert!(bind_team_err.message().contains("ERR_WORKTREE_TEAM_OWNED"));
+
+        // 2. Create a normal chat worktree, bind session, and lock it in git.
+        let wt_chat_res = h
+            .call(
+                "v2.git.worktree.create",
+                json!({
+                    "project_id": h.project_id,
+                    "branch_name": "feat/locked-check",
+                    "session_id": h.session_id,
+                }),
+            )
+            .unwrap();
+        let chat_wt = wt_chat_res["worktree"]["path"].as_str().unwrap().to_owned();
+        git_ok(&h.repo_dir, &["worktree", "lock", &chat_wt]);
+
+        // Removing locked worktree is refused AND session stays bound!
+        let locked_err = h
+            .call(
+                "v2.git.worktree.remove",
+                json!({
+                    "project_id": h.project_id,
+                    "worktree_path": chat_wt,
+                    "force": true,
+                }),
+            )
+            .unwrap_err();
+        assert!(locked_err.message().contains("ERR_WORKTREE_LOCKED"));
+        assert_eq!(
+            h.store.get_session(&h.session_id).unwrap().worktree_path.as_deref(),
+            Some(chat_wt.as_str())
+        );
+
+        git_ok(&h.repo_dir, &["worktree", "unlock", &chat_wt]);
+
+        // 3. Mark session as `running` (active turn) -> remove (even force), bind, and checkout MUST fail!
+        h.store
+            .update_session(
+                &h.session_id,
+                UpdateSessionInput { status: Some("running".into()), ..Default::default() },
+            )
+            .unwrap();
+
+        let active_rm = h
+            .call(
+                "v2.git.worktree.remove",
+                json!({
+                    "project_id": h.project_id,
+                    "worktree_path": chat_wt,
+                    "force": true,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(active_rm.code(), ErrorCode::VersionConflict);
+        assert!(active_rm.message().contains("ERR_SESSION_TURN_ACTIVE"));
+
+        let active_bind = h
+            .call(
+                "v2.git.worktree.bind_session",
+                json!({ "session_id": h.session_id, "worktree_path": null }),
+            )
+            .unwrap_err();
+        assert!(active_bind.message().contains("ERR_SESSION_TURN_ACTIVE"));
+
+        let active_co = h
+            .call(
+                "v2.git.checkout",
+                json!({
+                    "project_id": h.project_id,
+                    "session_id": h.session_id,
+                    "branch": "main",
+                }),
+            )
+            .unwrap_err();
+        assert!(active_co.message().contains("ERR_SESSION_TURN_ACTIVE"));
+    }
+
+    #[test]
+    fn literal_pathspec_commit_and_safe_git_switch_reject_file_paths() {
+        let h = Harness::new();
+
+        // 1. Modify tracked file README.md and try `v2.git.checkout` with "README.md" (a file, not a branch).
+        // Must fail with ERR_BRANCH_NOT_FOUND and MUST NOT revert README.md!
+        fs::write(h.repo_dir.join("README.md"), "# Modified local edit\n").unwrap();
+        let file_co_err = h
+            .call(
+                "v2.git.checkout",
+                json!({
+                    "project_id": h.project_id,
+                    "branch": "README.md",
+                    "create": false,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(file_co_err.code(), ErrorCode::NotFound);
+        assert!(file_co_err.message().contains("ERR_BRANCH_NOT_FOUND"));
+        assert_eq!(fs::read_to_string(h.repo_dir.join("README.md")).unwrap(), "# Modified local edit\n");
+
+        // 2. Literal pathspec commit: stage `other.txt` beforehand, then commit ONLY `target.txt`.
+        // Also ensure `*` glob is NOT expanded to match files!
+        fs::write(h.repo_dir.join("other.txt"), "staged unrelated\n").unwrap();
+        fs::write(h.repo_dir.join("target.txt"), "only this\n").unwrap();
+        git_ok(&h.repo_dir, &["add", "other.txt"]);
+
+        let glob_err = h
+            .call(
+                "v2.git.commit",
+                json!({
+                    "project_id": h.project_id,
+                    "message": "glob attempt",
+                    "paths": ["*.txt"],
+                }),
+            )
+            .unwrap_err();
+        assert!(glob_err.message().contains("did not match") || glob_err.code() == ErrorCode::InvalidArgument);
+
+        let committed = h
+            .call(
+                "v2.git.commit",
+                json!({
+                    "project_id": h.project_id,
+                    "message": "only target",
+                    "paths": ["target.txt"],
+                }),
+            )
+            .unwrap();
+        let sha = committed["commit_sha"].as_str().unwrap();
+        let files_in_commit = git_ok(&h.repo_dir, &["show", "--pretty=", "--name-only", sha]);
+        assert_eq!(files_in_commit.trim(), "target.txt", "commit --only must not include unrelated staged other.txt");
+    }
+
+    #[test]
     fn bind_session_and_reject_foreign_path_escape() {
         let h = Harness::new();
         let foreign = h._tmp.path().join("other-repo");
         fs::create_dir_all(&foreign).unwrap();
         init_repo(&foreign);
 
-        // Binding to a foreign repo path must be rejected!
         let err = h
             .call(
                 "v2.git.worktree.bind_session",
@@ -2404,7 +2928,6 @@ mod tests {
             .unwrap_err();
         assert!(err.message().contains("ERR_WORKTREE_NOT_OWNED"));
 
-        // Removing a foreign repo path must be rejected!
         let err = h
             .call(
                 "v2.git.worktree.remove",
@@ -2417,7 +2940,6 @@ mod tests {
             .unwrap_err();
         assert!(err.message().contains("ERR_WORKTREE_NOT_OWNED"));
 
-        // Create worktree without binding, then bind, then unbind back to main.
         let created = h
             .call(
                 "v2.git.worktree.create",
@@ -2452,7 +2974,6 @@ mod tests {
     fn checkout_branches_commit_and_validation_guards() {
         let h = Harness::new();
 
-        // Invalid branch names (leading dash, traversal, control chars) rejected.
         for bad in ["-evil", "foo..bar", "a b", "bad.lock", "HEAD", "bad\nline"] {
             let err = h
                 .call(
@@ -2464,14 +2985,9 @@ mod tests {
                     }),
                 )
                 .unwrap_err();
-            assert!(
-                err.message().contains("ERR_INVALID_BRANCH"),
-                "branch {bad:?} should fail, got: {}",
-                err.message()
-            );
+            assert!(err.message().contains("ERR_INVALID_BRANCH"), "branch {bad:?} got: {}", err.message());
         }
 
-        // Valid checkout -b updates session branch_name.
         let co = h
             .call(
                 "v2.git.checkout",
@@ -2486,7 +3002,6 @@ mod tests {
         assert_eq!(co["branch"], "feat/commit-flow");
         assert_eq!(h.store.get_session(&h.session_id).unwrap().branch_name.as_deref(), Some("feat/commit-flow"));
 
-        // Branches list shows both main and feat/commit-flow.
         let br = h
             .call("v2.git.branches", json!({ "project_id": h.project_id, "session_id": h.session_id }))
             .unwrap();
@@ -2500,7 +3015,6 @@ mod tests {
         assert!(names.contains(&"main"));
         assert!(names.contains(&"feat/commit-flow"));
 
-        // Commit rejects empty message and path traversal.
         fs::write(h.repo_dir.join("hello.txt"), "world\n").unwrap();
         assert!(
             h.call(
@@ -2517,7 +3031,6 @@ mod tests {
             .is_err()
         );
 
-        // Commit with explicit relative path succeeds.
         let committed = h
             .call(
                 "v2.git.commit",
@@ -2531,7 +3044,7 @@ mod tests {
             .unwrap();
         assert_eq!(committed["branch"], "feat/commit-flow");
         assert_eq!(committed["commit_sha"].as_str().unwrap().len(), 40);
-        assert_eq!(dirty_count_in(&h.repo_dir), 0);
+        assert_eq!(dirty_count_in(&h.repo_dir).unwrap(), 0);
     }
 
     #[test]
@@ -2551,13 +3064,8 @@ mod tests {
             &json!({ "project_id": h.project_id }).to_string(),
         )
         .unwrap_err();
-        assert!(
-            err.message().contains("ERR_ROLE_MODE_FORBIDDEN"),
-            "unexpected error: {}",
-            err.message()
-        );
+        assert!(err.message().contains("ERR_ROLE_MODE_FORBIDDEN"));
 
-        // Create a second project and ensure session_id from project 1 is refused on project 2.
         let repo2 = h._tmp.path().join("repo2");
         fs::create_dir_all(&repo2).unwrap();
         init_repo(&repo2);
@@ -2598,8 +3106,10 @@ mod tests {
         );
         assert_eq!(parse_github_repo_slug("https://gitlab.com/octo/repo.git"), None);
 
-        let prs_json = r#"[
-            {
+        let sha = "a".repeat(40);
+        let prs_json = format!(
+            r#"[
+            {{
                 "number": 42,
                 "title": "Add worktrees",
                 "url": "https://github.com/asecond001/Wovra/pull/42",
@@ -2607,20 +3117,23 @@ mod tests {
                 "isDraft": false,
                 "baseRefName": "main",
                 "headRefName": "feat/worktrees",
+                "headRefOid": "{sha}",
                 "mergeable": "MERGEABLE",
                 "reviewDecision": "APPROVED",
-                "author": { "login": "alice" },
+                "author": {{ "login": "alice" }},
                 "updatedAt": "2027-01-01T00:00:00Z",
                 "statusCheckRollup": [
-                    { "name": "rust-test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/a/b/runs/1" },
-                    { "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/a/b/runs/2" },
-                    { "context": "deploy", "state": "PENDING", "targetUrl": "https://github.com/a/b/runs/3" }
+                    {{ "name": "rust-test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/a/b/runs/1" }},
+                    {{ "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/a/b/runs/2" }},
+                    {{ "context": "deploy", "state": "PENDING", "targetUrl": "https://github.com/a/b/runs/3" }}
                 ]
-            }
-        ]"#;
-        let prs = parse_pr_list_json(prs_json).unwrap();
+            }}
+        ]"#
+        );
+        let prs = parse_pr_list_json(&prs_json).unwrap();
         assert_eq!(prs.len(), 1);
         assert_eq!(prs[0].number, 42);
+        assert_eq!(prs[0].head_sha.as_deref(), Some(sha.as_str()));
         assert_eq!(prs[0].checks_summary, ChecksSummary { total: 3, passed: 1, failed: 1, pending: 1 });
         assert_eq!(prs[0].review_decision.as_deref(), Some("APPROVED"));
 
@@ -2640,18 +3153,60 @@ mod tests {
         assert_eq!(issues[0].number, 7);
         assert_eq!(issues[0].labels, vec!["enhancement".to_owned()]);
 
-        // Missing `gh` binary degrades cleanly without error.
         let tmp = tempfile::tempdir().unwrap();
         let (installed, authed, err) = probe_gh_with_bin("__nonexistent_gh_binary_wovra__", tmp.path());
         assert!(!installed);
         assert!(!authed);
         assert!(err.is_none());
 
-        // `v2.github.status` on a local repo with no GitHub remote never fails.
         let h = Harness::new();
         let st = h.call("v2.github.status", json!({ "project_id": h.project_id })).unwrap();
         assert_eq!(st["repo_slug"], Value::Null);
         assert_eq!(st["current_pr"], Value::Null);
+    }
+
+    #[test]
+    fn dirty_unknown_fails_closed_on_non_force_remove() {
+        let h = Harness::new();
+        let created = h
+            .call(
+                "v2.git.worktree.create",
+                json!({
+                    "project_id": h.project_id,
+                    "branch_name": "feat/corrupt-status",
+                }),
+            )
+            .unwrap();
+        let wt_path = created["worktree"]["path"].as_str().unwrap().to_owned();
+
+        // Corrupt `.git` pointer inside worktree so `git status` fails inside that worktree!
+        let git_file = Path::new(&wt_path).join(".git");
+        let original_git_file = fs::read_to_string(&git_file).unwrap();
+        fs::write(&git_file, "gitdir: /nonexistent/wovra-broken-gitdir\n").unwrap();
+
+        let listed = h.call("v2.git.worktree.list", json!({ "project_id": h.project_id })).unwrap();
+        let entry = listed["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["path"] == wt_path)
+            .unwrap();
+        assert_eq!(entry["dirty_unknown"], true);
+
+        let err = h
+            .call(
+                "v2.git.worktree.remove",
+                json!({
+                    "project_id": h.project_id,
+                    "worktree_path": wt_path,
+                    "force": false,
+                }),
+            )
+            .unwrap_err();
+        assert!(err.message().contains("ERR_WORKTREE_DIRTY_UNKNOWN"));
+
+        // Restore .git file so cleanup is clean.
+        fs::write(&git_file, original_git_file).unwrap();
     }
 
     #[test]

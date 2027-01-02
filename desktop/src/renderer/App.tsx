@@ -2382,7 +2382,10 @@ export function App() {
     }
   };
 
-  const createWorktreeSessionInProject = async (projectId: string, branchName: string) => {
+  const createWorktreeSessionInProject = async (
+    projectId: string,
+    branchName: string
+  ): Promise<boolean> => {
     try {
       const created = await window.wovra.v2CreateSession({
         project_id: projectId,
@@ -2398,14 +2401,15 @@ export function App() {
         await loadV2Workspace();
         openNewSession(wtRes.session ?? created.session);
         setGitEventSeq((n) => n + 1);
+        return true;
       } catch (wtErr) {
         // Roll back empty session if worktree creation failed.
         await window.wovra.v2DeleteSession(created.session.session_id).catch(() => undefined);
         throw wtErr;
       }
     } catch (err) {
-      setStatus(`创建 Worktree 对话失败: ${errorText(err)}`, "error");
-      throw err;
+      setStatus(`创建工作树对话失败: ${errorText(err)}`, "error");
+      return false;
     }
   };
 
@@ -4348,7 +4352,6 @@ export function App() {
             onCreateSessionInWorktree={createSessionInExistingWorktree}
             onInsertReference={(refText) => {
               draft.set(appendReferenceToDraft(draft.getText(), refText));
-              setStatus(`已引用 ${refText}`, "notice");
             }}
             onStatus={setStatus}
           />

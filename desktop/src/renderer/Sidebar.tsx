@@ -50,7 +50,7 @@ export function Sidebar({
   onSelectSession: (sessionId: string) => void;
   onAddProject: () => void;
   onCreateSession: (projectId: string) => void;
-  onCreateWorktreeSession?: (projectId: string, branchName: string) => Promise<void>;
+  onCreateWorktreeSession?: (projectId: string, branchName: string) => Promise<boolean>;
   onToggleSensitivity: (project: V2Project) => void;
   onRenameProject?: (project: V2Project, name: string) => Promise<void> | void;
   onArchiveProject?: (project: V2Project) => Promise<void> | void;
@@ -90,9 +90,11 @@ export function Sidebar({
     if (!branch || !onCreateWorktreeSession || creatingWtBusy) return;
     setCreatingWtBusy(true);
     try {
-      await onCreateWorktreeSession(projectId, branch);
-      setCreatingWtProjectId(null);
-      setNewWtBranch("");
+      const ok = await onCreateWorktreeSession(projectId, branch);
+      if (ok) {
+        setCreatingWtProjectId(null);
+        setNewWtBranch("");
+      }
     } finally {
       setCreatingWtBusy(false);
     }
@@ -463,7 +465,7 @@ export function Sidebar({
                           setNewWtBranch("");
                         }}
                       >
-                        <span>在 Worktree 中新建对话</span>
+                        <span>在工作树中新建对话</span>
                       </button>
                     )}
                     {onRenameProject && (
@@ -523,7 +525,7 @@ export function Sidebar({
                         type="text"
                         className="sidebar-inline-input"
                         data-input="sidebar-worktree-branch"
-                        aria-label="新 Worktree 分支名"
+                        aria-label="新工作树分支名"
                         placeholder="输入新分支名"
                         autoFocus
                         value={newWtBranch}
@@ -617,9 +619,9 @@ export function Sidebar({
                                 <span
                                   className="v2-sess-wt-badge"
                                   data-session-worktree-badge="true"
-                                  title={`Worktree：${sess.branch_name ?? sess.worktree_path}`}
+                                  title={`工作树：${sess.branch_name ?? sess.worktree_path}`}
                                 >
-                                  {sess.branch_name ?? "Worktree"}
+                                  {sess.branch_name ?? "工作树"}
                                 </span>
                               )}
                               {showStatus && (

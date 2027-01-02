@@ -4,6 +4,7 @@ import { Icon } from "./conversationParts";
 import { errorText } from "./errors";
 import {
   buildWorktreeRemoveConfirm,
+  describeGitError,
   filterBranches,
   shortWorktreeLabel,
   validateBranchNameInput,
@@ -18,7 +19,6 @@ export function WorktreeBranchPopover({
   disabled = false,
   gitEventSeq = 0,
   onWorkspaceChanged,
-  onStatus,
 }: {
   projectId: string | null;
   sessionMeta?: V2Session | null;
@@ -30,6 +30,8 @@ export function WorktreeBranchPopover({
 }) {
   const anchorRef = useRef<HTMLButtonElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
+  const loadSeqRef = useRef(0);
+  const scopeKeyRef = useRef("");
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -48,9 +50,24 @@ export function WorktreeBranchPopover({
 
   const hasWorktree = Boolean(sessionMeta?.worktree_path);
   const sessionId = sessionMeta?.session_id;
+  const scopeKey = `${projectId ?? ""}:${sessionId ?? ""}`;
+
+  // Invalidate in-flight requests and reset state when switching project/session.
+  useEffect(() => {
+    scopeKeyRef.current = scopeKey;
+    loadSeqRef.current += 1;
+    setWorktrees([]);
+    setBranches([]);
+    setError(null);
+    setRemoveConfirm(null);
+    setCreatingWt(false);
+    setLoading(false);
+  }, [scopeKey]);
 
   const loadData = useCallback(async () => {
     if (!projectId) return;
+    const seq = ++loadSeqRef.current;
+    const reqScope = scopeKey;
     setLoading(true);
     setError(null);
     try {
@@ -58,29 +75,47 @@ export function WorktreeBranchPopover({
         window.wovra.v2GitWorktreeList(projectId),
         window.wovra.v2GitBranches(projectId, sessionId),
       ]);
+      if (loadSeqRef.current !== seq || scopeKeyRef.current !== reqScope) return;
       setWorktrees(wtRes.worktrees);
       setBranches(brRes.branches);
     } catch (err) {
+      if (loadSeqRef.current !== seq || scopeKeyRef.current !== reqScope) return;
       setError(errorText(err));
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq && scopeKeyRef.current === reqScope) {
+        setLoading(false);
+      }
     }
-  }, [projectId, sessionId]);
+  }, [projectId, sessionId, scopeKey]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      loadSeqRef.current += 1;
+      setLoading(false);
+      return;
+    }
     void loadData();
   }, [open, loadData, gitEventSeq]);
 
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
+      if (busy) return;
       const target = e.target as Node;
       if (!popRef.current?.contains(target) && !anchorRef.current?.contains(target)) {
         setOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
+      if (
+        filterIme.composing.current ||
+        createIme.composing.current ||
+        e.isComposing ||
+        e.keyCode === 229 ||
+        busy
+      ) {
+        return;
+      }
       if (e.key === "Escape") {
         setOpen(false);
         anchorRef.current?.focus();
@@ -92,7 +127,7 @@ export function WorktreeBranchPopover({
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [open]);
+  }, [open, busy, filterIme, createIme]);
 
   const localBranches = useMemo(() => branches.filter((b) => !b.is_remote), [branches]);
   const visibleBranches = useMemo(
@@ -113,7 +148,7 @@ export function WorktreeBranchPopover({
   const activeWtPath = sessionMeta?.worktree_path ?? null;
 
   const handleBindWorktree = async (wt: V2GitWorktree) => {
-    if (!sessionId || busy) return;
+    if (!sessionId || busy || wt.is_team) return;
     setBusy(true);
     setError(null);
     try {
@@ -148,7 +183,6 @@ export function WorktreeBranchPopover({
       setNewWtBase("");
       setCreatingWt(false);
       await onWorkspaceChanged?.();
-      onStatus?.(`已切换到 Worktree：${newWtBranch.trim()}`, "notice");
       setOpen(false);
     } catch (err) {
       setError(errorText(err));
@@ -207,10 +241,12 @@ export function WorktreeBranchPopover({
       <span className="cv-tag" data-composer-branch="true">
         <Icon name="branch" />
         <span className="cv-ellipsis">{branchName}</span>
-        {hasWorktree && <span className="cv-wt-pill">Worktree</span>}
+        {hasWorktree && <span className="cv-wt-pill">工作树</span>}
       </span>
     );
   }
+
+  const parsedError = error ? describeGitError(error) : null;
 
   return (
     <div className="cv-menu-anchor">
@@ -222,7 +258,7 @@ export function WorktreeBranchPopover({
         data-action="open-worktree-popover"
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={hasWorktree ? `Worktree：${sessionMeta?.worktree_path}` : branchName}
+        title={hasWorktree ? `工作树：${sessionMeta?.worktree_path}` : branchName}
         onClick={() => {
           setOpen((v) => !v);
           setRemoveConfirm(null);
@@ -231,7 +267,7 @@ export function WorktreeBranchPopover({
       >
         <Icon name="branch" />
         <span className="cv-ellipsis">{branchName}</span>
-        {hasWorktree && <span className="cv-wt-pill">Worktree</span>}
+        {hasWorktree && <span className="cv-wt-pill">工作树</span>}
         <Icon name="chevronDown" />
       </button>
 
@@ -239,20 +275,36 @@ export function WorktreeBranchPopover({
         <div
           ref={popRef}
           role="dialog"
-          aria-label="分支与 Worktree"
+          aria-label="分支与工作树"
           className="wt-popover motion-popover"
           data-worktree-popover="true"
         >
           <div className="wt-popover-body wv-scrollable">
-            {error && (
+            {parsedError && (
               <div className="wt-pop-error" role="alert">
-                {error}
+                <div className="wt-pop-error-head">
+                  <span>{parsedError.summary}</span>
+                  <button
+                    type="button"
+                    className="cv-btn"
+                    disabled={loading || busy}
+                    onClick={() => void loadData()}
+                  >
+                    重试
+                  </button>
+                </div>
+                {parsedError.detail !== parsedError.summary && (
+                  <details>
+                    <summary>详情</summary>
+                    <pre>{parsedError.detail}</pre>
+                  </details>
+                )}
               </div>
             )}
 
             {removeConfirm && (
               <div className="wt-pop-confirm" role="alert" data-worktree-remove-confirm="true">
-                <strong>确认删除 Worktree</strong>
+                <strong>确认删除工作树</strong>
                 <ul className="wt-pop-confirm-lines">
                   {removeConfirm.lines.map((line, i) => (
                     <li key={i}>{line}</li>
@@ -299,7 +351,7 @@ export function WorktreeBranchPopover({
             )}
 
             <div className="wt-pop-sec-head">
-              <span>Worktrees</span>
+              <span>工作树</span>
               <button
                 type="button"
                 className="cv-quiet"
@@ -310,7 +362,7 @@ export function WorktreeBranchPopover({
                   setError(null);
                 }}
               >
-                {creatingWt ? "收起" : "新建 Worktree"}
+                {creatingWt ? "收起" : "新建工作树"}
               </button>
             </div>
 
@@ -320,7 +372,7 @@ export function WorktreeBranchPopover({
                   type="text"
                   className="wt-pop-input"
                   data-input="new-worktree-branch"
-                  placeholder="新分支名，如 feat/login"
+                  placeholder="新分支名"
                   value={newWtBranch}
                   onChange={(e) => setNewWtBranch(e.target.value)}
                   {...createIme.handlers}
@@ -338,7 +390,7 @@ export function WorktreeBranchPopover({
                   value={newWtBase}
                   onChange={(e) => setNewWtBase(e.target.value)}
                 >
-                  <option value="">基于当前 HEAD</option>
+                  <option value="">基于当前分支</option>
                   {localBranches.map((b) => (
                     <option key={b.name} value={b.name}>
                       {b.name}
@@ -368,9 +420,7 @@ export function WorktreeBranchPopover({
             )}
 
             {loading && worktrees.length === 0 && (
-              <div className="cv-muted" style={{ padding: "6px 8px" }}>
-                加载中
-              </div>
+              <div className="cv-muted">加载中</div>
             )}
 
             {worktrees.map((wt) => {
@@ -381,22 +431,26 @@ export function WorktreeBranchPopover({
                     type="button"
                     className="cv-menu-item"
                     aria-selected={isSelected}
-                    disabled={busy || !sessionId}
+                    disabled={busy || !sessionId || wt.is_team}
                     title={wt.path}
                     onClick={() => void handleBindWorktree(wt)}
                   >
                     <span className="cv-ellipsis">{shortWorktreeLabel(wt)}</span>
-                    {wt.dirty_count > 0 && (
+                    {wt.is_team && <span className="cv-menu-detail">协同</span>}
+                    {!wt.is_team && wt.dirty_unknown && (
+                      <span className="cv-menu-detail">状态未知</span>
+                    )}
+                    {!wt.is_team && !wt.dirty_unknown && wt.dirty_count > 0 && (
                       <span className="cv-menu-detail">{wt.dirty_count} 变更</span>
                     )}
                     {isSelected && <Icon name="check" />}
                   </button>
-                  {!wt.is_main && (
+                  {!wt.is_main && !wt.is_team && !wt.locked && (
                     <button
                       type="button"
                       className="cv-icon-btn"
                       aria-label={`删除 ${shortWorktreeLabel(wt)}`}
-                      title="删除 Worktree"
+                      title="删除工作树"
                       disabled={busy}
                       onClick={() => {
                         setRemoveDeleteBranch(false);
@@ -414,18 +468,16 @@ export function WorktreeBranchPopover({
               <div className="wt-pop-sec-head">
                 <span>分支</span>
               </div>
-              <div style={{ padding: "2px 4px 6px" }}>
-                <input
-                  type="text"
-                  className="wt-pop-input"
-                  data-input="branch-filter"
-                  aria-label="筛选或新建分支"
-                  placeholder="筛选或输入新分支名"
-                  value={branchFilter}
-                  onChange={(e) => setBranchFilter(e.target.value)}
-                  {...filterIme.handlers}
-                />
-              </div>
+              <input
+                type="text"
+                className="wt-pop-input"
+                data-input="branch-filter"
+                aria-label="筛选或新建分支"
+                placeholder="筛选或输入新分支名"
+                value={branchFilter}
+                onChange={(e) => setBranchFilter(e.target.value)}
+                {...filterIme.handlers}
+              />
 
               {canCreateQueryBranch && (
                 <button
