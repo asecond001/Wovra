@@ -920,6 +920,37 @@ enum WorkbenchLogic {
         default: return effort
         }
     }
+
+    /// Derives the Git remote name from a branch's upstream ref (e.g. `"upstream/feat"` -> `"upstream"`),
+    /// falling back to `"origin"` when no upstream remote is configured.
+    static func resolvePushRemote(upstream: String?) -> String {
+        guard let raw = upstream?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "origin"
+        }
+        guard let slashIdx = raw.firstIndex(of: "/") else {
+            return "origin"
+        }
+        let candidate = String(raw[..<slashIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return candidate.isEmpty ? "origin" : candidate
+    }
+
+    /// Maps GitHub check run status/conclusion to concise Chinese without raw enum strings.
+    static func checkConclusionDisplayLabel(status: String, conclusion: String?) -> String {
+        if let conclusion = conclusion?.trimmingCharacters(in: .whitespacesAndNewlines), !conclusion.isEmpty {
+            switch conclusion.uppercased() {
+            case "SUCCESS": return "通过"
+            case "FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED": return "失败"
+            case "CANCELLED": return "已取消"
+            case "SKIPPED", "NEUTRAL", "STALE": return "已跳过"
+            default: return "已完成"
+            }
+        }
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "COMPLETED": return "已完成"
+        case "QUEUED", "WAITING", "PENDING": return "排队中"
+        default: return "进行中"
+        }
+    }
 }
 
 // MARK: - Safety Rule #9 Confirmation Builders

@@ -5400,6 +5400,63 @@ async fn serve_business_conn(
     }
 
     if path == "/v1/workbench/rpc" && head.method == "POST" {
+        let initial_active = {
+            let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
+            db.state().active_device(&identity).is_some()
+        };
+        if !initial_active {
+            write_json_response_with_headers(
+                &mut tls,
+                401,
+                "Unauthorized",
+                &[("X-Wovra-Error-Code", "REVOKED")],
+                &json!({ "error": "device is not authorised", "code": "REVOKED" }),
+            )
+            .await?;
+            return Ok(());
+        }
+        let Some(handler) = rt.workbench_rpc_handler.clone() else {
+            write_json_response(
+                &mut tls,
+                501,
+                "Not Implemented",
+                &json!({ "error": "workbench RPC is not enabled on this Home", "code": "UNSUPPORTED" }),
+            )
+            .await?;
+            return Ok(());
+        };
+        let body = match tokio::time::timeout(
+            Duration::from_secs(30),
+            read_body(&mut tls, &head, MAX_WORKBENCH_RPC_BODY_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                let status = if e.to_string().contains("exceeds limit") { 413 } else { 400 };
+                let reason = if status == 413 { "Payload Too Large" } else { "Bad Request" };
+                write_json_response(
+                    &mut tls,
+                    status,
+                    reason,
+                    &json!({ "error": e.to_string(), "code": "INVALID" }),
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(_) => {
+                write_json_response(
+                    &mut tls,
+                    408,
+                    "Request Timeout",
+                    &json!({ "error": "request body read timed out", "code": "TIMEOUT" }),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        // Re-verify active device, roles, and session_access AFTER reading the body so
+        // revocation or scope narrowing during upload takes effect before handler dispatch.
         let ctx_opt = {
             let db = rt.db.lock().map_err(|_| NetError::Storage("home db poisoned".into()))?;
             db.state().active_device(&identity).map(|dev| WorkbenchRpcContext {
@@ -5420,31 +5477,6 @@ async fn serve_business_conn(
             )
             .await?;
             return Ok(());
-        };
-        let Some(handler) = rt.workbench_rpc_handler.clone() else {
-            write_json_response(
-                &mut tls,
-                501,
-                "Not Implemented",
-                &json!({ "error": "workbench RPC is not enabled on this Home", "code": "UNSUPPORTED" }),
-            )
-            .await?;
-            return Ok(());
-        };
-        let body = match read_body(&mut tls, &head, MAX_WORKBENCH_RPC_BODY_BYTES).await {
-            Ok(b) => b,
-            Err(e) => {
-                let status = if e.to_string().contains("exceeds limit") { 413 } else { 400 };
-                let reason = if status == 413 { "Payload Too Large" } else { "Bad Request" };
-                write_json_response(
-                    &mut tls,
-                    status,
-                    reason,
-                    &json!({ "error": e.to_string(), "code": "INVALID" }),
-                )
-                .await?;
-                return Ok(());
-            }
         };
         #[derive(Deserialize)]
         struct WorkbenchRpcReq {

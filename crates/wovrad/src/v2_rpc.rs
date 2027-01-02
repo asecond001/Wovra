@@ -44,7 +44,12 @@ use crate::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use wovra_client::WovraClient;
 use wovra_core::home::{Access, Role};
 use wovra_import::HostEnv;
@@ -119,6 +124,15 @@ pub fn is_slow(method: &str) -> bool {
 
 /// How often a switch is prepared again when another change comes first.
 const SWITCH_ATTEMPTS: usize = 4;
+const REMOTE_UPLOAD_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_REMOTE_UPLOADS_PER_DEVICE: usize = 16;
+const MAX_REMOTE_UPLOADS_GLOBAL: usize = 256;
+
+struct RemoteUploadOwner {
+    device_id: String,
+    session_id: String,
+    created_at: Instant,
+}
 
 /// What the manager works with, made by the daemon.
 pub struct Parts {
@@ -158,8 +172,8 @@ pub struct V2Manager {
     egress: Option<Arc<EgressManager>>,
     /// The memory revision waiting handoffs were last compared with.
     memory_seen: std::sync::Mutex<Option<u64>>,
-    /// Tracks `(device_id, session_id)` ownership for remote mTLS chunked uploads (`upload_id -> (device_id, session_id)`).
-    remote_upload_owners: std::sync::Mutex<HashMap<String, (String, String)>>,
+    /// Tracks `(device_id, session_id, created_at)` ownership for remote mTLS chunked uploads.
+    remote_upload_owners: std::sync::Mutex<HashMap<String, RemoteUploadOwner>>,
     role_mode: DaemonRoleMode,
     chat_worktree_root: PathBuf,
     workspace_dir: Option<PathBuf>,
@@ -821,6 +835,60 @@ impl V2Manager {
                     }
                 }
             };
+        let ensure_work_dir_isolated_for_only =
+            |project: &ProjectRecord,
+             target_dir: &Path,
+             require_at_least_one_authorized: bool|
+             -> Result<(), NetError> {
+                if matches!(ctx.session_access, Access::All) {
+                    return Ok(());
+                }
+                let target_canon =
+                    canonical_path(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+                let all_sessions =
+                    self.store.list_sessions(Some(&project.project_id), true).map_err(map_m1_to_net)?;
+                let mut has_authorized = false;
+                for s in all_sessions {
+                    let s_dir = s.work_dir(project);
+                    let s_canon = canonical_path(&s_dir).unwrap_or(s_dir);
+                    if s_canon == target_canon {
+                        if !ctx.session_access.covers(&s.session_id) {
+                            return Err(NetError::PermissionDenied(format!(
+                                "worktree is shared with unauthorized session {:?}",
+                                s.session_id
+                            )));
+                        }
+                        has_authorized = true;
+                    }
+                }
+                if require_at_least_one_authorized && !has_authorized {
+                    return Err(NetError::PermissionDenied(
+                        "worktree has no authorized sessions bound; Access::All required".into(),
+                    ));
+                }
+                Ok(())
+            };
+        let require_mutating_git_session_scope =
+            |project_id: &str, session_id_opt: Option<&str>| -> Result<(), NetError> {
+                if matches!(ctx.session_access, Access::All) {
+                    return require_project_access(project_id, session_id_opt);
+                }
+                let sid = session_id_opt.ok_or_else(|| {
+                    NetError::PermissionDenied(format!(
+                        "scoped device must specify an authorized session_id for {method:?}"
+                    ))
+                })?;
+                require_session_access(sid)?;
+                let sess = self.store.get_session(sid).map_err(map_m1_to_net)?;
+                if sess.project_id != project_id {
+                    return Err(NetError::Invalid(format!(
+                        "session {sid:?} does not belong to project {project_id:?}"
+                    )));
+                }
+                let project = self.store.get_project(project_id).map_err(map_m1_to_net)?;
+                let work_dir = sess.work_dir(&project);
+                ensure_work_dir_isolated_for_only(&project, &work_dir, true)
+            };
         let str_field = |key: &str| -> Result<String, NetError> {
             req_val
                 .get(key)
@@ -894,8 +962,26 @@ impl V2Manager {
                 require_role(Role::Read)?;
                 self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
             }
+            "v2.git.worktree.list" => {
+                require_role(Role::Read)?;
+                let pid = str_field("project_id")?;
+                let sid = opt_str_field("session_id");
+                require_project_access(&pid, sid.as_deref())?;
+                let mut val = self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)?;
+                if let Access::Only(_) = &ctx.session_access
+                    && let Some(wts) = val.get_mut("worktrees").and_then(|w| w.as_array_mut())
+                {
+                    wts.retain_mut(|wt| {
+                        let Some(linked) = wt.get_mut("linked_session_ids").and_then(|l| l.as_array_mut()) else {
+                            return false;
+                        };
+                        linked.retain(|id| id.as_str().is_some_and(|s| ctx.session_access.covers(s)));
+                        !linked.is_empty()
+                    });
+                }
+                Ok(val)
+            }
             "v2.project.git_status"
-            | "v2.git.worktree.list"
             | "v2.git.branches"
             | "v2.github.status"
             | "v2.github.pr.list"
@@ -937,14 +1023,28 @@ impl V2Manager {
                 require_role(Role::Submit)?;
                 let sid = str_field("session_id")?;
                 require_session_access(&sid)?;
+                {
+                    let now = Instant::now();
+                    let mut owners =
+                        self.remote_upload_owners.lock().unwrap_or_else(|e| e.into_inner());
+                    owners.retain(|_, o| now.saturating_duration_since(o.created_at) < REMOTE_UPLOAD_TTL);
+                    let dev_count = owners.values().filter(|o| o.device_id == ctx.device_id).count();
+                    if dev_count >= MAX_REMOTE_UPLOADS_PER_DEVICE || owners.len() >= MAX_REMOTE_UPLOADS_GLOBAL {
+                        return Err(NetError::Invalid("too many concurrent uploads".into()));
+                    }
+                }
                 let val = self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)?;
                 if let Some(upload_id) = val.get("upload_id").and_then(|v| v.as_str()) {
                     let mut owners =
                         self.remote_upload_owners.lock().unwrap_or_else(|e| e.into_inner());
-                    if owners.len() > 256 {
-                        owners.clear();
-                    }
-                    owners.insert(upload_id.to_owned(), (ctx.device_id.clone(), sid));
+                    owners.insert(
+                        upload_id.to_owned(),
+                        RemoteUploadOwner {
+                            device_id: ctx.device_id.clone(),
+                            session_id: sid,
+                            created_at: Instant::now(),
+                        },
+                    );
                 }
                 Ok(val)
             }
@@ -952,9 +1052,11 @@ impl V2Manager {
                 require_role(Role::Submit)?;
                 let upload_id = str_field("upload_id")?;
                 let session_id = {
-                    let owners = self.remote_upload_owners.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    let mut owners = self.remote_upload_owners.lock().unwrap_or_else(|e| e.into_inner());
+                    owners.retain(|_, o| now.saturating_duration_since(o.created_at) < REMOTE_UPLOAD_TTL);
                     match owners.get(&upload_id) {
-                        Some((owner_dev, sid)) if owner_dev == &ctx.device_id => sid.clone(),
+                        Some(o) if o.device_id == ctx.device_id => o.session_id.clone(),
                         _ => {
                             return Err(NetError::PermissionDenied(format!(
                                 "device {:?} does not own upload {upload_id:?}",
@@ -970,9 +1072,11 @@ impl V2Manager {
                 require_role(Role::Submit)?;
                 let upload_id = str_field("upload_id")?;
                 let session_id = {
-                    let owners = self.remote_upload_owners.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    let mut owners = self.remote_upload_owners.lock().unwrap_or_else(|e| e.into_inner());
+                    owners.retain(|_, o| now.saturating_duration_since(o.created_at) < REMOTE_UPLOAD_TTL);
                     match owners.get(&upload_id) {
-                        Some((owner_dev, sid)) if owner_dev == &ctx.device_id => sid.clone(),
+                        Some(o) if o.device_id == ctx.device_id => o.session_id.clone(),
                         _ => {
                             return Err(NetError::PermissionDenied(format!(
                                 "device {:?} does not own upload {upload_id:?}",
@@ -1007,13 +1111,35 @@ impl V2Manager {
                 require_role(Role::Submit)?;
                 let pid = str_field("project_id")?;
                 let sid = opt_str_field("session_id");
-                require_project_access(&pid, sid.as_deref())?;
+                require_mutating_git_session_scope(&pid, sid.as_deref())?;
                 self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
             }
             "v2.git.worktree.bind_session" => {
                 require_role(Role::Submit)?;
                 let sid = str_field("session_id")?;
                 require_session_access(&sid)?;
+                if let Access::Only(_) = &ctx.session_access {
+                    let sess = self.store.get_session(&sid).map_err(map_m1_to_net)?;
+                    let project = self.store.get_project(&sess.project_id).map_err(map_m1_to_net)?;
+                    let main_dir = PathBuf::from(&project.repo_path);
+                    let main_canon = canonical_path(&main_dir).unwrap_or_else(|_| main_dir.clone());
+                    let requested_wt = opt_str_field("worktree_path");
+                    match requested_wt {
+                        None => {
+                            ensure_work_dir_isolated_for_only(&project, &main_dir, false)?;
+                        }
+                        Some(raw_path) => {
+                            let target_path = PathBuf::from(&raw_path);
+                            let target_canon =
+                                canonical_path(&target_path).unwrap_or_else(|_| target_path.clone());
+                            if target_canon == main_canon {
+                                ensure_work_dir_isolated_for_only(&project, &main_dir, false)?;
+                            } else {
+                                ensure_work_dir_isolated_for_only(&project, &target_path, true)?;
+                            }
+                        }
+                    }
+                }
                 self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
             }
 
@@ -1023,27 +1149,26 @@ impl V2Manager {
                 let pid = str_field("project_id")?;
                 require_project_access(&pid, None)?;
                 if let Access::Only(_) = &ctx.session_access {
+                    let project = self.store.get_project(&pid).map_err(map_m1_to_net)?;
                     let target_path = str_field("worktree_path")?;
-                    let target_canon =
-                        canonical_path(std::path::Path::new(&target_path)).unwrap_or_else(|_| PathBuf::from(&target_path));
-                    let sessions = self.store.list_sessions(Some(&pid), false).map_err(map_m1_to_net)?;
-                    for s in sessions {
-                        if let Some(wp) = &s.worktree_path {
-                            let wp_canon = canonical_path(std::path::Path::new(wp))
-                                .unwrap_or_else(|_| PathBuf::from(wp));
-                            if wp_canon == target_canon && !ctx.session_access.covers(&s.session_id) {
-                                return Err(NetError::PermissionDenied(format!(
-                                    "worktree is linked to unauthorized session {:?}",
-                                    s.session_id
-                                )));
-                            }
-                        }
-                    }
+                    ensure_work_dir_isolated_for_only(&project, Path::new(&target_path), true)?;
                 }
                 self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
             }
-            "v2.git.push" | "v2.git.pull" | "v2.github.pr.create" | "v2.github.pr.merge" => {
+            "v2.git.push" | "v2.git.pull" | "v2.github.pr.create" => {
                 require_approve_or_manage()?;
+                let pid = str_field("project_id")?;
+                let sid = opt_str_field("session_id");
+                require_mutating_git_session_scope(&pid, sid.as_deref())?;
+                self.call_blocking(&internal_user, 0, method, params).map_err(map_m1_to_net)
+            }
+            "v2.github.pr.merge" => {
+                require_approve_or_manage()?;
+                if !matches!(ctx.session_access, Access::All) {
+                    return Err(NetError::PermissionDenied(
+                        "v2.github.pr.merge requires Access::All".into(),
+                    ));
+                }
                 let pid = str_field("project_id")?;
                 let sid = opt_str_field("session_id");
                 require_project_access(&pid, sid.as_deref())?;

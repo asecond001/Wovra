@@ -119,6 +119,8 @@ final class TimelineViewController: UIViewController {
     private(set) var activeV2Session: V2Session?
     private(set) var stagedAttachments: [V2Attachment] = []
     private var uploadingAttachmentCount: Int = 0
+    private var activeUploadTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingPickerContext: (identityGeneration: UInt64, viewGeneration: UInt64, session: String)?
     private var attachmentsByTurnId: [String: [V2Attachment]] = [:]
     private var hasPresentedStartupProjectChooser = false
 
@@ -1182,6 +1184,7 @@ final class TimelineViewController: UIViewController {
             guard let self else { return }
             self.renderSyncBanner(state: state, status: status)
             if state.isOnline {
+                self.workbenchService.resetWorkbenchSupportOnReconnect()
                 Task { @MainActor [weak self] in
                     await self?.refreshWorkbenchMetadata(presentStartupChooserIfNeeded: true)
                 }
@@ -1251,14 +1254,24 @@ final class TimelineViewController: UIViewController {
     /// Gate 2 R2 P0-1: Synchronously freezes page, cancels ALL old draft save tasks, closes Diff/Approval sheets,
     /// and wipes composerStates/input/follow-up/items so old identity state NEVER leaks into the new identity!
     @MainActor
+    private func cancelAllActiveUploads() {
+        for task in activeUploadTasks.values {
+            task.cancel()
+        }
+        activeUploadTasks.removeAll()
+        pendingPickerContext = nil
+        uploadingAttachmentCount = 0
+    }
+
+    @MainActor
     func freezeAndResetForIdentityChange() {
         isFrozenForIdentityChange = true
         dismissTransientChildControllers()
+        cancelAllActiveUploads()
         workbenchService.resetCacheForIdentityChange()
         activeProject = nil
         activeV2Session = nil
         stagedAttachments.removeAll()
-        uploadingAttachmentCount = 0
         attachmentsByTurnId.removeAll()
         hasPresentedStartupProjectChooser = false
         renderStagedAttachmentsStrip()
@@ -1298,9 +1311,9 @@ final class TimelineViewController: UIViewController {
         if currentSession == revokedSession {
             viewGeneration = syncCoordinator.viewGeneration
             dismissTransientChildControllers()
+            cancelAllActiveUploads()
             clearFollowUpTarget()
             stagedAttachments.removeAll()
-            uploadingAttachmentCount = 0
             attachmentsByTurnId.removeAll()
             renderStagedAttachmentsStrip()
             inputViewField.text = ""
@@ -1659,6 +1672,13 @@ final class TimelineViewController: UIViewController {
 
         let oldSession = currentSession
         let oldWasRevoked = skipPreservingOldSessionDraft || revokedSessionsGuard.contains(oldSession)
+
+        if oldSession != newSession {
+            cancelAllActiveUploads()
+            stagedAttachments.removeAll()
+            attachmentsByTurnId.removeAll()
+            renderStagedAttachmentsStrip()
+        }
 
         // R2 P0-4, R2 P0-6, R3 P0-5 & R4 P0-2:
         // - If oldSession was just revoked, NEVER write back its input to memory or disk!
@@ -2161,6 +2181,10 @@ final class TimelineViewController: UIViewController {
     func presentRevokedLockout(reason: String) {
         presentedViewController?.dismiss(animated: false)
         navigationController?.presentedViewController?.dismiss(animated: false)
+        cancelAllActiveUploads()
+        stagedAttachments.removeAll()
+        attachmentsByTurnId.removeAll()
+        renderStagedAttachmentsStrip()
 
         blocks.removeAll()
         gaps.removeAll()
@@ -2243,6 +2267,10 @@ final class TimelineViewController: UIViewController {
             setComposerStatus("当前状态禁止发送", tone: .error)
             return false
         }
+        guard uploadingAttachmentCount == 0 else {
+            setComposerStatus("附件正在上传，请稍候发送", tone: .warning)
+            return false
+        }
         let grantOk = await syncCoordinator.verifyOfflineGrantNow()
         guard grantOk else { return false }
 
@@ -2298,9 +2326,11 @@ final class TimelineViewController: UIViewController {
             guard !Task.isCancelled, let self else { return }
             guard capturedIdGen == self.syncCoordinator.identityGeneration,
                   capturedOwnerKey == self.syncCoordinator.currentOwnerStorageKey,
+                  targetSession == self.currentSession,
                   !self.syncCoordinator.isRevoked,
                   !self.revokedSessionsGuard.contains(targetSession),
-                  !self.syncCoordinator.isSessionRevoked(targetSession) else {
+                  !self.syncCoordinator.isSessionRevoked(targetSession),
+                  self.uploadingAttachmentCount == 0 else {
                 self.droppedStaleCallbackCount += 1
                 return
             }
@@ -2622,6 +2652,7 @@ final class TimelineViewController: UIViewController {
     private func presentGitGithubSheet(for project: V2Project) {
         let vc = GitGithubViewController(
             workbenchService: workbenchService,
+            syncCoordinator: syncCoordinator,
             project: project,
             session: activeV2Session,
             sessionId: currentSession
@@ -2750,14 +2781,15 @@ final class TimelineViewController: UIViewController {
     }
 
     private func presentPhotoPicker() {
-        guard !syncCoordinator.isRevoked else { return }
-        let remaining = WorkbenchLogic.maxAttachmentsPerTurn - stagedAttachments.count
+        guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange else { return }
+        let remaining = WorkbenchLogic.maxAttachmentsPerTurn - stagedAttachments.count - uploadingAttachmentCount
         guard remaining > 0 else {
-            setComposerStatus("单条消息最多附加 \(WorkbenchLogic.maxAttachmentsPerTurn) 个文件", tone: .warning)
+            setComposerStatus("每条消息最多添加 \(WorkbenchLogic.maxAttachmentsPerTurn) 个附件", tone: .warning)
             return
         }
+        pendingPickerContext = (syncCoordinator.identityGeneration, viewGeneration, currentSession)
         var cfg = PHPickerConfiguration()
-        cfg.selectionLimit = remaining
+        cfg.selectionLimit = max(1, remaining)
         cfg.filter = .images
         let picker = PHPickerViewController(configuration: cfg)
         picker.delegate = self
@@ -2765,12 +2797,13 @@ final class TimelineViewController: UIViewController {
     }
 
     private func presentDocumentPicker() {
-        guard !syncCoordinator.isRevoked else { return }
-        let remaining = WorkbenchLogic.maxAttachmentsPerTurn - stagedAttachments.count
+        guard !syncCoordinator.isRevoked, !isFrozenForIdentityChange else { return }
+        let remaining = WorkbenchLogic.maxAttachmentsPerTurn - stagedAttachments.count - uploadingAttachmentCount
         guard remaining > 0 else {
-            setComposerStatus("单条消息最多附加 \(WorkbenchLogic.maxAttachmentsPerTurn) 个文件", tone: .warning)
+            setComposerStatus("每条消息最多添加 \(WorkbenchLogic.maxAttachmentsPerTurn) 个附件", tone: .warning)
             return
         }
+        pendingPickerContext = (syncCoordinator.identityGeneration, viewGeneration, currentSession)
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
         picker.allowsMultipleSelection = true
         picker.delegate = self
@@ -2778,10 +2811,61 @@ final class TimelineViewController: UIViewController {
     }
 
     @MainActor
-    private func uploadSelectedAttachment(filename: String, mimeType: String?, data: Data) async {
-        let targetSession = currentSession
-        let targetGen = viewGeneration
-        let idGen = syncCoordinator.identityGeneration
+    private func isContextCurrent(
+        identityGeneration: UInt64,
+        viewGeneration: UInt64,
+        session: String
+    ) -> Bool {
+        identityGeneration == syncCoordinator.identityGeneration
+            && viewGeneration == self.viewGeneration
+            && session == currentSession
+            && !syncCoordinator.isRevoked
+            && !isFrozenForIdentityChange
+            && !revokedSessionsGuard.contains(session)
+    }
+
+    @MainActor
+    private func enqueueAttachmentUpload(
+        filename: String,
+        mimeType: String?,
+        data: Data,
+        capturedIdGen: UInt64,
+        capturedViewGen: UInt64,
+        targetSession: String
+    ) {
+        guard isContextCurrent(identityGeneration: capturedIdGen, viewGeneration: capturedViewGen, session: targetSession) else {
+            return
+        }
+        let token = UUID()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.activeUploadTasks.removeValue(forKey: token)
+            }
+            await self.uploadSelectedAttachment(
+                filename: filename,
+                mimeType: mimeType,
+                data: data,
+                capturedIdGen: capturedIdGen,
+                capturedViewGen: capturedViewGen,
+                targetSession: targetSession
+            )
+        }
+        activeUploadTasks[token] = task
+    }
+
+    @MainActor
+    private func uploadSelectedAttachment(
+        filename: String,
+        mimeType: String?,
+        data: Data,
+        capturedIdGen: UInt64,
+        capturedViewGen: UInt64,
+        targetSession: String
+    ) async {
+        guard isContextCurrent(identityGeneration: capturedIdGen, viewGeneration: capturedViewGen, session: targetSession) else {
+            return
+        }
         uploadingAttachmentCount += 1
         renderStagedAttachmentsStrip()
         defer {
@@ -2789,6 +2873,10 @@ final class TimelineViewController: UIViewController {
             renderStagedAttachmentsStrip()
         }
         do {
+            try Task.checkCancellation()
+            guard isContextCurrent(identityGeneration: capturedIdGen, viewGeneration: capturedViewGen, session: targetSession) else {
+                return
+            }
             let uploaded = try await workbenchService.uploadAttachment(
                 sessionId: targetSession,
                 filename: filename,
@@ -2796,9 +2884,8 @@ final class TimelineViewController: UIViewController {
                 data: data,
                 currentStagedCount: stagedAttachments.count
             )
-            guard idGen == syncCoordinator.identityGeneration,
-                  targetGen == viewGeneration,
-                  targetSession == currentSession else {
+            try Task.checkCancellation()
+            guard isContextCurrent(identityGeneration: capturedIdGen, viewGeneration: capturedViewGen, session: targetSession) else {
                 return
             }
             if uploaded.isImage, let img = UIImage(data: data) {
@@ -2807,7 +2894,12 @@ final class TimelineViewController: UIViewController {
             stagedAttachments.append(uploaded)
             renderStagedAttachmentsStrip()
             sendButton.setNeedsUpdateConfiguration()
+        } catch is CancellationError {
+            return
         } catch {
+            guard isContextCurrent(identityGeneration: capturedIdGen, viewGeneration: capturedViewGen, session: targetSession) else {
+                return
+            }
             let mapped = LiveFfiErrorMapper.map(error)
             setComposerStatus("上传失败：\(mapped.localizedDescription)", tone: .error)
         }
@@ -3388,19 +3480,44 @@ extension TimelineViewController: UITextViewDelegate {
 extension TimelineViewController: PHPickerViewControllerDelegate {
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
-        guard !results.isEmpty else { return }
+        let ctx = pendingPickerContext ?? (syncCoordinator.identityGeneration, viewGeneration, currentSession)
+        pendingPickerContext = nil
+        guard !results.isEmpty,
+              isContextCurrent(identityGeneration: ctx.identityGeneration, viewGeneration: ctx.viewGeneration, session: ctx.session) else {
+            return
+        }
         for (idx, result) in results.enumerated() {
             let provider = result.itemProvider
             let suggestedName = provider.suggestedName ?? "photo-\(idx + 1)"
-            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, error in
-                    guard let data, error == nil else { return }
+            guard provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) else {
+                setComposerStatus("所选项目不是受支持的图片格式", tone: .error)
+                continue
+            }
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, error in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    guard self.isContextCurrent(
+                        identityGeneration: ctx.identityGeneration,
+                        viewGeneration: ctx.viewGeneration,
+                        session: ctx.session
+                    ) else {
+                        return
+                    }
+                    guard let data, error == nil else {
+                        self.setComposerStatus("读取图片失败", tone: .error)
+                        return
+                    }
                     let ext = provider.registeredTypeIdentifiers.first.flatMap { UTType($0)?.preferredFilenameExtension } ?? "jpg"
                     let filename = suggestedName.contains(".") ? suggestedName : "\(suggestedName).\(ext)"
                     let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "image/jpeg"
-                    Task { @MainActor [weak self] in
-                        await self?.uploadSelectedAttachment(filename: filename, mimeType: mime, data: data)
-                    }
+                    self.enqueueAttachmentUpload(
+                        filename: filename,
+                        mimeType: mime,
+                        data: data,
+                        capturedIdGen: ctx.identityGeneration,
+                        capturedViewGen: ctx.viewGeneration,
+                        targetSession: ctx.session
+                    )
                 }
             }
         }
@@ -3408,17 +3525,88 @@ extension TimelineViewController: PHPickerViewControllerDelegate {
 }
 
 extension TimelineViewController: UIDocumentPickerDelegate {
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        pendingPickerContext = nil
+    }
+
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let ctx = pendingPickerContext ?? (syncCoordinator.identityGeneration, viewGeneration, currentSession)
+        pendingPickerContext = nil
+        guard !urls.isEmpty,
+              isContextCurrent(identityGeneration: ctx.identityGeneration, viewGeneration: ctx.viewGeneration, session: ctx.session) else {
+            return
+        }
+        let maxBytes = Int(WorkbenchLogic.maxAttachmentBytes)
         for url in urls {
             let filename = url.lastPathComponent
             let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-            guard let data = try? Data(contentsOf: url) else {
-                setComposerStatus("无法读取文件：\(filename)", tone: .error)
-                continue
+            let token = UUID()
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    self.activeUploadTasks.removeValue(forKey: token)
+                }
+                guard self.isContextCurrent(
+                    identityGeneration: ctx.identityGeneration,
+                    viewGeneration: ctx.viewGeneration,
+                    session: ctx.session
+                ) else {
+                    return
+                }
+                let readResult: Result<Data, Error> = await Task.detached(priority: .userInitiated) {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                    }
+                    do {
+                        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                           let fileSize = values.fileSize {
+                            if fileSize == 0 {
+                                return .failure(SyncTransportError.invalid(message: "不能上传空文件：\(filename)"))
+                            }
+                            if fileSize > maxBytes {
+                                return .failure(SyncTransportError.invalid(message: "文件超过 20 MB 限制：\(filename)"))
+                            }
+                        }
+                        let handle = try FileHandle(forReadingFrom: url)
+                        defer { try? handle.close() }
+                        let chunk = try handle.read(upToCount: maxBytes + 1) ?? Data()
+                        if chunk.isEmpty {
+                            return .failure(SyncTransportError.invalid(message: "不能上传空文件：\(filename)"))
+                        }
+                        if chunk.count > maxBytes {
+                            return .failure(SyncTransportError.invalid(message: "文件超过 20 MB 限制：\(filename)"))
+                        }
+                        return .success(chunk)
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+
+                guard !Task.isCancelled,
+                      self.isContextCurrent(
+                          identityGeneration: ctx.identityGeneration,
+                          viewGeneration: ctx.viewGeneration,
+                          session: ctx.session
+                      ) else {
+                    return
+                }
+                switch readResult {
+                case .success(let data):
+                    await self.uploadSelectedAttachment(
+                        filename: filename,
+                        mimeType: mime,
+                        data: data,
+                        capturedIdGen: ctx.identityGeneration,
+                        capturedViewGen: ctx.viewGeneration,
+                        targetSession: ctx.session
+                    )
+                case .failure(let err):
+                    let mapped = LiveFfiErrorMapper.map(err)
+                    self.setComposerStatus("读取文件失败：\(mapped.localizedDescription)", tone: .error)
+                }
             }
-            Task { @MainActor [weak self] in
-                await self?.uploadSelectedAttachment(filename: filename, mimeType: mime, data: data)
-            }
+            activeUploadTasks[token] = task
         }
     }
 }

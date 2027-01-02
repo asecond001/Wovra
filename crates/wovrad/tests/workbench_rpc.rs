@@ -489,3 +489,249 @@ async fn standalone_home_without_workbench_handler_returns_unsupported() {
     sync.shutdown().await;
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn access_only_disjoint_sessions_strict_git_isolation_and_upload_caps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo-shared");
+    init_repo(&repo);
+
+    let db_path = tmp.path().join("daemon/replica.db");
+    let sock_path = tmp.path().join("daemon/wovrad.sock");
+    let mut cfg = DaemonConfig::new(&db_path, "ws-only-isolation", &sock_path);
+    cfg.workspace_dir = Some(repo.clone());
+
+    let state = DaemonState::open(cfg).unwrap();
+    let listener = LocalListener::bind(&sock_path).unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_listener(listener, srv_state, stop_rx).await;
+    });
+
+    let mut stream = UnixStream::connect(&sock_path).await.unwrap();
+    let mut rid = 1u64;
+
+    rid += 1;
+    let p = local_rpc(&mut stream, rid, "v2.project.add", json!({ "repo_path": repo.to_str().unwrap(), "name": "Shared" }))
+        .await
+        .unwrap();
+    let pid = p["project"]["project_id"].as_str().unwrap().to_owned();
+
+    // Create three sessions: s1 (bound to wt1), s2 (bound to wt2), s3 (bound to main checkout).
+    rid += 1;
+    let s1 = local_rpc(&mut stream, rid, "v2.session.create", json!({ "project_id": pid, "title": "S1" }))
+        .await
+        .unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rid += 1;
+    let s2 = local_rpc(&mut stream, rid, "v2.session.create", json!({ "project_id": pid, "title": "S2" }))
+        .await
+        .unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rid += 1;
+    let _s3_main = local_rpc(&mut stream, rid, "v2.session.create", json!({ "project_id": pid, "title": "S3 Main" }))
+        .await
+        .unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    rid += 1;
+    let wt1 = local_rpc(
+        &mut stream,
+        rid,
+        "v2.git.worktree.create",
+        json!({ "project_id": pid, "branch_name": "feat/wt1", "session_id": s1 }),
+    )
+    .await
+    .unwrap()["worktree"]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    rid += 1;
+    let wt2 = local_rpc(
+        &mut stream,
+        rid,
+        "v2.git.worktree.create",
+        json!({ "project_id": pid, "branch_name": "feat/wt2", "session_id": s2 }),
+    )
+    .await
+    .unwrap()["worktree"]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Also create an unassociated worktree wt_orphan with zero bound sessions.
+    rid += 1;
+    let wt_orphan = local_rpc(
+        &mut stream,
+        rid,
+        "v2.git.worktree.create",
+        json!({ "project_id": pid, "branch_name": "feat/orphan" }),
+    )
+    .await
+    .unwrap()["worktree"]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    rid += 1;
+    local_rpc(&mut stream, rid, "m2.home.start", json!({ "bind_host": "127.0.0.1" }))
+        .await
+        .unwrap();
+
+    let dev1 = pair_remote_client(
+        &mut stream,
+        &mut rid,
+        tmp.path(),
+        "ios-only-1",
+        &["read", "submit", "approve"],
+        json!({ "mode": "only", "sessions": [s1] }),
+    )
+    .await;
+    let dev2 = pair_remote_client(
+        &mut stream,
+        &mut rid,
+        tmp.path(),
+        "ios-only-2",
+        &["read", "submit", "approve"],
+        json!({ "mode": "only", "sessions": [s2] }),
+    )
+    .await;
+
+    // 1. worktree.list filters foreign worktrees and foreign linked_session_ids!
+    let wt_list_1: Value = serde_json::from_str(
+        &dev1.workbench_rpc("v2.git.worktree.list", &json!({ "project_id": pid }).to_string()).await.unwrap(),
+    )
+    .unwrap();
+    let wts_1 = wt_list_1["worktrees"].as_array().unwrap();
+    assert_eq!(wts_1.len(), 1, "dev1 should only see its own linked worktree, got {wts_1:?}");
+    assert_eq!(wts_1[0]["linked_session_ids"], json!([s1]));
+
+    // 2. Omitting session_id on mutating Git RPCs is strictly refused under Access::Only!
+    assert!(matches!(
+        dev1.workbench_rpc("v2.git.checkout", &json!({ "project_id": pid, "branch": "main" }).to_string())
+            .await
+            .unwrap_err(),
+        NetError::PermissionDenied(_)
+    ));
+    assert!(matches!(
+        dev1.workbench_rpc("v2.git.commit", &json!({ "project_id": pid, "message": "x", "stage_all": true }).to_string())
+            .await
+            .unwrap_err(),
+        NetError::PermissionDenied(_)
+    ));
+
+    // 3. Cannot bind s1 to main checkout (shared with unauthorized _s3_main), wt2 (foreign), or wt_orphan (unassociated)!
+    for bad_target in [Value::Null, json!(wt2), json!(wt_orphan)] {
+        assert!(
+            matches!(
+                dev1.workbench_rpc(
+                    "v2.git.worktree.bind_session",
+                    &json!({ "session_id": s1, "worktree_path": bad_target }).to_string(),
+                )
+                .await
+                .unwrap_err(),
+                NetError::PermissionDenied(_)
+            ),
+            "dev1 must not bind s1 to {bad_target:?}"
+        );
+    }
+
+    // 4. Cannot remove foreign wt2 or unassociated wt_orphan!
+    for bad_rm in [&wt2, &wt_orphan] {
+        assert!(matches!(
+            dev1.workbench_rpc(
+                "v2.git.worktree.remove",
+                &json!({ "project_id": pid, "worktree_path": bad_rm }).to_string(),
+            )
+            .await
+            .unwrap_err(),
+            NetError::PermissionDenied(_)
+        ));
+    }
+
+    // 5. v2.github.pr.merge ALWAYS requires Access::All!
+    assert!(matches!(
+        dev1.workbench_rpc(
+            "v2.github.pr.merge",
+            &json!({
+                "project_id": pid,
+                "number": 1,
+                "method": "squash",
+                "head_sha": "a".repeat(40),
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap_err(),
+        NetError::PermissionDenied(_)
+    ));
+
+    // 6. Per-device concurrent upload cap (16) blocks dev1's 17th upload WITHOUT evicting dev2's active upload!
+    let dev2_up_str = dev2
+        .workbench_rpc(
+            "v2.attachment.upload_begin",
+            &json!({ "session_id": s2, "filename": "dev2.bin", "total_bytes": 4 }).to_string(),
+        )
+        .await
+        .unwrap();
+    let dev2_up_id = serde_json::from_str::<Value>(&dev2_up_str).unwrap()["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for i in 0..16 {
+        dev1.workbench_rpc(
+            "v2.attachment.upload_begin",
+            &json!({ "session_id": s1, "filename": format!("f{i}.bin"), "total_bytes": 4 }).to_string(),
+        )
+        .await
+        .unwrap();
+    }
+    let cap_err = dev1
+        .workbench_rpc(
+            "v2.attachment.upload_begin",
+            &json!({ "session_id": s1, "filename": "overflow.bin", "total_bytes": 4 }).to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cap_err, NetError::Invalid(ref m) if m.contains("too many concurrent uploads")),
+        "expected per-device upload cap error, got {cap_err:?}"
+    );
+    // dev2's active upload must still be intact and finishable!
+    dev2.workbench_rpc(
+        "v2.attachment.upload_chunk",
+        &json!({ "upload_id": dev2_up_id, "offset": 0, "data_b64": B64.encode(b"ok!!") }).to_string(),
+    )
+    .await
+    .unwrap();
+    dev2.workbench_rpc("v2.attachment.upload_finish", &json!({ "upload_id": dev2_up_id }).to_string())
+        .await
+        .unwrap();
+
+    // 7. dev1 CAN still mutate its own isolated wt1 (e.g., checkout new branch inside s1's worktree).
+    let co_res = dev1
+        .workbench_rpc(
+            "v2.git.checkout",
+            &json!({ "project_id": pid, "session_id": s1, "branch": "feat/wt1-sub", "create": true }).to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&co_res).unwrap()["branch"], json!("feat/wt1-sub"));
+
+    let _ = wt1;
+    dev1.shutdown().await;
+    dev2.shutdown().await;
+    rid += 1;
+    let _ = local_rpc(&mut stream, rid, "m2.home.stop", json!({})).await;
+    let _ = stop_tx.send(());
+    let _ = srv_task.await;
+}

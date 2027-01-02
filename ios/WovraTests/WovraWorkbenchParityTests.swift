@@ -558,4 +558,125 @@ final class WovraWorkbenchParityTests: XCTestCase {
         XCTAssertEqual(offer.homeCertFp, fp)
         XCTAssertFalse(offer.securityCode.isEmpty)
     }
+
+    // MARK: - 6. Regression Tests (Stale Generation, Read Stall/Oversize, Remote Resolution)
+
+    @MainActor
+    func testWorkbenchServiceDropsStaleGenerationCacheWrites() async throws {
+        let transport = MockSyncTransport()
+        let service = ReplicaService()
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let id = PairedIdentity(
+            workspace: "ws-stale",
+            deviceId: "ios-stale",
+            homeCertPem: "",
+            clientCertPem: "",
+            clientKeyPem: "",
+            syncAddr: "127.0.0.1:9444",
+            homeCertFp: "fp-stale"
+        )
+        try await transport.connect(replicaService: service, identity: id, activeSession: "s1", stagingDir: tmpDir)
+
+        let wb = WorkbenchService(transport: transport)
+        transport.workbenchRpcHandler = { method, _ in
+            // Simulate an identity reset occurring while RPC is in flight!
+            await MainActor.run {
+                wb.resetCacheForIdentityChange()
+            }
+            if method == "v2.project.list" {
+                return """
+                {"projects":[{"project_id":"p-old","name":"Old","repo_path":"/tmp/old","git_root":"/tmp/old","default_branch":"main","repo_identity":null,"sensitivity":"standard","subscription_mode":"smooth_attended","default_harness":"antigravity","default_model":null,"default_effort":null,"sort_order":0,"collapsed":false,"archived":false,"version":1,"policy_version":1,"created_at_ms":1,"updated_at_ms":1}]}
+                """
+            }
+            return #"{"sessions":[]}"#
+        }
+
+        _ = try await wb.listProjects()
+        XCTAssertTrue(wb.projects.isEmpty, "Stale listProjects response after generation bump MUST NOT mutate cache")
+    }
+
+    @MainActor
+    func testReadAttachmentRejectsStallAndOversizeChunks() async throws {
+        let transport = MockSyncTransport()
+        let service = ReplicaService()
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let id = PairedIdentity(
+            workspace: "ws-read",
+            deviceId: "ios-read",
+            homeCertPem: "",
+            clientCertPem: "",
+            clientKeyPem: "",
+            syncAddr: "127.0.0.1:9444",
+            homeCertFp: "fp-read"
+        )
+        try await transport.connect(replicaService: service, identity: id, activeSession: "s1", stagingDir: tmpDir)
+
+        let attJson: [String: Any] = [
+            "attachment_id": "att-bad",
+            "session_id": "s1",
+            "project_id": "p1",
+            "turn_id": NSNull(),
+            "filename": "bad.bin",
+            "mime_type": "application/octet-stream",
+            "byte_size": 100,
+            "sha256": String(repeating: "d", count: 64),
+            "is_image": false,
+            "width": NSNull(),
+            "height": NSNull(),
+            "created_at_ms": 1_000,
+        ]
+
+        // 1. Stalled offset (!eof && next_offset <= offset) must throw, NOT silently truncate!
+        transport.workbenchRpcHandler = { _, _ in
+            let resp: [String: Any] = [
+                "attachment": attJson,
+                "data_b64": Data("abc".utf8).base64EncodedString(),
+                "offset": 0,
+                "next_offset": 0,
+                "total_bytes": 100,
+                "eof": false,
+            ]
+            return String(data: try JSONSerialization.data(withJSONObject: resp), encoding: .utf8)!
+        }
+        let wb = WorkbenchService(transport: transport)
+        do {
+            _ = try await wb.readAttachmentData(attachmentId: "att-bad")
+            XCTFail("Expected stalled readAttachmentData to throw")
+        } catch let err as SyncTransportError {
+            XCTAssertTrue(err.localizedDescription.contains("中断"))
+        }
+
+        // 2. Oversize (> 20 MiB) must be rejected immediately!
+        transport.workbenchRpcHandler = { _, _ in
+            let resp: [String: Any] = [
+                "attachment": attJson,
+                "data_b64": Data("abc".utf8).base64EncodedString(),
+                "offset": 0,
+                "next_offset": 3,
+                "total_bytes": 25 * 1024 * 1024,
+                "eof": true,
+            ]
+            return String(data: try JSONSerialization.data(withJSONObject: resp), encoding: .utf8)!
+        }
+        do {
+            _ = try await wb.readAttachmentData(attachmentId: "att-bad")
+            XCTFail("Expected oversize readAttachmentData to throw")
+        } catch let err as SyncTransportError {
+            XCTAssertTrue(err.localizedDescription.contains("20 MB"))
+        }
+    }
+
+    func testResolvePushRemoteAndCheckConclusionLabels() {
+        XCTAssertEqual(WorkbenchLogic.resolvePushRemote(upstream: "upstream/feat/ios"), "upstream")
+        XCTAssertEqual(WorkbenchLogic.resolvePushRemote(upstream: "origin/main"), "origin")
+        XCTAssertEqual(WorkbenchLogic.resolvePushRemote(upstream: nil), "origin")
+        XCTAssertEqual(WorkbenchLogic.resolvePushRemote(upstream: ""), "origin")
+        XCTAssertEqual(WorkbenchLogic.resolvePushRemote(upstream: "no-slash"), "origin")
+
+        XCTAssertEqual(WorkbenchLogic.checkConclusionDisplayLabel(status: "COMPLETED", conclusion: "SUCCESS"), "通过")
+        XCTAssertEqual(WorkbenchLogic.checkConclusionDisplayLabel(status: "COMPLETED", conclusion: "FAILURE"), "失败")
+        XCTAssertEqual(WorkbenchLogic.checkConclusionDisplayLabel(status: "IN_PROGRESS", conclusion: nil), "进行中")
+    }
 }

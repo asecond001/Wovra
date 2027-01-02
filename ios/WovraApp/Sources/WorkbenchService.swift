@@ -50,6 +50,11 @@ final class WorkbenchService {
         isWorkbenchSupported = true
     }
 
+    /// Re-enables workbench probing on reconnect/upgrade so a Home that gained V2 support is discovered.
+    func resetWorkbenchSupportOnReconnect() {
+        isWorkbenchSupported = true
+    }
+
     // MARK: - Last Project / Conversation Persistence (Scoped by workspace, homeId, deviceId)
 
     private func scopeKey(owner: ReplicaOwner) -> String {
@@ -115,26 +120,32 @@ final class WorkbenchService {
     }
 
     func listProjects(includeArchived: Bool = false) async throws -> [V2Project] {
+        let gen = requestGeneration
         let env = try await callRpc(
             "v2.project.list",
             params: ["include_archived": includeArchived],
             as: ProjectListEnvelope.self
         )
-        projects = env.projects
+        if gen == requestGeneration {
+            projects = env.projects
+        }
         return env.projects
     }
 
     func listSessions(projectId: String? = nil, includeArchived: Bool = false) async throws -> [V2Session] {
+        let gen = requestGeneration
         var params: [String: Any] = ["include_archived": includeArchived]
         if let projectId {
             params["project_id"] = projectId
         }
         let env = try await callRpc("v2.session.list", params: params, as: SessionListEnvelope.self)
-        if projectId == nil {
-            sessions = env.sessions
-        } else {
-            let others = sessions.filter { $0.projectId != projectId }
-            sessions = others + env.sessions
+        if gen == requestGeneration {
+            if projectId == nil {
+                sessions = env.sessions
+            } else {
+                let others = sessions.filter { $0.projectId != projectId }
+                sessions = others + env.sessions
+            }
         }
         return env.sessions
     }
@@ -156,6 +167,7 @@ final class WorkbenchService {
         title: String? = nil,
         branchName: String? = nil
     ) async throws -> V2Session {
+        let gen = requestGeneration
         var params: [String: Any] = ["project_id": projectId]
         if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             params["title"] = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -164,8 +176,10 @@ final class WorkbenchService {
             params["branch_name"] = branchName
         }
         let env = try await callRpc("v2.session.create", params: params, as: SessionSingleEnvelope.self)
-        sessions.removeAll { $0.sessionId == env.session.sessionId }
-        sessions.insert(env.session, at: 0)
+        if gen == requestGeneration {
+            sessions.removeAll { $0.sessionId == env.session.sessionId }
+            sessions.insert(env.session, at: 0)
+        }
         return env.session
     }
 
@@ -185,8 +199,11 @@ final class WorkbenchService {
     // MARK: - Model / Harness Catalog & Runtime Hot-Switch
 
     func listCatalog() async throws -> V2RuntimeCatalog {
+        let gen = requestGeneration
         let catalog = try await callRpc("v2.catalog.list", params: [:], as: V2RuntimeCatalog.self)
-        runtimeCatalog = catalog
+        if gen == requestGeneration {
+            runtimeCatalog = catalog
+        }
         return catalog
     }
 
@@ -196,6 +213,7 @@ final class WorkbenchService {
         model: String,
         effort: String?
     ) async throws -> V2SwitchRuntimeResult {
+        let gen = requestGeneration
         var params: [String: Any] = [
             "session_id": sessionId,
             "harness": harness,
@@ -205,7 +223,7 @@ final class WorkbenchService {
             params["effort"] = effort
         }
         let res = try await callRpc("v2.session.switch_runtime", params: params, as: V2SwitchRuntimeResult.self)
-        if let idx = sessions.firstIndex(where: { $0.sessionId == res.session.sessionId }) {
+        if gen == requestGeneration, let idx = sessions.firstIndex(where: { $0.sessionId == res.session.sessionId }) {
             sessions[idx] = res.session
         }
         return res
@@ -352,12 +370,14 @@ final class WorkbenchService {
         return env.unbound
     }
 
-    /// Reads an entire attachment via bounded 1 MiB chunks.
+    /// Reads an entire attachment via bounded 1 MiB chunks with cancellation, stall, and 20 MiB cap guards.
     func readAttachmentData(attachmentId: String) async throws -> (attachment: V2Attachment, data: Data) {
         var offset: UInt64 = 0
         var buffer = Data()
         var latestMeta: V2Attachment?
+        let maxBytes = Int(WorkbenchLogic.maxAttachmentBytes)
         while true {
+            try Task.checkCancellation()
             let chunk = try await callRpc(
                 "v2.attachment.read",
                 params: [
@@ -367,13 +387,23 @@ final class WorkbenchService {
                 ],
                 as: V2AttachmentReadChunk.self
             )
+            try Task.checkCancellation()
+            if chunk.totalBytes > WorkbenchLogic.maxAttachmentBytes {
+                throw SyncTransportError.invalid(message: "附件超过 20 MB 大小限制")
+            }
             latestMeta = chunk.attachment
             guard let decoded = Data(base64Encoded: chunk.dataB64) else {
                 throw SyncTransportError.invalid(message: "附件数据解码失败")
             }
+            guard buffer.count + decoded.count <= maxBytes else {
+                throw SyncTransportError.invalid(message: "附件超过 20 MB 大小限制")
+            }
             buffer.append(decoded)
-            if chunk.eof || chunk.nextOffset <= offset {
+            if chunk.eof {
                 break
+            }
+            if chunk.nextOffset <= offset {
+                throw SyncTransportError.invalid(message: "附件读取中断")
             }
             offset = chunk.nextOffset
         }
@@ -440,6 +470,7 @@ final class WorkbenchService {
         if let err = WorkbenchLogic.validateBranchName(branchName) {
             throw SyncTransportError.invalid(message: err)
         }
+        let gen = requestGeneration
         var params: [String: Any] = [
             "project_id": projectId,
             "branch_name": branchName,
@@ -448,7 +479,9 @@ final class WorkbenchService {
         if let baseRef, !baseRef.isEmpty { params["base_ref"] = baseRef }
         if let sessionId { params["session_id"] = sessionId }
         let res = try await callRpc("v2.git.worktree.create", params: params, as: V2GitWorktreeCreateResult.self)
-        if let updated = res.session, let idx = sessions.firstIndex(where: { $0.sessionId == updated.sessionId }) {
+        if gen == requestGeneration,
+           let updated = res.session,
+           let idx = sessions.firstIndex(where: { $0.sessionId == updated.sessionId }) {
             sessions[idx] = updated
         }
         return res
@@ -473,12 +506,13 @@ final class WorkbenchService {
     }
 
     func bindSessionWorktree(sessionId: String, worktreePath: String?) async throws -> V2GitWorktreeBindResult {
+        let gen = requestGeneration
         let params: [String: Any] = [
             "session_id": sessionId,
             "worktree_path": worktreePath as Any? ?? NSNull(),
         ]
         let res = try await callRpc("v2.git.worktree.bind_session", params: params, as: V2GitWorktreeBindResult.self)
-        if let idx = sessions.firstIndex(where: { $0.sessionId == res.session.sessionId }) {
+        if gen == requestGeneration, let idx = sessions.firstIndex(where: { $0.sessionId == res.session.sessionId }) {
             sessions[idx] = res.session
         }
         return res
@@ -621,6 +655,7 @@ final class WorkbenchService {
         asWorktree: Bool = true,
         sessionId: String? = nil
     ) async throws -> V2GithubPrCheckoutResult {
+        let gen = requestGeneration
         var params: [String: Any] = [
             "project_id": projectId,
             "number": number,
@@ -628,7 +663,9 @@ final class WorkbenchService {
         ]
         if let sessionId { params["session_id"] = sessionId }
         let res = try await callRpc("v2.github.pr.checkout", params: params, as: V2GithubPrCheckoutResult.self)
-        if let updated = res.session, let idx = sessions.firstIndex(where: { $0.sessionId == updated.sessionId }) {
+        if gen == requestGeneration,
+           let updated = res.session,
+           let idx = sessions.firstIndex(where: { $0.sessionId == updated.sessionId }) {
             sessions[idx] = updated
         }
         return res

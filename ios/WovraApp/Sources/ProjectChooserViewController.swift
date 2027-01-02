@@ -1,20 +1,26 @@
 import UIKit
 
 /// Project Chooser & 「项目 → 对话」 hierarchy screen (Desktop Feature 1 parity).
-/// - Ranks projects with `上次` promoted (persisted per `(workspace, homeId, deviceId)`)
-/// - Search across project names, paths, and conversation titles
-/// - Shows shortened path, default branch pill, conversation count, high-sensitivity lock
-/// - Lists each project's conversations with worktree/branch badges, `+ 新对话`, and `+ 在工作树中新建对话`
+/// - Bound to `initialIdentityGeneration` so stale reloads or identity changes dismiss immediately.
+/// - Ranks projects with `上次` promoted (persisted per `(workspace, homeId, deviceId)`).
+/// - Search across project names, paths, and conversation titles.
+/// - Lists each project's conversations with worktree/branch badges, plus two clean action rows:
+///   `新对话` and `在工作树中新建对话` (creating worktree BEFORE session to avoid orphan sessions).
 final class ProjectChooserViewController: UIViewController {
     private let workbenchService: WorkbenchService
     private let syncCoordinator: SyncCoordinator
+    private let initialIdentityGeneration: UInt64
     private let currentSessionId: String
     private let isStartupPresentation: Bool
 
     private let searchBar = UISearchBar()
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
     private let refreshControl = UIRefreshControl()
+    private let emptyContainer = UIStackView()
     private let emptyLabel = UILabel()
+    private let emptyActionsStack = UIStackView()
+    private let retryButton = UIButton(type: .system)
+    private let detailsButton = UIButton(type: .system)
     private let spinner = UIActivityIndicatorView(style: .medium)
 
     private var rankedProjects: [WorkbenchLogic.RankedProject] = []
@@ -23,7 +29,8 @@ final class ProjectChooserViewController: UIViewController {
     private var expandedProjectIds: Set<String> = []
     private var searchQuery: String = ""
     private var fallbackAuthorizedSessions: [String] = []
-    private var errorMessage: String?
+    private var rawErrorDetail: String?
+    private var reloadTask: Task<Void, Never>?
 
     var onSelectSession: ((_ project: V2Project?, _ session: V2Session?, _ sessionId: String) -> Void)?
 
@@ -35,12 +42,33 @@ final class ProjectChooserViewController: UIViewController {
     ) {
         self.workbenchService = workbenchService
         self.syncCoordinator = syncCoordinator
+        self.initialIdentityGeneration = syncCoordinator.identityGeneration
         self.currentSessionId = currentSessionId
         self.isStartupPresentation = isStartupPresentation
         super.init(nibName: nil, bundle: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit {
+        reloadTask?.cancel()
+    }
+
+    private var isIdentityValid: Bool {
+        syncCoordinator.identityGeneration == initialIdentityGeneration && !syncCoordinator.isRevoked
+    }
+
+    @MainActor
+    private func dismissForStaleIdentity() {
+        reloadTask?.cancel()
+        reloadTask = nil
+        rankedProjects.removeAll()
+        filteredProjects.removeAll()
+        sessionsByProject.removeAll()
+        fallbackAuthorizedSessions.removeAll()
+        tableView.reloadData()
+        dismiss(animated: false)
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -65,9 +93,7 @@ final class ProjectChooserViewController: UIViewController {
 
         setupUI()
         applySnapshotFromCache()
-        Task { @MainActor [weak self] in
-            await self?.reloadFromHome()
-        }
+        startReload()
     }
 
     private func setupUI() {
@@ -93,9 +119,35 @@ final class ProjectChooserViewController: UIViewController {
         emptyLabel.textColor = .secondaryLabel
         emptyLabel.textAlignment = .center
         emptyLabel.numberOfLines = 0
-        emptyLabel.isHidden = true
-        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(emptyLabel)
+
+        var retryCfg = UIButton.Configuration.tinted()
+        retryCfg.cornerStyle = .capsule
+        retryCfg.baseForegroundColor = WovraTheme.accent
+        retryCfg.baseBackgroundColor = WovraTheme.accent
+        retryCfg.title = "重试"
+        retryButton.configuration = retryCfg
+        retryButton.addTarget(self, action: #selector(tappedRefresh), for: .touchUpInside)
+
+        var detailsCfg = UIButton.Configuration.plain()
+        detailsCfg.baseForegroundColor = .secondaryLabel
+        detailsCfg.title = "详情"
+        detailsButton.configuration = detailsCfg
+        detailsButton.addTarget(self, action: #selector(tappedErrorDetails), for: .touchUpInside)
+
+        emptyActionsStack.axis = .horizontal
+        emptyActionsStack.spacing = 12
+        emptyActionsStack.alignment = .center
+        emptyActionsStack.addArrangedSubview(retryButton)
+        emptyActionsStack.addArrangedSubview(detailsButton)
+
+        emptyContainer.axis = .vertical
+        emptyContainer.spacing = 12
+        emptyContainer.alignment = .center
+        emptyContainer.isHidden = true
+        emptyContainer.translatesAutoresizingMaskIntoConstraints = false
+        emptyContainer.addArrangedSubview(emptyLabel)
+        emptyContainer.addArrangedSubview(emptyActionsStack)
+        view.addSubview(emptyContainer)
 
         spinner.hidesWhenStopped = true
         spinner.color = WovraTheme.accent
@@ -112,17 +164,28 @@ final class ProjectChooserViewController: UIViewController {
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            emptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            emptyLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 32),
-            emptyLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -32),
+            emptyContainer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            emptyContainer.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            emptyContainer.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 32),
+            emptyContainer.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -32),
 
             spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
         ])
     }
 
+    private func startReload() {
+        reloadTask?.cancel()
+        reloadTask = Task { @MainActor [weak self] in
+            await self?.reloadFromHome()
+        }
+    }
+
     private func applySnapshotFromCache() {
+        guard isIdentityValid else {
+            dismissForStaleIdentity()
+            return
+        }
         let owner = syncCoordinator.activeOwner
         let lastProj = workbenchService.lastProjectId(for: owner)
         rankedProjects = WorkbenchLogic.rankStartupProjects(
@@ -178,32 +241,53 @@ final class ProjectChooserViewController: UIViewController {
         }
 
         if filteredProjects.isEmpty && fallbackAuthorizedSessions.isEmpty {
-            emptyLabel.isHidden = false
-            if let err = errorMessage {
-                emptyLabel.text = "无法加载项目列表\n\(err)"
+            emptyContainer.isHidden = false
+            if rawErrorDetail != nil {
+                emptyLabel.text = "无法加载项目"
+                emptyActionsStack.isHidden = false
+                detailsButton.isHidden = false
             } else if !q.isEmpty {
                 emptyLabel.text = "未找到匹配的项目或对话"
+                emptyActionsStack.isHidden = true
             } else {
-                emptyLabel.text = "暂无可用项目"
+                emptyLabel.text = "暂无项目"
+                emptyActionsStack.isHidden = false
+                detailsButton.isHidden = true
             }
         } else {
-            emptyLabel.isHidden = true
+            emptyContainer.isHidden = true
         }
         tableView.reloadData()
     }
 
     @MainActor
     private func reloadFromHome() async {
+        guard isIdentityValid else {
+            dismissForStaleIdentity()
+            return
+        }
         if rankedProjects.isEmpty {
             spinner.startAnimating()
         }
-        errorMessage = nil
+        rawErrorDetail = nil
         do {
             _ = try await workbenchService.refreshProjectsAndSessions()
+            guard !Task.isCancelled else { return }
+            guard isIdentityValid else {
+                dismissForStaleIdentity()
+                return
+            }
             applySnapshotFromCache()
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
+            guard isIdentityValid else {
+                dismissForStaleIdentity()
+                return
+            }
             let mapped = LiveFfiErrorMapper.map(error)
-            errorMessage = mapped.localizedDescription
+            rawErrorDetail = mapped.localizedDescription
             applySnapshotFromCache()
         }
         spinner.stopAnimating()
@@ -211,16 +295,26 @@ final class ProjectChooserViewController: UIViewController {
     }
 
     @objc private func tappedClose() {
+        reloadTask?.cancel()
         dismiss(animated: true)
     }
 
     @objc private func tappedRefresh() {
-        Task { @MainActor [weak self] in
-            await self?.reloadFromHome()
-        }
+        startReload()
+    }
+
+    @objc private func tappedErrorDetails() {
+        guard let detail = rawErrorDetail else { return }
+        let alert = UIAlertController(title: "详情", message: detail, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "关闭", style: .default))
+        present(alert, animated: true)
     }
 
     private func openProjectDefaultSession(_ project: V2Project) {
+        guard isIdentityValid else {
+            dismissForStaleIdentity()
+            return
+        }
         let owner = syncCoordinator.activeOwner
         let lastMap = workbenchService.lastSessionMap(for: owner)
         if let target = WorkbenchLogic.pickTargetSessionForProject(
@@ -235,6 +329,10 @@ final class ProjectChooserViewController: UIViewController {
     }
 
     private func select(project: V2Project?, session: V2Session?, fallbackSessionId: String? = nil) {
+        guard isIdentityValid else {
+            dismissForStaleIdentity()
+            return
+        }
         let owner = syncCoordinator.activeOwner
         if let project {
             workbenchService.setLastProjectId(project.projectId, for: owner)
@@ -243,56 +341,79 @@ final class ProjectChooserViewController: UIViewController {
             }
         }
         let sid = session?.sessionId ?? fallbackSessionId ?? currentSessionId
+        reloadTask?.cancel()
         onSelectSession?(project, session, sid)
         dismiss(animated: true)
     }
 
     private func createNewConversation(in project: V2Project, inWorktree: Bool) {
+        guard isIdentityValid else {
+            dismissForStaleIdentity()
+            return
+        }
         if inWorktree {
             promptCreateWorktreeConversation(in: project)
             return
         }
         let alert = UIAlertController(title: "新对话", message: "项目：\(project.name)", preferredStyle: .alert)
         alert.addTextField { tf in
-            tf.placeholder = "对话标题（留空自动命名）"
+            tf.placeholder = "对话标题"
         }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "创建", style: .default) { [weak self] _ in
             let titleText = alert.textFields?.first?.text
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                guard self.isIdentityValid else {
+                    self.dismissForStaleIdentity()
+                    return
+                }
                 do {
                     let created = try await self.workbenchService.createSession(
                         projectId: project.projectId,
                         title: titleText
                     )
+                    guard self.isIdentityValid else {
+                        self.dismissForStaleIdentity()
+                        return
+                    }
                     self.select(project: project, session: created)
                 } catch {
-                    self.showErrorAlert(title: "创建对话失败", error: error)
+                    guard self.isIdentityValid else {
+                        self.dismissForStaleIdentity()
+                        return
+                    }
+                    self.showErrorAlert(title: "无法创建对话", error: error)
                 }
             }
         })
         present(alert, animated: true)
     }
 
+    /// Creates the Git worktree FIRST before creating the conversation so branch/git errors
+    /// never leave behind orphaned conversations.
     private func promptCreateWorktreeConversation(in project: V2Project) {
+        guard isIdentityValid else {
+            dismissForStaleIdentity()
+            return
+        }
         let alert = UIAlertController(
             title: "在工作树中新建对话",
-            message: "项目：\(project.name)\n将创建独立分支与工作树目录并绑定至新对话。",
+            message: "项目：\(project.name)",
             preferredStyle: .alert
         )
         alert.addTextField { tf in
-            tf.placeholder = "新分支名，例如 feat/ios-sync"
+            tf.placeholder = "分支名"
             tf.autocapitalizationType = .none
             tf.autocorrectionType = .no
         }
         alert.addTextField { tf in
-            tf.placeholder = "基础分支（可选，默认 \(project.defaultBranch ?? "HEAD")）"
+            tf.placeholder = "基础分支（默认 \(project.defaultBranch ?? "HEAD")）"
             tf.autocapitalizationType = .none
             tf.autocorrectionType = .no
         }
         alert.addTextField { tf in
-            tf.placeholder = "对话标题（可选）"
+            tf.placeholder = "对话标题"
         }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "创建", style: .default) { [weak self] _ in
@@ -305,22 +426,48 @@ final class ProjectChooserViewController: UIViewController {
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                guard self.isIdentityValid else {
+                    self.dismissForStaleIdentity()
+                    return
+                }
                 do {
-                    let session = try await self.workbenchService.createSession(
-                        projectId: project.projectId,
-                        title: (customTitle?.isEmpty == false) ? customTitle : branch,
-                        branchName: branch
-                    )
+                    // Step 1: Create worktree first without session so failure never leaves orphan sessions.
                     let wtRes = try await self.workbenchService.createWorktree(
                         projectId: project.projectId,
                         branchName: branch,
                         baseRef: (base?.isEmpty == false) ? base : nil,
                         createBranch: true,
-                        sessionId: session.sessionId
+                        sessionId: nil
                     )
-                    self.select(project: project, session: wtRes.session ?? session)
+                    guard self.isIdentityValid else {
+                        self.dismissForStaleIdentity()
+                        return
+                    }
+                    // Step 2: Create conversation and bind to the created worktree.
+                    let session = try await self.workbenchService.createSession(
+                        projectId: project.projectId,
+                        title: (customTitle?.isEmpty == false) ? customTitle : branch,
+                        branchName: branch
+                    )
+                    guard self.isIdentityValid else {
+                        self.dismissForStaleIdentity()
+                        return
+                    }
+                    let bound = try await self.workbenchService.bindSessionWorktree(
+                        sessionId: session.sessionId,
+                        worktreePath: wtRes.worktree.path
+                    )
+                    guard self.isIdentityValid else {
+                        self.dismissForStaleIdentity()
+                        return
+                    }
+                    self.select(project: project, session: bound.session)
                 } catch {
-                    self.showErrorAlert(title: "创建工作树对话失败", error: error)
+                    guard self.isIdentityValid else {
+                        self.dismissForStaleIdentity()
+                        return
+                    }
+                    self.showErrorAlert(title: "无法创建工作树对话", error: error)
                 }
             }
         })
@@ -329,12 +476,17 @@ final class ProjectChooserViewController: UIViewController {
 
     private func showErrorAlert(title: String, error: Error) {
         let mapped = LiveFfiErrorMapper.map(error)
-        showErrorMessage(title: title, message: mapped.localizedDescription)
+        let alert = UIAlertController(title: title, message: "请检查连接或权限后重试", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "详情", style: .default) { [weak self] _ in
+            self?.showErrorMessage(title: "详情", message: mapped.localizedDescription)
+        })
+        alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
+        present(alert, animated: true)
     }
 
     private func showErrorMessage(title: String, message: String) {
         let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "知道了", style: .default))
+        alert.addAction(UIAlertAction(title: "关闭", style: .default))
         present(alert, animated: true)
     }
 }
@@ -370,7 +522,7 @@ extension ProjectChooserViewController: UITableViewDataSource, UITableViewDelega
             return 1 // Project header row only
         }
         let list = visibleSessions(for: ranked.project.projectId)
-        return 1 + list.count + 1 // header + conversations + action row
+        return 1 + list.count + 2 // header + conversations + "新对话" + "在工作树中新建对话"
     }
 
     private func visibleSessions(for projectId: String) -> [V2Session] {
@@ -387,6 +539,7 @@ extension ProjectChooserViewController: UITableViewDataSource, UITableViewDelega
         let cell = tableView.dequeueReusableCell(withIdentifier: "ConversationCell", for: indexPath)
         cell.backgroundColor = WovraTheme.surface
         cell.accessoryView = nil
+        cell.accessoryType = .none
 
         if isFallbackMode {
             let sid = fallbackAuthorizedSessions[indexPath.row]
@@ -442,32 +595,29 @@ extension ProjectChooserViewController: UITableViewDataSource, UITableViewDelega
             return cell
         }
 
-        // Last row when expanded: "+ 新对话" / "+ 在工作树中新建对话"
+        // Action row 1: "新对话"
         if indexPath.row == 1 + sessions.count {
             var cfg = cell.defaultContentConfiguration()
             cfg.text = "新对话"
-            cfg.secondaryText = "或长按在工作树中新建对话"
             cfg.textProperties.font = .systemFont(ofSize: 14, weight: .medium)
             cfg.textProperties.color = WovraTheme.accent
-            cfg.secondaryTextProperties.font = .systemFont(ofSize: 11.5)
-            cfg.secondaryTextProperties.color = .secondaryLabel
             cfg.image = UIImage(systemName: "plus.circle")
             cfg.imageProperties.tintColor = WovraTheme.accent
             cfg.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 8, leading: 26, bottom: 8, trailing: 16)
             cell.contentConfiguration = cfg
+            return cell
+        }
 
-            let wtButton = UIButton(type: .system)
-            var btnCfg = UIButton.Configuration.tinted()
-            btnCfg.cornerStyle = .capsule
-            btnCfg.buttonSize = .mini
-            btnCfg.baseForegroundColor = WovraTheme.accent
-            btnCfg.baseBackgroundColor = WovraTheme.accent
-            btnCfg.title = "工作树新建"
-            wtButton.configuration = btnCfg
-            wtButton.sizeToFit()
-            wtButton.tag = indexPath.section
-            wtButton.addTarget(self, action: #selector(tappedNewWorktreeSession(_:)), for: .touchUpInside)
-            cell.accessoryView = wtButton
+        // Action row 2: "在工作树中新建对话"
+        if indexPath.row == 2 + sessions.count {
+            var cfg = cell.defaultContentConfiguration()
+            cfg.text = "在工作树中新建对话"
+            cfg.textProperties.font = .systemFont(ofSize: 14, weight: .medium)
+            cfg.textProperties.color = WovraTheme.accent
+            cfg.image = UIImage(systemName: "arrow.triangle.branch")
+            cfg.imageProperties.tintColor = WovraTheme.accent
+            cfg.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 8, leading: 26, bottom: 8, trailing: 16)
+            cell.contentConfiguration = cfg
             return cell
         }
 
@@ -500,14 +650,13 @@ extension ProjectChooserViewController: UITableViewDataSource, UITableViewDelega
         return cell
     }
 
-    @objc private func tappedNewWorktreeSession(_ sender: UIButton) {
-        guard sender.tag >= 0, sender.tag < filteredProjects.count else { return }
-        let project = filteredProjects[sender.tag].project
-        createNewConversation(in: project, inWorktree: true)
-    }
-
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+
+        guard isIdentityValid else {
+            dismissForStaleIdentity()
+            return
+        }
 
         if isFallbackMode {
             let sid = fallbackAuthorizedSessions[indexPath.row]
@@ -535,6 +684,11 @@ extension ProjectChooserViewController: UITableViewDataSource, UITableViewDelega
 
         if indexPath.row == 1 + sessions.count {
             createNewConversation(in: project, inWorktree: false)
+            return
+        }
+
+        if indexPath.row == 2 + sessions.count {
+            createNewConversation(in: project, inWorktree: true)
             return
         }
 
