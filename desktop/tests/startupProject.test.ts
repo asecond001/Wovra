@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { classifyStatusNotice } from "../src/renderer/App";
 import {
   filterStartupProjects,
   lastProjectStorageKey,
+  lastSessionStorageKey,
   pickTargetSessionForProject,
   rankStartupProjects,
+  readStoredLastSessionId,
   shortenProjectPath,
   shouldShowStartupProjectChooser,
 } from "../src/renderer/startupProjectState";
@@ -307,11 +310,46 @@ test("pickTargetSessionForProject picks remembered session in project, else late
   assert.equal(pickTargetSessionForProject(sessions, "proj-empty", null), null);
 });
 
-test("lastProjectStorageKey isolates keys per account and workspace", () => {
+test("lastProjectStorageKey and lastSessionStorageKey isolate keys per account and workspace", () => {
   const k1 = lastProjectStorageKey({ accountId: "local", workspace: "w1" });
   const k2 = lastProjectStorageKey({ accountId: "local", workspace: "w2" });
   const k3 = lastProjectStorageKey({ accountId: "work", workspace: "w1" });
   assert.notEqual(k1, k2);
   assert.notEqual(k1, k3);
   assert.notEqual(k2, k3);
+
+  assert.equal(
+    lastSessionStorageKey({ accountId: "local", workspace: "w1" }),
+    'wovra.last-session/["local","w1"]'
+  );
+  // Safe in Node and when localStorage throws
+  assert.equal(readStoredLastSessionId({ accountId: "local", workspace: "w1" }), null);
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem() {
+          throw new Error("storage blocked");
+        },
+      },
+    };
+    assert.equal(readStoredLastSessionId({ accountId: "local", workspace: "w1" }), null);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+
+test("startup project chooser error notices split into concise summary and expandable detail", () => {
+  assert.deepEqual(
+    classifyStatusNotice("打开项目失败: ERR_PROJECT_ARCHIVED", "error"),
+    { level: "error", summary: "打开项目失败", detail: "ERR_PROJECT_ARCHIVED" }
+  );
+  assert.deepEqual(
+    classifyStatusNotice("添加项目失败: permission denied", "error"),
+    { level: "error", summary: "添加项目失败", detail: "permission denied" }
+  );
 });

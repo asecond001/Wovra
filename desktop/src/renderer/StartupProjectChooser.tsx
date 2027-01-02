@@ -169,6 +169,7 @@ export function StartupProjectChooser({
       if (ime.composing.current || e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         if (document.activeElement?.closest(".host-stack")) return;
+        if (actionLockRef.current || closingRef.current) return;
         if (canDismiss) {
           e.preventDefault();
           finishClose();

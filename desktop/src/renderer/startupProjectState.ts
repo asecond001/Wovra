@@ -26,6 +26,24 @@ export function lastProjectStorageKey(scope: Pick<PingInfo, "accountId" | "works
   return `wovra.last-project/${JSON.stringify([scope.accountId, scope.workspace])}`;
 }
 
+/** Storage key scoped to account and workspace for the last active conversation. */
+export function lastSessionStorageKey(scope: Pick<PingInfo, "accountId" | "workspace">): string {
+  return `wovra.last-session/${JSON.stringify([scope.accountId, scope.workspace])}`;
+}
+
+export function readStoredLastSessionId(
+  scope: Pick<PingInfo, "accountId" | "workspace">
+): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(lastSessionStorageKey(scope));
+    const trimmed = raw?.trim() ?? "";
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function readStoredLastProjectId(
   scope: Pick<PingInfo, "accountId" | "workspace">
 ): string | null {

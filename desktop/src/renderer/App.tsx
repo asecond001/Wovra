@@ -110,8 +110,10 @@ import { SettingsModal, type SettingsTab } from "./SettingsModal";
 import { Sidebar } from "./Sidebar";
 import { StartupProjectChooser } from "./StartupProjectChooser";
 import {
+  lastSessionStorageKey,
   pickTargetSessionForProject,
   readStoredLastProjectId,
+  readStoredLastSessionId,
   shouldShowStartupProjectChooser,
   writeStoredLastProjectId,
 } from "./startupProjectState";
@@ -251,8 +253,7 @@ export function classifyStatusNotice(
 }
 
 /** Survives a restart. One entry per account and workspace, so none opens another's session. */
-const lastSessionKey = (p: PingInfo) =>
-  `wovra.last-session/${JSON.stringify([p.accountId, p.workspace])}`;
+const lastSessionKey = (p: PingInfo) => lastSessionStorageKey(p);
 
 interface SessionRecords {
   switches: Paged<V2SessionSwitch>;
@@ -2160,7 +2161,7 @@ export function App() {
         isPaired ? null : pollOverview(),
         isPaired ? null : pollFleet(),
       ]);
-      const last = window.localStorage.getItem(lastSessionKey(p));
+      const last = readStoredLastSessionId(p);
       const first = sessions ? pickSession(sessions, last) : SESSION;
       const storedProjectId = readStoredLastProjectId(p);
       const fallbackProjectId =
@@ -2434,12 +2435,13 @@ export function App() {
       const res = await window.wovra.v2AddProject({ repo_path: picked.path });
       await loadV2Workspace();
       const storedLastSession = pingRef.current
-        ? window.localStorage.getItem(lastSessionKey(pingRef.current))
+        ? readStoredLastSessionId(pingRef.current)
         : null;
-      let targetSession =
-        pickTargetSessionForProject(res.sessions, res.project.project_id, storedLastSession) ??
-        res.sessions[0] ??
-        null;
+      let targetSession = pickTargetSessionForProject(
+        res.sessions,
+        res.project.project_id,
+        storedLastSession
+      );
       if (!targetSession) {
         const created = await window.wovra.v2CreateSession({ project_id: res.project.project_id });
         await loadV2Workspace();
@@ -2472,7 +2474,7 @@ export function App() {
           return false;
         }
         const storedLastSession = pingRef.current
-          ? window.localStorage.getItem(lastSessionKey(pingRef.current))
+          ? readStoredLastSessionId(pingRef.current)
           : null;
         const targetSession = pickTargetSessionForProject(
           v2SessionsRef.current,

@@ -289,7 +289,7 @@ async function capture(app) {
           const positions = {};
           for (const sel of ['.session-col','.timeline-inner','.cv-box','.cv-plan','[data-plan-scope]','[data-team-preflight]',
             '[data-plan-content]','.cv-roles','[data-plan-limit]','[data-composer-branch]','[data-team-overview]',
-            '[data-action="send"]','.cv-mentions','[role="menu"]','.md-code-pre']) {
+            '[data-action="send"]','.cv-mentions','[role="menu"]','.md-code-pre','.project-chooser-card']) {
             const el = document.querySelector(sel);
             if (!el) continue;
             const { x,y,width,height } = el.getBoundingClientRect();
@@ -317,6 +317,7 @@ async function capture(app) {
   };
   const settings = '[data-modal="settings"]';
   const landing = '[data-modal="landing"]';
+  const chooser = '[data-modal="project-chooser"]';
   const wizard = '[data-modal="import"]';
   const drawer = "[data-right-drawer]";
   const sidebar = '[data-sidebar="true"]';
@@ -335,7 +336,27 @@ async function capture(app) {
   wc.reload();
   await loaded;
   await wait(theme, mode + " theme", 10000);
-  await safe(() => see(landing));
+  await wait('document.querySelector(\'[data-startup-checked="true"]\')', "startup checked", 10000);
+  let capturedChooser = false;
+  if (!await has(landing) && await has(chooser)) {
+    await scene("project-chooser", async () => {
+      await see(chooser);
+    }, () => see(chooser));
+    capturedChooser = true;
+    if (await has(chooser + ' [data-startup-project]')) {
+      await click(chooser + ' [data-startup-project]');
+      await gone(chooser);
+    } else if (await has(action("close-project-chooser"))) {
+      await click(action("close-project-chooser"));
+      await gone(chooser);
+    } else {
+      await safe(() => api("v2AddProject", { name: "NewsHub", repo_path: dir + "/NewsHub" }));
+      if (await has(chooser + ' [data-startup-project]')) {
+        await click(chooser + ' [data-startup-project]');
+        await gone(chooser);
+      }
+    }
+  }
 
   const step = (n) => '[data-landing-step="' + n + '"]';
   await scene("landing-1", async () => {
@@ -508,6 +529,10 @@ async function capture(app) {
   const palette = '[data-modal="command-palette"]';
   await scene("search", () => click(action("open-command-palette") + "," + action("open-command-palette-bar")), () => see(palette));
   await safe(() => dismiss("close-command-palette", palette));
+  if (!capturedChooser && await has(action("open-project-chooser"))) {
+    await scene("project-chooser", () => click(action("open-project-chooser")), () => see(chooser));
+    await safe(() => dismiss("close-project-chooser", chooser));
+  }
 
   const teamMode = '[data-work-mode="team"]';
   const enableTeam = async () => {
