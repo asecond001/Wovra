@@ -6,10 +6,10 @@
 
 use crate::{
     adapter::{
-        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult, AttemptIdentity,
-        CutoffGuard, EgressLaunchConfig, EngineCapabilities, Lines, Log, NormalizedUsageRecord,
-        NormalizedUsageSummary, SanitizedToolEnv, UpstreamUsageSource, UsageAccumulator,
-        normalize_upstream_usage,
+        self, AdapterInfo, AgentAdapter, AgentEngineKind, AgentTurnRequest, AgentTurnResult,
+        AttachmentRef, AttemptIdentity, CutoffGuard, EgressLaunchConfig, EngineCapabilities, Lines, Log,
+        NormalizedUsageRecord, NormalizedUsageSummary, SanitizedToolEnv, UpstreamUsageSource,
+        UsageAccumulator, append_attachments_manifest, normalize_upstream_usage,
     },
     codex::{RunContext, StreamEvent, redact, redact_values},
     error::{ErrorCode, M1Error, Result, fail},
@@ -252,12 +252,32 @@ impl AntigravityAdapter {
 
     /// Builds `agy` non-interactive print arguments. Prompt travels via stdin.
     pub fn build_args(&self, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
+        self.build_args_with_attachments(model, effort, &[])
+    }
+
+    /// Builds `agy` non-interactive print arguments, passing `--image <path>` when supported.
+    pub fn build_args_with_attachments(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        attachments: &[AttachmentRef],
+    ) -> Vec<String> {
+        self.build_args_with_help(&self.probe().help, model, effort, attachments)
+    }
+
+    pub(crate) fn build_args_with_help(
+        &self,
+        help: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        attachments: &[AttachmentRef],
+    ) -> Vec<String> {
         let mut args: Vec<String> =
             ["--print", "--output-format", "stream-json", "--mode", "accept-edits"].map(String::from).into();
 
-        let help = &self.probe().help;
+        let has_flag = |flag: &str| help.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == flag);
         for (option, value) in OPTIONAL_FLAGS {
-            if help.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == *option) {
+            if has_flag(option) {
                 args.push((*option).into());
                 args.extend(value.map(String::from));
             }
@@ -269,6 +289,14 @@ impl AntigravityAdapter {
         if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
             args.push("--effort".into());
             args.push(e.into());
+        }
+        if has_flag("--image") {
+            for att in attachments {
+                if att.is_image {
+                    args.push("--image".into());
+                    args.push(att.path.display().to_string());
+                }
+            }
         }
         args
     }
@@ -334,7 +362,11 @@ impl AgentAdapter for AntigravityAdapter {
             home_override: None,
             network: network_mode,
         }
-        .command(self.build_args(request.model.as_deref(), request.effort.as_deref()))?;
+        .command(self.build_args_with_attachments(
+            request.model.as_deref(),
+            request.effort.as_deref(),
+            &request.attachments,
+        ))?;
         for (k, v) in &prepared.env_vars {
             cmd.env(k, v);
         }
@@ -390,8 +422,9 @@ impl AgentAdapter for AntigravityAdapter {
             }
             false
         };
+        let effective_prompt = append_attachments_manifest(&request.prompt, &request.attachments);
         let hooks = Hooks {
-            stdin: Some(request.prompt.as_bytes().to_vec()),
+            stdin: Some(effective_prompt.into_bytes()),
             cancel: Some(ctx.cancel),
             on_spawn: Some(&mut *ctx.on_spawn),
             pre_release_check: Some(&mut pre_release),

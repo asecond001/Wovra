@@ -205,6 +205,20 @@ const api: WovraBridge = Object.freeze<WovraBridge>({
     ipcRenderer.invoke("wovra:v2:teamApproveIntegration", input),
   v2TeamCancel: (teamId, reason) => ipcRenderer.invoke("wovra:v2:teamCancel", teamId, reason),
 
+  v2PickAttachments: (sessionId, kind) =>
+    ipcRenderer.invoke("wovra:v2:pickAttachments", sessionId, kind),
+  v2UploadAttachment: (sessionId, filename, mimeType, dataB64) =>
+    ipcRenderer.invoke("wovra:v2:uploadAttachment", sessionId, filename, mimeType, dataB64),
+  v2ListAttachments: (sessionId, options) =>
+    ipcRenderer.invoke("wovra:v2:listAttachments", sessionId, options),
+  v2ReadAttachment: (attachmentId) => ipcRenderer.invoke("wovra:v2:readAttachment", attachmentId),
+  v2DeleteAttachment: (attachmentId) =>
+    ipcRenderer.invoke("wovra:v2:deleteAttachment", attachmentId),
+  v2BindTurnAttachments: (sessionId, turnId, attachmentIds) =>
+    ipcRenderer.invoke("wovra:v2:bindTurnAttachments", sessionId, turnId, attachmentIds),
+  v2UnbindTurnAttachments: (sessionId, turnId) =>
+    ipcRenderer.invoke("wovra:v2:unbindTurnAttachments", sessionId, turnId),
+
   onV2Event: (listener) => {
     v2EventListeners.add(listener);
     return () => {

@@ -2,7 +2,7 @@
 
 use crate::{
     adapter::{
-        AdapterInfo, AdapterSet, AdapterSettings, AgentEngineKind, NormalizedUsageSummary,
+        AdapterInfo, AdapterSet, AdapterSettings, AgentEngineKind, AttachmentRef, NormalizedUsageSummary,
         PersistedSessionRecord, PersistedSessionRegistry,
     },
     binding::{self, Binding},
@@ -172,7 +172,7 @@ pub struct ActiveUpdateBlocker {
 }
 
 /// A task as entered by the user. Everything else is decided by the server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NewTask {
     pub title: String,
     pub prompt: String,
@@ -187,6 +187,8 @@ pub struct NewTask {
     pub combo_test_cmd: Option<String>,
     /// Whose task this is, for a host with projects.
     pub owner: Option<GraphOwner>,
+    /// Read-only files or images attached to this task.
+    pub attachments: Vec<AttachmentRef>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1230,21 +1232,32 @@ impl M1Engine {
             task.allowed_paths.join(", ")
         );
         let engine = match (agent, task.model) {
-            (AgentEngineKind::Codex, model) => {
-                EngineSpec::Codex { prompt: instructions, model, effort: task.effort }
-            }
-            (AgentEngineKind::ClaudeCode, model) => {
-                EngineSpec::ClaudeCode { prompt: instructions, model, effort: task.effort }
-            }
-            (AgentEngineKind::Antigravity, model) => {
-                EngineSpec::Antigravity { prompt: instructions, model, effort: task.effort }
-            }
+            (AgentEngineKind::Codex, model) => EngineSpec::Codex {
+                prompt: instructions,
+                model,
+                effort: task.effort,
+                attachments: task.attachments,
+            },
+            (AgentEngineKind::ClaudeCode, model) => EngineSpec::ClaudeCode {
+                prompt: instructions,
+                model,
+                effort: task.effort,
+                attachments: task.attachments,
+            },
+            (AgentEngineKind::Antigravity, model) => EngineSpec::Antigravity {
+                prompt: instructions,
+                model,
+                effort: task.effort,
+                attachments: task.attachments,
+            },
             (AgentEngineKind::AcpStdio, _) if task.effort.is_some() => {
                 return Err(M1Error::capability_unsupported("effort"));
             }
-            (AgentEngineKind::AcpStdio, None) => {
-                EngineSpec::AcpStdio { prompt: instructions, resume_session: None }
-            }
+            (AgentEngineKind::AcpStdio, None) => EngineSpec::AcpStdio {
+                prompt: instructions,
+                resume_session: None,
+                attachments: task.attachments,
+            },
             (AgentEngineKind::AcpStdio, Some(_)) => return Err(M1Error::capability_unsupported("model")),
             (AgentEngineKind::Scripted, _) => {
                 return fail(ErrorCode::InvalidArgument, "a task needs an agent");

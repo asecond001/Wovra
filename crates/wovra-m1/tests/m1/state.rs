@@ -190,6 +190,7 @@ fn task() -> NewTask {
         verify_cmd: None,
         combo_test_cmd: None,
         owner: None,
+        attachments: Vec::new(),
     }
 }
 

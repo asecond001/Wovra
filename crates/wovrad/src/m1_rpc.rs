@@ -351,6 +351,7 @@ pub fn call(
                 verify_cmd: a.verify_cmd,
                 combo_test_cmd: a.combo_test_cmd,
                 owner: owner()?,
+                attachments: Vec::new(),
             })?;
             engine.detail_of(&g)
         }

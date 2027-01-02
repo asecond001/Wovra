@@ -93,6 +93,199 @@ impl EngineSpec {
             Self::Scripted { .. } => AgentEngineKind::Scripted,
         }
     }
+
+    pub fn attachments(&self) -> &[AttachmentRef] {
+        match self {
+            Self::Codex { attachments, .. }
+            | Self::ClaudeCode { attachments, .. }
+            | Self::Antigravity { attachments, .. }
+            | Self::AcpStdio { attachments, .. } => attachments,
+            Self::Scripted { .. } => &[],
+        }
+    }
+}
+
+/// Subdirectory inside an attempt's `private` directory where read-only copies of turn
+/// attachments are staged (outside `work`, keeping the repository working tree clean).
+pub const ATTACHMENTS_DIR_NAME: &str = "wovra-attachments";
+
+/// Metadata and local path for one user-uploaded file or picture delivered to an agent turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentRef {
+    pub path: PathBuf,
+    pub filename: String,
+    pub mime_type: String,
+    pub byte_size: u64,
+    pub is_image: bool,
+}
+
+/// Sanitizes an attachment filename into a safe single path component for staging.
+pub(crate) fn sanitize_staged_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    let mut clean = String::with_capacity(base.len().min(120));
+    for ch in base.chars() {
+        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            clean.push('_');
+        } else {
+            clean.push(ch);
+        }
+        if clean.len() >= 120 {
+            break;
+        }
+    }
+    let clean = clean.trim_matches(['.', ' ']);
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "attachment".to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
+/// Stages read-only copies of `attachments` into `<private>/wovra-attachments/<idx>-<safe_filename>`.
+/// Opens every source strictly without following symlinks and creates each destination exclusively.
+/// Returns updated [`AttachmentRef`] values pointing to the canonical staged paths.
+pub(crate) fn stage_attachments_in_private(
+    private: &Path,
+    attachments: &[AttachmentRef],
+) -> Result<Vec<AttachmentRef>> {
+    if attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = private.join(ATTACHMENTS_DIR_NAME);
+    let canonical_dir = crate::util::ensure_private_dir(&dir)?;
+    let mut staged = Vec::with_capacity(attachments.len());
+    for (idx, att) in attachments.iter().enumerate() {
+        let safe_name = sanitize_staged_filename(&att.filename);
+        let dest = canonical_dir.join(format!("{}-{safe_name}", idx + 1));
+        if dest.parent() != Some(canonical_dir.as_path()) {
+            return fail(ErrorCode::PathDenied, "staged attachment escaped attachments directory");
+        }
+        let mut src_file = open_source_attachment_nofollow(&att.path, &att.filename)?;
+        let mut dst_opts = std::fs::OpenOptions::new();
+        dst_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            dst_opts.mode(0o400);
+        }
+        let mut dst_file = dst_opts.open(&dest).map_err(|e| {
+            M1Error::new(
+                ErrorCode::PathDenied,
+                format!("cannot create staged attachment {:?}: {e}", dest.display()),
+            )
+        })?;
+        let copied = std::io::copy(&mut src_file, &mut dst_file)?;
+        dst_file.sync_all()?;
+        drop(dst_file);
+        let canonical_dest = std::fs::canonicalize(&dest)?;
+        if !canonical_dest.starts_with(&canonical_dir) {
+            let _ = std::fs::remove_file(&dest);
+            return fail(ErrorCode::PathDenied, "staged attachment resolved outside attachments directory");
+        }
+        staged.push(AttachmentRef {
+            path: canonical_dest,
+            filename: att.filename.clone(),
+            mime_type: att.mime_type.clone(),
+            byte_size: copied,
+            is_image: att.is_image,
+        });
+    }
+    Ok(staged)
+}
+
+fn open_source_attachment_nofollow(path: &Path, filename: &str) -> Result<std::fs::File> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(M1Error::new(
+                ErrorCode::NotFound,
+                format!("attachment {filename:?} is unavailable for staging: {e}"),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return fail(
+            ErrorCode::PathDenied,
+            format!("attachment {filename:?} source path is a symlink and cannot be staged"),
+        );
+    }
+    if !meta.file_type().is_file() {
+        return fail(ErrorCode::InvalidArgument, format!("attachment {filename:?} is not a regular file"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            return M1Error::new(
+                ErrorCode::PathDenied,
+                format!("attachment {filename:?} source path is a symlink and cannot be staged"),
+            );
+        }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            M1Error::new(ErrorCode::NotFound, format!("attachment {filename:?} is unavailable: {e}"))
+        } else {
+            M1Error::from(e)
+        }
+    })?;
+    if !file.metadata()?.is_file() {
+        return fail(ErrorCode::InvalidArgument, format!("attachment {filename:?} is not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Formats a structured `[Attached Files]` manifest block for agent prompts.
+pub fn format_attachments_manifest(attachments: &[AttachmentRef]) -> String {
+    if attachments.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "[Attached Files]\nThe user attached the following read-only files (stored outside the repository):\n",
+    );
+    for (idx, att) in attachments.iter().enumerate() {
+        let kind = if att.is_image { "image" } else { "file" };
+        out.push_str(&format!(
+            "{}. {} ({}, {}, {} bytes) -> {}\n",
+            idx + 1,
+            att.filename,
+            kind,
+            att.mime_type,
+            att.byte_size,
+            att.path.display()
+        ));
+    }
+    out
+}
+
+/// Appends the structured `[Attached Files]` manifest block to `prompt` when attachments are present.
+pub fn append_attachments_manifest(prompt: &str, attachments: &[AttachmentRef]) -> String {
+    if attachments.is_empty() {
+        return prompt.to_owned();
+    }
+    let manifest = format_attachments_manifest(attachments);
+    if prompt.trim().is_empty() {
+        manifest
+    } else {
+        format!("{prompt}\n\n{manifest}")
+    }
+}
+
+/// Returns the common parent attachments directory when all attachments reside under it.
+pub(crate) fn attachments_dir_of(private: &Path, attachments: &[AttachmentRef]) -> Option<PathBuf> {
+    if attachments.is_empty() {
+        return None;
+    }
+    let candidate = private.join(ATTACHMENTS_DIR_NAME);
+    if candidate.is_dir() {
+        return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+    }
+    attachments.first().and_then(|a| a.path.parent()).map(Path::to_path_buf)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1423,6 +1616,8 @@ pub struct AgentTurnRequest {
     pub stop_deadline: Option<Instant>,
     /// Trusted upstream usage normalization source for live ACP usage tracking (ADR-002 §1.4 #3).
     pub usage_source: Option<UpstreamUsageSource>,
+    /// Read-only attachments staged for this turn.
+    pub attachments: Vec<AttachmentRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1752,6 +1947,7 @@ impl AgentAdapter for CodexAdapter {
             &request.prompt,
             request.model.as_deref(),
             request.effort.as_deref(),
+            &request.attachments,
             &request.control,
             request.attempt.as_ref(),
             request.egress.as_ref(),
@@ -1930,6 +2126,7 @@ impl AdapterSet {
         session_registry: Option<PersistedSessionRegistry>,
         stop_deadline: Option<Instant>,
         cutoff_guard: Option<CutoffGuard>,
+        staged_attachments: Vec<AttachmentRef>,
         ctx: &mut RunContext<'_>,
     ) -> Result<AgentTurnResult> {
         let Some(adapter) = self.get(spec.kind()) else {
@@ -1948,17 +2145,18 @@ impl AdapterSet {
             session_registry,
             stop_deadline,
             cutoff_guard,
+            attachments: staged_attachments,
             ..AgentTurnRequest::default()
         };
         match spec {
-            EngineSpec::Codex { prompt, model, effort }
-            | EngineSpec::ClaudeCode { prompt, model, effort }
-            | EngineSpec::Antigravity { prompt, model, effort } => {
+            EngineSpec::Codex { prompt, model, effort, .. }
+            | EngineSpec::ClaudeCode { prompt, model, effort, .. }
+            | EngineSpec::Antigravity { prompt, model, effort, .. } => {
                 request.prompt.clone_from(prompt);
                 request.model.clone_from(model);
                 request.effort.clone_from(effort);
             }
-            EngineSpec::AcpStdio { prompt, resume_session } => {
+            EngineSpec::AcpStdio { prompt, resume_session, .. } => {
                 request.prompt.clone_from(prompt);
                 request.resume_session.clone_from(resume_session);
             }
@@ -1972,16 +2170,18 @@ impl AdapterSet {
         let Some(adapter) = self.get(spec.kind()) else { return self.codex.run(spec, ctx) };
         let mut request = AgentTurnRequest { control: control.clone(), ..AgentTurnRequest::default() };
         match spec {
-            EngineSpec::Codex { prompt, model, effort }
-            | EngineSpec::ClaudeCode { prompt, model, effort }
-            | EngineSpec::Antigravity { prompt, model, effort } => {
+            EngineSpec::Codex { prompt, model, effort, attachments }
+            | EngineSpec::ClaudeCode { prompt, model, effort, attachments }
+            | EngineSpec::Antigravity { prompt, model, effort, attachments } => {
                 request.prompt.clone_from(prompt);
                 request.model.clone_from(model);
                 request.effort.clone_from(effort);
+                request.attachments.clone_from(attachments);
             }
-            EngineSpec::AcpStdio { prompt, resume_session } => {
+            EngineSpec::AcpStdio { prompt, resume_session, attachments } => {
                 request.prompt.clone_from(prompt);
                 request.resume_session.clone_from(resume_session);
+                request.attachments.clone_from(attachments);
             }
             EngineSpec::Scripted { .. } => {}
         }
@@ -2627,5 +2827,213 @@ mod tests {
                 .code(),
             ErrorCode::PolicyDenied
         );
+    }
+}
+
+#[cfg(test)]
+mod attachment_delivery_tests {
+    use super::*;
+    use crate::{
+        antigravity::{AntigravityAdapter, AntigravityConfig},
+        claude::{ClaudeAdapter, ClaudeConfig},
+        codex::{CodexAdapter, EngineSpec},
+        isolation::{AgentBox, AgentNetworkMode},
+    };
+
+    #[test]
+    fn engine_spec_deserializes_without_attachments_field_for_backwards_compat() {
+        let raw = r#"{"kind":"codex","prompt":"hello","model":"gpt-5"}"#;
+        let spec: EngineSpec = serde_json::from_str(raw).unwrap();
+        assert!(spec.attachments().is_empty());
+        let reserialized = serde_json::to_string(&spec).unwrap();
+        assert!(!reserialized.contains("attachments"));
+    }
+
+    #[test]
+    fn stage_attachments_creates_readonly_copies_and_sanitizes_filenames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_img = tmp.path().join("blob-img");
+        let src_doc = tmp.path().join("blob-doc");
+        std::fs::write(&src_img, b"fake-png-bytes").unwrap();
+        std::fs::write(&src_doc, b"hello document").unwrap();
+        let private = tmp.path().join("private");
+        std::fs::create_dir_all(&private).unwrap();
+
+        let refs = vec![
+            AttachmentRef {
+                path: src_img,
+                filename: "../../evil/shot.png".into(),
+                mime_type: "image/png".into(),
+                byte_size: 14,
+                is_image: true,
+            },
+            AttachmentRef {
+                path: src_doc,
+                filename: "report\x00final.txt".into(),
+                mime_type: "text/plain".into(),
+                byte_size: 14,
+                is_image: false,
+            },
+        ];
+
+        let staged = stage_attachments_in_private(&private, &refs).unwrap();
+        assert_eq!(staged.len(), 2);
+        let att_dir = std::fs::canonicalize(private.join(ATTACHMENTS_DIR_NAME)).unwrap();
+        assert!(staged[0].path.starts_with(&att_dir));
+        assert!(staged[1].path.starts_with(&att_dir));
+        assert_eq!(staged[0].path.file_name().unwrap(), "1-shot.png");
+        assert_eq!(staged[1].path.file_name().unwrap(), "2-report_final.txt");
+        assert_eq!(std::fs::read(&staged[0].path).unwrap(), b"fake-png-bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&staged[0].path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o400, "staged attachments must be read-only");
+        }
+        // `remove_private` cleanly deletes the read-only staged files.
+        crate::codex::remove_private(&private).unwrap();
+        assert!(!private.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_attachments_rejects_symlink_source_and_preexisting_destination() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("secret.txt");
+        std::fs::write(&secret, b"host-secret").unwrap();
+        let link = tmp.path().join("blob-link");
+        symlink(&secret, &link).unwrap();
+
+        let private = tmp.path().join("private");
+        std::fs::create_dir_all(&private).unwrap();
+
+        let err = stage_attachments_in_private(
+            &private,
+            &[AttachmentRef {
+                path: link,
+                filename: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                byte_size: 11,
+                is_image: false,
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PathDenied);
+        assert!(!private.join(ATTACHMENTS_DIR_NAME).join("1-notes.txt").exists());
+
+        // Pre-existing file at destination must also fail exclusive creation.
+        let real = tmp.path().join("real.txt");
+        std::fs::write(&real, b"real-content").unwrap();
+        let existing_dest = private.join(ATTACHMENTS_DIR_NAME).join("1-notes.txt");
+        std::fs::write(&existing_dest, b"preexisting").unwrap();
+        let err = stage_attachments_in_private(
+            &private,
+            &[AttachmentRef {
+                path: real,
+                filename: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                byte_size: 12,
+                is_image: false,
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PathDenied);
+    }
+
+    #[test]
+    fn codex_claude_and_antigravity_build_attachment_args_config_and_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let private = tmp.path().join("private");
+        let att_dir = private.join(ATTACHMENTS_DIR_NAME);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let img_path = att_dir.join("1-ui.png");
+        let txt_path = att_dir.join("2-spec.md");
+        std::fs::write(&img_path, b"png").unwrap();
+        std::fs::write(&txt_path, b"# spec").unwrap();
+
+        let attachments = vec![
+            AttachmentRef {
+                path: img_path.clone(),
+                filename: "ui.png".into(),
+                mime_type: "image/png".into(),
+                byte_size: 3,
+                is_image: true,
+            },
+            AttachmentRef {
+                path: txt_path.clone(),
+                filename: "spec.md".into(),
+                mime_type: "text/markdown".into(),
+                byte_size: 6,
+                is_image: false,
+            },
+        ];
+
+        // Prompt manifest lists both attachments with readable staged paths.
+        let prompt = append_attachments_manifest("Check the screenshot", &attachments);
+        assert!(prompt.contains("[Attached Files]"));
+        assert!(prompt.contains("ui.png (image, image/png, 3 bytes)"));
+        assert!(prompt.contains(&img_path.display().to_string()));
+        assert!(prompt.contains("spec.md (file, text/markdown, 6 bytes)"));
+        assert!(prompt.contains(&txt_path.display().to_string()));
+
+        // Codex: `-i` only for image attachments, and read-only rule in `config.toml`.
+        let last_msg = private.join("last-message.txt");
+        let codex_args =
+            CodexAdapter::exec_args_with_attachments(&work, &last_msg, Some("gpt-5"), &attachments);
+        let img_flag_pos = codex_args.iter().position(|a| a == "-i").expect("expected -i flag");
+        assert_eq!(codex_args[img_flag_pos + 1], img_path.display().to_string());
+        assert_eq!(codex_args.iter().filter(|a| *a == "-i").count(), 1);
+        assert_eq!(codex_args.last().map(String::as_str), Some("-"));
+
+        let codex_cfg = CodexAdapter::exec_config_with_attachments(
+            &work,
+            &private.join("tmp"),
+            &[".".into()],
+            Some(&att_dir),
+        )
+        .unwrap();
+        assert!(codex_cfg.contains(&format!("\"{}\" = \"read\"", att_dir.display())));
+
+        // Claude: `--add-dir <attachments_dir>` when supported in `--help`, omitted when unsupported.
+        let claude = ClaudeAdapter::new(ClaudeConfig::default());
+        let claude_with = claude
+            .args_with_help("--add-dir <dir> --effort <level>", Some("sonnet"), Some("high"), Some(&att_dir))
+            .unwrap();
+        let add_dir_pos = claude_with.iter().position(|a| a == "--add-dir").expect("expected --add-dir");
+        assert_eq!(claude_with[add_dir_pos + 1], att_dir.display().to_string());
+        let claude_without =
+            claude.args_with_help("--effort <level>", Some("sonnet"), None, Some(&att_dir)).unwrap();
+        assert!(!claude_without.iter().any(|a| a == "--add-dir"));
+
+        // Antigravity: `--image <path>` for image attachments when advertised in `--help`.
+        let agy = AntigravityAdapter::new(AntigravityConfig::default());
+        let agy_with = agy.build_args_with_help("--image <path>", Some("neon"), Some("high"), &attachments);
+        let agy_img_pos = agy_with.iter().position(|a| a == "--image").expect("expected --image");
+        assert_eq!(agy_with[agy_img_pos + 1], img_path.display().to_string());
+        assert_eq!(agy_with.iter().filter(|a| *a == "--image").count(), 1);
+        let agy_without = agy.build_args_with_help("--no-server", Some("neon"), None, &attachments);
+        assert!(!agy_without.iter().any(|a| a == "--image"));
+
+        // Seatbelt profile denies writes to `<private>/wovra-attachments` while allowing reads.
+        let fake_prog = tmp.path().join("prog");
+        std::fs::write(&fake_prog, b"#!/bin/sh\n").unwrap();
+        let spec = AgentBox {
+            work: &work,
+            private: &private,
+            program: &fake_prog,
+            runtime: &[],
+            allowed_files: &[],
+            pinned_launch: false,
+            home_override: None,
+            network: AgentNetworkMode::Disabled,
+        }
+        .build_seatbelt_profile()
+        .unwrap();
+        assert!(spec.profile.contains("(deny file-write* (subpath (param \"ATTACHMENTS\")))"));
+        assert!(spec.params.iter().any(|(k, _)| k == "ATTACHMENTS"));
     }
 }

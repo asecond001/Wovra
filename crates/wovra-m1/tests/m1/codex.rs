@@ -41,7 +41,7 @@ fn with_codex(f: &Fixture, body: &str) -> Arc<M1Engine> {
 
 fn run(f: &Fixture, e: &M1Engine, verify: Option<&str>) -> TaskGraph {
     let mut n = node("w", &[], &[("a.txt", "")]);
-    n.engine = EngineSpec::Codex { prompt: "PROMPT-TEXT-42".into(), model: None, effort: None };
+    n.engine = EngineSpec::Codex { prompt: "PROMPT-TEXT-42".into(), model: None, effort: None, attachments: Vec::new() };
     n.verify_cmd = verify.map(str::to_owned);
     e.create_graph(plan(f, "g", vec![n])).unwrap();
     e.run_graph("g").unwrap()
@@ -166,7 +166,7 @@ fn discarding_kills_the_codex_process_tree() {
     let pids = f.dir.join("pids");
     let e = with_codex(&f, &format!("sleep 300 &\necho \"$$ $!\" > '{}'\nwait", pids.display()));
     let mut n = node("w", &[], &[("a.txt", "")]);
-    n.engine = EngineSpec::Codex { prompt: "p".into(), model: None, effort: None };
+    n.engine = EngineSpec::Codex { prompt: "p".into(), model: None, effort: None, attachments: Vec::new() };
     e.create_graph(plan(&f, "g", vec![n])).unwrap();
     e.start_graph("g").unwrap();
     let text = wait_for("the child", || fs::read_to_string(&pids).ok().filter(|t| t.ends_with('\n')));
@@ -238,7 +238,7 @@ fn a_login_printed_in_any_form_reaches_neither_events_nor_the_store() {
         let e = with_codex(&f, &format!("{show}\n{}", body.replace("OK", OK)));
         fs::write(f.dir.join("auth/auth.json"), format!("{{\"OPENAI_API_KEY\":\"{FAKE}\"}}")).unwrap();
         let mut n = node("w", &[], &[("a.txt", "")]);
-        n.engine = EngineSpec::Codex { prompt: "p".into(), model: None, effort: None };
+        n.engine = EngineSpec::Codex { prompt: "p".into(), model: None, effort: None, attachments: Vec::new() };
         e.create_graph(plan(&f, "g", vec![n])).unwrap();
         let events = std::sync::Mutex::new(String::new());
         let g = e
@@ -365,6 +365,7 @@ fn a_project_task_runs_on_its_own_repository_with_the_chosen_model_and_effort() 
         verify_cmd: None,
         combo_test_cmd: None,
         owner: None,
+        attachments: Vec::new(),
     };
     // A plan cannot name a model on its own; only the user's choice for this task can.
     assert_eq!(code(e.create_task(task())), ErrorCode::PolicyDenied);
@@ -413,6 +414,7 @@ fn a_directory_below_a_repository_is_no_project() {
         verify_cmd: None,
         combo_test_cmd: None,
         owner: None,
+        attachments: Vec::new(),
     };
     assert!(e.create_project_task(AgentEngineKind::Codex, &sub, task).is_err());
 }

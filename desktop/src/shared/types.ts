@@ -1019,6 +1019,7 @@ export interface V2Turn {
   summary: string;
   created_at_ms: number;
   finished_at_ms: number | null;
+  attachments?: V2Attachment[];
 }
 
 export interface V2TurnList {
@@ -2560,6 +2561,30 @@ export interface WovraBridge {
   /** Subscribes to live push events emitted by wovrad (timeline, projects, sessions, auth, quota, PTY). */
   onV2Event(listener: (event: V2PushEvent) => void): () => void;
 
+  // File & Picture Attachments (Feature 3)
+  v2PickAttachments(
+    sessionId: string,
+    kind?: V2AttachmentKind
+  ): Promise<{ attachments: V2Attachment[]; errors: string[] }>;
+  v2UploadAttachment(
+    sessionId: string,
+    filename: string,
+    mimeType: string | null,
+    dataB64: string
+  ): Promise<{ attachment: V2Attachment }>;
+  v2ListAttachments(
+    sessionId: string,
+    options?: { turnId?: string; stagedOnly?: boolean }
+  ): Promise<{ attachments: V2Attachment[] }>;
+  v2ReadAttachment(attachmentId: string): Promise<V2AttachmentReadResult>;
+  v2DeleteAttachment(attachmentId: string): Promise<{ attachment_id: string; deleted: boolean }>;
+  v2BindTurnAttachments(
+    sessionId: string,
+    turnId: string,
+    attachmentIds: string[]
+  ): Promise<{ attachments: V2Attachment[] }>;
+  v2UnbindTurnAttachments(sessionId: string, turnId: string): Promise<{ unbound: number }>;
+
   /**
    * Registers the draft flush the main process awaits before closing the window.
    * Returns an unsubscribe function.
@@ -2571,4 +2596,28 @@ declare global {
   interface Window {
     wovra: WovraBridge;
   }
+}
+
+// ------------------------------------------------------------------ File & Picture Attachments (Feature 3)
+
+export type V2AttachmentKind = "any" | "image";
+
+export interface V2Attachment {
+  attachment_id: string;
+  session_id: string;
+  project_id: string;
+  turn_id: string | null;
+  filename: string;
+  mime_type: string;
+  byte_size: number;
+  sha256: string;
+  is_image: boolean;
+  width: number | null;
+  height: number | null;
+  created_at_ms: number;
+}
+
+export interface V2AttachmentReadResult {
+  attachment: V2Attachment;
+  dataB64: string;
 }

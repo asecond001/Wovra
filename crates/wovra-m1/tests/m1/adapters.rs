@@ -114,7 +114,7 @@ fn with_acp(f: &Fixture, acp: AcpConfig) -> Arc<M1Engine> {
 }
 
 fn acp_spec(resume: Option<&str>) -> EngineSpec {
-    EngineSpec::AcpStdio { prompt: "PROMPT-TEXT-42".into(), resume_session: resume.map(str::to_owned) }
+    EngineSpec::AcpStdio { prompt: "PROMPT-TEXT-42".into(), resume_session: resume.map(str::to_owned), attachments: Vec::new() }
 }
 
 /// Durably persists a trusted prior session record in SQLite + `e.session_registry()` matching
@@ -834,7 +834,7 @@ fn with_claude(f: &Fixture, claude: ClaudeConfig) -> Arc<M1Engine> {
 }
 
 fn claude_spec() -> EngineSpec {
-    EngineSpec::ClaudeCode { prompt: "PROMPT-TEXT-42".into(), model: None, effort: None }
+    EngineSpec::ClaudeCode { prompt: "PROMPT-TEXT-42".into(), model: None, effort: None, attachments: Vec::new() }
 }
 
 #[test]
@@ -1130,6 +1130,7 @@ fn a_task_can_be_given_to_any_agent() {
         verify_cmd: Some("grep -q 'do it' a.txt".into()),
         combo_test_cmd: None,
         owner: None,
+        attachments: Vec::new(),
     };
     let g = e.create_task_for(AgentEngineKind::ClaudeCode, task(None)).unwrap();
     assert_eq!(g.nodes[0].policy.models, ["claude"]);
@@ -3103,6 +3104,7 @@ fn claude_gets_the_chosen_effort_or_says_that_it_cannot() {
         verify_cmd: None,
         combo_test_cmd: None,
         owner: None,
+        attachments: Vec::new(),
     };
     let config = claude(&f, &format!("echo \"[args] $args\" >&2\n{DONE}"));
     let e = with_claude(&f, config.clone());

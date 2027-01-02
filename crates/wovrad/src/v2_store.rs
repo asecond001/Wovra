@@ -33,7 +33,7 @@ use wovra_m1::{
 use wovra_proxy::{SubscriptionMode, WorkspaceSensitivity};
 
 pub(crate) const FILE_NAME: &str = "workbench_v2.db";
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 const TEAM_WORKTREES_TABLE: &str = "
 CREATE TABLE IF NOT EXISTS v2_team_worktrees (
@@ -340,6 +340,9 @@ pub struct TurnRecord {
     pub finished_at_ms: Option<u64>,
     /// The user does not want it any more, whatever it is doing.
     pub cancel_requested: bool,
+    /// Attachments bound to this turn (populated by `list_turns`).
+    #[serde(default)]
+    pub attachments: Vec<crate::attachments::V2Attachment>,
 }
 
 impl TurnRecord {
@@ -680,6 +683,7 @@ const DEFAULT_TITLE: &str = "主对话";
 
 pub struct V2Store {
     conn: Mutex<Connection>,
+    data_dir: PathBuf,
 }
 
 /// Another change came first. The caller may read again and repeat its own.
@@ -901,6 +905,7 @@ fn migrate(conn: &mut Connection) -> Result<(), M1Error> {
             "CREATE INDEX IF NOT EXISTS idx_v2_team_worktrees_owner ON v2_team_worktrees(project_id, team_id, worker_id);
              CREATE INDEX IF NOT EXISTS idx_v2_approvals_team ON v2_approvals(team_id, state);",
         )?;
+        tx.execute_batch(crate::attachments::ATTACHMENTS_SCHEMA_SQL)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
     crate::import_rpc::ensure_schema(&tx)?;
@@ -935,6 +940,7 @@ impl V2Store {
                 AND NOT EXISTS (SELECT 1 FROM main.v2_imported_blocks)
                 AND NOT EXISTS (SELECT 1 FROM main.v2_imported_history)
                 AND NOT EXISTS (SELECT 1 FROM main.v2_team_worktrees)
+                AND NOT EXISTS (SELECT 1 FROM main.v2_attachments)
                 AND (SELECT COUNT(*) FROM main.v2_projects) = (SELECT COUNT(*) FROM main.v2_sessions)
                 AND (SELECT COUNT(*) FROM main.v2_projects) <= 1
                 AND NOT EXISTS (SELECT 1 FROM main.v2_projects WHERE NOT (
@@ -985,13 +991,18 @@ impl V2Store {
         )?;
         migrate(&mut conn)?;
         conn.execute_batch(crate::onboarding::SCHEMA_SQL)?;
+        crate::attachments::cleanup_orphan_staging_on_startup(dir);
 
-        let store = Self { conn: Mutex::new(conn) };
+        let store = Self { conn: Mutex::new(conn), data_dir: dir.to_path_buf() };
         store.seed_default_aliases()?;
         if let Some(ws_dir) = default_workspace_dir {
             store.ensure_default_project_and_session(ws_dir)?;
         }
         Ok(store)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
@@ -2376,6 +2387,15 @@ impl V2Store {
         let rows = stmt.query_map(params![session_id, before, limit.clamp(1, 2000) as i64], map_turn_row)?;
         let mut out: Vec<TurnRecord> = rows.collect::<Result<_, _>>()?;
         out.reverse();
+        if !out.is_empty() {
+            let turn_ids: Vec<String> = out.iter().map(|t| t.turn_id.clone()).collect();
+            let mut by_turn = crate::attachments::list_attachments_for_turns(&conn, session_id, &turn_ids)?;
+            for t in &mut out {
+                if let Some(atts) = by_turn.remove(&t.turn_id) {
+                    t.attachments = atts;
+                }
+            }
+        }
         Ok(out)
     }
 
@@ -3585,6 +3605,7 @@ fn map_turn_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
         finished_at_ms: r.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
         ord: r.get::<_, i64>(14)?.max(0) as u64,
         cancel_requested: r.get::<_, i64>(15)? != 0,
+        attachments: Vec::new(),
     })
 }
 

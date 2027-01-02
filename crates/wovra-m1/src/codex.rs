@@ -11,7 +11,10 @@
 //! logged, previewed, stored or put into an error, whatever shape it has.
 
 use crate::{
-    adapter::{AttemptIdentity, CutoffGuard, EgressLaunchConfig, SanitizedToolEnv, TurnControl},
+    adapter::{
+        AttachmentRef, AttemptIdentity, CutoffGuard, EgressLaunchConfig, SanitizedToolEnv, TurnControl,
+        append_attachments_manifest, attachments_dir_of,
+    },
     error::{ErrorCode, M1Error, Result, fail},
     isolation::{self, AgentBox, AgentNetworkMode, minimal_path},
     process::{self, DescendantCoverage, ProcessExitProof},
@@ -67,6 +70,9 @@ pub enum EngineSpec {
         /// Reasoning effort, written to the attempt's private `config.toml`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        /// Read-only files or images attached to this turn.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentRef>,
     },
     #[serde(rename = "claude", alias = "claude_code")]
     ClaudeCode {
@@ -76,6 +82,8 @@ pub enum EngineSpec {
         /// Reasoning effort, passed as `--effort`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentRef>,
     },
     #[serde(rename = "antigravity", alias = "agy")]
     Antigravity {
@@ -84,6 +92,8 @@ pub enum EngineSpec {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentRef>,
     },
     /// The configured agent that speaks the Agent Client Protocol over stdio.
     #[serde(rename = "acp", alias = "acp_stdio")]
@@ -94,6 +104,8 @@ pub enum EngineSpec {
         /// [`crate::adapter::AuthoritativeResumeLaunchState`].
         #[serde(default)]
         resume_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentRef>,
     },
     /// Fixed edits applied through [`WorkspaceGuard`]; free of external effects and cost.
     Scripted {
@@ -228,6 +240,16 @@ impl CodexAdapter {
 
     /// Arguments of `codex exec`. The prompt is not among them.
     pub fn exec_args(work: &Path, last_message: &Path, model: Option<&str>) -> Vec<String> {
+        Self::exec_args_with_attachments(work, last_message, model, &[])
+    }
+
+    /// Arguments of `codex exec`, passing `-i <path>` for image attachments.
+    pub fn exec_args_with_attachments(
+        work: &Path,
+        last_message: &Path,
+        model: Option<&str>,
+        attachments: &[AttachmentRef],
+    ) -> Vec<String> {
         let mut args: Vec<String> = [
             "exec",
             "--json",
@@ -244,6 +266,11 @@ impl CodexAdapter {
         args.extend([work.display().to_string(), "-o".into(), last_message.display().to_string()]);
         if let Some(m) = model {
             args.extend(["-m".into(), m.to_owned()]);
+        }
+        for att in attachments {
+            if att.is_image {
+                args.extend(["-i".into(), att.path.display().to_string()]);
+            }
         }
         args.push("-".into());
         args
@@ -264,12 +291,26 @@ impl CodexAdapter {
 
     /// Configuration written to the attempt's private `CODEX_HOME`.
     pub fn exec_config(work: &Path, tmp: &Path, allowed_write: &[String]) -> Result<String> {
+        Self::exec_config_with_attachments(work, tmp, allowed_write, None)
+    }
+
+    /// Configuration written to the attempt's private `CODEX_HOME`, granting read-only access to
+    /// staged attachments when present.
+    pub fn exec_config_with_attachments(
+        work: &Path,
+        tmp: &Path,
+        allowed_write: &[String],
+        attachments_dir: Option<&Path>,
+    ) -> Result<String> {
         let quote = |p: &Path| Ok::<_, M1Error>(serde_json::to_string(&p.display().to_string())?);
         let mut out = format!(
             "approval_policy = \"never\"\ndefault_permissions = \"{PROFILE}\"\nweb_search = \"disabled\"\n\n\
              [permissions.{PROFILE}.filesystem]\n\":minimal\" = \"read\"\n\":slash_tmp\" = \"deny\"\n\":tmpdir\" = \"deny\"\n"
         );
         let mut rules = vec![(work.to_path_buf(), "read"), (tmp.to_path_buf(), "write")];
+        if let Some(dir) = attachments_dir {
+            rules.push((dir.to_path_buf(), "read"));
+        }
         for raw in allowed_write {
             let rel = crate::sandbox::RelPath::parse_pattern(raw)?;
             if rel.is_root() {
@@ -293,9 +334,14 @@ impl CodexAdapter {
     pub fn run(&self, spec: &EngineSpec, ctx: &mut RunContext<'_>) -> Result<String> {
         match spec {
             EngineSpec::Scripted { edits, delay_ms } => run_scripted(edits, *delay_ms, ctx),
-            EngineSpec::Codex { prompt, model, effort } => {
-                self.run_codex(prompt, model.as_deref(), effort.as_deref(), &TurnControl::default(), ctx)
-            }
+            EngineSpec::Codex { prompt, model, effort, attachments } => self.run_codex(
+                prompt,
+                model.as_deref(),
+                effort.as_deref(),
+                attachments,
+                &TurnControl::default(),
+                ctx,
+            ),
             EngineSpec::ClaudeCode { .. } | EngineSpec::Antigravity { .. } | EngineSpec::AcpStdio { .. } => {
                 fail(ErrorCode::InvalidArgument, "this adapter runs Codex only")
             }
@@ -341,6 +387,15 @@ impl CodexAdapter {
     ///   confines Codex inside [`AgentBox`] with `AgentNetworkMode::ProxyOnly`, and injects ONLY
     ///   the stripped short-lived access token.
     pub fn prepare_launch(&self, spec: &CodexLaunchSpec<'_>) -> Result<(Command, Vec<String>, PathBuf)> {
+        self.prepare_launch_with_attachments(spec, &[])
+    }
+
+    /// Like [`Self::prepare_launch`], forwarding read-only image/file attachments.
+    pub fn prepare_launch_with_attachments(
+        &self,
+        spec: &CodexLaunchSpec<'_>,
+        attachments: &[AttachmentRef],
+    ) -> Result<(Command, Vec<String>, PathBuf)> {
         // ADR-002 §2.3 (P0 #2): Mandatory authorized EgressLaunchConfig; NEVER fall back to raw API keys!
         let Some(effective_egress) = spec.egress_override.or(self.egress.as_ref()) else {
             return fail(
@@ -357,7 +412,8 @@ impl CodexAdapter {
 
         let (home, tmp) = (spec.private.join("home"), spec.private.join("tmp"));
         let last_message = spec.private.join("last-message.txt");
-        let args = Self::exec_args(spec.work, &last_message, spec.model);
+        let args = Self::exec_args_with_attachments(spec.work, &last_message, spec.model, attachments);
+        let attachments_dir = attachments_dir_of(spec.private, attachments);
         let local_ports = effective_egress.local_ports();
         let unix_sockets = effective_egress.unix_sockets();
         let mut cmd = match effective_egress {
@@ -427,7 +483,12 @@ impl CodexAdapter {
         };
         // Top-level keys have to come before the first table.
         let mut config_toml = Self::effort_config(spec.effort)?;
-        config_toml.push_str(&Self::exec_config(spec.work, &tmp, spec.allowed_write)?);
+        config_toml.push_str(&Self::exec_config_with_attachments(
+            spec.work,
+            &tmp,
+            spec.allowed_write,
+            attachments_dir.as_deref(),
+        )?);
         config_toml.push_str(
             "exclude = [\"WOVRA_ATTEMPT_TOKEN\", \"WOVRA_PROXY_TOKEN\", \"WOVRA_PROXY_URL\", \
              \"WOVRA_PROXY_SOCKET\", \"WOVRA_SANITIZED_TOOL_WRAPPER\", \"OPENAI_API_KEY\", \
@@ -488,10 +549,13 @@ impl CodexAdapter {
         prompt: &str,
         model: Option<&str>,
         effort: Option<&str>,
+        attachments: &[AttachmentRef],
         control: &TurnControl,
         ctx: &mut RunContext<'_>,
     ) -> Result<String> {
-        Ok(self.run_codex_with_egress(prompt, model, effort, control, None, None, None, None, false, ctx)?.0)
+        Ok(self
+            .run_codex_with_egress(prompt, model, effort, attachments, control, None, None, None, None, false, ctx)?
+            .0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -500,6 +564,7 @@ impl CodexAdapter {
         prompt: &str,
         model: Option<&str>,
         effort: Option<&str>,
+        attachments: &[AttachmentRef],
         control: &TurnControl,
         attempt: Option<&AttemptIdentity>,
         egress_override: Option<&EgressLaunchConfig>,
@@ -527,18 +592,22 @@ impl CodexAdapter {
                 "Codex launch refused: missing authorized EgressLaunchConfig",
             );
         };
-        let (cmd, prepared_secrets, last_message) = self.prepare_launch(&CodexLaunchSpec {
-            bin,
-            work: ctx.work,
-            private: ctx.private,
-            allowed_write: ctx.allowed_write,
-            model,
-            effort,
-            timeout: stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout),
-            attempt,
-            egress_override: Some(effective_egress),
-            accesses_buddy_private,
-        })?;
+        let (cmd, prepared_secrets, last_message) = self.prepare_launch_with_attachments(
+            &CodexLaunchSpec {
+                bin,
+                work: ctx.work,
+                private: ctx.private,
+                allowed_write: ctx.allowed_write,
+                model,
+                effort,
+                timeout: stop_deadline.saturating_duration_since(Instant::now()).min(ctx.timeout),
+                attempt,
+                egress_override: Some(effective_egress),
+                accesses_buddy_private,
+            },
+            attachments,
+        )?;
+        let effective_prompt = append_attachments_manifest(prompt, attachments);
         *ctx.secrets = prepared_secrets;
         let secrets = &*ctx.secrets;
 
@@ -582,7 +651,7 @@ impl CodexAdapter {
             false
         };
         let hooks = Hooks {
-            stdin: Some(prompt.as_bytes().to_vec()),
+            stdin: Some(effective_prompt.into_bytes()),
             cancel: Some(ctx.cancel),
             on_spawn: Some(&mut *ctx.on_spawn),
             pre_release_check: Some(&mut pre_release),
