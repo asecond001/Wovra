@@ -671,6 +671,7 @@ struct RawWorktree {
     detached: bool,
     bare: bool,
     locked: bool,
+    lock_reason: Option<String>,
     prunable: bool,
 }
 
@@ -697,6 +698,7 @@ fn parse_worktree_porcelain(raw: &str) -> Vec<RawWorktree> {
                 detached: false,
                 bare: false,
                 locked: false,
+                lock_reason: None,
                 prunable: false,
             });
         } else if let Some(entry) = cur.as_mut() {
@@ -712,8 +714,14 @@ fn parse_worktree_porcelain(raw: &str) -> Vec<RawWorktree> {
                 entry.detached = true;
             } else if line == "bare" {
                 entry.bare = true;
-            } else if line == "locked" || line.starts_with("locked ") {
+            } else if line == "locked" {
                 entry.locked = true;
+            } else if let Some(reason) = line.strip_prefix("locked ") {
+                entry.locked = true;
+                let trimmed = reason.trim();
+                if !trimmed.is_empty() {
+                    entry.lock_reason = Some(trimmed.to_owned());
+                }
             } else if line == "prunable" || line.starts_with("prunable ") {
                 entry.prunable = true;
             }
@@ -1007,31 +1015,41 @@ fn rollback_created_worktree(
     target_dir: &Path,
     branch: &str,
     expected_base_sha: &str,
+    claim_token: &str,
     project_wt_root: &Path,
     partial_add_failure: bool,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let target_str = target_dir.to_string_lossy().into_owned();
 
-    // 1. Verify positive ownership evidence from `git worktree list --porcelain` AND store records
-    //    before touching filesystem, worktree registration, or branch refs.
+    // 1. Verify positive per-invocation ownership evidence from `git worktree list --porcelain`:
+    //    `target_dir` MUST carry our unique lock reason `claim_token` written by THIS invocation's
+    //    `git worktree add --lock --reason <claim_token>`. A competing creator's worktree at the
+    //    same path/branch will not carry `claim_token` and will never be touched.
     let target_canon = if target_dir.exists() {
         canonical_path(target_dir).unwrap_or_else(|_| target_dir.to_path_buf())
     } else {
         target_dir.to_path_buf()
     };
+    let mut target_registered_in_git = false;
+    let mut invocation_owns_worktree = false;
     let mut worktree_owns_branch = false;
     let mut other_worktree_uses_branch = false;
     match run_git(repo_dir, &["worktree", "list", "--porcelain"], LOCAL_GIT_TIMEOUT) {
         Ok(raw_wt) => {
             for entry in parse_worktree_porcelain(&raw_wt) {
                 let entry_canon = canonical_path(&entry.path).unwrap_or(entry.path);
-                if entry.branch.as_deref() == Some(branch) {
-                    if target_dir.exists() && entry_canon == target_canon {
-                        worktree_owns_branch = true;
-                    } else {
-                        other_worktree_uses_branch = true;
+                let is_target = target_dir.exists() && entry_canon == target_canon;
+                if is_target {
+                    target_registered_in_git = true;
+                    if entry.locked && entry.lock_reason.as_deref() == Some(claim_token) {
+                        invocation_owns_worktree = true;
+                        if entry.branch.as_deref() == Some(branch) {
+                            worktree_owns_branch = true;
+                        }
                     }
+                } else if entry.branch.as_deref() == Some(branch) {
+                    other_worktree_uses_branch = true;
                 }
             }
         }
@@ -1087,25 +1105,30 @@ fn rollback_created_worktree(
         }
     }
 
-    // 2. Remove worktree without `--force` so concurrent untracked/modified files are never destroyed.
-    //    Only allow removing an empty/unregistered directory on partial `git worktree add` failure.
+    // 2. Remove worktree ONLY when this invocation positively owns it via `claim_token`
+    //    (unlocking our invocation lock first, then removing WITHOUT `--force` so concurrent
+    //    untracked/modified files are never destroyed). Never touch a competing registered worktree.
     let mut worktree_removed = false;
     if allow_worktree_cleanup && target_dir.exists() {
-        match run_git(repo_dir, &["worktree", "remove", "--", &target_str], LOCAL_GIT_TIMEOUT) {
-            Ok(_) => {
-                worktree_removed = true;
-            }
-            Err(rm_err) => {
-                if partial_add_failure && !target_dir.join(".git").exists() {
-                    if let Err(dir_err) = fs::remove_dir(target_dir) {
-                        warnings.push(format!(
-                            "worktree cleanup failed: {rm_err}; directory remove failed: {dir_err}"
-                        ));
+        if invocation_owns_worktree {
+            if let Err(unlock_err) = run_git(repo_dir, &["worktree", "unlock", "--", &target_str], LOCAL_GIT_TIMEOUT) {
+                warnings.push(format!("worktree unlock failed during rollback: {unlock_err}"));
+            } else {
+                match run_git(repo_dir, &["worktree", "remove", "--", &target_str], LOCAL_GIT_TIMEOUT) {
+                    Ok(_) => {
+                        worktree_removed = true;
                     }
-                } else {
-                    warnings.push(format!("worktree cleanup skipped/failed (preserving files): {rm_err}"));
+                    Err(rm_err) => {
+                        warnings.push(format!("worktree cleanup skipped/failed (preserving files): {rm_err}"));
+                    }
                 }
             }
+        } else if !target_registered_in_git && partial_add_failure && !target_dir.join(".git").exists() {
+            if let Err(dir_err) = fs::remove_dir(target_dir) {
+                warnings.push(format!("unregistered directory cleanup failed: {dir_err}"));
+            }
+        } else if !partial_add_failure {
+            warnings.push("refused worktree rollback: missing invocation ownership lock".to_owned());
         }
     }
 
@@ -1220,7 +1243,19 @@ fn worktree_create_session_inner(
         }
     }
 
-    let args: [&str; 7] = ["worktree", "add", "-b", &branch, "--", &target_str, &expected_base_sha];
+    let claim_token = format!("wovra-create-{}-{}-{}", random_hex_4(), random_hex_4(), random_hex_4());
+    let args: [&str; 10] = [
+        "worktree",
+        "add",
+        "--lock",
+        "--reason",
+        &claim_token,
+        "-b",
+        &branch,
+        "--",
+        &target_str,
+        &expected_base_sha,
+    ];
     if let Err(add_err) = run_git(&repo_dir, &args, LOCAL_GIT_TIMEOUT) {
         let warnings = rollback_created_worktree(
             ctx,
@@ -1229,6 +1264,7 @@ fn worktree_create_session_inner(
             &target_dir,
             &branch,
             &expected_base_sha,
+            &claim_token,
             &project_wt_root,
             true,
         );
@@ -1323,6 +1359,7 @@ fn worktree_create_session_inner(
                 &target_dir,
                 &branch,
                 &expected_base_sha,
+                &claim_token,
                 &project_wt_root,
                 false,
             ));
@@ -1336,6 +1373,9 @@ fn worktree_create_session_inner(
             };
         }
     };
+
+    // Release the temporary creation lock now that the worktree and session are committed and bound.
+    let _ = run_git(&repo_dir, &["worktree", "unlock", "--", &target_str], LOCAL_GIT_TIMEOUT);
 
     let canon_str = canon.display().to_string();
     let git = inspect_git_snapshot(&canon);
@@ -3878,6 +3918,46 @@ mod tests {
         );
         assert_eq!(
             git_ok(&h.repo_dir, &["rev-parse", "refs/heads/feat/concurrent-same-sha-race"]).trim(),
+            head_sha
+        );
+
+        // 4d. Competing creator registers a CLEAN worktree at the exact SAME target_dir & branch
+        //     before our `git worktree add --lock --reason <claim_token>` runs: rollback MUST NOT
+        //     remove the competing creator's worktree OR delete its branch!
+        let competing_wt_dir = std::cell::RefCell::new(PathBuf::new());
+        let competing_wt_hook = |wt_dir: &Path, branch: &str, _sess: Option<&SessionRecord>| {
+            *competing_wt_dir.borrow_mut() = wt_dir.to_path_buf();
+            git_ok(
+                &h.repo_dir,
+                &["worktree", "add", "-b", branch, "--", &wt_dir.display().to_string(), &head_sha],
+            );
+        };
+        let err_competing = worktree_create_session_inner(
+            &ctx,
+            WorktreeCreateSessionArgs {
+                project_id: h.project_id.clone(),
+                branch_name: "feat/competing-same-path-and-branch".into(),
+                base_ref: None,
+                title: Some("Competing Creator".into()),
+            },
+            WorktreeCreateSessionFailPoint::BeforeWorktreeAdd,
+            Some(&competing_wt_hook),
+        )
+        .unwrap_err();
+        assert!(
+            !err_competing.message().contains("rollback incomplete"),
+            "unexpected warning on competing creator race: {err_competing}"
+        );
+        assert!(
+            competing_wt_dir.borrow().exists(),
+            "competing creator's clean worktree at the same path MUST survive rollback"
+        );
+        assert!(
+            ref_exists(&h.repo_dir, "refs/heads/feat/competing-same-path-and-branch").unwrap(),
+            "competing creator's branch at unchanged SHA MUST survive rollback"
+        );
+        assert_eq!(
+            git_ok(&h.repo_dir, &["rev-parse", "refs/heads/feat/competing-same-path-and-branch"]).trim(),
             head_sha
         );
 
