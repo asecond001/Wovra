@@ -108,6 +108,13 @@ import {
 } from "./SessionPanel";
 import { SettingsModal, type SettingsTab } from "./SettingsModal";
 import { Sidebar } from "./Sidebar";
+import { StartupProjectChooser } from "./StartupProjectChooser";
+import {
+  pickTargetSessionForProject,
+  readStoredLastProjectId,
+  shouldShowStartupProjectChooser,
+  writeStoredLastProjectId,
+} from "./startupProjectState";
 import { TeamWorkersDrawer } from "./TeamWorkersDrawer";
 import {
   applyWorkerMessageLivePush,
@@ -177,8 +184,13 @@ const PLATFORM: "mac" | "win" | "other" =
 type ActiveModal =
   | { kind: "settings"; tab: SettingsTab }
   | { kind: "palette" }
-  | { kind: "import"; returnToLanding?: { canDismiss: boolean; step: 1 | 2 | 3 } }
+  | {
+      kind: "import";
+      returnToLanding?: { canDismiss: boolean; step: 1 | 2 | 3 };
+      returnToProjectChooser?: { canDismiss: boolean };
+    }
   | { kind: "landing"; canDismiss: boolean; initialStep?: 1 | 2 | 3 }
+  | { kind: "project-chooser"; canDismiss: boolean }
   | null;
 
 export type StatusLevel = "error" | "notice";
@@ -337,6 +349,9 @@ export function App() {
   const paletteOpen = activeModal?.kind === "palette";
   const landingOpen = activeModal?.kind === "landing";
   const landingCanDismiss = activeModal?.kind === "landing" ? activeModal.canDismiss : true;
+  const projectChooserOpen = activeModal?.kind === "project-chooser";
+  const projectChooserCanDismiss =
+    activeModal?.kind === "project-chooser" ? activeModal.canDismiss : true;
   const modalOpen = activeModal !== null;
   const lastFocusRef = useRef<HTMLElement | null>(null);
   const modalReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -372,12 +387,19 @@ export function App() {
   const [v2Providers, setV2Providers] = useState<V2ProviderStatus[]>([]);
   // Phase 4: Onboarding & Home / Blind Relay state (unified epoch guards across App + children)
   const [v2Onboarding, setV2Onboarding] = useState<V2OnboardingStatus | null>(null);
+  const [onboardingSettled, setOnboardingSettled] = useState(false);
+  const [startupChecked, setStartupChecked] = useState(false);
+  const [lastProjectId, setLastProjectId] = useState<string | null>(null);
   const [v2HomeStatus, setV2HomeStatus] = useState<V2HomeStatus | null>(null);
   const [lastDeviceEvent, setLastDeviceEvent] = useState<{
     seq: number;
     report: V2HomeRevokeDeviceResult | null;
   }>({ seq: 0, report: null });
   const landingAutoCheckedRef = useRef(false);
+  const startupProjectChosenRef = useRef(false);
+  const projectChooserBusyRef = useRef(false);
+  const pingRef = useRef<PingInfo | null>(null);
+  pingRef.current = ping;
 
   const draftsRef = useRef<Map<string, DraftStore>>(new Map());
   const getOrCreateDraft = useCallback((sid: string) => {
@@ -1067,6 +1089,12 @@ export function App() {
       returnToLanding: { canDismiss: landingCanDismiss, step: 3 },
     });
   }, [landingCanDismiss, openModal]);
+  const openImportFromProjectChooser = useCallback(() => {
+    openModal({
+      kind: "import",
+      returnToProjectChooser: { canDismiss: projectChooserCanDismiss },
+    });
+  }, [projectChooserCanDismiss, openModal]);
 
   const activeModalRef = useRef<ActiveModal>(activeModal);
   activeModalRef.current = activeModal;
@@ -1084,6 +1112,13 @@ export function App() {
         kind: "landing",
         canDismiss: cur.returnToLanding.canDismiss,
         initialStep: cur.returnToLanding.step,
+      });
+      return;
+    }
+    if (cur?.kind === "import" && cur.returnToProjectChooser) {
+      openModal({
+        kind: "project-chooser",
+        canDismiss: cur.returnToProjectChooser.canDismiss,
       });
       return;
     }
@@ -1171,6 +1206,7 @@ export function App() {
       if (!mod) return;
       const key = e.key.toLowerCase();
       if (key === "k" && !e.shiftKey) {
+        if (activeModal?.kind === "project-chooser" && !activeModal.canDismiss) return;
         e.preventDefault();
         if (activeModal?.kind === "palette") closeModal();
         else openModal({ kind: "palette" });
@@ -1331,6 +1367,11 @@ export function App() {
             (await lists.reload()).sessions.some((s) => s.session_id === sid && s.project_id === projectId),
           show: () => {
             if (modalInstanceIdRef.current !== modalIdAtStart) return;
+            startupProjectChosenRef.current = true;
+            if (pingRef.current) {
+              writeStoredLastProjectId(pingRef.current, projectId);
+            }
+            setLastProjectId(projectId);
             closeModal();
             setActiveSessionId(sid);
           },
@@ -1492,6 +1533,7 @@ export function App() {
     if (homeRead === homeEpochRef.current && homeOutcome.status === "fulfilled") {
       setV2HomeStatus(homeOutcome.value);
     }
+    setOnboardingSettled(true);
   }, []);
   loadOnboardingAndHomeRef.current = loadOnboardingAndHome;
   const mergeProviders = useCallback((changed: V2ProviderStatus[]) => {
@@ -2120,6 +2162,12 @@ export function App() {
       ]);
       const last = window.localStorage.getItem(lastSessionKey(p));
       const first = sessions ? pickSession(sessions, last) : SESSION;
+      const storedProjectId = readStoredLastProjectId(p);
+      const fallbackProjectId =
+        !storedProjectId && sessions && last
+          ? (sessions.find((s) => s.session_id === last && !s.archived)?.project_id ?? null)
+          : null;
+      setLastProjectId(storedProjectId ?? fallbackProjectId);
       await Promise.all([
         first === NO_SESSION ? null : loadDraft(first),
         first === activeSessionRef.current ? loadTimeline() : null,
@@ -2185,24 +2233,57 @@ export function App() {
     };
   }, [connectOnce]);
 
-  // Phase 4: Auto-show 3-step Landing on genuine fresh install (even with seeded `proj-default`),
-  // while never auto-blocking upgraded pre-Phase-4 users (`installKind === "migrated_existing"`).
+  // Phase 4 + Startup Project Chooser:
+  // - On genuine fresh install, auto-show 3-step Landing (never stack chooser over Landing).
+  // - Otherwise on local Home startup, show Startup Project Chooser until the user picks a project.
   useEffect(() => {
-    if (landingAutoCheckedRef.current || !workspaceKnown || !v2Onboarding || !ping) return;
+    if (landingAutoCheckedRef.current || !ping) return;
+    if (pairedRemote) {
+      landingAutoCheckedRef.current = true;
+      setStartupChecked(true);
+      return;
+    }
+    if (!workspaceKnown || !onboardingSettled) return;
     landingAutoCheckedRef.current = true;
-    if (
-      shouldAutoShowLanding({
-        onboarding: v2Onboarding,
-        projects: v2Projects,
-        sessions: v2Sessions,
-        overview,
+    const landingWillShow = shouldAutoShowLanding({
+      onboarding: v2Onboarding,
+      projects: v2Projects,
+      sessions: v2Sessions,
+      overview,
+      pairedRemote,
+      installKind: ping.installKind,
+    });
+    if (landingWillShow) {
+      openModal({ kind: "landing", canDismiss: false });
+    } else if (
+      shouldShowStartupProjectChooser({
         pairedRemote,
-        installKind: ping.installKind,
+        workspaceKnown,
+        landingWillShow,
+        projects: v2Projects,
+        alreadyChosen: startupProjectChosenRef.current,
       })
     ) {
-      openModal({ kind: "landing", canDismiss: false });
+      openModal({ kind: "project-chooser", canDismiss: false });
     }
-  }, [workspaceKnown, v2Onboarding, v2Projects, v2Sessions, overview, pairedRemote, ping, openModal]);
+    setStartupChecked(true);
+  }, [
+    workspaceKnown,
+    onboardingSettled,
+    v2Onboarding,
+    v2Projects,
+    v2Sessions,
+    overview,
+    pairedRemote,
+    ping,
+    openModal,
+  ]);
+
+  useEffect(() => {
+    if (!ping || pairedRemote || !activeProjectId || !startupProjectChosenRef.current) return;
+    writeStoredLastProjectId(ping, activeProjectId);
+    setLastProjectId(activeProjectId);
+  }, [ping, pairedRemote, activeProjectId]);
 
   useEffect(() => {
     if (!ping || activeSessionId === NO_SESSION) return;
@@ -2346,19 +2427,92 @@ export function App() {
     setActiveSessionId(session.session_id);
   };
 
-  const addProjectFolder = async () => {
+  const addProjectFolder = async (): Promise<boolean> => {
     try {
       const picked = await window.wovra.v2PickProjectFolder();
-      if (!picked.path) return;
+      if (!picked.path) return false;
       const res = await window.wovra.v2AddProject({ repo_path: picked.path });
       await loadV2Workspace();
-      if (res.sessions[0]) {
-        openNewSession(res.sessions[0]);
+      const storedLastSession = pingRef.current
+        ? window.localStorage.getItem(lastSessionKey(pingRef.current))
+        : null;
+      let targetSession =
+        pickTargetSessionForProject(res.sessions, res.project.project_id, storedLastSession) ??
+        res.sessions[0] ??
+        null;
+      if (!targetSession) {
+        const created = await window.wovra.v2CreateSession({ project_id: res.project.project_id });
+        await loadV2Workspace();
+        targetSession = created.session;
       }
+      openNewSession(targetSession);
+      if (pingRef.current) {
+        writeStoredLastProjectId(pingRef.current, res.project.project_id);
+      }
+      setLastProjectId(res.project.project_id);
+      startupProjectChosenRef.current = true;
+      return true;
     } catch (err) {
       setStatus(`添加项目失败: ${errorText(err)}`, "error");
+      return false;
     }
   };
+
+  const selectStartupProject = useCallback(
+    async (projectId: string): Promise<boolean> => {
+      if (projectChooserBusyRef.current) return false;
+      projectChooserBusyRef.current = true;
+      try {
+        const targetProject = v2ProjectsRef.current.find(
+          (p) => p.project_id === projectId && !p.archived
+        );
+        if (!targetProject) {
+          await loadV2Workspace();
+          setStatus("该项目已不可用，请重新选择", "notice");
+          return false;
+        }
+        const storedLastSession = pingRef.current
+          ? window.localStorage.getItem(lastSessionKey(pingRef.current))
+          : null;
+        const targetSession = pickTargetSessionForProject(
+          v2SessionsRef.current,
+          projectId,
+          storedLastSession
+        );
+        if (targetSession) {
+          setActiveSessionId(targetSession.session_id);
+        } else {
+          const created = await window.wovra.v2CreateSession({ project_id: projectId });
+          await loadV2Workspace();
+          openNewSession(created.session);
+        }
+        if (pingRef.current) {
+          writeStoredLastProjectId(pingRef.current, projectId);
+        }
+        setLastProjectId(projectId);
+        startupProjectChosenRef.current = true;
+        return true;
+      } catch (err) {
+        setStatus(`打开项目失败: ${errorText(err)}`, "error");
+        return false;
+      } finally {
+        projectChooserBusyRef.current = false;
+      }
+    },
+    [loadV2Workspace, setStatus]
+  );
+
+  const finishLandingModal = useCallback(
+    (expectedSessionId: number) => {
+      startupProjectChosenRef.current = true;
+      if (pingRef.current && activeProjectIdRef.current) {
+        writeStoredLastProjectId(pingRef.current, activeProjectIdRef.current);
+        setLastProjectId(activeProjectIdRef.current);
+      }
+      closeModalIfCurrent(expectedSessionId);
+    },
+    [closeModalIfCurrent]
+  );
 
   const createSessionInProject = async (projectId: string) => {
     try {
@@ -4430,6 +4584,7 @@ export function App() {
       style={style}
       data-platform={PLATFORM}
       data-daemon-role={ping?.daemonRoleMode ?? undefined}
+      data-startup-checked={startupChecked ? "true" : "false"}
       data-reduce-motion={reduceMotion ? "true" : "false"}
       data-workbench-mode={pairedRemote ? "paired" : "cindy-3pane"}
     >
@@ -4657,6 +4812,7 @@ export function App() {
                 onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
                 onSelectSession={setActiveSessionId}
                 onAddProject={() => void addProjectFolder()}
+                onOpenProjectChooser={() => openModal({ kind: "project-chooser", canDismiss: true })}
                 onCreateSession={(pid) => void createSessionInProject(pid)}
                 onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
                 onRenameProject={(p, name) => renameProject(p, name)}
@@ -4894,6 +5050,11 @@ export function App() {
           onSelectSession={setActiveSessionId}
           onCreateSession={(pid) => void createSessionInProject(pid)}
           onAddProject={() => void addProjectFolder()}
+          onOpenProjectChooser={
+            pairedRemote
+              ? undefined
+              : () => openModal({ kind: "project-chooser", canDismiss: true })
+          }
           onSwitchAlias={switchByAlias}
           onOpenDrawer={openDrawerTo}
           onOpenSettings={openSettingsTo}
@@ -4901,6 +5062,25 @@ export function App() {
           hasHostApproval={hasAnyHostApproval}
           onJumpToHostBar={jumpToHostBar}
         />
+
+        {projectChooserOpen && !pairedRemote && (
+          <StartupProjectChooser
+            key={modalInstanceId}
+            open={projectChooserOpen}
+            modalSessionId={modalInstanceId}
+            canDismiss={projectChooserCanDismiss}
+            projects={v2Projects}
+            sessions={v2Sessions}
+            lastProjectId={lastProjectId}
+            reduceMotion={reduceMotion}
+            hasHostApproval={hasAnyHostApproval}
+            onJumpToHostBar={jumpToHostBar}
+            onSelectProject={selectStartupProject}
+            onAddProject={addProjectFolder}
+            onOpenImport={openImportFromProjectChooser}
+            onClose={closeModalIfCurrent}
+          />
+        )}
 
         {landingOpen && (
           <LandingFlow
@@ -4919,10 +5099,12 @@ export function App() {
             getOnboardingEpoch={getOnboardingEpoch}
             onRefreshHome={refreshHomeStatus}
             onRefreshOnboardingAndHome={loadOnboardingAndHome}
-            onAddProject={addProjectFolder}
+            onAddProject={async () => {
+              await addProjectFolder();
+            }}
             onOpenImportWizard={pairedRemote ? undefined : openImportFromLanding}
-            onComplete={closeModalIfCurrent}
-            onDismiss={closeModalIfCurrent}
+            onComplete={finishLandingModal}
+            onDismiss={finishLandingModal}
             onStatus={setStatus}
           />
         )}

@@ -92,7 +92,10 @@ class Page {
   readonly cspViolations: string[] = [];
   private constructor(readonly win: BrowserWindow) {}
 
-  static async open(role?: DaemonRoleMode): Promise<Page> {
+  static async open(
+    role?: DaemonRoleMode,
+    opts?: { keepStartupChooser?: boolean }
+  ): Promise<Page> {
     const win = createWindow(false);
     win.webContents.setBackgroundThrottling(false);
     const page = new Page(win);
@@ -120,10 +123,22 @@ class Page {
         : '[data-daemon-role]';
       await page.until(
         role
-          ? `document.querySelector(${JSON.stringify(ready)})`
-          : `document.querySelector(${JSON.stringify(ready)}) && document.querySelector('[data-action="toggle-drawer-diff"]')`,
+          ? `document.querySelector(${JSON.stringify(ready)}) && document.querySelector('[data-startup-checked="true"]')`
+          : `document.querySelector(${JSON.stringify(ready)}) && document.querySelector('[data-action="toggle-drawer-diff"]') && document.querySelector('[data-startup-checked="true"]')`,
         "workbench connected"
       );
+      if (
+        !opts?.keepStartupChooser &&
+        role !== "paired-remote" &&
+        (await page.count('[data-modal="project-chooser"]')) > 0 &&
+        (await page.count('[data-modal="project-chooser"] [data-startup-project]')) > 0
+      ) {
+        await page.click('[data-modal="project-chooser"] [data-startup-project]');
+        await page.until(
+          `!document.querySelector('[data-modal="project-chooser"]')`,
+          "startup project chooser dismissed"
+        );
+      }
       return page;
     } catch (err) {
       win.destroy();
@@ -9799,6 +9814,160 @@ async function checkPhase4OnboardingAndHome(): Promise<void> {
   }
 }
 
+/** Startup Project Chooser: cold-start modal, keyboard/search/IME, last-used persistence, reopen via Sidebar & Palette. */
+async function checkStartupProjectChooser(): Promise<void> {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wovra-e2e-chooser-"));
+  const alphaRepo = path.join(root, "alpha-app");
+  const betaRepo = path.join(root, "beta-secure");
+  for (const dir of [alphaRepo, betaRepo]) {
+    fs.mkdirSync(dir, { recursive: true });
+    execFileSync("/usr/bin/git", ["init", "-q", "-b", "main"], { cwd: dir });
+    fs.writeFileSync(path.join(dir, "README.md"), "# demo\n");
+    execFileSync("/usr/bin/git", ["add", "README.md"], { cwd: dir });
+    execFileSync(
+      "/usr/bin/git",
+      ["-c", "user.name=wovra-e2e", "-c", "user.email=e2e@wovra.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
+      { cwd: dir }
+    );
+  }
+
+  let alphaId = "";
+  let betaId = "";
+  try {
+    const addedAlpha = (await withDaemon((s) =>
+      s.m1.m1Call("v2.project.add", { repo_path: alphaRepo, name: "Alpha 应用" })
+    )) as { project: { project_id: string } };
+    const addedBeta = (await withDaemon((s) =>
+      s.m1.m1Call("v2.project.add", { repo_path: betaRepo, name: "Beta 核心" })
+    )) as { project: { project_id: string } };
+    alphaId = addedAlpha.project.project_id;
+    betaId = addedBeta.project.project_id;
+    await withDaemon((s) =>
+      s.m1.m1Call("v2.project.update", { project_id: betaId, sensitivity: "high_sensitivity" })
+    );
+
+    const p1 = await Page.open(undefined, { keepStartupChooser: true });
+    try {
+      await p1.until(
+        `document.querySelector('[data-modal="project-chooser"][data-can-dismiss="false"]')`,
+        "startup project chooser opens on cold start"
+      );
+      const inertState = await p1.js<{ bgInert: boolean; hostInert: boolean; hasCloseBtn: boolean; leaksInternalId: boolean }>(`(() => {
+        const bg = document.querySelector(".workbench-stage-bg");
+        const host = document.querySelector(".host-stack");
+        const modal = document.querySelector('[data-modal="project-chooser"]');
+        return {
+          bgInert: Boolean(bg && bg.inert),
+          hostInert: Boolean(host && host.inert),
+          hasCloseBtn: Boolean(modal?.querySelector('[data-action="close-project-chooser"]')),
+          leaksInternalId: Boolean(modal?.innerText?.includes("proj-default")),
+        };
+      })()`);
+      equal("startup chooser: isolates background, keeps host-stack reachable, hides close & internal IDs", inertState, {
+        bgInert: true,
+        hostInert: false,
+        hasCloseBtn: false,
+        leaksInternalId: false,
+      });
+
+      // Escape must NOT dismiss startup chooser when canDismiss === false.
+      await p1.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await p1.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await sleep(120);
+      equal(
+        "startup chooser: Escape does not dismiss mandatory startup chooser",
+        await p1.count('[data-modal="project-chooser"]'),
+        1
+      );
+
+      // Search filters case-insensitively and Enter selects Beta 核心.
+      await p1.click('[data-input="project-chooser-search"]');
+      await p1.type("beta");
+      await p1.until(
+        `document.querySelectorAll('[data-modal="project-chooser"] [data-startup-project]').length === 1`,
+        "search narrows project list to Beta"
+      );
+      equal(
+        "startup chooser: high-sensitivity project renders lock icon",
+        await p1.count(`[data-startup-project="${betaId}"] .project-chooser-lock`),
+        1
+      );
+      await p1.enter();
+      await p1.until(
+        `!document.querySelector('[data-modal="project-chooser"]')`,
+        "Enter opens highlighted project and closes chooser"
+      );
+
+      // Reopen via Sidebar button (`canDismiss: true`) and dismiss with Escape.
+      await p1.click('[data-action="open-project-chooser"]');
+      await p1.until(
+        `document.querySelector('[data-modal="project-chooser"][data-can-dismiss="true"]')`,
+        "sidebar button reopens dismissible project chooser"
+      );
+      await p1.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await p1.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await p1.until(
+        `!document.querySelector('[data-modal="project-chooser"]')`,
+        "Escape dismisses reopened project chooser"
+      );
+
+      // Reopen via Command Palette (`切换项目`) and verify 900x560 layout fits cleanly.
+      await p1.click('[data-action="open-command-palette"]');
+      await p1.until(`document.querySelector('[data-modal="command-palette"]')`, "palette open");
+      await p1.click('[data-palette-item="cmd:switch-project"]');
+      await p1.until(
+        `document.querySelector('[data-modal="project-chooser"][data-can-dismiss="true"]')`,
+        "command palette opens project chooser"
+      );
+      p1.win.setContentSize(900, 560);
+      await p1.until(`window.innerWidth <= 920 && window.innerHeight <= 580`, "resized to 900x560");
+      const fits = await p1.js<boolean>(`(() => {
+        const card = document.querySelector(".project-chooser-card");
+        if (!card) return false;
+        const r = card.getBoundingClientRect();
+        return r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth + 1 && r.bottom <= window.innerHeight + 1;
+      })()`);
+      equal("startup chooser: card fits cleanly at 900x560 without clipping", fits, true);
+      await p1.click('[data-action="close-project-chooser"]');
+      await p1.until(`!document.querySelector('[data-modal="project-chooser"]')`, "close button dismisses chooser");
+    } finally {
+      await p1.close();
+    }
+
+    // Reopen a fresh window and verify last-used project (Beta 核心) is promoted first with `上次`.
+    const p2 = await Page.open(undefined, { keepStartupChooser: true });
+    try {
+      await p2.until(
+        `document.querySelector('[data-modal="project-chooser"] [data-startup-project]')`,
+        "second launch shows startup chooser"
+      );
+      const firstItem = await p2.js<{ id: string | null; isLast: boolean }>(`(() => {
+        const first = document.querySelector('[data-modal="project-chooser"] [data-startup-project]');
+        return {
+          id: first?.getAttribute("data-startup-project") ?? null,
+          isLast: first?.getAttribute("data-last-used") === "true",
+        };
+      })()`);
+      equal("startup chooser: promotes persisted last-used project to first row", firstItem, {
+        id: betaId,
+        isLast: true,
+      });
+      await p2.enter();
+      await p2.until(`!document.querySelector('[data-modal="project-chooser"]')`, "Enter enters last-used project");
+    } finally {
+      await p2.close();
+    }
+  } finally {
+    if (alphaId) {
+      await withDaemon((s) => s.m1.m1Call("v2.project.update", { project_id: alphaId, archived: true })).catch(() => undefined);
+    }
+    if (betaId) {
+      await withDaemon((s) => s.m1.m1Call("v2.project.update", { project_id: betaId, archived: true })).catch(() => undefined);
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
 async function scenario(): Promise<number> {
   const first = await Page.open();
   const { pid } = await withDaemon((s) => s.data.ping());
@@ -9886,6 +10055,7 @@ async function scenario(): Promise<number> {
   await checkHistoryImport();
   await checkPhase4OnboardingAndHome();
   await checkPhase6MultiAgentTeam();
+  await checkStartupProjectChooser();
   return pid;
 }
 

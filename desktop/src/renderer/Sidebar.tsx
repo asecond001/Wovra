@@ -24,6 +24,7 @@ export function Sidebar({
   onToggleCollapse,
   onSelectSession,
   onAddProject,
+  onOpenProjectChooser,
   onCreateSession,
   onToggleSensitivity,
   onRenameProject,
@@ -48,6 +49,7 @@ export function Sidebar({
   onToggleCollapse: () => void;
   onSelectSession: (sessionId: string) => void;
   onAddProject: () => void;
+  onOpenProjectChooser?: () => void;
   onCreateSession: (projectId: string) => void;
   onToggleSensitivity: (project: V2Project) => void;
   onRenameProject?: (project: V2Project, name: string) => Promise<void> | void;
@@ -257,18 +259,34 @@ export function Sidebar({
       <div className="sidebar-tree wv-scrollable" data-project-tree="true">
         <div className="sidebar-section-head">
           <span>项目</span>
-          <button
-            type="button"
-            className="sidebar-section-add"
-            data-action="v2-add-project"
-            aria-label="添加项目"
-            title="添加项目"
-            onClick={onAddProject}
-          >
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M8 3.25v9.5M3.25 8h9.5" />
-            </svg>
-          </button>
+          <div className="sidebar-section-actions">
+            {onOpenProjectChooser && (
+              <button
+                type="button"
+                className="sidebar-section-add"
+                data-action="open-project-chooser"
+                aria-label="切换项目"
+                title="切换项目"
+                onClick={onOpenProjectChooser}
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M2.25 4.5A1.5 1.5 0 0 1 3.75 3h2.6l1.4 1.5h4.5a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5v-7Z" />
+                </svg>
+              </button>
+            )}
+            <button
+              type="button"
+              className="sidebar-section-add"
+              data-action="v2-add-project"
+              aria-label="添加项目"
+              title="添加项目"
+              onClick={onAddProject}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 3.25v9.5M3.25 8h9.5" />
+              </svg>
+            </button>
+          </div>
         </div>
 
         {pendingArchive && (

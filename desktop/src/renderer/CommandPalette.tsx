@@ -24,6 +24,7 @@ export function CommandPalette({
   onSelectSession,
   onCreateSession,
   onAddProject,
+  onOpenProjectChooser,
   onSwitchAlias,
   onOpenDrawer,
   onOpenSettings,
@@ -41,6 +42,7 @@ export function CommandPalette({
   onSelectSession: (sessionId: string) => void;
   onCreateSession: (projectId: string) => void;
   onAddProject: () => void;
+  onOpenProjectChooser?: () => void;
   onSwitchAlias: (alias: V2ModelAlias) => void;
   onOpenDrawer: (tab: DrawerTab) => void;
   onOpenSettings: (tab: SettingsTab) => void;
@@ -146,6 +148,16 @@ export function CommandPalette({
       });
     }
 
+    if (onOpenProjectChooser) {
+      list.push({
+        id: "cmd:switch-project",
+        group: "操作",
+        title: "切换项目",
+        keywords: "switch project chooser 切换 项目",
+        run: onOpenProjectChooser,
+      });
+    }
+
     list.push(
       {
         id: "cmd:add-project",
@@ -237,6 +249,7 @@ export function CommandPalette({
     onCreateSession,
     onSwitchAlias,
     onAddProject,
+    onOpenProjectChooser,
     onOpenDrawer,
     onOpenSettings,
     onToggleSidebar,
