@@ -996,7 +996,7 @@ impl V2Manager {
             }
 
             // ---------------------------------------------- Write/Submit methods (Role::Submit)
-            "v2.session.create" => {
+            "v2.session.create" | "v2.git.worktree.create_session" => {
                 require_role(Role::Submit)?;
                 if !matches!(ctx.session_access, Access::All) {
                     return Err(NetError::PermissionDenied(

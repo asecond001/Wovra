@@ -20,7 +20,10 @@ use crate::{
     cli::{kill_group, own_group},
     role::DaemonRoleMode,
     v2_rpc::parse_args,
-    v2_store::{PatchField, ProjectRecord, SessionRecord, UpdateSessionInput, V2Store, inspect_git_snapshot},
+    v2_store::{
+        NewSessionInput, PatchField, ProjectRecord, SessionRecord, UpdateSessionInput, V2Store,
+        inspect_git_snapshot,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -64,6 +67,7 @@ pub fn call(ctx: &GitGithubCtx<'_>, method: &str, params: &str) -> Result<Value,
     match method {
         "v2.git.worktree.list" => worktree_list(ctx, parse_args(params)?),
         "v2.git.worktree.create" => worktree_create(ctx, parse_args(params)?),
+        "v2.git.worktree.create_session" => worktree_create_session(ctx, parse_args(params)?),
         "v2.git.worktree.remove" => worktree_remove(ctx, parse_args(params)?),
         "v2.git.worktree.bind_session" => worktree_bind_session(ctx, parse_args(params)?),
         "v2.git.branches" => git_branches(ctx, parse_args(params)?),
@@ -973,6 +977,196 @@ fn worktree_create(ctx: &GitGithubCtx<'_>, a: WorktreeCreateArgs) -> Result<Valu
         "project_id": project.project_id,
         "worktree": worktree,
         "session": updated_session,
+        "git": git,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorktreeCreateSessionArgs {
+    project_id: String,
+    branch_name: String,
+    #[serde(default)]
+    base_ref: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+/// Best-effort compensating rollback for a managed worktree and newly-created branch when an
+/// intermediate step of `v2.git.worktree.create_session` fails.
+fn rollback_created_worktree(repo_dir: &Path, target_dir: &Path, branch: &str, project_wt_root: &Path) {
+    let target_str = target_dir.to_string_lossy().into_owned();
+    let _ = run_git(repo_dir, &["worktree", "remove", "--force", "--", &target_str], LOCAL_GIT_TIMEOUT);
+    if target_dir.exists() {
+        let _ = fs::remove_dir_all(target_dir);
+    }
+    let _ = run_git(repo_dir, &["worktree", "prune"], LOCAL_GIT_TIMEOUT);
+    let _ = run_git(repo_dir, &["branch", "-D", "--", branch], LOCAL_GIT_TIMEOUT);
+    let _ = fs::remove_dir(project_wt_root);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorktreeCreateSessionFailPoint {
+    None,
+    #[cfg(test)]
+    AfterWorktreeCreate,
+    #[cfg(test)]
+    AfterSessionCreate,
+}
+
+fn worktree_create_session(ctx: &GitGithubCtx<'_>, a: WorktreeCreateSessionArgs) -> Result<Value, M1Error> {
+    worktree_create_session_inner(ctx, a, WorktreeCreateSessionFailPoint::None)
+}
+
+fn worktree_create_session_inner(
+    ctx: &GitGithubCtx<'_>,
+    a: WorktreeCreateSessionArgs,
+    fail_point: WorktreeCreateSessionFailPoint,
+) -> Result<Value, M1Error> {
+    let _ = fail_point;
+    let project = open_active_project(ctx, &a.project_id)?;
+    let repo_dir = ensure_git_repo(Path::new(&project.repo_path))?;
+    let branch = validate_branch_name(&repo_dir, &a.branch_name)?;
+    let base_ref = match a.base_ref.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let r = validate_ref_name(raw, "base_ref")?;
+            let verify_arg = format!("{r}^{{commit}}");
+            run_git(&repo_dir, &["rev-parse", "--verify", &verify_arg], LOCAL_GIT_TIMEOUT)?;
+            Some(r)
+        }
+        _ => None,
+    };
+
+    if ref_exists(&repo_dir, &format!("refs/heads/{branch}"))? {
+        return Err(M1Error::new(
+            ErrorCode::InvalidArgument,
+            format!("ERR_BRANCH_EXISTS: local branch {branch:?} already exists"),
+        ));
+    }
+
+    let project_wt_root = ctx.chat_worktree_root.join(&project.project_id);
+    ensure_private_dir(&project_wt_root)?;
+    let slug = slugify_branch(&branch);
+    let mut target_dir = project_wt_root.join(format!("{slug}-{}", random_hex_4()));
+    let mut tries = 0;
+    while target_dir.exists() && tries < 8 {
+        target_dir = project_wt_root.join(format!("{slug}-{}", random_hex_4()));
+        tries += 1;
+    }
+    let target_str = target_dir.to_string_lossy().into_owned();
+
+    let mut args: Vec<&str> = vec!["worktree", "add", "-b", &branch, "--", &target_str];
+    if let Some(base) = base_ref.as_deref() {
+        args.push(base);
+    }
+    run_git(&repo_dir, &args, LOCAL_GIT_TIMEOUT)?;
+
+    let finish = || -> Result<(PathBuf, SessionRecord), M1Error> {
+        #[cfg(test)]
+        if fail_point == WorktreeCreateSessionFailPoint::AfterWorktreeCreate {
+            return Err(M1Error::new(ErrorCode::Internal, "injected failure after worktree create"));
+        }
+        let canon = canonical_path(&target_dir)?;
+        let canon_str = canon.display().to_string();
+        let session_title = a
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| branch.clone());
+        let created = ctx.store.create_session(NewSessionInput {
+            session_id: None,
+            project_id: project.project_id.clone(),
+            title: Some(session_title),
+            harness: None,
+            model: None,
+            effort: None,
+            branch_name: Some(branch.clone()),
+            imported_from: None,
+            external_session_id: None,
+        })?;
+
+        let bind_res: Result<SessionRecord, M1Error> = (|| {
+            #[cfg(test)]
+            if fail_point == WorktreeCreateSessionFailPoint::AfterSessionCreate {
+                return Err(M1Error::new(ErrorCode::Internal, "injected failure after session create"));
+            }
+            ctx.store.update_session(
+                &created.session_id,
+                UpdateSessionInput {
+                    title: None,
+                    status: None,
+                    branch_name: PatchField::Value(branch.clone()),
+                    worktree_path: PatchField::Value(canon_str),
+                    archived: None,
+                    expected_version: Some(created.version),
+                    touch_turn: false,
+                },
+            )
+        })();
+
+        match bind_res {
+            Ok(bound) => Ok((canon, bound)),
+            Err(err) => {
+                let _ = ctx.store.delete_session(&created.session_id);
+                Err(err)
+            }
+        }
+    };
+
+    let (canon, bound_session) = match finish() {
+        Ok(pair) => pair,
+        Err(err) => {
+            rollback_created_worktree(&repo_dir, &target_dir, &branch, &project_wt_root);
+            return Err(err);
+        }
+    };
+
+    let canon_str = canon.display().to_string();
+    let git = inspect_git_snapshot(&canon);
+    let worktree = list_project_worktrees(ctx, &project, true)?
+        .into_iter()
+        .find(|w| w.path == canon_str)
+        .unwrap_or(WorktreeEntry {
+            path: canon_str.clone(),
+            head_sha: git.head_sha.clone(),
+            branch: Some(branch.clone()),
+            detached: false,
+            bare: false,
+            locked: false,
+            prunable: false,
+            is_main: false,
+            is_managed: true,
+            is_team: false,
+            dirty: false,
+            dirty_count: 0,
+            dirty_unknown: false,
+            linked_session_ids: vec![bound_session.session_id.clone()],
+        });
+
+    ctx.events.emit(
+        "session.changed",
+        json!({
+            "action": "created",
+            "project_id": bound_session.project_id,
+            "session_id": bound_session.session_id,
+        }),
+    );
+    ctx.events.emit(
+        "git.changed",
+        json!({
+            "project_id": project.project_id,
+            "action": "worktree_created",
+            "worktree_path": canon_str,
+            "branch": branch,
+        }),
+    );
+
+    Ok(json!({
+        "project_id": project.project_id,
+        "worktree": worktree,
+        "session": bound_session,
         "git": git,
     }))
 }
@@ -3257,5 +3451,82 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(missing_sha.code(), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn worktree_create_session_is_atomic_and_rolls_back_on_intermediate_failures() {
+        let h = Harness::new();
+        let initial_sessions = h.store.list_sessions(Some(&h.project_id), true).unwrap().len();
+        let on_moved = |_: &str| Ok(());
+        let ctx = GitGithubCtx {
+            store: &h.store,
+            events: &h.events,
+            chat_worktree_root: &h.chat_wt_root,
+            role_mode: DaemonRoleMode::EmbeddedHome,
+            on_session_worktree_moved: &on_moved,
+        };
+
+        // 1. Failure after git worktree add (before session creation) must roll back worktree & branch.
+        let err1 = worktree_create_session_inner(
+            &ctx,
+            WorktreeCreateSessionArgs {
+                project_id: h.project_id.clone(),
+                branch_name: "feat/rollback-step1".into(),
+                base_ref: None,
+                title: Some("Rollback 1".into()),
+            },
+            WorktreeCreateSessionFailPoint::AfterWorktreeCreate,
+        )
+        .unwrap_err();
+        assert!(err1.message().contains("injected failure after worktree create"));
+        assert_eq!(h.store.list_sessions(Some(&h.project_id), true).unwrap().len(), initial_sessions);
+        assert!(
+            !ref_exists(&h.repo_dir, "refs/heads/feat/rollback-step1").unwrap(),
+            "branch must be deleted on step 1 rollback"
+        );
+        let list1 = h.call("v2.git.worktree.list", json!({ "project_id": h.project_id })).unwrap();
+        assert_eq!(list1["worktrees"].as_array().unwrap().len(), 1, "no orphan worktree after step 1 rollback");
+
+        // 2. Failure after session creation (during binding) must delete session AND roll back worktree & branch.
+        let err2 = worktree_create_session_inner(
+            &ctx,
+            WorktreeCreateSessionArgs {
+                project_id: h.project_id.clone(),
+                branch_name: "feat/rollback-step2".into(),
+                base_ref: None,
+                title: Some("Rollback 2".into()),
+            },
+            WorktreeCreateSessionFailPoint::AfterSessionCreate,
+        )
+        .unwrap_err();
+        assert!(err2.message().contains("injected failure after session create"));
+        assert_eq!(
+            h.store.list_sessions(Some(&h.project_id), true).unwrap().len(),
+            initial_sessions,
+            "created session must be deleted on step 2 rollback"
+        );
+        assert!(
+            !ref_exists(&h.repo_dir, "refs/heads/feat/rollback-step2").unwrap(),
+            "branch must be deleted on step 2 rollback"
+        );
+        let list2 = h.call("v2.git.worktree.list", json!({ "project_id": h.project_id })).unwrap();
+        assert_eq!(list2["worktrees"].as_array().unwrap().len(), 1, "no orphan worktree after step 2 rollback");
+
+        // 3. Happy path creates and binds both atomically.
+        let created = h
+            .call(
+                "v2.git.worktree.create_session",
+                json!({
+                    "project_id": h.project_id,
+                    "branch_name": "feat/atomic-ok",
+                    "title": "Atomic Chat",
+                }),
+            )
+            .unwrap();
+        let wt_path = created["worktree"]["path"].as_str().unwrap();
+        assert_eq!(created["session"]["title"], "Atomic Chat");
+        assert_eq!(created["session"]["branch_name"], "feat/atomic-ok");
+        assert_eq!(created["session"]["worktree_path"], wt_path);
+        assert_eq!(h.store.list_sessions(Some(&h.project_id), true).unwrap().len(), initial_sessions + 1);
     }
 }

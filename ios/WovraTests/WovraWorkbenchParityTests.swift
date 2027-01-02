@@ -679,4 +679,134 @@ final class WovraWorkbenchParityTests: XCTestCase {
         XCTAssertEqual(WorkbenchLogic.checkConclusionDisplayLabel(status: "COMPLETED", conclusion: "FAILURE"), "失败")
         XCTAssertEqual(WorkbenchLogic.checkConclusionDisplayLabel(status: "IN_PROGRESS", conclusion: nil), "进行中")
     }
+
+    @MainActor
+    func testAtomicCreateWorktreeSessionAndRestrictedDeviceHidesCreationRows() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let replicaService = ReplicaService(baseDirectoryURL: tmpDir)
+        let owner = ReplicaOwner(workspace: "ws-wt", homeId: "home-wt", deviceId: "ios-wt")
+        _ = try await replicaService.openForOwner(owner)
+
+        let transport = MockSyncTransport()
+        let id = PairedIdentity(
+            workspace: "ws-wt",
+            deviceId: "ios-wt",
+            homeCertPem: "",
+            clientCertPem: "",
+            clientKeyPem: "",
+            syncAddr: "127.0.0.1:9444",
+            homeCertFp: "home-wt"
+        )
+        try await transport.connect(replicaService: replicaService, identity: id, activeSession: "s1", stagingDir: tmpDir)
+
+        var seenMethods: [String] = []
+        transport.workbenchRpcHandler = { method, _ in
+            seenMethods.append(method)
+            switch method {
+            case "v2.git.worktree.create_session":
+                return """
+                {
+                  "project_id": "p1",
+                  "worktree": {
+                    "path": "/tmp/chat-worktrees/p1/feat-atomic",
+                    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "branch": "feat/atomic",
+                    "detached": false,
+                    "bare": false,
+                    "locked": false,
+                    "prunable": false,
+                    "is_main": false,
+                    "is_managed": true,
+                    "is_team": false,
+                    "dirty": false,
+                    "dirty_count": 0,
+                    "dirty_unknown": false,
+                    "linked_session_ids": ["s-atomic"]
+                  },
+                  "session": {
+                    "session_id": "s-atomic",
+                    "project_id": "p1",
+                    "title": "Atomic Chat",
+                    "harness": "antigravity",
+                    "model": "gemini-4-neon-high",
+                    "effort": "high",
+                    "branch_name": "feat/atomic",
+                    "worktree_path": "/tmp/chat-worktrees/p1/feat-atomic",
+                    "status": "idle",
+                    "imported_from": null,
+                    "external_session_id": null,
+                    "archived": false,
+                    "version": 2,
+                    "runtime_version": 0,
+                    "created_at_ms": 100,
+                    "updated_at_ms": 200,
+                    "last_turn_at_ms": null
+                  },
+                  "git": {
+                    "is_git_repo": true,
+                    "git_root": "/tmp/wovra",
+                    "branch": "feat/atomic",
+                    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "unborn_head": false,
+                    "repo_identity": "git-p1",
+                    "status_ok": true,
+                    "status_error": null,
+                    "status_short": [],
+                    "diff_stat": "",
+                    "changed_files": [],
+                    "untracked_files": [],
+                    "total_changed_count": 0,
+                    "total_untracked_count": 0,
+                    "truncated": false
+                  }
+                }
+                """
+            case "v2.project.list":
+                return """
+                {"projects":[{"project_id":"p1","name":"Wovra","repo_path":"/tmp/wovra","git_root":"/tmp/wovra","default_branch":"main","repo_identity":null,"sensitivity":"standard","subscription_mode":"smooth_attended","default_harness":"antigravity","default_model":null,"default_effort":null,"sort_order":0,"collapsed":false,"archived":false,"version":1,"policy_version":1,"created_at_ms":1,"updated_at_ms":1}]}
+                """
+            case "v2.session.list":
+                return """
+                {"sessions":[{"session_id":"s1","project_id":"p1","title":"Main Chat","harness":"antigravity","model":null,"effort":null,"branch_name":"main","worktree_path":null,"status":"idle","imported_from":null,"external_session_id":null,"archived":false,"version":1,"runtime_version":0,"created_at_ms":1,"updated_at_ms":1,"last_turn_at_ms":null}]}
+                """
+            default:
+                return "{}"
+            }
+        }
+
+        // 1. Atomic worktree session creation sends a single `v2.git.worktree.create_session` RPC.
+        let wb = WorkbenchService(transport: transport)
+        let res = try await wb.createWorktreeSession(
+            projectId: "p1",
+            branchName: "feat/atomic",
+            title: "Atomic Chat"
+        )
+        XCTAssertEqual(seenMethods, ["v2.git.worktree.create_session"])
+        XCTAssertEqual(res.session?.sessionId, "s-atomic")
+        XCTAssertEqual(wb.sessions.first?.sessionId, "s-atomic")
+
+        // 2. Restricted (`Access::Only`, sessionAccessAllMode == false) ProjectChooser hides creation rows.
+        _ = try await wb.refreshProjectsAndSessions()
+        let coordinator = SyncCoordinator(
+            replicaService: replicaService,
+            identityStore: StubIdentityStore(initial: id),
+            pairingProvider: MockPairingProvider(),
+            transport: transport,
+            networkObserver: MockNetworkPathObserver()
+        )
+        XCTAssertFalse(coordinator.sessionAccessAllMode)
+        let chooser = ProjectChooserViewController(
+            workbenchService: wb,
+            syncCoordinator: coordinator,
+            currentSessionId: "s1",
+            isStartupPresentation: false
+        )
+        chooser.loadViewIfNeeded()
+        // Section 0 is expanded by default (current session s1 is in p1).
+        // With 1 session and sessionAccessAllMode == false, rows must be 1 (header) + 1 (session) = 2 (NO creation rows!).
+        let tableView = chooser.view.subviews.compactMap { $0 as? UITableView }.first
+        XCTAssertNotNil(tableView)
+        XCTAssertEqual(tableView?.numberOfRows(inSection: 0), 2, "Restricted device must hide creation action rows")
+    }
 }

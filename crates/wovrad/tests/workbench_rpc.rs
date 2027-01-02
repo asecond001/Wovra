@@ -416,6 +416,24 @@ async fn workbench_rpc_mtls_enforces_allowlist_roles_scope_ownership_and_revocat
         NetError::PermissionDenied(_)
     ));
 
+    // Submit-only device with Access::All CAN atomically create a worktree-backed conversation.
+    let wt_sess_str = submit_dev
+        .workbench_rpc(
+            "v2.git.worktree.create_session",
+            &json!({
+                "project_id": proj_a_id,
+                "branch_name": "feat/ios-atomic-wt-chat",
+                "title": "iOS Atomic Chat",
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let wt_sess_val: Value = serde_json::from_str(&wt_sess_str).unwrap();
+    assert_eq!(wt_sess_val["session"]["title"], json!("iOS Atomic Chat"));
+    assert_eq!(wt_sess_val["session"]["branch_name"], json!("feat/ios-atomic-wt-chat"));
+    assert_eq!(wt_sess_val["session"]["worktree_path"], wt_sess_val["worktree"]["path"]);
+
     // Admin with Approve can remove worktree cleanly.
     let removed_str = admin_dev
         .workbench_rpc(
@@ -657,7 +675,7 @@ async fn access_only_disjoint_sessions_strict_git_isolation_and_upload_caps() {
         ));
     }
 
-    // 5. v2.github.pr.merge ALWAYS requires Access::All!
+    // 5. v2.github.pr.merge and v2.git.worktree.create_session ALWAYS require Access::All!
     assert!(matches!(
         dev1.workbench_rpc(
             "v2.github.pr.merge",
@@ -666,6 +684,20 @@ async fn access_only_disjoint_sessions_strict_git_isolation_and_upload_caps() {
                 "number": 1,
                 "method": "squash",
                 "head_sha": "a".repeat(40),
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap_err(),
+        NetError::PermissionDenied(_)
+    ));
+    assert!(matches!(
+        dev1.workbench_rpc(
+            "v2.git.worktree.create_session",
+            &json!({
+                "project_id": pid,
+                "branch_name": "feat/denied-for-scoped",
+                "title": "Denied",
             })
             .to_string(),
         )

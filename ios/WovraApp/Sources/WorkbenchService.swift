@@ -487,6 +487,39 @@ final class WorkbenchService {
         return res
     }
 
+    func createWorktreeSession(
+        projectId: String,
+        branchName: String,
+        baseRef: String? = nil,
+        title: String? = nil
+    ) async throws -> V2GitWorktreeCreateResult {
+        if let err = WorkbenchLogic.validateBranchName(branchName) {
+            throw SyncTransportError.invalid(message: err)
+        }
+        let gen = requestGeneration
+        var params: [String: Any] = [
+            "project_id": projectId,
+            "branch_name": branchName,
+        ]
+        if let baseRef, !baseRef.isEmpty { params["base_ref"] = baseRef }
+        if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            params["title"] = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let res = try await callRpc(
+            "v2.git.worktree.create_session",
+            params: params,
+            as: V2GitWorktreeCreateResult.self
+        )
+        if gen == requestGeneration, let created = res.session {
+            if let idx = sessions.firstIndex(where: { $0.sessionId == created.sessionId }) {
+                sessions[idx] = created
+            } else {
+                sessions.insert(created, at: 0)
+            }
+        }
+        return res
+    }
+
     func removeWorktree(
         projectId: String,
         worktreePath: String,

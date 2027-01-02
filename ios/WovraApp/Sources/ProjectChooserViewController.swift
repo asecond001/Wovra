@@ -58,6 +58,12 @@ final class ProjectChooserViewController: UIViewController {
         syncCoordinator.identityGeneration == initialIdentityGeneration && !syncCoordinator.isRevoked
     }
 
+    /// Only `Access::All` devices are permitted to create new conversations (or worktree-backed conversations)
+    /// on the Home daemon; restricted (`Access::Only`) devices hide unavailable creation controls (Rule #7).
+    private var canCreateSessions: Bool {
+        syncCoordinator.sessionAccessAllMode
+    }
+
     @MainActor
     private func dismissForStaleIdentity() {
         reloadTask?.cancel()
@@ -323,8 +329,11 @@ final class ProjectChooserViewController: UIViewController {
             lastSessionIdByProject: lastMap
         ) {
             select(project: project, session: target)
-        } else {
+        } else if canCreateSessions {
             createNewConversation(in: project, inWorktree: false)
+        } else {
+            expandedProjectIds.insert(project.projectId)
+            tableView.reloadData()
         }
     }
 
@@ -351,6 +360,7 @@ final class ProjectChooserViewController: UIViewController {
             dismissForStaleIdentity()
             return
         }
+        guard canCreateSessions else { return }
         if inWorktree {
             promptCreateWorktreeConversation(in: project)
             return
@@ -390,13 +400,14 @@ final class ProjectChooserViewController: UIViewController {
         present(alert, animated: true)
     }
 
-    /// Creates the Git worktree FIRST before creating the conversation so branch/git errors
-    /// never leave behind orphaned conversations.
+    /// Atomically creates the Git worktree, conversation, and binding in a single server RPC
+    /// (`v2.git.worktree.create_session`) with server-side compensating rollback on intermediate failures.
     private func promptCreateWorktreeConversation(in project: V2Project) {
         guard isIdentityValid else {
             dismissForStaleIdentity()
             return
         }
+        guard canCreateSessions else { return }
         let alert = UIAlertController(
             title: "在工作树中新建对话",
             message: "项目：\(project.name)",
@@ -431,37 +442,21 @@ final class ProjectChooserViewController: UIViewController {
                     return
                 }
                 do {
-                    // Step 1: Create worktree first without session so failure never leaves orphan sessions.
-                    let wtRes = try await self.workbenchService.createWorktree(
+                    let res = try await self.workbenchService.createWorktreeSession(
                         projectId: project.projectId,
                         branchName: branch,
                         baseRef: (base?.isEmpty == false) ? base : nil,
-                        createBranch: true,
-                        sessionId: nil
+                        title: (customTitle?.isEmpty == false) ? customTitle : branch
                     )
                     guard self.isIdentityValid else {
                         self.dismissForStaleIdentity()
                         return
                     }
-                    // Step 2: Create conversation and bind to the created worktree.
-                    let session = try await self.workbenchService.createSession(
-                        projectId: project.projectId,
-                        title: (customTitle?.isEmpty == false) ? customTitle : branch,
-                        branchName: branch
-                    )
-                    guard self.isIdentityValid else {
-                        self.dismissForStaleIdentity()
+                    guard let created = res.session else {
+                        self.showErrorMessage(title: "无法创建工作树对话", message: "未返回新建对话信息")
                         return
                     }
-                    let bound = try await self.workbenchService.bindSessionWorktree(
-                        sessionId: session.sessionId,
-                        worktreePath: wtRes.worktree.path
-                    )
-                    guard self.isIdentityValid else {
-                        self.dismissForStaleIdentity()
-                        return
-                    }
-                    self.select(project: project, session: bound.session)
+                    self.select(project: project, session: created)
                 } catch {
                     guard self.isIdentityValid else {
                         self.dismissForStaleIdentity()
@@ -522,7 +517,7 @@ extension ProjectChooserViewController: UITableViewDataSource, UITableViewDelega
             return 1 // Project header row only
         }
         let list = visibleSessions(for: ranked.project.projectId)
-        return 1 + list.count + 2 // header + conversations + "新对话" + "在工作树中新建对话"
+        return 1 + list.count + (canCreateSessions ? 2 : 0) // header + conversations (+ creation rows if Access::All)
     }
 
     private func visibleSessions(for projectId: String) -> [V2Session] {
@@ -595,8 +590,8 @@ extension ProjectChooserViewController: UITableViewDataSource, UITableViewDelega
             return cell
         }
 
-        // Action row 1: "新对话"
-        if indexPath.row == 1 + sessions.count {
+        // Action row 1: "新对话" (Access::All only)
+        if canCreateSessions && indexPath.row == 1 + sessions.count {
             var cfg = cell.defaultContentConfiguration()
             cfg.text = "新对话"
             cfg.textProperties.font = .systemFont(ofSize: 14, weight: .medium)
@@ -608,8 +603,8 @@ extension ProjectChooserViewController: UITableViewDataSource, UITableViewDelega
             return cell
         }
 
-        // Action row 2: "在工作树中新建对话"
-        if indexPath.row == 2 + sessions.count {
+        // Action row 2: "在工作树中新建对话" (Access::All only)
+        if canCreateSessions && indexPath.row == 2 + sessions.count {
             var cfg = cell.defaultContentConfiguration()
             cfg.text = "在工作树中新建对话"
             cfg.textProperties.font = .systemFont(ofSize: 14, weight: .medium)
@@ -682,12 +677,12 @@ extension ProjectChooserViewController: UITableViewDataSource, UITableViewDelega
             return
         }
 
-        if indexPath.row == 1 + sessions.count {
+        if canCreateSessions && indexPath.row == 1 + sessions.count {
             createNewConversation(in: project, inWorktree: false)
             return
         }
 
-        if indexPath.row == 2 + sessions.count {
+        if canCreateSessions && indexPath.row == 2 + sessions.count {
             createNewConversation(in: project, inWorktree: true)
             return
         }
