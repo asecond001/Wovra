@@ -1578,14 +1578,16 @@ export function App() {
       window.wovra.v2OnboardingStatus({ include_probes: false }),
       window.wovra.v2HomeStatus(),
     ]);
-    if (obRead === onboardingEpochRef.current && obOutcome.status === "fulfilled") {
-      v2OnboardingRef.current = obOutcome.value;
-      setV2Onboarding(obOutcome.value);
-    }
     if (homeRead === homeEpochRef.current && homeOutcome.status === "fulfilled") {
       setV2HomeStatus(homeOutcome.value);
     }
-    setOnboardingSettled(true);
+    if (obRead === onboardingEpochRef.current) {
+      if (obOutcome.status === "fulfilled") {
+        v2OnboardingRef.current = obOutcome.value;
+        setV2Onboarding(obOutcome.value);
+      }
+      setOnboardingSettled(true);
+    }
   }, []);
   loadOnboardingAndHomeRef.current = loadOnboardingAndHome;
   const mergeProviders = useCallback((changed: V2ProviderStatus[]) => {
