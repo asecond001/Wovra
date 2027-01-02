@@ -350,11 +350,10 @@ async function capture(app) {
       await click(action("close-project-chooser"));
       await gone(chooser);
     } else {
-      await safe(() => api("v2AddProject", { name: "NewsHub", repo_path: dir + "/NewsHub" }));
-      if (await has(chooser + ' [data-startup-project]')) {
-        await click(chooser + ' [data-startup-project]');
-        await gone(chooser);
-      }
+      await api("v2AddProject", { name: "NewsHub", repo_path: dir + "/NewsHub" });
+      await see(chooser + ' [data-startup-project]', 10000);
+      await click(chooser + ' [data-startup-project]');
+      await gone(chooser);
     }
   }
 
