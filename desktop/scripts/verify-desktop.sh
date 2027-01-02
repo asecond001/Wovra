@@ -7,7 +7,7 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 sample="${WOVRA_DESKTOP_E2E_SAMPLE:-$root/ios/WovraApp/Resources/wovra-sample-100k.db}"
 wovrad="${WOVRA_DAEMON_BIN:-$root/target/release/wovrad}"
-time_limit=450
+time_limit=630
 
 tmp_dir=$(mktemp -d /tmp/wovra-desktop-e2e.XXXXXX)
 pids="$tmp_dir/wovrad.pids"

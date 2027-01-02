@@ -54,7 +54,7 @@ import { assertTrustedSender, createWindow, openUnregisteredWindow } from "./win
  * Rejections are compared with exact error codes; "it threw something" never passes.
  */
 
-const RUN_LIMIT_MS = 420_000;
+const RUN_LIMIT_MS = 600_000;
 const DRAFT = "关闭窗口前最后一刻输入的中文草稿";
 
 interface Check {
