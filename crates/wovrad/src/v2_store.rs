@@ -1323,6 +1323,41 @@ impl V2Store {
         Ok(!owners.is_empty() && owners.iter().all(|o| *o == [project_id, team_id, worker_id]))
     }
 
+    /// Returns true iff `worktree_path` belongs to any team worker registration in `v2_team_worktrees`.
+    pub fn is_team_worktree(&self, worktree_path: &Path) -> Result<bool, M1Error> {
+        let canon = canonical_path(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+        Ok(!worktree_owners(&self.db(), &canon)?.is_empty())
+    }
+
+    /// Returns true iff `session_id` currently has an active/pending turn or is in a running/waiting_approval state.
+    pub fn has_active_turn_for_session(&self, session_id: &str) -> Result<bool, M1Error> {
+        let conn = self.db();
+        let active_session: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM v2_sessions
+                    WHERE session_id = ?1 AND status IN ('running', 'waiting_approval')
+                 )",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .map_err(M1Error::from)?;
+        if active_session {
+            return Ok(true);
+        }
+        let active_turn: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM v2_session_turns
+                    WHERE session_id = ?1 AND status IN ('queued', 'awaiting_approval', 'running')
+                 )",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .map_err(M1Error::from)?;
+        Ok(active_turn)
+    }
+
     /// Lists distinct `(project_id, team_id)` pairs that still have rows in `v2_team_worktrees`
     /// so startup recovery can reclaim cleaned unbound worktrees of terminal teams (Round-8 #7).
     pub fn list_all_team_worktree_owners(&self) -> Result<Vec<(String, String)>, M1Error> {

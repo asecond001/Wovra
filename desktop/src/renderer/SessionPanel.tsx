@@ -278,6 +278,8 @@ export function SessionPanel({
   projectId = null,
   projectName = null,
   branchName = null,
+  gitEventSeq = 0,
+  onWorkspaceChanged,
   sessionTeams = [],
   teamTemplates = [],
   selectedTemplateId = null,
@@ -342,6 +344,8 @@ export function SessionPanel({
   /** Shown below the input. The branch falls back to the one of the conversation. */
   projectName?: string | null;
   branchName?: string | null;
+  gitEventSeq?: number;
+  onWorkspaceChanged?: () => Promise<void> | void;
   sessionTeams?: V2TeamRun[];
   /** Not shown; accepted for the caller. */
   teamWorkers?: V2TeamWorker[];
@@ -842,6 +846,9 @@ export function SessionPanel({
         projectId={projectId}
         projectName={projectName}
         branchName={branchName ?? sessionMeta?.branch_name ?? null}
+        gitEventSeq={gitEventSeq}
+        onWorkspaceChanged={onWorkspaceChanged}
+        onStatus={onStatus}
         teamTemplates={teamTemplates}
         selectedTemplateId={selectedTemplateId}
         onSelectTemplate={onSelectTemplate}

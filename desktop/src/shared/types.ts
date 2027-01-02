@@ -2274,6 +2274,281 @@ export interface V2TeamApproveIntegrationResult {
   target_branch: string;
 }
 
+// ------------------------------------------------------------------ Git Worktrees & GitHub (Feature 2)
+
+export interface V2GitWorktree {
+  path: string;
+  head_sha: string | null;
+  branch: string | null;
+  detached: boolean;
+  bare: boolean;
+  locked: boolean;
+  prunable: boolean;
+  is_main: boolean;
+  is_managed: boolean;
+  is_team: boolean;
+  dirty: boolean;
+  dirty_count: number;
+  dirty_unknown: boolean;
+  linked_session_ids: string[];
+}
+
+export interface V2GitWorktreeCreateInput {
+  project_id: string;
+  branch_name: string;
+  base_ref?: string;
+  create_branch?: boolean;
+  session_id?: string;
+}
+
+export interface V2GitWorktreeCreateResult {
+  project_id: string;
+  worktree: V2GitWorktree;
+  session: V2Session | null;
+  git: V2GitSnapshot;
+}
+
+export interface V2GitWorktreeRemoveInput {
+  project_id: string;
+  worktree_path: string;
+  force?: boolean;
+  delete_branch?: boolean;
+}
+
+export interface V2GitWorktreeRemoveResult {
+  project_id: string;
+  removed: boolean;
+  worktree_path: string;
+  unbound_session_ids: string[];
+  branch_deleted: boolean;
+  branch_delete_error: string | null;
+}
+
+export interface V2GitWorktreeBindResult {
+  session: V2Session;
+  work_dir: string;
+  git: V2GitSnapshot;
+}
+
+export interface V2GitBranch {
+  name: string;
+  is_remote: boolean;
+  is_current: boolean;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  worktree_path: string | null;
+}
+
+export interface V2GitBranchesResult {
+  project_id: string;
+  work_dir: string;
+  current: string | null;
+  branches: V2GitBranch[];
+}
+
+export interface V2GitCheckoutInput {
+  project_id: string;
+  session_id?: string;
+  branch: string;
+  create?: boolean;
+  base_ref?: string;
+}
+
+export interface V2GitCheckoutResult {
+  project_id: string;
+  work_dir: string;
+  branch: string | null;
+  git: V2GitSnapshot;
+}
+
+export interface V2GitCommitInput {
+  project_id: string;
+  session_id?: string;
+  message: string;
+  stage_all?: boolean;
+  paths?: string[];
+}
+
+export interface V2GitCommitResult {
+  project_id: string;
+  work_dir: string;
+  commit_sha: string;
+  branch: string | null;
+  git: V2GitSnapshot;
+}
+
+export interface V2GitPushInput {
+  project_id: string;
+  session_id?: string;
+  remote?: string;
+  set_upstream?: boolean;
+}
+
+export interface V2GitPushResult {
+  ok: boolean;
+  project_id: string;
+  work_dir: string;
+  remote: string;
+  branch: string;
+  output: string;
+  git: V2GitSnapshot;
+}
+
+export interface V2GitPullResult {
+  ok: boolean;
+  project_id: string;
+  work_dir: string;
+  output: string;
+  git: V2GitSnapshot;
+}
+
+export interface V2GithubChecksSummary {
+  total: number;
+  passed: number;
+  failed: number;
+  pending: number;
+}
+
+export interface V2GithubCheckRun {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  details_url: string | null;
+}
+
+export interface V2GithubPrSummary {
+  number: number;
+  title: string;
+  url: string;
+  state: string;
+  is_draft: boolean;
+  base_ref: string;
+  head_ref: string;
+  head_sha: string | null;
+  mergeable: string;
+  review_decision: string | null;
+  author: string | null;
+  updated_at: string | null;
+  checks_summary: V2GithubChecksSummary;
+}
+
+export interface V2GithubPrDetail extends V2GithubPrSummary {
+  body: string;
+  additions: number;
+  deletions: number;
+  changed_files: number;
+  checks: V2GithubCheckRun[];
+  files: { path: string; additions: number; deletions: number }[];
+  reviews: { author: string | null; state: string; body: string; submitted_at: string | null }[];
+}
+
+export interface V2GithubStatus {
+  project_id: string;
+  gh_installed: boolean;
+  gh_authenticated: boolean;
+  repo_slug: string | null;
+  current_branch: string | null;
+  current_pr: V2GithubPrSummary | null;
+  error: string | null;
+}
+
+export type V2GithubPrStateFilter = "open" | "closed" | "merged" | "all";
+export type V2GithubIssueStateFilter = "open" | "closed" | "all";
+export type V2GithubMergeMethod = "merge" | "squash" | "rebase";
+
+export interface V2GithubPrListInput {
+  project_id: string;
+  state?: V2GithubPrStateFilter;
+  limit?: number;
+}
+
+export interface V2GithubPrListResult {
+  project_id: string;
+  repo_slug: string | null;
+  prs: V2GithubPrSummary[];
+}
+
+export interface V2GithubPrCreateInput {
+  project_id: string;
+  session_id?: string;
+  title: string;
+  body?: string;
+  base?: string;
+  draft?: boolean;
+  push_first?: boolean;
+}
+
+export interface V2GithubPrCreateResult {
+  url: string;
+  pr: V2GithubPrSummary | null;
+}
+
+export interface V2GithubPrMergeInput {
+  project_id: string;
+  number: number;
+  method: V2GithubMergeMethod;
+  delete_branch?: boolean;
+  head_sha: string;
+}
+
+export interface V2GithubPrMergeResult {
+  merged: boolean;
+  number: number;
+  method: V2GithubMergeMethod;
+  output: string;
+}
+
+export interface V2GithubPrCheckoutInput {
+  project_id: string;
+  number: number;
+  as_worktree?: boolean;
+  session_id?: string;
+}
+
+export interface V2GithubPrCheckoutResult {
+  pr_number: number;
+  branch: string | null;
+  worktree_path: string | null;
+  session: V2Session | null;
+  git: V2GitSnapshot;
+}
+
+export interface V2GithubIssueSummary {
+  number: number;
+  title: string;
+  url: string;
+  state: string;
+  author: string | null;
+  labels: string[];
+  updated_at: string | null;
+}
+
+export interface V2GithubIssueListInput {
+  project_id: string;
+  state?: V2GithubIssueStateFilter;
+  limit?: number;
+}
+
+export interface V2GithubIssueListResult {
+  project_id: string;
+  repo_slug: string | null;
+  issues: V2GithubIssueSummary[];
+}
+
+export interface V2GithubChecksInput {
+  project_id: string;
+  pr_number?: number;
+  session_id?: string;
+}
+
+export interface V2GithubChecksResult {
+  pr_number: number | null;
+  url: string | null;
+  summary: V2GithubChecksSummary;
+  checks: V2GithubCheckRun[];
+}
+
 /** Fixed bridge exposed via Electron contextBridge (preload). */
 export interface WovraBridge {
   ping(): Promise<PingInfo>;
@@ -2557,6 +2832,32 @@ export interface WovraBridge {
     input: V2TeamApproveIntegrationInput
   ): Promise<V2TeamApproveIntegrationResult>;
   v2TeamCancel(teamId: string, reason?: string): Promise<{ team: V2TeamRun }>;
+
+  // Git Worktrees & GitHub (Feature 2)
+  v2GitWorktreeList(
+    projectId: string
+  ): Promise<{ project_id: string; worktrees: V2GitWorktree[] }>;
+  v2GitWorktreeCreate(input: V2GitWorktreeCreateInput): Promise<V2GitWorktreeCreateResult>;
+  v2GitWorktreeRemove(input: V2GitWorktreeRemoveInput): Promise<V2GitWorktreeRemoveResult>;
+  v2GitWorktreeBindSession(
+    sessionId: string,
+    worktreePath: string | null
+  ): Promise<V2GitWorktreeBindResult>;
+  v2GitBranches(projectId: string, sessionId?: string): Promise<V2GitBranchesResult>;
+  v2GitCheckout(input: V2GitCheckoutInput): Promise<V2GitCheckoutResult>;
+  v2GitCommit(input: V2GitCommitInput): Promise<V2GitCommitResult>;
+  v2GitPush(input: V2GitPushInput): Promise<V2GitPushResult>;
+  v2GitPull(projectId: string, sessionId?: string): Promise<V2GitPullResult>;
+  v2GithubStatus(projectId: string, sessionId?: string): Promise<V2GithubStatus>;
+  v2GithubPrList(input: V2GithubPrListInput): Promise<V2GithubPrListResult>;
+  v2GithubPrGet(projectId: string, number: number): Promise<{ pr: V2GithubPrDetail }>;
+  v2GithubPrCreate(input: V2GithubPrCreateInput): Promise<V2GithubPrCreateResult>;
+  v2GithubPrMerge(input: V2GithubPrMergeInput): Promise<V2GithubPrMergeResult>;
+  v2GithubPrCheckout(input: V2GithubPrCheckoutInput): Promise<V2GithubPrCheckoutResult>;
+  v2GithubIssueList(input: V2GithubIssueListInput): Promise<V2GithubIssueListResult>;
+  v2GithubChecks(input: V2GithubChecksInput): Promise<V2GithubChecksResult>;
+  /** Opens a strictly validated `https://github.com/...` URL in the default browser. */
+  v2OpenExternalUrl(url: string): Promise<{ opened: boolean }>;
 
   /** Subscribes to live push events emitted by wovrad (timeline, projects, sessions, auth, quota, PTY). */
   onV2Event(listener: (event: V2PushEvent) => void): () => void;

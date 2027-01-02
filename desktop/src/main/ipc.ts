@@ -1201,4 +1201,87 @@ export function registerIpcHandlers(): void {
       turn_id: v.id(turnId, "turnId"),
     })
   );
+
+  // -------------------------------------------------------------- Git Worktrees & GitHub (Feature 2)
+  const callGit = (method: string, params: Record<string, unknown> = {}, timeoutMs = 2 * MINUTE) =>
+    withDaemon(async (s) => {
+      if (s.identity().daemonRoleMode === "paired-remote") {
+        throw new Error(
+          `ERR_ROLE_MODE_FORBIDDEN: ${method} is not available in paired-remote mode`
+        );
+      }
+      return s.m1.m1Call(method, params, timeoutMs);
+    });
+
+  handle("wovra:v2:gitWorktreeList", 1, (projectId) =>
+    callGit("v2.git.worktree.list", { project_id: v.id(projectId, "projectId") })
+  );
+  handle("wovra:v2:gitWorktreeCreate", 1, (input) =>
+    callGit("v2.git.worktree.create", { ...v.v2GitWorktreeCreate(input) })
+  );
+  handle("wovra:v2:gitWorktreeRemove", 1, (input) =>
+    callGit("v2.git.worktree.remove", { ...v.v2GitWorktreeRemove(input) })
+  );
+  handle("wovra:v2:gitWorktreeBindSession", 2, (sessionId, worktreePath) =>
+    callGit("v2.git.worktree.bind_session", v.v2GitWorktreeBind(sessionId, worktreePath))
+  );
+  handle("wovra:v2:gitBranches", 2, (projectId, sessionId) => {
+    const params: Record<string, unknown> = { project_id: v.id(projectId, "projectId") };
+    if (sessionId !== undefined && sessionId !== null) {
+      params.session_id = v.id(sessionId, "sessionId");
+    }
+    return callGit("v2.git.branches", params);
+  });
+  handle("wovra:v2:gitCheckout", 1, (input) =>
+    callGit("v2.git.checkout", { ...v.v2GitCheckout(input) })
+  );
+  handle("wovra:v2:gitCommit", 1, (input) =>
+    callGit("v2.git.commit", { ...v.v2GitCommit(input) })
+  );
+  handle("wovra:v2:gitPush", 1, (input) =>
+    callGit("v2.git.push", { ...v.v2GitPush(input) })
+  );
+  handle("wovra:v2:gitPull", 2, (projectId, sessionId) => {
+    const params: Record<string, unknown> = { project_id: v.id(projectId, "projectId") };
+    if (sessionId !== undefined && sessionId !== null) {
+      params.session_id = v.id(sessionId, "sessionId");
+    }
+    return callGit("v2.git.pull", params);
+  });
+  handle("wovra:v2:githubStatus", 2, (projectId, sessionId) => {
+    const params: Record<string, unknown> = { project_id: v.id(projectId, "projectId") };
+    if (sessionId !== undefined && sessionId !== null) {
+      params.session_id = v.id(sessionId, "sessionId");
+    }
+    return callGit("v2.github.status", params);
+  });
+  handle("wovra:v2:githubPrList", 1, (input) =>
+    callGit("v2.github.pr.list", { ...v.v2GithubPrList(input) })
+  );
+  handle("wovra:v2:githubPrGet", 2, (projectId, number) =>
+    callGit("v2.github.pr.get", {
+      project_id: v.id(projectId, "projectId"),
+      number: v.int(number, "number", 1, 1_000_000_000),
+    })
+  );
+  handle("wovra:v2:githubPrCreate", 1, (input) =>
+    callGit("v2.github.pr.create", { ...v.v2GithubPrCreate(input) })
+  );
+  handle("wovra:v2:githubPrMerge", 1, (input) =>
+    callGit("v2.github.pr.merge", { ...v.v2GithubPrMerge(input) })
+  );
+  handle("wovra:v2:githubPrCheckout", 1, (input) =>
+    callGit("v2.github.pr.checkout", { ...v.v2GithubPrCheckout(input) })
+  );
+  handle("wovra:v2:githubIssueList", 1, (input) =>
+    callGit("v2.github.issue.list", { ...v.v2GithubIssueList(input) })
+  );
+  handle("wovra:v2:githubChecks", 1, (input) =>
+    callGit("v2.github.checks", { ...v.v2GithubChecks(input) })
+  );
+  handle("wovra:v2:openExternalUrl", 1, async (rawUrl) => {
+    const checked = v.v2GithubExternalUrl(rawUrl);
+    await shell.openExternal(checked);
+    return { opened: true };
+  });
 }

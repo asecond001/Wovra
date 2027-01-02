@@ -23,6 +23,20 @@ import type {
   V2AttachmentKind,
   V2CreateSessionInput,
   V2EffortLevel,
+  V2GitCheckoutInput,
+  V2GitCommitInput,
+  V2GitPushInput,
+  V2GitWorktreeCreateInput,
+  V2GitWorktreeRemoveInput,
+  V2GithubChecksInput,
+  V2GithubIssueListInput,
+  V2GithubIssueStateFilter,
+  V2GithubMergeMethod,
+  V2GithubPrCheckoutInput,
+  V2GithubPrCreateInput,
+  V2GithubPrListInput,
+  V2GithubPrMergeInput,
+  V2GithubPrStateFilter,
   V2HarnessId,
   V2HomeConfigureRelayInput,
   V2HomeMode,
@@ -1692,4 +1706,283 @@ export function v2AttachmentIds(v: unknown): string[] {
     throw new InvalidArgError(`attachmentIds must list 1..${MAX_ATTACHMENTS_PER_TURN} IDs`);
   }
   return v.map((item, idx) => id(item, `attachmentIds[${idx}]`));
+}
+
+// ------------------------------------------------------------------ Git Worktrees & GitHub (Feature 2)
+
+const GIT_REMOTE = /^[A-Za-z0-9._-]{1,128}$/;
+const GH_PR_STATES: readonly V2GithubPrStateFilter[] = ["open", "closed", "merged", "all"];
+const GH_ISSUE_STATES: readonly V2GithubIssueStateFilter[] = ["open", "closed", "all"];
+const GH_MERGE_METHODS: readonly V2GithubMergeMethod[] = ["merge", "squash", "rebase"];
+
+function v2GitBranchName(v: unknown, name = "branch_name"): string {
+  const b = matching(v, name, BRANCH);
+  if (
+    b.startsWith("-") ||
+    b.startsWith("/") ||
+    b.endsWith("/") ||
+    b.endsWith(".") ||
+    b.endsWith(".lock") ||
+    b === "HEAD" ||
+    b.includes("..") ||
+    b.includes("//") ||
+    b.includes("@{") ||
+    hasControlChar(b)
+  ) {
+    throw new InvalidArgError(`${name} is malformed`);
+  }
+  return b;
+}
+
+function v2GitRef(v: unknown, name = "base_ref"): string {
+  const r = text(v, name, 256);
+  if (
+    r !== r.trim() ||
+    r.startsWith("-") ||
+    r.includes("..") ||
+    r.includes("@{") ||
+    r.includes("\\") ||
+    /\s/.test(r) ||
+    hasControlChar(r)
+  ) {
+    throw new InvalidArgError(`${name} is malformed`);
+  }
+  return r;
+}
+
+export function v2GitWorktreeCreate(v: unknown): V2GitWorktreeCreateInput {
+  const o = record(
+    v,
+    "worktreeCreate",
+    ["project_id", "branch_name"],
+    ["base_ref", "create_branch", "session_id"]
+  );
+  const out: V2GitWorktreeCreateInput = {
+    project_id: id(o.project_id, "project_id"),
+    branch_name: v2GitBranchName(o.branch_name, "branch_name"),
+  };
+  if (o.base_ref !== undefined && o.base_ref !== "") {
+    out.base_ref = v2GitRef(o.base_ref, "base_ref");
+  }
+  if (o.create_branch !== undefined) out.create_branch = bool(o.create_branch, "create_branch");
+  if (o.session_id !== undefined) out.session_id = id(o.session_id, "session_id");
+  return out;
+}
+
+export function v2GitWorktreeRemove(v: unknown): V2GitWorktreeRemoveInput {
+  const o = record(
+    v,
+    "worktreeRemove",
+    ["project_id", "worktree_path"],
+    ["force", "delete_branch"]
+  );
+  const out: V2GitWorktreeRemoveInput = {
+    project_id: id(o.project_id, "project_id"),
+    worktree_path: v2DirPath(o.worktree_path, "worktree_path"),
+  };
+  if (o.force !== undefined) out.force = bool(o.force, "force");
+  if (o.delete_branch !== undefined) out.delete_branch = bool(o.delete_branch, "delete_branch");
+  return out;
+}
+
+export function v2GitWorktreeBind(
+  sessionId: unknown,
+  worktreePath: unknown
+): { session_id: string; worktree_path: string | null } {
+  return {
+    session_id: id(sessionId, "sessionId"),
+    worktree_path:
+      worktreePath === null || worktreePath === undefined
+        ? null
+        : v2DirPath(worktreePath, "worktreePath"),
+  };
+}
+
+export function v2GitCheckout(v: unknown): V2GitCheckoutInput {
+  const o = record(
+    v,
+    "gitCheckout",
+    ["project_id", "branch"],
+    ["session_id", "create", "base_ref"]
+  );
+  const create = o.create === undefined ? false : bool(o.create, "create");
+  const out: V2GitCheckoutInput = {
+    project_id: id(o.project_id, "project_id"),
+    branch: create ? v2GitBranchName(o.branch, "branch") : v2GitRef(o.branch, "branch"),
+    create,
+  };
+  if (o.session_id !== undefined) out.session_id = id(o.session_id, "session_id");
+  if (o.base_ref !== undefined && o.base_ref !== "") {
+    out.base_ref = v2GitRef(o.base_ref, "base_ref");
+  }
+  return out;
+}
+
+export function v2GitCommit(v: unknown): V2GitCommitInput {
+  const o = record(
+    v,
+    "gitCommit",
+    ["project_id", "message"],
+    ["session_id", "stage_all", "paths"]
+  );
+  const msg = text(o.message, "message", 64 * 1024);
+  if (msg.includes("\0")) throw new InvalidArgError("message contains NUL byte");
+  const out: V2GitCommitInput = {
+    project_id: id(o.project_id, "project_id"),
+    message: msg,
+  };
+  if (o.session_id !== undefined) out.session_id = id(o.session_id, "session_id");
+  if (o.stage_all !== undefined) out.stage_all = bool(o.stage_all, "stage_all");
+  if (o.paths !== undefined) {
+    if (!Array.isArray(o.paths) || o.paths.length > 500) {
+      throw new InvalidArgError("paths must be an array of at most 500 paths");
+    }
+    out.paths = o.paths.map((p, i) => relativePath(p, `paths[${i}]`));
+  }
+  return out;
+}
+
+export function v2GitPush(v: unknown): V2GitPushInput {
+  const o = record(
+    v,
+    "gitPush",
+    ["project_id"],
+    ["session_id", "remote", "set_upstream"]
+  );
+  const out: V2GitPushInput = {
+    project_id: id(o.project_id, "project_id"),
+  };
+  if (o.session_id !== undefined) out.session_id = id(o.session_id, "session_id");
+  if (o.remote !== undefined && o.remote !== "") {
+    const remote = matching(o.remote, "remote", GIT_REMOTE);
+    if (remote.startsWith("-")) throw new InvalidArgError("remote is malformed");
+    out.remote = remote;
+  }
+  if (o.set_upstream !== undefined) out.set_upstream = bool(o.set_upstream, "set_upstream");
+  return out;
+}
+
+export function v2GithubPrList(v: unknown): V2GithubPrListInput {
+  const o = record(v, "githubPrList", ["project_id"], ["state", "limit"]);
+  const out: V2GithubPrListInput = { project_id: id(o.project_id, "project_id") };
+  if (o.state !== undefined) {
+    if (typeof o.state !== "string" || !(GH_PR_STATES as readonly string[]).includes(o.state)) {
+      throw new InvalidArgError("state must be open, closed, merged, or all");
+    }
+    out.state = o.state as V2GithubPrStateFilter;
+  }
+  if (o.limit !== undefined) out.limit = int(o.limit, "limit", 1, 100);
+  return out;
+}
+
+export function v2GithubPrCreate(v: unknown): V2GithubPrCreateInput {
+  const o = record(
+    v,
+    "githubPrCreate",
+    ["project_id", "title"],
+    ["session_id", "body", "base", "draft", "push_first"]
+  );
+  const title = text(o.title, "title", 512);
+  if (title.includes("\0")) throw new InvalidArgError("title contains NUL byte");
+  const out: V2GithubPrCreateInput = {
+    project_id: id(o.project_id, "project_id"),
+    title,
+  };
+  if (o.session_id !== undefined) out.session_id = id(o.session_id, "session_id");
+  if (o.body !== undefined) {
+    const body = text(o.body, "body", 256 * 1024, true);
+    if (body.includes("\0")) throw new InvalidArgError("body contains NUL byte");
+    out.body = body;
+  }
+  if (o.base !== undefined && o.base !== "") out.base = v2GitBranchName(o.base, "base");
+  if (o.draft !== undefined) out.draft = bool(o.draft, "draft");
+  if (o.push_first !== undefined) out.push_first = bool(o.push_first, "push_first");
+  return out;
+}
+
+const GH_HEAD_SHA = /^[0-9a-fA-F]{40}$/;
+
+export function v2GithubPrMerge(v: unknown): V2GithubPrMergeInput {
+  const o = record(
+    v,
+    "githubPrMerge",
+    ["project_id", "number", "method", "head_sha"],
+    ["delete_branch"]
+  );
+  if (
+    typeof o.method !== "string" ||
+    !(GH_MERGE_METHODS as readonly string[]).includes(o.method)
+  ) {
+    throw new InvalidArgError("method must be merge, squash, or rebase");
+  }
+  const out: V2GithubPrMergeInput = {
+    project_id: id(o.project_id, "project_id"),
+    number: int(o.number, "number", 1, 1_000_000_000),
+    method: o.method as V2GithubMergeMethod,
+    head_sha: matching(o.head_sha, "head_sha", GH_HEAD_SHA).toLowerCase(),
+  };
+  if (o.delete_branch !== undefined) out.delete_branch = bool(o.delete_branch, "delete_branch");
+  return out;
+}
+
+export function v2GithubPrCheckout(v: unknown): V2GithubPrCheckoutInput {
+  const o = record(
+    v,
+    "githubPrCheckout",
+    ["project_id", "number"],
+    ["as_worktree", "session_id"]
+  );
+  const out: V2GithubPrCheckoutInput = {
+    project_id: id(o.project_id, "project_id"),
+    number: int(o.number, "number", 1, 1_000_000_000),
+  };
+  if (o.as_worktree !== undefined) out.as_worktree = bool(o.as_worktree, "as_worktree");
+  if (o.session_id !== undefined) out.session_id = id(o.session_id, "session_id");
+  return out;
+}
+
+export function v2GithubIssueList(v: unknown): V2GithubIssueListInput {
+  const o = record(v, "githubIssueList", ["project_id"], ["state", "limit"]);
+  const out: V2GithubIssueListInput = { project_id: id(o.project_id, "project_id") };
+  if (o.state !== undefined) {
+    if (
+      typeof o.state !== "string" ||
+      !(GH_ISSUE_STATES as readonly string[]).includes(o.state)
+    ) {
+      throw new InvalidArgError("state must be open, closed, or all");
+    }
+    out.state = o.state as V2GithubIssueStateFilter;
+  }
+  if (o.limit !== undefined) out.limit = int(o.limit, "limit", 1, 100);
+  return out;
+}
+
+export function v2GithubChecks(v: unknown): V2GithubChecksInput {
+  const o = record(v, "githubChecks", ["project_id"], ["pr_number", "session_id"]);
+  const out: V2GithubChecksInput = { project_id: id(o.project_id, "project_id") };
+  if (o.pr_number !== undefined) out.pr_number = int(o.pr_number, "pr_number", 1, 1_000_000_000);
+  if (o.session_id !== undefined) out.session_id = id(o.session_id, "session_id");
+  return out;
+}
+
+/** Strictly allows only `https://github.com/...` URLs without credentials or non-default port. */
+export function v2GithubExternalUrl(raw: unknown): string {
+  const s = text(raw, "url", 2048);
+  if (hasControlChar(s)) throw new InvalidArgError("url contains control characters");
+  let url: URL;
+  try {
+    url = new URL(s);
+  } catch {
+    throw new InvalidArgError("url is not a valid URL");
+  }
+  if (
+    url.protocol !== "https:" ||
+    url.hostname !== "github.com" ||
+    url.port !== "" ||
+    url.username !== "" ||
+    url.password !== ""
+  ) {
+    throw new InvalidArgError("only https://github.com/ URLs may be opened");
+  }
+  return url.toString();
 }

@@ -68,6 +68,8 @@ import { errorText } from "./errors";
 import { ImportWizardModal } from "./ImportWizardModal";
 import { openable, openWhenThere, sessionsOf, WorkspaceLists } from "./workspace";
 import { FleetPanel } from "./FleetPanel";
+import { GitGithubPanel } from "./GitGithubPanel";
+import { appendReferenceToDraft } from "./gitGithubState";
 import {
   beginProjectGitRefresh,
   initialProjectGitState,
@@ -355,6 +357,7 @@ export function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("diff");
   const [drawerWidth, setDrawerWidth] = useState(460);
+  const [gitEventSeq, setGitEventSeq] = useState(0);
   // Single top-level modal stack: Settings and Command Palette can never overlap (P1 #9).
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [modalInstanceId, setModalInstanceId] = useState(0);
@@ -1979,6 +1982,15 @@ export function App() {
         case "aliases.changed":
           void loadV2ProvidersAndCatalog();
           break;
+        case "git.changed":
+          if (pairedRef.current) break;
+          setGitEventSeq((n) => n + 1);
+          void refreshProjectGit(
+            activeGitScopeRef.current.projectId,
+            activeGitScopeRef.current.worktreeDir,
+            activeGitScopeRef.current.sessionId
+          );
+          break;
         case "presence.changed":
           break;
         case "onboarding.changed":
@@ -2762,6 +2774,73 @@ export function App() {
       setStatus(`新建对话失败: ${errorText(err)}`, "error");
     }
   };
+
+  const createWorktreeSessionInProject = async (
+    projectId: string,
+    branchName: string
+  ): Promise<boolean> => {
+    try {
+      const created = await window.wovra.v2CreateSession({
+        project_id: projectId,
+        title: branchName,
+      });
+      try {
+        const wtRes = await window.wovra.v2GitWorktreeCreate({
+          project_id: projectId,
+          branch_name: branchName,
+          create_branch: true,
+          session_id: created.session.session_id,
+        });
+        await loadV2Workspace();
+        openNewSession(wtRes.session ?? created.session);
+        setGitEventSeq((n) => n + 1);
+        return true;
+      } catch (wtErr) {
+        // Roll back empty session if worktree creation failed.
+        await window.wovra.v2DeleteSession(created.session.session_id).catch(() => undefined);
+        throw wtErr;
+      }
+    } catch (err) {
+      setStatus(`创建工作树对话失败: ${errorText(err)}`, "error");
+      return false;
+    }
+  };
+
+  const createSessionInExistingWorktree = async (
+    projectId: string,
+    worktreePath: string,
+    branchName: string | null
+  ) => {
+    try {
+      const created = await window.wovra.v2CreateSession({
+        project_id: projectId,
+        ...(branchName ? { title: branchName } : {}),
+      });
+      let targetSession = created.session;
+      if (worktreePath) {
+        const bound = await window.wovra.v2GitWorktreeBindSession(
+          created.session.session_id,
+          worktreePath
+        );
+        targetSession = bound.session;
+      }
+      await loadV2Workspace();
+      openNewSession(targetSession);
+      setGitEventSeq((n) => n + 1);
+    } catch (err) {
+      setStatus(`新建对话失败: ${errorText(err)}`, "error");
+    }
+  };
+
+  const handleGitWorkspaceChanged = useCallback(async () => {
+    await loadV2Workspace();
+    setGitEventSeq((n) => n + 1);
+    void refreshProjectGit(
+      activeGitScopeRef.current.projectId,
+      activeGitScopeRef.current.worktreeDir,
+      activeGitScopeRef.current.sessionId
+    );
+  }, [loadV2Workspace, refreshProjectGit]);
 
   const commitRenameSession = async () => {
     const title = renameText.trim();
@@ -4567,6 +4646,8 @@ export function App() {
         projectId={activeProjectId}
         projectName={activeProjectMeta?.name ?? null}
         branchName={gitBranch}
+        gitEventSeq={gitEventSeq}
+        onWorkspaceChanged={handleGitWorkspaceChanged}
         sessionTeams={sessionTeams}
         teamWorkers={allLoadedTeamWorkers}
         teamTemplates={teamTemplates}
@@ -4657,6 +4738,21 @@ export function App() {
               activeProjectId ? () => void loadWorkspaceDiff(true) : undefined
             }
             loadingWorkspaceDiff={diffState.loading}
+          />
+        );
+      case "git":
+        return (
+          <GitGithubPanel
+            project={activeProjectMeta}
+            session={activeSessionMeta}
+            git={projectGit}
+            gitEventSeq={gitEventSeq}
+            onWorkspaceChanged={handleGitWorkspaceChanged}
+            onCreateSessionInWorktree={createSessionInExistingWorktree}
+            onInsertReference={(refText) => {
+              draft.set(appendReferenceToDraft(draft.getText(), refText));
+            }}
+            onStatus={setStatus}
           />
         );
       case "team":
@@ -5059,6 +5155,7 @@ export function App() {
                 onAddProject={() => void addProjectFolder()}
                 onOpenProjectChooser={() => openModal({ kind: "project-chooser", canDismiss: true })}
                 onCreateSession={(pid) => void createSessionInProject(pid)}
+                onCreateWorktreeSession={createWorktreeSessionInProject}
                 onToggleSensitivity={(p) => void toggleProjectSensitivity(p)}
                 onRenameProject={(p, name) => renameProject(p, name)}
                 onArchiveProject={(p) => archiveProject(p)}
@@ -5155,6 +5252,24 @@ export function App() {
                       {changedFiles.length > 0 && (
                         <span className="count-badge">{changedFiles.length}</span>
                       )}
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`topbar-drawer-btn ${drawerOpen && drawerTab === "git" ? "active" : ""}`}
+                      data-action="toggle-drawer-git"
+                      aria-label="Git"
+                      title="Git"
+                      aria-pressed={drawerOpen && drawerTab === "git"}
+                      onClick={() => toggleDrawerTab("git")}
+                    >
+                      <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <circle cx="5" cy="3.75" r="1.5" />
+                        <circle cx="5" cy="12.25" r="1.5" />
+                        <circle cx="11" cy="5.25" r="1.5" />
+                        <path d="M5 5.25v5.5M11 6.75c0 2.5-6 1.75-6 4" />
+                      </svg>
+                      <span className="topbar-drawer-label">Git</span>
                     </button>
 
                     {hasTeamActivity && (
