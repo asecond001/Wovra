@@ -41,10 +41,7 @@ export function normalizeUploadFilename(
 ): string {
   const base = (rawName ?? "").split(/[/\\]/).pop()?.trim() ?? "";
   if (base && base !== "." && base !== "..") {
-    const cleaned = base
-      .replace(/[\x00-\x1f\x7f]/g, "_")
-      .replace(/\.\./g, "_")
-      .trim();
+    const cleaned = base.replace(/[\x00-\x1f\x7f]/g, "_").trim();
     if (cleaned && cleaned !== "." && cleaned !== "..") {
       return cleaned.slice(0, 180);
     }

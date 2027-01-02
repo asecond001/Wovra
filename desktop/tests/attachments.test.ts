@@ -66,6 +66,7 @@ test("formatAttachmentSize formats bytes, KB, and MB cleanly", () => {
 test("normalizeUploadFilename cleans paths/controls and names unnamed clipboard screenshots", () => {
   assert.equal(normalizeUploadFilename("/Users/me/shot.png", "image/png"), "shot.png");
   assert.equal(normalizeUploadFilename("..\\evil\\doc.pdf", "application/pdf"), "doc.pdf");
+  assert.equal(normalizeUploadFilename("report..final.pdf", "application/pdf"), "report..final.pdf");
   assert.equal(normalizeUploadFilename("bad\nname.txt", "text/plain"), "bad_name.txt");
   const unnamedPng = normalizeUploadFilename("", "image/png", Date.UTC(2026, 0, 2, 3, 4, 5));
   assert.equal(unnamedPng, "截图-20260102030405.png");
@@ -140,6 +141,9 @@ test("main IPC attachment validators reject traversal, bad MIME, and invalid IDs
   assert.throws(() => v.v2AttachmentKind("video"), v.InvalidArgError);
 
   assert.equal(v.v2AttachmentFilename("photo.png"), "photo.png");
+  assert.equal(v.v2AttachmentFilename("report..final.pdf"), "report..final.pdf");
+  assert.throws(() => v.v2AttachmentFilename(".."), v.InvalidArgError);
+  assert.throws(() => v.v2AttachmentFilename("."), v.InvalidArgError);
   assert.throws(() => v.v2AttachmentFilename("../etc/passwd"), v.InvalidArgError);
   assert.throws(() => v.v2AttachmentFilename("sub/file.png"), v.InvalidArgError);
   assert.throws(() => v.v2AttachmentFilename("sub\\file.png"), v.InvalidArgError);

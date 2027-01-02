@@ -1652,7 +1652,6 @@ export function v2AttachmentFilename(v: unknown): string {
     s.length === 0 ||
     s === "." ||
     s === ".." ||
-    s.includes("..") ||
     s.includes("/") ||
     s.includes("\\") ||
     hasControlChar(s)

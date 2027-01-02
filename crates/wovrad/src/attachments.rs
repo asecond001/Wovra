@@ -1,3 +1,5 @@
+
+
 //! File & picture attachment blob storage, validation, chunked uploads, and metadata queries.
 //!
 //! Blobs are content-addressed under `<data_dir>/attachments/<sha256>` with private permissions
@@ -14,7 +16,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use wovra_m1::{
@@ -116,23 +118,53 @@ pub struct AttachmentManager {
     blob_dir: PathBuf,
     uploads_dir: PathBuf,
     uploads: Mutex<HashMap<String, PendingUpload>>,
+    /// Per-digest mutex table serializing blob publication, metadata insertion, and orphan cleanup.
+    digest_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 impl AttachmentManager {
     pub fn new(data_dir: &Path) -> Self {
         let blob_dir = data_dir.join("attachments");
         let uploads_dir = blob_dir.join(".uploads");
-        Self { blob_dir, uploads_dir, uploads: Mutex::default() }
+        let mgr = Self {
+            blob_dir,
+            uploads_dir,
+            uploads: Mutex::default(),
+            digest_locks: Mutex::default(),
+        };
+        // In-memory upload sessions never survive a restart; clean up any leftover staging/temp files.
+        mgr.sweep_orphaned_staging_files_on_startup();
+        mgr
     }
 
     pub fn blob_path(&self, sha256: &str) -> PathBuf {
         self.blob_dir.join(sha256)
     }
 
+    fn lock_digest(&self, sha256: &str) -> Arc<Mutex<()>> {
+        let mut table = self.digest_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = table.get(sha256).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if table.len() > 256 {
+            table.retain(|_, v| v.strong_count() > 0);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        table.insert(sha256.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
     fn ensure_dirs(&self) -> Result<(), M1Error> {
         ensure_private_dir(&self.blob_dir)?;
         ensure_private_dir(&self.uploads_dir)?;
         Ok(())
+    }
+
+    /// Removes orphaned `.part` files in `attachments/.uploads/` and `.tmp-*` files in `attachments/`
+    /// left behind by interrupted uploads or crashes before restart.
+    pub fn sweep_orphaned_staging_files_on_startup(&self) {
+        sweep_orphan_files_in_dir(&self.uploads_dir, |_| true, None);
+        sweep_orphan_files_in_dir(&self.blob_dir, |name| name.starts_with(".tmp-"), None);
     }
 
     /// Direct upload for small files (`<= 2 MiB` raw).
@@ -176,6 +208,8 @@ impl AttachmentManager {
         self.ensure_dirs()?;
         let sha256 = sha256_hex(&bytes);
         let inspected = inspect_bytes(&bytes, &safe_name, mime_type);
+        let digest_lock = self.lock_digest(&sha256);
+        let _guard = digest_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.write_blob_atomic(&sha256, &bytes)?;
         match insert_attachment_row(
             store,
@@ -188,7 +222,7 @@ impl AttachmentManager {
         ) {
             Ok(att) => Ok(att),
             Err(e) => {
-                let _ = self.cleanup_blob_if_unreferenced(store, &sha256);
+                let _ = self.cleanup_blob_if_unreferenced_locked(store, &sha256);
                 Err(e)
             }
         }
@@ -349,14 +383,16 @@ impl AttachmentManager {
             ));
         }
         // Read bytes for magic-byte & dimension inspection (capped at MAX_ATTACHMENT_BYTES).
-        let inspected = match fs::read(&up.temp_path) {
+        let inspected = match read_regular_nofollow(&up.temp_path) {
             Ok(data) => inspect_bytes(&data, &up.filename, up.claimed_mime.as_deref()),
             Err(e) => {
                 cleanup_part(&up.temp_path);
-                return Err(e.into());
+                return Err(e);
             }
         };
-        if let Err(e) = self.commit_part_to_blob(&up.temp_path, &sha256) {
+        let digest_lock = self.lock_digest(&sha256);
+        let _guard = digest_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = self.commit_part_to_blob(&up.temp_path, &sha256, up.total_bytes) {
             cleanup_part(&up.temp_path);
             return Err(e);
         }
@@ -371,7 +407,7 @@ impl AttachmentManager {
         ) {
             Ok(att) => Ok(att),
             Err(e) => {
-                let _ = self.cleanup_blob_if_unreferenced(store, &sha256);
+                let _ = self.cleanup_blob_if_unreferenced_locked(store, &sha256);
                 Err(e)
             }
         }
@@ -388,9 +424,7 @@ impl AttachmentManager {
         validate_id("attachment_id", attachment_id)?;
         let att = get_attachment(store, attachment_id)?;
         let path = self.blob_path(&att.sha256);
-        let mut f = File::open(&path).map_err(|e| {
-            M1Error::new(ErrorCode::NotFound, format!("ERR_ATTACHMENT_BLOB_MISSING: {e}"))
-        })?;
+        let mut f = open_regular_nofollow(&path)?;
         let total_bytes = f.metadata()?.len();
         let off = offset.unwrap_or(0).min(total_bytes);
         let cap = limit.unwrap_or(READ_CHUNK_LIMIT).clamp(1, READ_CHUNK_LIMIT);
@@ -412,6 +446,9 @@ impl AttachmentManager {
     /// Deletes a staged (`turn_id IS NULL`) attachment and removes its blob if no rows still reference it.
     pub fn delete_staged(&self, store: &V2Store, attachment_id: &str) -> Result<V2Attachment, M1Error> {
         validate_id("attachment_id", attachment_id)?;
+        let existing = get_attachment(store, attachment_id)?;
+        let digest_lock = self.lock_digest(&existing.sha256);
+        let _guard = digest_lock.lock().unwrap_or_else(|e| e.into_inner());
         let deleted = store.write(|tx| {
             let att = attachment_in(tx, attachment_id)?;
             if att.turn_id.is_some() {
@@ -423,7 +460,7 @@ impl AttachmentManager {
             tx.execute("DELETE FROM v2_attachments WHERE attachment_id = ?1", [attachment_id])?;
             Ok(att)
         })?;
-        let _ = self.cleanup_blob_if_unreferenced(store, &deleted.sha256);
+        let _ = self.cleanup_blob_if_unreferenced_locked(store, &deleted.sha256);
         Ok(deleted)
     }
 
@@ -431,11 +468,13 @@ impl AttachmentManager {
     pub fn cleanup_blobs_if_unreferenced(&self, store: &V2Store, sha256s: &[String]) {
         let unique: HashSet<&str> = sha256s.iter().map(String::as_str).collect();
         for digest in unique {
-            let _ = self.cleanup_blob_if_unreferenced(store, digest);
+            let digest_lock = self.lock_digest(digest);
+            let _guard = digest_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.cleanup_blob_if_unreferenced_locked(store, digest);
         }
     }
 
-    fn cleanup_blob_if_unreferenced(&self, store: &V2Store, sha256: &str) -> Result<(), M1Error> {
+    fn cleanup_blob_if_unreferenced_locked(&self, store: &V2Store, sha256: &str) -> Result<(), M1Error> {
         let count: i64 = store.db().query_row(
             "SELECT COUNT(*) FROM v2_attachments WHERE sha256 = ?1",
             [sha256],
@@ -443,10 +482,17 @@ impl AttachmentManager {
         )?;
         if count == 0 {
             let path = self.blob_path(sha256);
-            if let Err(e) = fs::remove_file(&path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    if let Err(e) = fs::remove_file(&path)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(e.into());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(())
@@ -463,11 +509,20 @@ impl AttachmentManager {
         let mut refs = Vec::with_capacity(rows.len());
         for att in rows {
             let path = self.blob_path(&att.sha256);
-            if !path.is_file() {
-                return Err(M1Error::new(
-                    ErrorCode::NotFound,
-                    format!("ERR_ATTACHMENT_BLOB_MISSING: attachment {:?} blob is missing", att.filename),
-                ));
+            match verify_existing_blob(&path, &att.sha256, Some(att.byte_size))? {
+                ExistingBlobState::Valid => {}
+                ExistingBlobState::Missing => {
+                    return Err(M1Error::new(
+                        ErrorCode::NotFound,
+                        format!("ERR_ATTACHMENT_BLOB_MISSING: attachment {:?} blob is missing", att.filename),
+                    ));
+                }
+                ExistingBlobState::Corrupted => {
+                    return Err(M1Error::new(
+                        ErrorCode::Storage,
+                        format!("ERR_ATTACHMENT_BLOB_CORRUPT: attachment {:?} digest mismatch", att.filename),
+                    ));
+                }
             }
             refs.push(AttachmentRef {
                 path,
@@ -482,8 +537,9 @@ impl AttachmentManager {
 
     fn write_blob_atomic(&self, sha256: &str, bytes: &[u8]) -> Result<(), M1Error> {
         let dest = self.blob_path(sha256);
-        if dest.is_file() && fs::metadata(&dest).is_ok_and(|m| m.len() == bytes.len() as u64) {
-            return Ok(());
+        match verify_existing_blob(&dest, sha256, Some(bytes.len() as u64))? {
+            ExistingBlobState::Valid => return Ok(()),
+            ExistingBlobState::Missing | ExistingBlobState::Corrupted => {}
         }
         let tmp_name = format!(".tmp-{}", new_prefixed_id("b"));
         let tmp_path = self.blob_dir.join(tmp_name);
@@ -494,7 +550,7 @@ impl AttachmentManager {
         drop(file);
         if let Err(e) = fs::rename(&tmp_path, &dest) {
             let _ = fs::remove_file(&tmp_path);
-            if dest.is_file() {
+            if matches!(verify_existing_blob(&dest, sha256, Some(bytes.len() as u64))?, ExistingBlobState::Valid) {
                 return Ok(());
             }
             return Err(e.into());
@@ -502,15 +558,18 @@ impl AttachmentManager {
         Ok(())
     }
 
-    fn commit_part_to_blob(&self, part_path: &Path, sha256: &str) -> Result<(), M1Error> {
+    fn commit_part_to_blob(&self, part_path: &Path, sha256: &str, expected_len: u64) -> Result<(), M1Error> {
         let dest = self.blob_path(sha256);
-        if dest.is_file() {
-            let _ = fs::remove_file(part_path);
-            return Ok(());
+        match verify_existing_blob(&dest, sha256, Some(expected_len))? {
+            ExistingBlobState::Valid => {
+                let _ = fs::remove_file(part_path);
+                return Ok(());
+            }
+            ExistingBlobState::Missing | ExistingBlobState::Corrupted => {}
         }
         set_private_file_permissions(part_path)?;
         if let Err(e) = fs::rename(part_path, &dest) {
-            if dest.is_file() {
+            if matches!(verify_existing_blob(&dest, sha256, Some(expected_len))?, ExistingBlobState::Valid) {
                 let _ = fs::remove_file(part_path);
                 return Ok(());
             }
@@ -521,14 +580,174 @@ impl AttachmentManager {
 
     fn sweep_stale_uploads(&self) {
         let now = Instant::now();
-        let mut guard = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, up| {
-            let keep = now.saturating_duration_since(up.created_at) < UPLOAD_SESSION_TTL;
-            if !keep {
-                let _ = fs::remove_file(&up.temp_path);
+        let active_paths: HashSet<PathBuf> = {
+            let mut guard = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, up| {
+                let keep = now.saturating_duration_since(up.created_at) < UPLOAD_SESSION_TTL;
+                if !keep {
+                    let _ = fs::remove_file(&up.temp_path);
+                }
+                keep
+            });
+            guard.values().map(|up| up.temp_path.clone()).collect()
+        };
+        // Also sweep any orphaned staging/temp files on disk that are not owned by an active session.
+        sweep_orphan_files_in_dir(
+            &self.uploads_dir,
+            |name| !active_paths.contains(&self.uploads_dir.join(name)),
+            Some(UPLOAD_SESSION_TTL),
+        );
+        sweep_orphan_files_in_dir(
+            &self.blob_dir,
+            |name| name.starts_with(".tmp-"),
+            Some(UPLOAD_SESSION_TTL),
+        );
+    }
+}
+
+/// Cleans up orphaned staging/temp files under `<data_dir>/attachments` at store startup.
+pub(crate) fn cleanup_orphan_staging_on_startup(data_dir: &Path) {
+    let blob_dir = data_dir.join("attachments");
+    let uploads_dir = blob_dir.join(".uploads");
+    sweep_orphan_files_in_dir(&uploads_dir, |_| true, None);
+    sweep_orphan_files_in_dir(&blob_dir, |name| name.starts_with(".tmp-"), None);
+}
+
+fn sweep_orphan_files_in_dir(
+    dir: &Path,
+    predicate: impl Fn(&str) -> bool,
+    min_age: Option<Duration>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !predicate(name) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_dir() {
+            continue;
+        }
+        if let Some(ttl) = min_age {
+            let expired = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= ttl);
+            if !expired {
+                continue;
             }
-            keep
-        });
+        }
+        let _ = fs::remove_file(&path);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingBlobState {
+    Missing,
+    Valid,
+    Corrupted,
+}
+
+/// Opens an existing file strictly without following symlinks and verifies it is a regular file.
+fn open_regular_nofollow(path: &Path) -> Result<File, M1Error> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(M1Error::new(
+                ErrorCode::NotFound,
+                format!("ERR_ATTACHMENT_BLOB_MISSING: {e}"),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(M1Error::new(
+            ErrorCode::PathDenied,
+            "ERR_ATTACHMENT_SYMLINK: refusing to follow symlink at attachment blob path",
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(M1Error::new(
+            ErrorCode::PathDenied,
+            "ERR_ATTACHMENT_INVALID_BLOB: attachment blob path is not a regular file",
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            return M1Error::new(
+                ErrorCode::PathDenied,
+                "ERR_ATTACHMENT_SYMLINK: refusing to follow symlink at attachment blob path",
+            );
+        }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            M1Error::new(ErrorCode::NotFound, format!("ERR_ATTACHMENT_BLOB_MISSING: {e}"))
+        } else {
+            M1Error::from(e)
+        }
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(M1Error::new(
+            ErrorCode::PathDenied,
+            "ERR_ATTACHMENT_INVALID_BLOB: opened attachment blob is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_regular_nofollow(path: &Path) -> Result<Vec<u8>, M1Error> {
+    let mut f = open_regular_nofollow(path)?;
+    let len = f.metadata()?.len();
+    if len > MAX_ATTACHMENT_BYTES as u64 {
+        return Err(M1Error::new(
+            ErrorCode::InvalidArgument,
+            format!("ERR_ATTACHMENT_TOO_LARGE: file exceeds limit of {MAX_ATTACHMENT_BYTES} bytes"),
+        ));
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Validates an existing blob path without following symlinks and verifies its SHA-256 digest.
+fn verify_existing_blob(
+    path: &Path,
+    expected_sha256: &str,
+    expected_len: Option<u64>,
+) -> Result<ExistingBlobState, M1Error> {
+    let mut file = match open_regular_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.code() == ErrorCode::NotFound => return Ok(ExistingBlobState::Missing),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    if expected_len.is_some_and(|exp| exp != len) {
+        return Ok(ExistingBlobState::Corrupted);
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex_lower(&hasher.finalize());
+    if actual.eq_ignore_ascii_case(expected_sha256) {
+        Ok(ExistingBlobState::Valid)
+    } else {
+        Ok(ExistingBlobState::Corrupted)
     }
 }
 
@@ -688,6 +907,11 @@ pub fn bind_turn_attachments(
                 format!("ERR_SESSION_NOT_FOUND: session {session_id:?} not found"),
             ));
         }
+        let turn_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM v2_session_turns WHERE turn_id = ?1)",
+            [turn_id],
+            |r| r.get(0),
+        )?;
         let already_bound: i64 = tx.query_row(
             "SELECT COUNT(*) FROM v2_attachments WHERE session_id = ?1 AND turn_id = ?2",
             params![session_id, turn_id],
@@ -714,6 +938,16 @@ pub fn bind_turn_attachments(
                     ));
                 }
             }
+        }
+        // Submitted turns are immutable: reject binding any new attachment to an existing turn,
+        // while preserving idempotent retries where all requested attachments are already bound.
+        if turn_exists && !to_bind.is_empty() {
+            return Err(M1Error::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "ERR_TURN_ALREADY_SUBMITTED: cannot bind new attachments to existing turn {turn_id:?}"
+                ),
+            ));
         }
         if already_bound as usize + to_bind.len() > MAX_ATTACHMENTS_PER_TURN {
             return Err(M1Error::new(
@@ -832,13 +1066,13 @@ fn map_attachment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<V2Attachment> {
 // ------------------------------------------------------------------ Filename & MIME/Image inspection
 
 /// Validates and sanitizes an uploaded filename.
-/// Rejects path traversal (`..`, `/`, `\`, NUL), trims whitespace, replaces control chars,
-/// and caps length at 180 chars while preserving any file extension.
+/// Rejects exact `.`/`..`, path separators (`/`, `\`), and NUL/control characters,
+/// while allowing valid filenames containing consecutive dots such as `report..final.pdf`.
 pub fn sanitize_filename(raw: &str) -> Result<String, M1Error> {
-    if raw.contains('\0') {
+    if raw.chars().any(char::is_control) {
         return Err(M1Error::new(
             ErrorCode::InvalidArgument,
-            "ERR_INVALID_FILENAME: filename contains NUL byte",
+            "ERR_INVALID_FILENAME: filename contains control characters",
         ));
     }
     if raw.contains('/') || raw.contains('\\') {
@@ -847,20 +1081,12 @@ pub fn sanitize_filename(raw: &str) -> Result<String, M1Error> {
             "ERR_INVALID_FILENAME: filename must not contain path separators",
         ));
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         return Err(M1Error::new(
             ErrorCode::InvalidArgument,
-            "ERR_INVALID_FILENAME: filename is empty or contains path traversal",
+            "ERR_INVALID_FILENAME: filename is empty or invalid",
         ));
-    }
-    let cleaned: String = trimmed
-        .chars()
-        .map(|c| if c.is_control() { '_' } else { c })
-        .collect();
-    let cleaned = cleaned.trim();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        return Err(M1Error::new(ErrorCode::InvalidArgument, "ERR_INVALID_FILENAME: filename is empty"));
     }
     if cleaned.chars().count() <= MAX_FILENAME_CHARS {
         return Ok(cleaned.to_owned());
@@ -1165,7 +1391,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_filename_rejects_traversal_and_cleans_controls() {
+    fn sanitize_filename_rejects_traversal_and_controls_but_allows_double_dots_in_names() {
         assert!(sanitize_filename("../secret.txt").is_err());
         assert!(sanitize_filename("a/b.png").is_err());
         assert!(sanitize_filename("a\\b.png").is_err());
@@ -1173,9 +1399,11 @@ mod tests {
         assert!(sanitize_filename(".").is_err());
         assert!(sanitize_filename("   ").is_err());
         assert!(sanitize_filename("bad\0name.png").is_err());
+        assert!(sanitize_filename("line\nbreak.txt").is_err());
+        assert!(sanitize_filename("tab\tname.txt").is_err());
 
         assert_eq!(sanitize_filename("  photo (1).png  ").unwrap(), "photo (1).png");
-        assert_eq!(sanitize_filename("line\nbreak.txt").unwrap(), "line_break.txt");
+        assert_eq!(sanitize_filename("report..final.pdf").unwrap(), "report..final.pdf");
         let long = format!("{}.png", "a".repeat(250));
         let clean = sanitize_filename(&long).unwrap();
         assert_eq!(clean.chars().count(), MAX_FILENAME_CHARS);
@@ -1347,5 +1575,186 @@ mod tests {
         mgr.cleanup_blobs_if_unreferenced(&store, &shas);
         assert!(!mgr.blob_path(&att_submitted.sha256).exists());
         assert!(!mgr.blob_path(&att_failed.sha256).exists());
+    }
+
+    #[test]
+    fn submitted_turn_rejects_binding_new_attachments_while_preserving_idempotent_retry() {
+        let (_tmp, store, mgr, sid) = setup_store();
+        let original = mgr
+            .upload_direct(&store, &sid, "first.png", Some("image/png"), &B64.encode(make_png(40, 40)))
+            .unwrap();
+        bind_turn_attachments(&store, &sid, "turn-submitted", std::slice::from_ref(&original.attachment_id))
+            .unwrap();
+        store.stage_turn(&sid, "turn-submitted", "initial message").unwrap();
+        store.activate_turn("turn-submitted").unwrap();
+
+        // Idempotent retry of already-bound attachment succeeds.
+        let retry = bind_turn_attachments(
+            &store,
+            &sid,
+            "turn-submitted",
+            std::slice::from_ref(&original.attachment_id),
+        )
+        .unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].attachment_id, original.attachment_id);
+
+        // Newly staged attachment CANNOT be attached to an already-submitted turn.
+        let late = mgr
+            .upload_direct(&store, &sid, "late.txt", Some("text/plain"), &B64.encode(b"sneaky"))
+            .unwrap();
+        let err = bind_turn_attachments(
+            &store,
+            &sid,
+            "turn-submitted",
+            &[original.attachment_id.clone(), late.attachment_id.clone()],
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PolicyDenied);
+        assert!(err.message().contains("ERR_TURN_ALREADY_SUBMITTED"));
+
+        // Neither late nor partial state mutated.
+        assert_eq!(get_attachment(&store, &late.attachment_id).unwrap().turn_id, None);
+        let bound = list_attachments(&store, &sid, Some("turn-submitted"), false).unwrap();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].attachment_id, original.attachment_id);
+    }
+
+    #[test]
+    fn concurrent_dedup_upload_and_delete_never_orphans_committed_row() {
+        let (_tmp, store, mgr, sid) = setup_store();
+        let store = Arc::new(store);
+        let mgr = Arc::new(mgr);
+        let payload = b"shared-dedup-content-for-race-test";
+        let payload_b64 = B64.encode(payload);
+        let expected_sha = sha256_hex(payload);
+
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let store = Arc::clone(&store);
+            let mgr = Arc::clone(&mgr);
+            let sid = sid.clone();
+            let b64 = payload_b64.clone();
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..20 {
+                    let name = format!("dup-{worker}-{iter}.txt");
+                    if let Ok(att) = mgr.upload_direct(&store, &sid, &name, Some("text/plain"), &b64) {
+                        // Keep every 5th attachment bound; delete the rest immediately to race with peers.
+                        if iter % 5 == 0 {
+                            let turn_id = format!("turn-{worker}-{iter}");
+                            let _ = bind_turn_attachments(&store, &sid, &turn_id, &[att.attachment_id]);
+                        } else {
+                            let _ = mgr.delete_staged(&store, &att.attachment_id);
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Every surviving attachment row MUST still have a valid, matching blob on disk.
+        let remaining = list_attachments(&store, &sid, None, false).unwrap();
+        assert!(!remaining.is_empty());
+        for att in &remaining {
+            assert_eq!(att.sha256, expected_sha);
+            let chunk = mgr.read_chunk(&store, &att.attachment_id, None, None).unwrap();
+            assert_eq!(B64.decode(&chunk.data_b64).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn orphan_staging_and_temp_files_are_swept_on_store_and_manager_startup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let blob_dir = data.join("attachments");
+        let uploads_dir = blob_dir.join(".uploads");
+        fs::create_dir_all(&uploads_dir).unwrap();
+
+        let orphan_part = uploads_dir.join("up-deadbeef.part");
+        let orphan_tmp = blob_dir.join(".tmp-b-123456");
+        let committed_blob = blob_dir.join("a".repeat(64));
+        fs::write(&orphan_part, b"partial upload").unwrap();
+        fs::write(&orphan_tmp, b"interrupted atomic write").unwrap();
+        fs::write(&committed_blob, b"committed data").unwrap();
+
+        // Opening V2Store sweeps orphaned staging/temp files immediately at startup.
+        let store = V2Store::open(&data, None).unwrap();
+        assert!(!orphan_part.exists(), "orphan .part file must be swept on V2Store::open");
+        assert!(!orphan_tmp.exists(), "orphan .tmp-* file must be swept on V2Store::open");
+        assert!(committed_blob.is_file(), "committed content blob must remain untouched");
+
+        // Re-create orphans and verify AttachmentManager::new also sweeps them on restart.
+        fs::write(&orphan_part, b"partial upload 2").unwrap();
+        fs::write(&orphan_tmp, b"interrupted atomic write 2").unwrap();
+        let _mgr = AttachmentManager::new(store.data_dir());
+        assert!(!orphan_part.exists());
+        assert!(!orphan_tmp.exists());
+        assert!(committed_blob.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_blobs_are_rejected_and_corrupted_regular_blobs_are_replaced() {
+        use std::os::unix::fs::symlink;
+
+        let (tmp, store, mgr, sid) = setup_store();
+        mgr.ensure_dirs().unwrap();
+
+        let secret_file = tmp.path().join("secret.txt");
+        fs::write(&secret_file, b"TOP-SECRET-HOST-DATA").unwrap();
+
+        let payload = b"hello safe attachment";
+        let sha = sha256_hex(payload);
+        let blob_path = mgr.blob_path(&sha);
+        symlink(&secret_file, &blob_path).unwrap();
+
+        // 1. Direct upload MUST reject symlink at blob destination and not touch target.
+        let err = mgr
+            .upload_direct(&store, &sid, "hello.txt", Some("text/plain"), &B64.encode(payload))
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PathDenied);
+        assert_eq!(fs::read(&secret_file).unwrap(), b"TOP-SECRET-HOST-DATA");
+
+        // 2. Chunked upload MUST also reject symlink at blob destination.
+        let begin = mgr
+            .upload_begin(&store, &sid, "hello.txt", Some("text/plain"), payload.len() as u64)
+            .unwrap();
+        mgr.upload_chunk(&begin.upload_id, 0, &B64.encode(payload)).unwrap();
+        let chunk_err = mgr.upload_finish(&store, &begin.upload_id, Some(&sha)).unwrap_err();
+        assert_eq!(chunk_err.code(), ErrorCode::PathDenied);
+
+        // 3. Remove symlink, upload normally, then swap blob for symlink -> read & turn_attachment_refs MUST reject.
+        fs::remove_file(&blob_path).unwrap();
+        let att = mgr
+            .upload_direct(&store, &sid, "hello.txt", Some("text/plain"), &B64.encode(payload))
+            .unwrap();
+        bind_turn_attachments(&store, &sid, "turn-sym", std::slice::from_ref(&att.attachment_id)).unwrap();
+        fs::remove_file(&blob_path).unwrap();
+        symlink(&secret_file, &blob_path).unwrap();
+
+        assert_eq!(
+            mgr.read_chunk(&store, &att.attachment_id, None, None).unwrap_err().code(),
+            ErrorCode::PathDenied
+        );
+        assert_eq!(
+            mgr.turn_attachment_refs(&store, &sid, "turn-sym").unwrap_err().code(),
+            ErrorCode::PathDenied
+        );
+
+        // 4. Corrupted non-symlink blob of same length is NOT reused; re-uploading repairs it atomically.
+        fs::remove_file(&blob_path).unwrap();
+        fs::write(&blob_path, vec![b'X'; payload.len()]).unwrap();
+        assert_eq!(
+            mgr.turn_attachment_refs(&store, &sid, "turn-sym").unwrap_err().code(),
+            ErrorCode::Storage
+        );
+        let repaired = mgr
+            .upload_direct(&store, &sid, "repaired.txt", Some("text/plain"), &B64.encode(payload))
+            .unwrap();
+        assert_eq!(repaired.sha256, sha);
+        let chunk = mgr.read_chunk(&store, &repaired.attachment_id, None, None).unwrap();
+        assert_eq!(B64.decode(&chunk.data_b64).unwrap(), payload);
     }
 }

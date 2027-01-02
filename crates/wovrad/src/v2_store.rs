@@ -991,6 +991,7 @@ impl V2Store {
         )?;
         migrate(&mut conn)?;
         conn.execute_batch(crate::onboarding::SCHEMA_SQL)?;
+        crate::attachments::cleanup_orphan_staging_on_startup(dir);
 
         let store = Self { conn: Mutex::new(conn), data_dir: dir.to_path_buf() };
         store.seed_default_aliases()?;
